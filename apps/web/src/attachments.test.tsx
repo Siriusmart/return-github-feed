@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import {
   act,
   cleanup,
@@ -15,6 +17,7 @@ import {
   AttachmentLocalOpenContext,
   ComposerAttachments,
   FilePreview,
+  Lightbox,
   MessageAttachments,
   formatBytes,
   nameForPastedFile,
@@ -209,6 +212,38 @@ describe("待发附件", () => {
 });
 
 describe("图片查看器", () => {
+  it("切图和关闭的圆形按钮居中显示矢量图标，点击图标只触发对应操作", () => {
+    const onIndex = vi.fn();
+    const onClose = vi.fn();
+    const css = readFileSync(path.join(import.meta.dirname, "styles/attachments.css"), "utf8");
+    render(<style>{css}</style>);
+    render(
+      <Lightbox
+        images={["a", "b", "c"].map((id) => ({ id, name: `${id}.png` }))}
+        index={1}
+        base=""
+        token={undefined}
+        src="blob:b"
+        onIndex={onIndex}
+        onClose={onClose}
+      />,
+    );
+    for (const name of ["上一张", "下一张", "关闭"]) {
+      const button = screen.getByRole("button", { name });
+      const style = getComputedStyle(button);
+      expect(style.width).toBe(style.height);
+      expect(style.getPropertyValue("--diameter")).toBe(name === "关闭" ? "36px" : "44px");
+      expect(style.borderRadius).toBe("50%");
+      expect(style.display).toBe("grid");
+      expect(style.placeItems).toBe("center");
+      const icon = button.querySelector('svg[aria-hidden="true"]');
+      expect(icon, name).not.toBeNull();
+      fireEvent.click(icon!);
+    }
+    expect(onIndex.mock.calls).toEqual([[0], [2]]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("同一条消息的多张图可以用方向键切换，并能放大缩小与复位", async () => {
     let made = 0;
     vi.stubGlobal(
@@ -237,9 +272,13 @@ describe("图片查看器", () => {
     );
     const first = await screen.findByRole("button", { name: "查看图片 a.png" });
     await vi.waitFor(() => expect(first).toHaveProperty("disabled", false));
+    first.focus();
     fireEvent.click(first);
     const viewer = await screen.findByRole("dialog", { name: "a.png" });
     expect(viewer.textContent).toContain("1 / 3");
+    expect(document.activeElement).toBe(viewer);
+    fireEvent.keyDown(viewer, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(within(viewer).getByRole("button", { name: "关闭" }));
 
     fireEvent.keyDown(window, { key: "ArrowRight" });
     expect(await screen.findByRole("dialog", { name: "b.png" })).toBeTruthy();
@@ -290,6 +329,7 @@ describe("图片查看器", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(first);
   });
 
   it("放大后父组件重新渲染（房间里来了新消息）不会把缩放复位", async () => {

@@ -15,6 +15,8 @@ export type IconName =
   | "bell"
   | "board"
   | "check"
+  | "chevron-left"
+  | "chevron-right"
   | "clock"
   | "close"
   | "compass"
@@ -119,6 +121,8 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       </>
     ),
     check: <path d="m5 12 4 4L19 6" />,
+    "chevron-left": <path d="M15 6 9 12l6 6" />,
+    "chevron-right": <path d="m9 6 6 6-6 6" />,
     edit: <path d="M4 20h4L19 9l-4-4L4 16v4Zm9-13 4 4" />,
     eye: (
       <>

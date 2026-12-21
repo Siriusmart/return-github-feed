@@ -21,6 +21,9 @@ import { t } from "./i18n";
 import { createClientMessageId } from "./client-id";
 import { OfficePreview } from "./office-preview/office-preview";
 import { officeKind } from "./office-preview/office-kind";
+import { trapTab } from "./app-dialog";
+import { Icon } from "./app-icons";
+import { returnFocus } from "./focus-return";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { Pressable } from "./pressable";
@@ -1270,6 +1273,19 @@ export function Lightbox({
     if (value <= 1) setOffset({ x: 0, y: 0 });
   }, []);
 
+  useEffect(() => {
+    // 消息缩略图在 shadow DOM 里，切图时始终保留打开预览的那个入口。
+    let trigger = document.activeElement;
+    while (trigger?.shadowRoot?.activeElement) trigger = trigger.shadowRoot.activeElement;
+    const dialog = rootRef.current;
+    dialog?.focus({ preventScroll: true });
+    return () => {
+      const active = document.activeElement;
+      if (active !== document.body && !dialog?.contains(active)) return;
+      if (trigger instanceof HTMLElement && trigger.isConnected) returnFocus(trigger);
+    };
+  }, []);
+
   // 滚轮 / 捏合缩放：以指针所在位置为中心，按滚动量平滑缩放。要拦住浏览器自己的页面缩放，
   // 得用非 passive 的原生监听（React 的 onWheel 是 passive，preventDefault 无效）
   useEffect(() => {
@@ -1351,6 +1367,10 @@ export function Lightbox({
       role="dialog"
       aria-modal="true"
       aria-label={current.name}
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if (event.key === "Tab") trapTab(event, event.currentTarget);
+      }}
       onClick={onClose}
     >
       <div className="attachment-lightbox-stage" ref={stageRef}>
@@ -1404,7 +1424,7 @@ export function Lightbox({
                 go(-1);
               }}
             >
-              ‹
+              <Icon name="chevron-left" size={24} />
             </Pressable>
           </Tooltip>
           <Tooltip content={t("下一张")} shortcut={["→"]}>
@@ -1416,7 +1436,7 @@ export function Lightbox({
                 go(1);
               }}
             >
-              ›
+              <Icon name="chevron-right" size={24} />
             </Pressable>
           </Tooltip>
         </>
@@ -1430,40 +1450,51 @@ export function Lightbox({
         <Tooltip content={current.name} overflowOnly>
           <span className="attachment-lightbox-name">{current.name}</span>
         </Tooltip>
-        <Tooltip content={t("缩小")} shortcut={["-"]}>
-          <Pressable
-            className="attachment-lightbox-step"
-            aria-label={t("缩小")}
-            disabled={zoom <= MIN_ZOOM}
-            onClick={() => zoomTo(zoom / 1.5)}
-          >
-            −
-          </Pressable>
-        </Tooltip>
-        <Tooltip content={t("复位缩放")} shortcut={["0"]}>
-          <Pressable
-            className="attachment-lightbox-zoom"
-            aria-label={t("复位缩放")}
-            onClick={() => zoomTo(1)}
-          >
-            {Math.round(zoom * 100)}%
-          </Pressable>
-        </Tooltip>
-        <Tooltip content={t("放大")} shortcut={["+"]}>
-          <Pressable
-            className="attachment-lightbox-step"
-            aria-label={t("放大")}
-            disabled={zoom >= MAX_ZOOM}
-            onClick={() => zoomTo(zoom * 1.5)}
-          >
-            +
-          </Pressable>
-        </Tooltip>
-        {actions?.(current)}
+        <div className="attachment-lightbox-scale">
+          <Tooltip content={t("缩小")} shortcut={["-"]}>
+            <Pressable
+              className="attachment-lightbox-step"
+              aria-label={t("缩小")}
+              disabled={zoom <= MIN_ZOOM}
+              onClick={() => zoomTo(zoom / 1.5)}
+            >
+              −
+            </Pressable>
+          </Tooltip>
+          <Tooltip content={t("复位缩放")} shortcut={["0"]}>
+            <Pressable
+              className="attachment-lightbox-zoom"
+              aria-label={t("复位缩放")}
+              onClick={() => zoomTo(1)}
+            >
+              {Math.round(zoom * 100)}%
+            </Pressable>
+          </Tooltip>
+          <Tooltip content={t("放大")} shortcut={["+"]}>
+            <Pressable
+              className="attachment-lightbox-step"
+              aria-label={t("放大")}
+              disabled={zoom >= MAX_ZOOM}
+              onClick={() => zoomTo(zoom * 1.5)}
+            >
+              +
+            </Pressable>
+          </Tooltip>
+        </div>
+        {actions && <div className="attachment-lightbox-actions">{actions(current)}</div>}
       </div>
-      <Pressable className="attachment-lightbox-close" aria-label={t("关闭")} onClick={onClose}>
-        ×
-      </Pressable>
+      <Tooltip content={t("关闭")} shortcut={["Esc"]}>
+        <Pressable
+          className="attachment-lightbox-close"
+          aria-label={t("关闭")}
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose();
+          }}
+        >
+          <Icon name="close" size={22} />
+        </Pressable>
+      </Tooltip>
     </div>,
     document.body,
   );
