@@ -212,11 +212,11 @@ describe("待发附件", () => {
 });
 
 describe("图片查看器", () => {
-  it("切图和关闭的圆形按钮居中显示矢量图标，点击图标只触发对应操作", () => {
+  const css = readFileSync(path.join(import.meta.dirname, "styles/attachments.css"), "utf8");
+
+  function renderViewer() {
     const onIndex = vi.fn();
     const onClose = vi.fn();
-    const css = readFileSync(path.join(import.meta.dirname, "styles/attachments.css"), "utf8");
-    render(<style>{css}</style>);
     render(
       <Lightbox
         images={["a", "b", "c"].map((id) => ({ id, name: `${id}.png` }))}
@@ -228,6 +228,12 @@ describe("图片查看器", () => {
         onClose={onClose}
       />,
     );
+    return { onIndex, onClose };
+  }
+
+  it("切图和关闭的圆形按钮居中显示矢量图标，点击图标只触发对应操作", () => {
+    render(<style>{css}</style>);
+    const { onIndex, onClose } = renderViewer();
     for (const name of ["上一张", "下一张", "关闭"]) {
       const button = screen.getByRole("button", { name });
       const style = getComputedStyle(button);
@@ -242,6 +248,35 @@ describe("图片查看器", () => {
     }
     expect(onIndex.mock.calls).toEqual([[0], [2]]);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("窄屏切图键贴底，缩放百分比从三位变两位时仍保留三位宽度", () => {
+    // jsdom 不按视口宽度应用媒体查询，在这里启用窄屏规则。
+    render(<style>{css.replaceAll("@media (max-width: 720px)", "@media screen")}</style>);
+    renderViewer();
+    for (const name of ["上一张", "下一张"]) {
+      const style = getComputedStyle(screen.getByRole("button", { name }));
+      expect(style.gridRow).toBe("2");
+      expect(style.alignSelf).toBe("end");
+    }
+    const zoom = screen.getByRole("button", { name: "复位缩放" });
+    const width = getComputedStyle(zoom).width;
+    expect(width).toContain("3ch");
+    fireEvent.click(screen.getByRole("button", { name: "缩小" }));
+    expect(zoom.textContent).toBe("67%");
+    expect(getComputedStyle(zoom).width).toBe(width);
+  });
+
+  it("连续点击到缩放上下限时，禁用按钮说明原因", () => {
+    renderViewer();
+    const zoomOut = screen.getByRole("button", { name: "缩小" });
+    const zoomIn = screen.getByRole("button", { name: "放大" });
+    for (let i = 0; i < 2; i++) fireEvent.click(zoomOut);
+    expect(zoomOut).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "缩小", description: "已缩至最小" })).toBe(zoomOut);
+    for (let i = 0; i < 7; i++) fireEvent.click(zoomIn);
+    expect(zoomIn).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "放大", description: "已放至最大" })).toBe(zoomIn);
   });
 
   it("同一条消息的多张图可以用方向键切换，并能放大缩小与复位", async () => {

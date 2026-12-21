@@ -415,8 +415,10 @@
   opacity: 0.35;
 }
 
-.attachment-lightbox-zoom {
-  font-size: var(--text-xs) !important;
+.attachment-lightbox-toolbar .attachment-lightbox-zoom {
+  /* 三位数字、百分号和两侧内边距。100% ↔ 67% 时不能换行挪走指针下的加减键。 */
+  width: calc(3ch + 1em + 16px);
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 
@@ -435,6 +437,8 @@
   .attachment-lightbox-nav {
     position: static;
     grid-row: 2;
+    /* 切图时「历史版本」可能出现或消失，底栏行数变化也要能原位连点。 */
+    align-self: end;
     margin: 0;
   }
 

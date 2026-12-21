@@ -1250,6 +1250,8 @@ export function Lightbox({
   const url = src ?? fetched.url;
   const error = src ? undefined : fetched.error;
   const [zoom, setZoom] = useState(1);
+  const atMinZoom = zoom <= MIN_ZOOM;
+  const atMaxZoom = zoom >= MAX_ZOOM;
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number; ox: number; oy: number } | undefined>(undefined);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -1451,11 +1453,14 @@ export function Lightbox({
           <span className="attachment-lightbox-name">{current.name}</span>
         </Tooltip>
         <div className="attachment-lightbox-scale">
-          <Tooltip content={t("缩小")} shortcut={["-"]}>
+          <Tooltip
+            content={atMinZoom ? t("已缩至最小") : t("缩小")}
+            shortcut={atMinZoom ? undefined : ["-"]}
+          >
             <Pressable
               className="attachment-lightbox-step"
               aria-label={t("缩小")}
-              disabled={zoom <= MIN_ZOOM}
+              disabled={atMinZoom}
               onClick={() => zoomTo(zoom / 1.5)}
             >
               −
@@ -1470,11 +1475,14 @@ export function Lightbox({
               {Math.round(zoom * 100)}%
             </Pressable>
           </Tooltip>
-          <Tooltip content={t("放大")} shortcut={["+"]}>
+          <Tooltip
+            content={atMaxZoom ? t("已放至最大") : t("放大")}
+            shortcut={atMaxZoom ? undefined : ["+"]}
+          >
             <Pressable
               className="attachment-lightbox-step"
               aria-label={t("放大")}
-              disabled={zoom >= MAX_ZOOM}
+              disabled={atMaxZoom}
               onClick={() => zoomTo(zoom * 1.5)}
             >
               +
