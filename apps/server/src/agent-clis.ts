@@ -1,6 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -30,6 +38,7 @@ import { findWindowsCommand, resolveCommand } from "./windows-command.js";
  * - 来源：按入口路径和真实路径推断（nvm、Homebrew、volta、bun、pnpm、npm 全局前缀、官方安装器……）。
  * - 升级：命令锚定到命令行实际用的那一处（登录 shell PATH 里排第一的那处），用绝对路径加引号；
  *   认不出来源的不执行，提示用原来的方式升级。新版要求的 Node 本机不满足时不给升级。
+ * - 卸载：只认桌面端专用目录里的 npm 包和入口，和 PATH 里谁排第一无关。
  * - 执行：最多同时跑 MAX_CONCURRENT 个，多出来的排队；同一个 CLI 同一时间只有一个任务。进度只留最近一行
  *   （节流、截断），失败给输出末几行和完整输出；连续 STALL_MS 没有任何输出判定卡住并停掉。
  * 工具名只来自 TOOLS 白名单，命令里拼进去的只有白名单里的包名和探测到的绝对路径。
@@ -690,6 +699,20 @@ export type BundledNpm = {
   npmCli: string;
   prefix: string;
 };
+
+type ManagedUninstall = {
+  plan: NonNullable<AgentCliInfo["uninstall"]>;
+  files: string[];
+};
+
+/** 退出码 0 仍要核对包和命令入口。断链、无权查看都不能当成卸载成功。 */
+function removed(file: string): boolean {
+  try {
+    return !lstatSync(file, { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+}
 
 export type PlanContext = {
   platform: NodeJS.Platform;
@@ -1489,7 +1512,7 @@ export class AgentCliManager {
   /** 已经启动了命令、占着并发名额的任务 */
   private readonly spawned = new Set<string>();
   /** 核对通过、等名额的任务（先来先跑） */
-  private readonly queue: Array<{ job: AgentCliJob; loginPath: string }> = [];
+  private readonly queue: Array<() => void> = [];
 
   constructor(private readonly options: AgentCliManagerOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -1607,6 +1630,71 @@ export class AgentCliManager {
     // Windows 上 X_OK 等同于文件存在
     if (!this.isExecutable(npmCli)) return undefined;
     return { node, npm, npmCli, prefix };
+  }
+
+  /**
+   * 直接核对桌面端自己的安装，不能从来源是 npm、PATH 命中或路径前缀推断归属。
+   * 允许用户数据目录上层的系统别名（如 /var），agent-clis 起到包目录、bin 和清单都不能被重定向。
+   * 还要确认入口（Windows 是 .cmd 垫片）实际指向这个白名单包声明的命令。
+   */
+  private managedUninstall(tool: AgentCliTool): ManagedUninstall | undefined {
+    const pkg = TOOLS[tool].package;
+    if (!pkg || scriptOnly(tool)) return undefined;
+    const bundled = this.bundledNpm();
+    if (!bundled) return undefined;
+    const { prefix, node, npmCli } = bundled;
+    const win = this.platform === "win32";
+    const p = win ? path.win32 : path.posix;
+    const safe = win ? safeWindowsPath : safePath;
+    if (p.basename(prefix) !== "agent-clis" || ![prefix, node, npmCli].every(safe))
+      return undefined;
+    const bin = prefixBin(prefix, this.platform);
+    const name = toolCommand(tool);
+    const launcher = p.join(bin, win ? `${name}.cmd` : name);
+    if (!this.isExecutable(launcher)) return undefined;
+    const dir = p.join(prefix, win ? "" : "lib", "node_modules", pkg);
+    const manifest = p.join(dir, "package.json");
+    // 探测版本时允许 realpath 失败退回原路径；涉及删除一定要能解析真实路径。
+    const real = this.options.realpath ?? realpathSync;
+    const read = this.options.readFile ?? readTextFile;
+    try {
+      const root = p.join(real(p.dirname(prefix)), "agent-clis");
+      const same = (a: string, b: string) => p.relative(a, b) === "";
+      const direct = (file: string) => same(real(file), p.join(root, p.relative(prefix, file)));
+      if (![prefix, bin, dir, manifest].every(direct) || (win && !direct(launcher)))
+        return undefined;
+      const data = JSON.parse(read(manifest) ?? "") as {
+        name?: unknown;
+        bin?: string | Record<string, string>;
+      };
+      if (data.name !== pkg) return undefined;
+      const entry = typeof data.bin === "string" ? data.bin : data.bin?.[name];
+      if (!entry || typeof entry !== "string") return undefined;
+      const target = p.resolve(dir, entry);
+      if (
+        !isInside(target, dir, this.platform) ||
+        !isInside(real(target), real(dir), this.platform)
+      )
+        return undefined;
+      if (win) {
+        const resolved = resolveCommand(launcher, {
+          platform: "win32",
+          env: {},
+          nodePath: node,
+          isFile: this.isExecutable,
+          readFile: (file) => read(file) ?? "",
+        });
+        if (!same(resolved.args[0] ?? resolved.command, target)) return undefined;
+      } else if (!same(real(launcher), real(target))) return undefined;
+    } catch {
+      return undefined;
+    }
+    const quote = win ? cmdQuote : shellQuote;
+    const command = `${quote(node)} ${quote(npmCli)} uninstall -g --prefix ${quote(prefix)} --ignore-scripts --offline --no-audit ${pkg}`;
+    return {
+      plan: { path: launcher, command },
+      files: [dir, launcher, ...(win ? [p.join(bin, name), p.join(bin, `${name}.ps1`)] : [])],
+    };
   }
 
   private readLoginPath(): Promise<string | undefined> {
@@ -1762,7 +1850,11 @@ export class AgentCliManager {
 
   private async findInstalls(tool: AgentCliTool, loginPath: string): Promise<Detected> {
     if (this.platform === "win32") {
-      const found = findWindowsCommand(toolCommand(tool), withPath(this.env, loginPath, "win32"));
+      const found = findWindowsCommand(
+        toolCommand(tool),
+        withPath(this.env, loginPath, "win32"),
+        this.isExecutable,
+      );
       if (!found) return { installations: [], primary: undefined };
       const install = await this.probeInstall(tool, found, this.realpath(found), loginPath, true);
       return { installations: [install], primary: install };
@@ -2013,6 +2105,7 @@ export class AgentCliManager {
     const launched = launchInstall(detected);
     const status = !launched ? "notInstalled" : launched.runnable ? "ok" : "broken";
     const version = launched?.version ?? null;
+    const uninstall = this.managedUninstall(tool)?.plan;
     const base: AgentCliInfo = {
       tool,
       name: spec.name,
@@ -2020,6 +2113,7 @@ export class AgentCliManager {
       status,
       version,
       installations,
+      ...(uninstall ? { uninstall } : {}),
       conflict: isConflicting(installations),
       latest: null,
       updateAvailable: false,
@@ -2115,7 +2209,7 @@ export class AgentCliManager {
     return this.jobs.get(id);
   }
 
-  /** 正在进行（含还在核对命令、排队）或最近一次的安装、升级 */
+  /** 正在进行（含还在核对命令、排队）或最近一次的操作 */
   current(): AgentCliJob | undefined {
     return [...this.active.values()][0] ?? [...this.jobs.values()].at(-1);
   }
@@ -2129,13 +2223,18 @@ export class AgentCliManager {
   }
 
   /**
-   * 执行页面确认过的安装或升级：重新探测这一个工具、重新算命令，和确认的那条一字不差才执行。
+   * 执行页面确认过的安装、升级或卸载：重新算命令，和确认的那条一字不差才执行。
    * 不同 CLI 可以同时进行，最多同时跑 maxConcurrent 个，多出来的排队（state: queued）；
    * 同一个 CLI 已经有任务没结束时拒绝。返回刚开始的任务，进度经 job(id) 取。
    */
-  async start(tool: AgentCliTool, action: AgentCliAction, confirmed: string): Promise<AgentCliJob> {
+  async start(
+    tool: AgentCliTool,
+    action: AgentCliAction,
+    confirmed: string,
+    inUse?: () => boolean,
+  ): Promise<AgentCliJob> {
     const spec = TOOLS[tool];
-    if (spec.builtin) {
+    if (spec.builtin && action !== "uninstall") {
       throw new HiveError(
         action === "install" ? "AGENT_CLI_NOT_INSTALLABLE" : "AGENT_CLI_NOT_UPGRADABLE",
         serverText(
@@ -2160,6 +2259,33 @@ export class AgentCliManager {
     this.active.set(tool, job);
     this.jobs.set(job.id, job);
     try {
+      if (action === "uninstall") {
+        // 卸载只用自带 Node 和 npm 的绝对路径，不启动登录 shell、不联网查版本，也不运行待卸载的 CLI。
+        const check = () => {
+          const managed = this.managedUninstall(tool);
+          if (!managed) {
+            throw new HiveError(
+              "AGENT_CLI_NOT_UNINSTALLABLE",
+              serverText("error.agentCli.notUninstallable", { tool: spec.name }),
+            );
+          }
+          if (managed.plan.command !== confirmed) {
+            throw new HiveError(
+              "AGENT_CLI_PLAN_CHANGED",
+              serverText("error.agentCli.planChanged", { tool: spec.name }),
+            );
+          }
+          if (inUse?.()) {
+            throw new HiveError(
+              "AGENT_CLI_IN_USE",
+              serverText("error.agentCli.inUse", { tool: spec.name }),
+            );
+          }
+          job.command = managed.plan.command;
+          return managed.files;
+        };
+        return this.schedule(job, envPath(this.env) ?? "", check);
+      }
       const loginPath = await this.loginPath();
       const detected = await this.detectTool(tool, loginPath);
       const info = await this.info(tool, detected, loginPath, true);
@@ -2215,11 +2341,7 @@ export class AgentCliManager {
       if (action === "upgrade" && detected.primary) {
         this.binBefore.set(job.id, detected.primary.path);
       }
-      if (this.spawned.size >= this.maxConcurrent) {
-        job.state = "queued";
-        this.queue.push({ job, loginPath });
-      } else this.run(job, loginPath);
-      return { ...job };
+      return this.schedule(job, loginPath);
     } catch (error) {
       if (this.active.get(tool) === job) this.active.delete(tool);
       this.jobs.delete(job.id);
@@ -2229,7 +2351,7 @@ export class AgentCliManager {
 
   private readonly finishedListeners = new Set<(job: AgentCliJob) => void>();
 
-  /** 安装、升级任务结束（成功或失败）时通知；返回取消订阅 */
+  /** 安装、升级、卸载任务结束（成功或失败）时通知；返回取消订阅 */
   onJobFinished(listener: (job: AgentCliJob) => void): () => void {
     this.finishedListeners.add(listener);
     return () => this.finishedListeners.delete(listener);
@@ -2237,6 +2359,7 @@ export class AgentCliManager {
 
   /** 任务结束：放开这个 CLI 和并发名额，排队的接着跑 */
   private release(job: AgentCliJob) {
+    if (job.action === "uninstall") this.detectCache = undefined;
     for (const listener of this.finishedListeners) {
       try {
         listener({ ...job });
@@ -2247,10 +2370,7 @@ export class AgentCliManager {
     if (this.active.get(job.tool) === job) this.active.delete(job.tool);
     this.spawned.delete(job.id);
     while (this.spawned.size < this.maxConcurrent && this.queue.length) {
-      const next = this.queue.shift()!;
-      next.job.state = "running";
-      next.job.startedAt = new Date(this.now()).toISOString();
-      this.run(next.job, next.loginPath);
+      this.queue.shift()!();
     }
   }
 
@@ -2259,13 +2379,35 @@ export class AgentCliManager {
     return this.start(tool, "upgrade", confirmed);
   }
 
-  private run(job: AgentCliJob, loginPath: string) {
-    this.spawned.add(job.id);
-    this.attempt(job, loginPath, 1);
+  /** 入队前先核对一次，卸载若排过队，真正启动时重新核对，防止期间安装被替换或 Agent 上线。 */
+  private schedule(
+    job: AgentCliJob,
+    loginPath: string,
+    checkUninstall?: () => string[],
+  ): AgentCliJob {
+    const files = checkUninstall?.();
+    if (this.spawned.size >= this.maxConcurrent) {
+      job.state = "queued";
+      this.queue.push(() => {
+        job.state = "running";
+        job.startedAt = new Date(this.now()).toISOString();
+        this.spawned.add(job.id);
+        this.attempt(job, loginPath, 1, checkUninstall);
+      });
+    } else {
+      this.spawned.add(job.id);
+      this.attempt(job, loginPath, 1, files ? () => files : undefined);
+    }
+    return { ...job };
   }
 
   /** 跑一次命令；卡住或网络错误时隔 retryDelayMs 再跑同一条，最多 maxAttempts 次 */
-  private attempt(job: AgentCliJob, loginPath: string, attempt: number) {
+  private attempt(
+    job: AgentCliJob,
+    loginPath: string,
+    attempt: number,
+    checkUninstall?: () => string[],
+  ) {
     if (attempt > 1) job.attempt = attempt;
     let output = "";
     let pending: string | undefined;
@@ -2279,9 +2421,10 @@ export class AgentCliManager {
       lastPush = this.now();
     };
     let child: UpgradeChild;
+    let uninstallFiles: string[] | undefined;
     let settled = false;
     const fail = (text: ServerText, tail: string, retryable = false) => {
-      if (retryable && attempt < this.maxAttempts) {
+      if (job.action !== "uninstall" && retryable && attempt < this.maxAttempts) {
         // 这一次的输出留着：最后还是失败时一起给
         job.progress = "";
         delete job.finishedAt;
@@ -2312,6 +2455,20 @@ export class AgentCliManager {
       job.finishedAt = new Date(this.now()).toISOString();
       const tail = tailLines(output, ERROR_TAIL_LINES);
       if (code === 0 && !error) {
+        if (job.action === "uninstall") {
+          // 只核对这一份。用户另装的同名程序可能一直是 PATH 默认项，或刚好在卸载后接替它。
+          if (!uninstallFiles?.every(removed)) {
+            fail(
+              serverText("error.agentCli.uninstallIncomplete", { tool: TOOLS[job.tool].name }),
+              tail,
+            );
+            return;
+          }
+          job.versionAfter = null;
+          job.state = "succeeded";
+          this.release(job);
+          return;
+        }
         this.detectCache = undefined;
         // 退出码 0 不算数：重新探测这一处的版本再定成败（自带升级命令断网、装到别处时也会 exit 0）。
         // 核对完之前任务仍算进行中，锁也不放
@@ -2399,6 +2556,7 @@ export class AgentCliManager {
       if (!settled) watch();
     }, this.activityPollMs);
     try {
+      uninstallFiles = checkUninstall?.();
       const env: NodeJS.ProcessEnv = {};
       for (const [key, value] of Object.entries(withPath(this.env, loginPath, this.platform))) {
         if (!PNPM_ONLY_NPM_CONFIG.has(key.toLowerCase())) env[key] = value;
@@ -2414,7 +2572,14 @@ export class AgentCliManager {
         npm_config_loglevel: "http",
       });
     } catch (error) {
-      finish(null, error instanceof Error ? error : new Error(String(error)));
+      finish(
+        null,
+        error instanceof HiveError && error.text
+          ? error.text
+          : error instanceof Error
+            ? error
+            : new Error(String(error)),
+      );
       return;
     }
     watch();

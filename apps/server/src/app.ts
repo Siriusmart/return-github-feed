@@ -1153,9 +1153,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   // Agent CLI 的安装、升级结果（成功或失败、失败类别）
   const stopCliTelemetry =
     telemetry && options.agentClis && !sandbox
-      ? options.agentClis.onJobFinished((job) =>
-          telemetry.record("update_result", agentCliUpdateResult(job)),
-        )
+      ? options.agentClis.onJobFinished((job) => {
+          if (job.action !== "uninstall")
+            telemetry.record("update_result", agentCliUpdateResult(job));
+        })
       : undefined;
   const incidentStore = new IncidentStore(database.connection(), () => clock());
   const incidentDesk = new IncidentDesk({

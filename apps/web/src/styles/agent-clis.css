@@ -119,6 +119,11 @@
   overflow: auto;
 }
 
+/* 卸载确认框本身可以滚动。把命令末尾的包名也展示出来，避免在弹窗里再滚一层。 */
+.confirm-dialog .agent-cli-command {
+  max-height: none;
+}
+
 .agent-cli-hint {
   display: block;
   margin-bottom: 4px;

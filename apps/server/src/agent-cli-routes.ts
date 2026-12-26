@@ -6,7 +6,7 @@ import type { LocalAgentSupervisor } from "./local-agents.js";
 import { errorText, hiveErrorBody } from "./texts.js";
 
 /**
- * 本机 Agent CLI 的检测与升级接口：只给房主（本机或房主凭据登录的设备，和运行时地址与密钥一样），
+ * 本机 Agent CLI 的检测、安装、升级与卸载接口：只给房主（本机或房主凭据登录的设备，和运行时地址与密钥一样），
  * Agent 的总令牌、访客、别的电脑都拒绝。会在这台电脑上跑升级命令，所以命令不从请求里拿：
  * 请求只带页面确认过的那条命令，服务端重新算一遍，一字不差才执行。
  * 不同 CLI 可以同时升级（最多 3 个在跑，多的排队），同一个 CLI 有任务没结束时 409。
@@ -20,6 +20,8 @@ const ERROR_STATUS: Record<string, number> = {
   AGENT_CLI_NODE_TOO_OLD: 409,
   AGENT_CLI_ALREADY_INSTALLED: 409,
   AGENT_CLI_NOT_INSTALLABLE: 409,
+  AGENT_CLI_NOT_UNINSTALLABLE: 409,
+  AGENT_CLI_IN_USE: 409,
 };
 
 export function registerAgentCliRoutes(
@@ -33,7 +35,7 @@ export function registerAgentCliRoutes(
 ): void {
   const { manager, supervisor, authorizeLocal } = options;
 
-  // 装好、升级完（成功或失败都可能改了装没装）：「装了哪些运行时」的探测缓存一并作废，
+  // 安装、升级、卸载（成功或失败都可能改了装没装）：「装了哪些运行时」的探测缓存一并作废，
   // 接入向导紧接着重新问时拿到的是新结果，不用等缓存过期
   const stopForget = manager?.onJobFinished(() => supervisor.forgetProviders());
   if (stopForget) app.addHook("onClose", async () => stopForget());
@@ -76,7 +78,7 @@ export function registerAgentCliRoutes(
     },
   );
 
-  for (const action of ["upgrade", "install"] as const) {
+  for (const action of ["upgrade", "install", "uninstall"] as const) {
     app.post<{ Params: { tool: string } }>(
       `/api/local/agent-clis/:tool/${action}`,
       async (request, reply) => {
@@ -88,7 +90,9 @@ export function registerAgentCliRoutes(
           return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
         }
         try {
-          const job = await manager.start(tool.data, action, body.data.command);
+          const job = await manager.start(tool.data, action, body.data.command, () =>
+            agentsOf(tool.data).some(({ status }) => status !== "stopped" && status !== "crashed"),
+          );
           request.log.info(
             {
               agentCli: {

@@ -101,7 +101,16 @@ export function CliUpdateCard({
   const [armedAt, setArmedAt] = useState<number>();
   const decided = useRef(false);
   const offerRef = useRef<string[]>([]);
-  const { reload, loads, tools } = state;
+  const { reload, loads, tools: detected, jobs } = state;
+  // 卸载期间的检测结果可能还包含旧版，不能再把它列入「全部更新」。
+  const tools = useMemo(
+    () =>
+      detected?.filter(({ tool }) => {
+        const job = jobs[tool];
+        return job?.action !== "uninstall" || !pending(job);
+      }),
+    [detected, jobs],
+  );
 
   // 只在打开页面时排一次：到点时记下当时的检测次数，再检测一次
   const loadsRef = useRef(loads);
@@ -159,7 +168,10 @@ export function CliUpdateCard({
   let body: ReactNode;
 
   if (phase === "batch") {
-    const rows = batch.map((tool) => ({
+    // 先前那一批升级已经结束，设置页又对同一个工具发起了卸载，不能拿卸载结果报升级成功或引导重启。
+    const visible = batch.filter((tool) => jobs[tool]?.action !== "uninstall");
+    if (!visible.length) return null;
+    const rows = visible.map((tool) => ({
       tool,
       info: tools?.find((item) => item.tool === tool),
       job: state.jobs[tool],
@@ -225,10 +237,11 @@ export function CliUpdateCard({
       </>
     );
   } else {
+    if (!auto.length && !manual.length) return null;
     title = t("{0} 个 CLI 可更新", { 0: auto.length + manual.length });
     body = (
       <>
-        {phase === "confirm" ? (
+        {phase === "confirm" && auto.length ? (
           <BatchConfirm
             items={auto}
             onCancel={() => setPhase("offer")}

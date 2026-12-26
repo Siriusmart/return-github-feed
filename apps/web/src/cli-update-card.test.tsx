@@ -11,7 +11,11 @@ import {
   shouldOffer,
 } from "./cli-update-card";
 import type { AgentCliWithAgents } from "./local-agents";
-import { StatusAgentClisPopover, useStatusAgentClis } from "./status-runtimes";
+import {
+  StatusAgentClisPopover,
+  statusAgentClisLabel,
+  useStatusAgentClis,
+} from "./status-runtimes";
 
 const started = "2026-11-28T02:00:00.000Z";
 const NPM = (pkg: string) => `'/Users/a/.nvm/versions/node/v22.1.0/bin/npm' i -g ${pkg}@latest`;
@@ -168,6 +172,24 @@ describe("提醒节流", () => {
 });
 
 describe("CLI 更新提醒卡片", () => {
+  it("卸载进度显示在状态栏，批量更新不会再选中正在卸载的 CLI", async () => {
+    const api = fakeApi();
+    const removal = job("codex", { action: "uninstall" });
+    const tools = fiveClis();
+    api.agentClis.mockResolvedValue({ tools, job: null, jobs: [removal] });
+    expect(statusAgentClisLabel({ tools, jobs: { codex: removal }, starting: [] }).label).toBe(
+      "正在卸载 Codex…",
+    );
+    render(<Harness api={api} />);
+    const region = await screen.findByRole("region", { name: "3 个 CLI 可更新" });
+    expect(region.textContent).not.toContain("Codex");
+    fireEvent.click(within(region).getByRole("button", { name: "全部更新" }));
+    expect(
+      within(region).getByRole("group", { name: "确认升级 2 个 CLI" }).textContent,
+    ).not.toContain("codex");
+    expect(api.upgradeAgentCli).not.toHaveBeenCalled();
+  });
+
   it("延迟后检测一次再弹；只能手动升级的给可复制命令；点「稍后」记下来，再打开页面不再弹", async () => {
     const api = fakeApi();
     let now = Date.parse(started);

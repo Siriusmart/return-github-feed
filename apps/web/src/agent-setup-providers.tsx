@@ -535,7 +535,7 @@ function MissingProviderCard({
   const command = plan?.offered && plan.action === action ? plan.command : undefined;
   const tooOld = action === "upgrade" ? providerTooOld(local, provider) : undefined;
   const running = Boolean(job && pending(job));
-  const failed = job?.state === "failed";
+  const failed = job?.state === "failed" && job.action !== "uninstall";
   // 装好了、等重新探测把它挪到上面可选的一组：不再给按钮（重新检测后它已经不是「安装」了）
   const installed = job?.state === "succeeded" && Boolean(job.versionAfter);
 

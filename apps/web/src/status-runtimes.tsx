@@ -183,12 +183,17 @@ export function statusAgentClisLabel(state: Pick<StatusAgentClis, "tools" | "job
       state.tools?.find((tool) => tool.tool === busy[0])?.name ??
       TOOL_NAMES[busy[0] as keyof typeof TOOL_NAMES] ??
       busy[0];
+    const action = job && pending(job) ? job.action : "upgrade";
     const label =
       busy.length > 1
-        ? t("正在升级 {0} 个 CLI…", { 0: busy.length })
-        : job && pending(job) && job.action === "install"
-          ? t("正在安装 {0}…", { 0: name })
-          : t("正在升级 {0}…", { 0: name });
+        ? busy.every((key) => state.starting.includes(key) || state.jobs[key]?.action === "upgrade")
+          ? t("正在升级 {0} 个 CLI…", { 0: busy.length })
+          : t("正在处理 {0} 个 CLI…", { 0: busy.length })
+        : action === "uninstall"
+          ? t("正在卸载 {0}…", { 0: name })
+          : action === "install"
+            ? t("正在安装 {0}…", { 0: name })
+            : t("正在升级 {0}…", { 0: name });
     return { label, tooltip: t("Agent 运行时：{0}", { 0: label }), tone: "busy" };
   }
   const upgradable = upgradableClis(state.tools);
@@ -328,6 +333,7 @@ function CliRow({
   const { action, command, offered, reinstall } = cliPlan(info);
   // 弹层里只给装了的 CLI 升级、重新安装；没装的去设置里装
   const canUpgrade = action === "upgrade" && offered && Boolean(command);
+  const retryingUpdate = job?.state === "failed" && job.action !== "uninstall";
   const mine = starting || Boolean(job && pending(job));
   const [error, setError] = useState<string>();
   const [submitting, setSubmitting] = useState(false);
@@ -401,7 +407,7 @@ function CliRow({
       <div className="status-runtimes-head">
         <span className="status-runtimes-name">{info.name}</span>
         <span className="status-runtimes-version">{version}</span>
-        {!mine && canUpgrade && !confirming && job?.state !== "failed" && (
+        {!mine && canUpgrade && !confirming && !retryingUpdate && (
           <Button
             ref={buttonRef}
             size="sm"

@@ -2346,12 +2346,24 @@ export const serverTexts = {
   "error.request.invalid": { zh: "参数不正确。", en: "Invalid parameters." },
   "error.request.missingActor": { zh: "缺少操作人。", en: "The acting person is missing." },
   "error.agentCli.busy": {
-    zh: "{tool} 已经在安装或升级了，等它结束再试。",
-    en: "{tool} is already being installed or updated. Wait for it to finish.",
+    zh: "{tool} 还有操作在进行，等它结束再试。",
+    en: "Another operation on {tool} is in progress. Wait for it to finish.",
   },
   "error.agentCli.planChanged": {
-    zh: "{tool} 的安装情况变了，升级命令和你确认的不一样，没有执行。请刷新后重新确认。",
-    en: "{tool}'s installation changed and the update command no longer matches what you confirmed, so nothing was run. Refresh and confirm again.",
+    zh: "{tool} 的安装情况变了，命令和你确认的不一样，没有执行。请重新检测后再确认。",
+    en: "The command for {tool} has changed. Nothing was run. Click Check again and review the new command.",
+  },
+  "error.agentCli.notUninstallable": {
+    zh: "无法确认这份 {tool} 由 SuperHive 托管，未执行卸载。请重新检测。",
+    en: "SuperHive couldn't verify that it manages this copy of {tool}. Nothing was uninstalled. Click Check again.",
+  },
+  "error.agentCli.inUse": {
+    zh: "还有本机 Agent 在用 {tool}。请先在成员设置里点「下线」，再重新检测。",
+    en: "Local agents are using {tool}. Select Take offline in their member settings, then click Check again.",
+  },
+  "error.agentCli.uninstallIncomplete": {
+    zh: "无法确认已移除 SuperHive 托管的 {tool} 程序和命令入口，请重新检测。",
+    en: "SuperHive couldn't verify that the managed {tool} package and its launcher were removed. Click Check again.",
   },
   "error.agentCli.notUpgradable": {
     zh: "{tool} 现在不能一键升级：{reason}",

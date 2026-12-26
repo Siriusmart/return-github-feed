@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -2200,6 +2201,14 @@ describe("agent cli routes", () => {
 
   it("rejects other computers, the join token and missing owner credentials; owner devices are the owner", async () => {
     const { app, owner, children } = await setup();
+    const refused = await app.inject({
+      method: "POST",
+      url: "/api/local/agent-clis/codex/uninstall",
+      headers: owner,
+      payload: { command: "npm uninstall -g @openai/codex" },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().code).toBe("AGENT_CLI_NOT_UNINSTALLABLE");
     const remote = { remoteAddress: "10.0.0.20" };
     const pair = (
       await app.inject({
@@ -2223,6 +2232,11 @@ describe("agent cli routes", () => {
       {
         method: "POST" as const,
         url: "/api/local/agent-clis/codex/upgrade",
+        payload: { command: "x" },
+      },
+      {
+        method: "POST" as const,
+        url: "/api/local/agent-clis/codex/uninstall",
         payload: { command: "x" },
       },
       { method: "GET" as const, url: "/api/local/agent-clis/jobs/x" },
@@ -2750,7 +2764,9 @@ describe("AgentCliManager install", () => {
 });
 
 describe("desktop bundled Node and npm", () => {
-  function setup(options: { systemNpm?: boolean } = {}) {
+  function setup(
+    options: { systemNpm?: boolean; maxConcurrent?: number; runProbe?: RunProbe } = {},
+  ) {
     const { bin, script, root } = sandbox();
     const nodeBin = bin("SuperHive.app/Contents/Resources/node/bin");
     script(nodeBin, "node", 'echo "v24.22.3"');
@@ -2766,6 +2782,7 @@ describe("desktop bundled Node and npm", () => {
     const spawnUpgrade = vi.fn<SpawnUpgrade>(() => new FakeUpgrade());
     const clis = new AgentCliManager({
       platform: "darwin",
+      maxConcurrent: options.maxConcurrent ?? 3,
       home: "/nonexistent-home",
       env: {
         PATH: "/usr/bin:/bin",
@@ -2780,12 +2797,160 @@ describe("desktop bundled Node and npm", () => {
       spawnUpgrade,
       runProbe: async (command, args, opts) => {
         probes.push({ command, path: opts.env.PATH });
+        if (options.runProbe) return options.runProbe(command, args, opts);
         const { defaultRunProbe } = await import("./agent-clis.js");
         return defaultRunProbe(command, args, opts);
       },
     });
     return { clis, nodeBin, prefix, system, root, bin, script, probes, spawnUpgrade };
   }
+
+  function managed() {
+    const fixture = setup({
+      systemNpm: true,
+      maxConcurrent: 1,
+      runProbe: async (command) => ({
+        code: 0,
+        stdout: command.endsWith("/node")
+          ? "v24.22.3"
+          : command.endsWith("usr-local/bin/codex")
+            ? "0.161.0"
+            : "0.170.0",
+        stderr: "",
+      }),
+    });
+    const { prefix, script, clis, spawnUpgrade } = fixture;
+    const pkg = path.join(prefix, "lib/node_modules/@openai/codex");
+    mkdirSync(pkg, { recursive: true });
+    mkdirSync(path.join(prefix, "bin"));
+    const manifest = path.join(pkg, "package.json");
+    writeFileSync(manifest, JSON.stringify({ name: "@openai/codex", bin: { codex: "cli.js" } }));
+    const launcher = path.join(prefix, "bin/codex");
+    const target = script(pkg, "cli.js", 'echo "0.170.0"');
+    symlinkSync(target, launcher);
+    const info = async () => (await clis.list()).find((item) => item.tool === "codex")!;
+    const child = () => spawnUpgrade.mock.results.at(-1)!.value as FakeUpgrade;
+    return { ...fixture, info, pkg, manifest, launcher, child };
+  }
+
+  it("uninstalls only the managed copy even when a user's own CLI and npm take precedence", async () => {
+    const { clis, nodeBin, prefix, system, script, info, launcher, pkg, spawnUpgrade, child } =
+      managed();
+    const own = script(system, "codex", 'echo "0.161.0"');
+    const command = `'${nodeBin}/node' '${path.resolve(nodeBin, "../lib/node_modules/npm/bin/npm-cli.js")}' uninstall -g --prefix '${prefix}' --ignore-scripts --offline --no-audit @openai/codex`;
+    expect(await info()).toMatchObject({
+      version: "0.161.0",
+      uninstall: { path: launcher, command },
+    });
+    await expect(clis.start("codex", "uninstall", command + " extra")).rejects.toMatchObject({
+      code: "AGENT_CLI_PLAN_CHANGED",
+    });
+    expect(spawnUpgrade).not.toHaveBeenCalled();
+    const job = await clis.start("codex", "uninstall", command);
+    expect(job).toMatchObject({ action: "uninstall", state: "running", command });
+    expect(spawnUpgrade.mock.calls[0]![0]).toBe(command);
+    await expect(clis.upgrade("codex", "x")).rejects.toMatchObject({ code: "AGENT_CLI_BUSY" });
+    rmSync(launcher);
+    rmSync(pkg, { recursive: true });
+    child().exit(0);
+    await vi.waitFor(() =>
+      expect(clis.job(job.id)).toMatchObject({ state: "succeeded", versionAfter: null }),
+    );
+    const remaining = await info();
+    expect(remaining.uninstall).toBeUndefined();
+    expect(remaining.installations.map((item) => item.path)).toEqual([own]);
+    await expect(clis.start("codex", "uninstall", command)).rejects.toMatchObject({
+      code: "AGENT_CLI_NOT_UNINSTALLABLE",
+    });
+    expect(spawnUpgrade).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["launcher", "package", "prefix", "modules", "manifest", "name"] as const)(
+    "rejects a managed uninstall if the %s is redirected or replaced after listing",
+    async (part) => {
+      const { clis, prefix, system, script, pkg, launcher, manifest, info, spawnUpgrade } =
+        managed();
+      const { command } = (await info()).uninstall!;
+      if (part === "name") {
+        writeFileSync(manifest, JSON.stringify({ name: "@other/codex", bin: { codex: "cli.js" } }));
+      } else if (part === "launcher") {
+        rmSync(launcher);
+        symlinkSync(script(system, "other", "exit 0"), launcher);
+      } else {
+        const file = {
+          package: pkg,
+          prefix,
+          modules: path.join(prefix, "lib/node_modules"),
+          manifest,
+        }[part];
+        const moved = path.join(system, "moved");
+        renameSync(file, moved);
+        symlinkSync(moved, file);
+      }
+      expect((await info()).uninstall).toBeUndefined();
+      await expect(clis.start("codex", "uninstall", command)).rejects.toMatchObject({
+        code: "AGENT_CLI_NOT_UNINSTALLABLE",
+      });
+      expect(spawnUpgrade).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["package", "broken link", "both"] as const)(
+    "fails a managed uninstall that exits zero but leaves the %s behind",
+    async (left) => {
+      const { clis, info, child, pkg, launcher } = managed();
+      const job = await clis.start("codex", "uninstall", (await info()).uninstall!.command);
+      if (left === "package") rmSync(launcher);
+      if (left === "broken link") rmSync(pkg, { recursive: true });
+      child().exit(0);
+      await vi.waitFor(() =>
+        expect(clis.job(job.id)).toMatchObject({
+          state: "failed",
+          reasonText: { key: "error.agentCli.uninstallIncomplete" },
+        }),
+      );
+      expect(clis.job(job.id)?.repairCommand).toBeUndefined();
+    },
+  );
+
+  it("rechecks managed ownership and local agents when a queued uninstall starts", async () => {
+    for (const change of ["agent", "files"]) {
+      const { clis, info, child, manifest, spawnUpgrade } = managed();
+      const other = (await clis.list()).find((item) => item.tool === "dsh")!;
+      await clis.start("dsh", "install", other.plan!.command!);
+      let active = false;
+      const job = await clis.start(
+        "codex",
+        "uninstall",
+        (await info()).uninstall!.command,
+        () => active,
+      );
+      expect(job.state).toBe("queued");
+      if (change === "agent") active = true;
+      else rmSync(manifest);
+      child().exit(1);
+      await vi.waitFor(() => expect(clis.job(job.id)?.state).toBe("failed"));
+      expect(spawnUpgrade).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("refuses an in-use CLI, never retries removal and clears caches on partial failure", async () => {
+    const { clis, info, child, launcher, spawnUpgrade } = managed();
+    const { command } = (await info()).uninstall!;
+    await expect(clis.start("codex", "uninstall", command, () => true)).rejects.toMatchObject({
+      code: "AGENT_CLI_IN_USE",
+    });
+    await expect(clis.start("bee", "uninstall", command)).rejects.toMatchObject({
+      code: "AGENT_CLI_NOT_UNINSTALLABLE",
+    });
+    const job = await clis.start("codex", "uninstall", command);
+    rmSync(launcher);
+    child().write("npm error ECONNRESET");
+    child().exit(1);
+    expect(clis.job(job.id)).toMatchObject({ state: "failed" });
+    expect(spawnUpgrade).toHaveBeenCalledTimes(1);
+    expect((await clis.launchTargets()).codex).toBeUndefined();
+  });
 
   it("appends agent-clis and the bundled Node to the END of PATH, after the user's own", async () => {
     const { clis, nodeBin, prefix, system } = setup();
@@ -2857,6 +3022,61 @@ describe("desktop bundled Node and npm", () => {
     prefix: "C:\\Users\\me\\AppData\\Roaming\\SuperHive\\agent-clis",
   };
   const win = { platform: "win32" as const, isExecutable: exists(), bundled };
+  it("targets only the verified Windows dsh.cmd shim, without relying on its version or PATH priority", async () => {
+    const { prefix, node, npmCli } = bundled;
+    const shim = path.win32.join(prefix, "dsh.cmd");
+    const pkg = "node_modules\\@deepseek-ai\\dsh";
+    const bin = "bin\\dsh.js";
+    const target = `${pkg}\\${bin}`;
+    const command = `"${node}" "${npmCli}" uninstall -g --prefix "${prefix}" --ignore-scripts --offline --no-audit @deepseek-ai/dsh`;
+    let entry = target;
+    let redirected = "";
+    const spawnUpgrade = vi.fn<SpawnUpgrade>(() => new FakeUpgrade());
+    const clis = new AgentCliManager({
+      platform: "win32",
+      env: { Path: "C:\\Windows" },
+      bundledNode: node,
+      agentClisDir: prefix,
+      isExecutable: exists(node, npmCli, shim),
+      realpath: (file) => (file === redirected ? "C:\\other\\dsh" : file),
+      readFile: (file) => {
+        if (file === shim) return `@"%~dp0\\node.exe" "%~dp0\\${entry}" %*`;
+        if (file === path.win32.join(prefix, pkg, "package.json")) {
+          return JSON.stringify({ name: "@deepseek-ai/dsh", bin: { dsh: "./bin/dsh.js" } });
+        }
+        return undefined;
+      },
+      runProbe: async () => ({ code: 1, stdout: "", stderr: "missing native dependency" }),
+      fetchJson: async () => undefined,
+      spawnUpgrade,
+    });
+    const info = async () => (await clis.list()).find(({ tool }) => tool === "dsh")!;
+    expect(await info()).toMatchObject({ status: "broken", uninstall: { path: shim, command } });
+    for (const other of ["..\\user\\dsh.js", "node_modules\\another\\dsh.js", "other.exe"]) {
+      entry = other;
+      expect((await info()).uninstall).toBeUndefined();
+      await expect(clis.start("dsh", "uninstall", command)).rejects.toMatchObject({
+        code: "AGENT_CLI_NOT_UNINSTALLABLE",
+      });
+    }
+    entry = target;
+    for (const file of [shim, path.win32.join(prefix, target), path.win32.join(prefix, pkg)]) {
+      redirected = file;
+      expect((await info()).uninstall).toBeUndefined();
+    }
+    redirected = "";
+    expect(spawnUpgrade).not.toHaveBeenCalled();
+    const job = await clis.start("dsh", "uninstall", command);
+    expect(spawnUpgrade.mock.calls[0]![0]).toBe(command);
+    const child = spawnUpgrade.mock.results[0]!.value as FakeUpgrade;
+    child.write("npm error EPERM: operation not permitted, unlink 'dsh.exe'");
+    child.exit(1);
+    expect(clis.job(job.id)).toMatchObject({
+      state: "failed",
+      reasonText: { key: "error.agentCli.windowsBusy" },
+    });
+  });
+
   const winCommand = (pkg: string, args = "") =>
     `"${bundled.node}" "${bundled.npmCli}" i -g --prefix "${bundled.prefix}" ${pkg}@latest${args}`;
 

@@ -8,6 +8,7 @@ import type {
   AgentCliTool,
 } from "@superhive/protocol";
 import { ConfirmPopover } from "./confirm-popover";
+import { confirmAction } from "./confirm-dialog";
 import { copyTextToClipboard } from "./clipboard";
 import { t } from "./i18n";
 import { cliTooOldText, type AgentCliWithAgents, type LocalAgentsState } from "./local-agents";
@@ -21,7 +22,7 @@ import { Icon } from "./app-icons";
 
 /**
  * 这台电脑装了哪些 Agent CLI（只在 Server 所在电脑上的本机房主页面显示）：版本、安装位置与来源、
- * 有没有新版；没装的可以一键全局安装，装了的可以一键升级。执行前把要在这台电脑上跑的命令原样给人确认。
+ * 有没有新版；只允许卸载服务端认出的托管版本。执行前把要在这台电脑上跑的命令原样给人确认。
  * 不同 CLI 可以同时进行（服务端最多同时跑 3 个，多的排队），同一个 CLI 有任务时它的按钮停用；
  * 进度只显示最近一行，失败显示输出末几行、可展开完整输出、可以单独重试，结束后自动重新检测。
  * 刷新页面时先取各 CLI 的当前任务，接着显示进度。
@@ -33,6 +34,8 @@ export type AgentClisApi = Pick<
   | "agentCliCurrent"
   | "upgradeAgentCli"
   | "installAgentCli"
+  | "uninstallAgentCli"
+  | "refreshProviders"
   | "agentCliJob"
   | "act"
   | "runtimeCredentials"
@@ -179,12 +182,12 @@ export function useJobPolling(
  * 设置里的卡片和状态栏的运行时弹层共用。
  */
 export function cliPlan(info: AgentCliInfo): {
-  action: AgentCliAction;
+  action: "install" | "upgrade";
   command: string | undefined;
   offered: boolean;
   reinstall: boolean;
 } {
-  const action: AgentCliAction = info.status === "notInstalled" ? "install" : "upgrade";
+  const action = info.status === "notInstalled" ? "install" : "upgrade";
   const command = info.plan?.kind === "anchored" ? info.plan.command : undefined;
   const offered =
     Boolean(command) &&
@@ -209,7 +212,12 @@ type Activity = AgentCliActivity;
 
 export type AgentCliJobsApi = Pick<
   LocalAgentsState,
-  "agentClis" | "agentCliCurrent" | "agentCliJob" | "installAgentCli" | "upgradeAgentCli"
+  | "agentClis"
+  | "agentCliCurrent"
+  | "agentCliJob"
+  | "installAgentCli"
+  | "upgradeAgentCli"
+  | "uninstallAgentCli"
 >;
 
 /**
@@ -226,7 +234,15 @@ export function useAgentCliJobs(
   const [starting, setStarting] = useState<Record<string, Activity>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const { agentClis, agentCliCurrent, agentCliJob, installAgentCli, upgradeAgentCli } = api;
+  const {
+    agentClis,
+    agentCliCurrent,
+    agentCliJob,
+    installAgentCli,
+    upgradeAgentCli,
+    uninstallAgentCli,
+  } = api;
+  const latestLoad = useRef(0);
 
   const adopt = useCallback((incoming: AgentCliJob[]) => {
     // 打开页面时有任务在跑：接着显示进度；已经结束的旧结果不再翻出来
@@ -235,16 +251,19 @@ export function useAgentCliJobs(
 
   const load = useCallback(
     async (refresh: boolean) => {
+      // 其它 CLI 也能同时结束；较慢的旧检测不能把刚卸载的版本放回列表。
+      const id = ++latestLoad.current;
       setLoading(true);
       setError(undefined);
       try {
         const result = await agentClis(refresh);
+        if (id !== latestLoad.current) return;
         setTools(result.tools);
         adopt(jobsOf(result));
       } catch (reason) {
-        setError(errorMessage(reason));
+        if (id === latestLoad.current) setError(errorMessage(reason));
       } finally {
-        setLoading(false);
+        if (id === latestLoad.current) setLoading(false);
       }
     },
     [agentClis, adopt],
@@ -303,11 +322,14 @@ export function useAgentCliJobs(
         },
       }));
       try {
-        const next =
-          action === "install"
-            ? await installAgentCli(info.tool, command)
-            : await upgradeAgentCli(info.tool, command);
+        const run = {
+          install: installAgentCli,
+          upgrade: upgradeAgentCli,
+          uninstall: uninstallAgentCli,
+        };
+        const next = await run[action](info.tool, command);
         setJobs((current) => ({ ...current, [next.tool]: next }));
+        if (!pending(next)) settled([next]);
       } finally {
         setStarting((current) => {
           const next = { ...current };
@@ -316,7 +338,7 @@ export function useAgentCliJobs(
         });
       }
     },
-    [installAgentCli, upgradeAgentCli],
+    [installAgentCli, upgradeAgentCli, uninstallAgentCli, settled],
   );
 
   return { tools, jobs, loading, error, activities, load, start };
@@ -331,6 +353,7 @@ function activityText(activities: readonly Activity[]): string {
   }
   const activity = activities[0]!;
   const name = { 0: activity.name };
+  if (activity.action === "uninstall") return t("正在卸载 {0}，可以同时操作其它 CLI。", name);
   return activity.action === "install"
     ? t("正在安装 {0}，可以同时操作其它 CLI。", name)
     : activity.reinstall
@@ -358,7 +381,14 @@ export function AgentClisGroup({
   /** 点了卡片上的「配置」：进这个 CLI 的配置详情 */
   onOpenConfig: (info: AgentCliWithAgents, section?: RuntimeConfigSection) => void;
 }) {
-  const { tools, jobs, loading, error, activities, load, start } = useAgentCliJobs(api);
+  const { tools, jobs, loading, error, activities, load, start } = useAgentCliJobs(
+    api,
+    (finished) => {
+      if (finished.some((job) => job.action === "uninstall")) {
+        void api.refreshProviders().catch(() => undefined);
+      }
+    },
+  );
   const { runtimeCredentials } = api;
   // 没装的 CLI 只要有配置文件也给「配置」按钮
   const [configured, setConfigured] = useState<ReadonlySet<string>>(new Set());
@@ -417,7 +447,7 @@ export function AgentClisGroup({
           <h4>{t("已安装的 Agent CLI")}</h4>
           <p>
             {t(
-              "检测这台电脑上装了哪些 Agent CLI、版本和安装位置（按登录终端的 PATH 查找）。安装和升级会在这台电脑上执行包管理器命令，执行前先给你确认，最多同时跑 3 个。",
+              "操作前会显示命令供你确认，最多同时处理 3 个 CLI。这里只能卸载 SuperHive 托管的版本。自行安装的 CLI 请用原来的安装方式卸载。",
             )}
           </p>
         </div>
@@ -449,7 +479,7 @@ export function AgentClisGroup({
               api={api}
               info={tool}
               job={jobs[tool.tool]}
-              mine={activities.some((activity) => activity.tool === tool.tool)}
+              activity={activities.find((activity) => activity.tool === tool.tool)}
               configurable={canConfigure(tool)}
               needsSetup={tool.tool === "bee" && beeNeedsKey}
               onConfigure={() => onOpenConfig(tool)}
@@ -495,7 +525,7 @@ function AgentCliCard({
   api,
   info,
   job,
-  mine,
+  activity,
   configurable,
   needsSetup,
   onConfigure,
@@ -504,8 +534,8 @@ function AgentCliCard({
   api: AgentClisApi;
   info: AgentCliWithAgents;
   job: AgentCliJob | undefined;
-  /** 这个 CLI 正在安装 / 升级（含刚点了确认、还在核对命令） */
-  mine: boolean;
+  /** 含刚点了确认、还在核对命令的操作 */
+  activity: Activity | undefined;
   configurable: boolean;
   /** 还没配好就用不了（内置 Bee 没填 key）：卡片上说一声，「配置」用主按钮 */
   needsSetup: boolean;
@@ -518,6 +548,8 @@ function AgentCliCard({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const launched = launchedCli(info);
   const { action, command, offered, reinstall } = cliPlan(info);
+  const mine = Boolean(activity);
+  const updating = mine && activity?.action !== "uninstall";
 
   const confirm = async () => {
     if (!command) return;
@@ -534,7 +566,7 @@ function AgentCliCard({
     }
   };
 
-  const label = mine
+  const label = updating
     ? action === "install"
       ? t("正在安装…")
       : reinstall
@@ -576,7 +608,7 @@ function AgentCliCard({
               <Icon name="arrow-right" size={14} />
             </Button>
           )}
-          {(offered || mine) && (
+          {(offered || updating) && (
             <Button
               ref={buttonRef}
               size="sm"
@@ -584,17 +616,26 @@ function AgentCliCard({
               disabled={mine || submitting}
               onClick={() => setConfirming(true)}
             >
-              {mine && <span className="agent-cli-spinner" aria-hidden />}
+              {updating && <span className="agent-cli-spinner" aria-hidden />}
               {label}
             </Button>
           )}
         </div>
       </div>
-      {launched && (
+      {launched && launched.path !== info.uninstall?.path && (
         <small className="agent-cli-path">
           <code>{launched.path}</code>
           <span className="agent-cli-source">{sourceLabel(launched.source)}</span>
         </small>
+      )}
+      {info.uninstall && (
+        <ManagedCli
+          key={info.uninstall.command}
+          info={info}
+          plan={info.uninstall}
+          busy={mine || submitting}
+          onStart={onStart}
+        />
       )}
       {info.builtin && (
         <small className="agent-cli-path">
@@ -697,6 +738,75 @@ function AgentCliCard({
   );
 }
 
+/** 卸载按钮跟着托管路径显示，另一份 CLI 是默认项时也能看清移除的是哪份。 */
+function ManagedCli({
+  info,
+  plan,
+  busy,
+  onStart,
+}: {
+  info: AgentCliWithAgents;
+  plan: NonNullable<AgentCliInfo["uninstall"]>;
+  busy: boolean;
+  onStart: (action: AgentCliAction, command: string) => Promise<void>;
+}) {
+  const [error, setError] = useState<string>();
+  const active = info.agents.filter(({ status }) => status !== "stopped" && status !== "crashed");
+  const uninstall = async (button: HTMLButtonElement, openingClick: MouseEvent) => {
+    setError(undefined);
+    const confirmed = await confirmAction({
+      danger: true,
+      openingClick,
+      title: t("卸载 SuperHive 托管的 {0}？", { 0: info.name }),
+      message: (
+        <>
+          {t("只移除这份 CLI，保留其他安装版本、配置和历史记录。")}
+          <code className="agent-cli-command">{plan.path}</code>
+          <CommandSteps action="uninstall" name={info.name} command={plan.command} />
+        </>
+      ),
+      confirmLabel: t("卸载"),
+    });
+    // 等待确认时可能有新的检测结果，原来的入口已消失或有其它操作在跑。
+    if (!confirmed || !button.isConnected || button.disabled) return;
+    try {
+      await onStart("uninstall", plan.command);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    }
+  };
+  return (
+    <>
+      <small className="agent-cli-path">
+        <code>{plan.path}</code>
+        <span className="agent-cli-source">{t("SuperHive 托管")}</span>
+        <Button
+          variant="ghost"
+          tone="danger"
+          size="sm"
+          disabled={busy || active.length > 0}
+          aria-haspopup="dialog"
+          onClick={(event) => void uninstall(event.currentTarget, event.nativeEvent)}
+        >
+          {t("卸载")}
+        </Button>
+      </small>
+      {active.length > 0 && (
+        <p className="settings-note">
+          {t("要卸载，请先在 {0} 的成员设置里点「下线」，再点「重新检测」。", {
+            0: active.map((agent) => agent.name).join(t("、")),
+          })}
+        </p>
+      )}
+      {error && (
+        <p className="settings-note error" role="alert">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
+
 /**
  * 安装、升级前的确认气泡：把要在这台电脑上跑的命令原样给人看，确认了才执行。
  * 设置里的卡片和接入向导第 1 步没装的 Agent 共用。
@@ -771,7 +881,7 @@ export function CommandSteps({
   name: string;
   command: string;
 }) {
-  const steps = command.split(" || ");
+  const steps = action === "uninstall" ? [command] : command.split(" || ");
   const script = steps[0]!.includes("curl -fsSL https://");
   const hint =
     steps.length > 1
@@ -1010,7 +1120,7 @@ export function JobStatus({
     return (
       <div className="agent-cli-job" role="status">
         <span className="agent-cli-queued" aria-hidden />
-        <span>{t("排队中，等别的 CLI 升完…")}</span>
+        <span>{t("排队中，等待其他 CLI 操作完成…")}</span>
       </div>
     );
   }
@@ -1021,12 +1131,14 @@ export function JobStatus({
         <span className="agent-cli-spinner" aria-hidden />
         <span>
           {retryLabel(job) ??
-            (job.action === "install"
-              ? t("正在安装…")
-              : // 升级前查不到版本（装了但跑不起来）就是重新安装；老 Server 不带这个字段，按升级说
-                job.versionBefore === null
-                ? t("正在重新安装…")
-                : t("正在升级…"))}
+            (job.action === "uninstall"
+              ? t("正在卸载…")
+              : job.action === "install"
+                ? t("正在安装…")
+                : // 升级前查不到版本（装了但跑不起来）就是重新安装；老 Server 不带这个字段，按升级说
+                  job.versionBefore === null
+                  ? t("正在重新安装…")
+                  : t("正在升级…"))}
         </span>
         {job.progress && <code className="agent-cli-progress">{job.progress}</code>}
       </div>
@@ -1037,14 +1149,16 @@ export function JobStatus({
     return (
       <div className="agent-cli-job failed" role="alert">
         <p>
-          {job.action === "install"
-            ? t("安装失败：{0}", { 0: job.reason ?? "" })
-            : t("升级失败：{0}", { 0: job.reason ?? "" })}
+          {job.action === "uninstall"
+            ? t("卸载失败，{0}", { 0: job.reason ?? "" })
+            : job.action === "install"
+              ? t("安装失败：{0}", { 0: job.reason ?? "" })
+              : t("升级失败：{0}", { 0: job.reason ?? "" })}
         </p>
         <RepairCommand job={job} />
         {job.output && job.error && <pre className="agent-cli-output">{job.error}</pre>}
         <JobOutput job={job} />
-        {onRetry && (
+        {onRetry && job.action !== "uninstall" && (
           <Button
             size="sm"
             className="agent-cli-retry"
@@ -1057,6 +1171,13 @@ export function JobStatus({
           </Button>
         )}
         {retryError && <p className="settings-note error">{retryError}</p>}
+      </div>
+    );
+  }
+  if (job.action === "uninstall") {
+    return (
+      <div className="agent-cli-job done" role="status">
+        <p>{t("已卸载 SuperHive 托管的 {0}。", { 0: info.name })}</p>
       </div>
     );
   }
