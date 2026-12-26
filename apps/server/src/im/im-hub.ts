@@ -59,6 +59,7 @@ import {
   type WaitingCard,
 } from "./im-resurface.js";
 import { applyChoice, matchAgents, resolveAliases } from "./im-routing.js";
+import { buildBotMenu, isBotMenuChoice } from "./im-bot-menu.js";
 import { decideImDelivery } from "./im-policy.js";
 import { mailNoticeRich, mailNoticeText } from "./mail-card.js";
 import {
@@ -113,7 +114,6 @@ import {
   type ImInbound,
   type ImAction,
   type ImActionResult,
-  type ImBotMenuItem,
   BOT_MENU_CONFIG,
   CARD_CALLBACKS_CONFIG,
   GROUP_ALL_MESSAGES_CONFIG,
@@ -154,7 +154,8 @@ export type ImHubDeps = {
         leadAgent?: string | undefined;
       }
     | undefined;
-  listRoomIds(): string[];
+  /** 未归档的房间，按创建时间排列。 */
+  listRoomNames(): Array<{ id: string; name: string }>;
   findParticipant(roomId: string, username: string): Participant | undefined;
   /** 这个成员是不是经邀请链接进来的访客（同名不等于房主本人） */
   isGuest?(participant: Participant): boolean;
@@ -507,6 +508,7 @@ export class ImHub {
     const updated =
       this.deps.store.update(connection.id, { config: { ...connection.config, locale } }) ??
       connection;
+    this.refreshBotMenu(connection.id);
     this.deps.onConnectionsChanged(connection.roomId);
     return updated;
   }
@@ -718,6 +720,8 @@ export class ImHub {
   async close(): Promise<void> {
     this.closed = true;
     if (this.pumpTimer) clearInterval(this.pumpTimer);
+    if (this.botMenuTimer) clearTimeout(this.botMenuTimer);
+    this.botMenus.clear();
     // 还没到点的任务卡片刷新不再发：Server 关了以后数据库也关了
     for (const timer of this.taskTimers.values()) clearTimeout(timer);
     this.taskTimers.clear();
@@ -1022,8 +1026,9 @@ export class ImHub {
         },
         nameOf: (userId) => this.nameOf(connection.id, userId),
         onStatus: (status, detail) => {
-          if (this.transports.get(connection.id) === transport)
-            this.setStatus(connection.id, status, detail);
+          if (this.transports.get(connection.id) !== transport) return;
+          this.setStatus(connection.id, status, detail);
+          if (status === "connected") this.refreshBotMenu(connection.id);
         },
         onGroupEvent: (event) => {
           void this.handleGroupEvent(connection.id, event).catch((error: unknown) => {
@@ -1057,7 +1062,10 @@ export class ImHub {
           this.deps.log("im ensure owner rooms failed", describe(error));
         }
         // 扫码时申请了机器人菜单：把那排按钮下发给扫码的人（飞书默认收在单聊输入框左边的菜单里）
-        this.applyBotMenu(connection);
+        if (connection.config[BOT_MENU_CONFIG] === "1" && transport.setBotMenu) {
+          this.botMenus.set(connection.id, { queued: false, roomId: connection.roomId });
+          this.refreshBotMenu(connection.id);
+        }
         // 申请了还要管理员批的权限：查一次批没批，群面板据此提示「等管理员批准」
         void this.refreshPending(connection.id);
         // 刚补上读全部消息的权限（更新授权后重连）、或上次还没批下来：把还没补过的群补一遍
@@ -1069,57 +1077,119 @@ export class ImHub {
       }
     } catch (error) {
       if (this.transports.get(connection.id) === transport) {
+        this.botMenus.delete(connection.id);
         this.transports.delete(connection.id);
         this.setStatus(connection.id, "error", errorTextOf(error) ?? describe(error));
       }
     }
   }
 
-  /**
-   * 机器人菜单：房主和机器人的单聊里有一排按钮（飞书默认收在输入框左边的菜单里，点开才出来），
-   * 点了和发命令一样，不用每次先发「菜单」再点卡片。
-   * 每次连上都整份重新下发（幂等）；没权限、平台不支持时只记日志，不影响连接和收发
-   */
-  private applyBotMenu(connection: StoredConnection): void {
-    if (connection.config[BOT_MENU_CONFIG] !== "1") return;
-    const transport = this.transports.get(connection.id);
-    if (!transport?.setBotMenu) return;
-    // 记日志只记一句原因：平台 SDK 的错误对象里带着请求头（有 token），不能整个写进日志
-    void transport
-      .setBotMenu(connection.ownerActorId, this.botMenuItems(connection))
-      .catch((error: unknown) => {
-        this.deps.log("im bot menu failed", describe(error));
-      });
+  private readonly botMenus = new Map<
+    string,
+    {
+      roomId: string;
+      queued: boolean;
+      sent?: string;
+      failure?: { signature: string; retryAt: number; attempts: number };
+    }
+  >();
+  private readonly botMenuWrites = new Map<string, Promise<void>>();
+  private botMenuTimer: NodeJS.Timeout | undefined;
+
+  /** 房间、成员可能同时变化很多次（比如一批 Agent 重连），合并刷新。不在每次发消息时下发菜单。 */
+  scheduleBotMenus(agentRoomId?: string): void {
+    if (this.closed || !this.botMenus.size || this.botMenuTimer) return;
+    // 其它房间的 Agent 上下线不会影响当前成员菜单。
+    if (agentRoomId && ![...this.botMenus.values()].some((menu) => menu.roomId === agentRoomId))
+      return;
+    this.botMenuTimer = setTimeout(() => {
+      this.botMenuTimer = undefined;
+      for (const id of this.botMenus.keys()) this.refreshBotMenu(id);
+    }, 500);
+    this.botMenuTimer.unref();
   }
 
-  /**
-   * 机器人菜单放哪些按钮：飞书默认的「可切换」样式只显示 3 个一级菜单，所以最常用的两个直接放（切换房间、选对话对象），
-   * 其余 5 个收进「更多」（一级下面最多 5 个子按钮）；推送档位在控制面板里本来就能切，不单列。
-   * command 是点了以后当作房主发来的命令（不带斜杠）；名字中英各给一份，平台按房主客户端的语言显示
-   */
-  private botMenuItems(connection: StoredConnection): ImBotMenuItem[] {
-    const named = (key: ImTextKey) => ({
-      name: imText(this.localeOf(connection), key),
-      i18nName: { zh_cn: imText("zh-CN", key), en_us: imText("en", key) },
+  /** 菜单每次整份覆盖。同一连接的下发、重连和收回按顺序执行，旧请求不能最后才生效。 */
+  private queueBotMenuWrite(id: string, write: () => Promise<void>): void {
+    const pending = (this.botMenuWrites.get(id) ?? Promise.resolve())
+      .then(write)
+      .catch((error: unknown) => {
+        // SDK 的错误对象可能含请求头，日志只记一句原因。
+        this.deps.log("im bot menu failed", describe(error));
+      })
+      .finally(() => {
+        if (this.botMenuWrites.get(id) === pending) this.botMenuWrites.delete(id);
+      });
+    this.botMenuWrites.set(id, pending);
+  }
+
+  private refreshBotMenu(id: string): void {
+    const state = this.botMenus.get(id);
+    if (!state || state.queued) return;
+    state.queued = true;
+    this.queueBotMenuWrite(id, async () => {
+      state.queued = false;
+      // 等待期间可能暂停、重扫或切了好几次，按现在的连接和选择生成。
+      if (this.closed || this.botMenus.get(id) !== state) return;
+      const connection = this.requireConnection(id);
+      const transport = this.transports.get(id);
+      if (!connection || !transport?.setBotMenu) return;
+      state.roomId = connection.roomId;
+      const { items } = this.botMenu(connection);
+      const signature = JSON.stringify(items);
+      if (state.sent === signature) return;
+      const failure = state.failure?.signature === signature ? state.failure : undefined;
+      if (failure && this.now() < failure.retryAt) return;
+      // 请求超时时飞书可能已收到，旧的成功记录也不能再用于去重。
+      delete state.sent;
+      delete state.failure;
+      try {
+        await transport.setBotMenu(connection.ownerActorId, items);
+        state.sent = signature;
+      } catch (error) {
+        const attempts = (failure?.attempts ?? 0) + 1;
+        const delay = attempts === 1 ? 3_000 : attempts === 2 ? 30_000 : 300_000;
+        state.failure = { signature, attempts, retryAt: this.now() + delay };
+        throw error;
+      }
     });
-    const item = (command: string, key: ImTextKey): ImBotMenuItem => ({ ...named(key), command });
-    return [
-      item("room", "im.button.switchRoom"),
-      item("to", "im.button.pickAgent"),
-      {
-        ...named("im.botMenu.more"),
-        children: [
-          item("who", "im.button.who"),
-          item("menu", "im.menu.title"),
-          item("pending", "im.botMenu.pending"),
-          item("web", "im.link.open"),
-          item("help", "im.button.help"),
-        ],
-      },
-    ];
+  }
+
+  private botMenu(connection: StoredConnection) {
+    const rooms = this.memberRooms(connection);
+    const agents = rooms.some((room) => room.id === connection.roomId)
+      ? this.targetAgents(connection.roomId)
+      : [];
+    return buildBotMenu({
+      connectionId: connection.id,
+      locale: this.localeOf(connection),
+      roomId: connection.roomId,
+      rooms,
+      recent: this.recentRooms(connection),
+      agents,
+      target: this.targetOf(connection, connection.roomId, agents),
+    });
+  }
+
+  private chooseFromBotMenu(connection: StoredConnection, message: ImInbound, key: string): void {
+    if (message.chatType !== "p2p" || connection.config[BOT_MENU_CONFIG] !== "1") return;
+    const choice = this.botMenu(connection).choices.get(key);
+    if (choice?.kind === "target") {
+      this.setTarget(connection, choice.agent);
+      return;
+    }
+    if (choice && !this.switchRoom(connection, choice.roomId)) return;
+    this.refreshBotMenu(connection.id);
+    this.reply(
+      connection,
+      message.chatId,
+      this.t(connection, "im.botMenu.stale"),
+      message.externalId,
+    );
   }
 
   private async disconnectTransport(id: string): Promise<void> {
+    this.botMenus.delete(id);
     // 换了连接（可能换了应用）：传过的图片 key 不一定还能用
     this.imageKeys.delete(id);
     const transport = this.transports.get(id);
@@ -1149,7 +1219,8 @@ export class ImHub {
     const connection = this.require(id);
     // 断开后这个机器人绑的群都没了：侧栏的飞书群标记要跟着刷新
     const rooms = this.deps
-      .listRoomIds()
+      .listRoomNames()
+      .map((room) => room.id)
       .filter((roomId) =>
         this.deps.store.groupsOfRoom(roomId).some((group) => group.connectionId === id),
       );
@@ -1161,10 +1232,8 @@ export class ImHub {
     // 机器人菜单按钮是下发给房主本人的：连接删了就一并收掉，别在飞书里留一排点了没反应的按钮。
     // 尽力而为，不耽误删连接；暂停着的连接没有传输层，留到下次用同一个应用连上时被新菜单覆盖。
     // 同一个飞书应用、同一个房主接在两台 Hive 上时，这里收掉的是那个人在这个应用下的整份菜单（另一台重新连上时会再下发）
-    if (transport && connection.config[BOT_MENU_CONFIG] === "1")
-      void transport.deleteBotMenu?.(connection.ownerActorId).catch((error: unknown) => {
-        this.deps.log("im bot menu delete failed", describe(error));
-      });
+    if (transport?.deleteBotMenu && connection.config[BOT_MENU_CONFIG] === "1")
+      this.queueBotMenuWrite(id, () => transport.deleteBotMenu!(connection.ownerActorId));
   }
 
   connectionRoom(id: string): string | undefined {
@@ -1245,6 +1314,10 @@ export class ImHub {
     this.deps.store.kvSet(connection.id, `chatType:${message.chatId}`, message.chatType);
     const text = message.text.trim();
     if (text.startsWith("/") && !files.length) {
+      if (message.externalId.startsWith("menu:") && isBotMenuChoice(text.slice(1))) {
+        this.chooseFromBotMenu(connection, message, text.slice(1));
+        return;
+      }
       this.handleCommand(connection, message, text);
       return;
     }
@@ -2017,7 +2090,7 @@ export class ImHub {
           }
           const hits = matchAgents(
             arg.replace(/^@/, ""),
-            this.agentNames(connection.roomId),
+            this.targetAgents(connection.roomId).map((agent) => agent.username),
             "loose",
           );
           if (hits.length !== 1) {
@@ -2042,7 +2115,7 @@ export class ImHub {
           );
           return;
         }
-        const agents = this.agentNames(connection.roomId);
+        const agents = this.targetAgents(connection.roomId).map((agent) => agent.username);
         this.saveTextMenu(connection, { kind: "target", items: agents });
         const current = this.targetOf(connection);
         return say(
@@ -4072,6 +4145,19 @@ export class ImHub {
 
   /* ---------- 发给谁：当前对话对象、简写、回复卡片 ---------- */
 
+  /** 移出房间的 Agent 仍有成员记录，不能再选为对话对象。离线的仍可选。 */
+  private targetAgents(roomId: string): Participant[] {
+    return this.deps
+      .participants(roomId)
+      .filter((p) => p.type === "agent" && !p.roomBlocked && !p.hidden && !p.access?.ended);
+  }
+
+  private canTarget(roomId: string, name: string, id?: string): boolean {
+    return this.targetAgents(roomId).some(
+      (agent) => agent.username === name && (!id || agent.id === id),
+    );
+  }
+
   private agentNames(roomId: string): string[] {
     return this.deps
       .participants(roomId)
@@ -4080,10 +4166,16 @@ export class ImHub {
   }
 
   /** 这个连接在当前房间选定的对话对象（每个房间各记一个，一直有效直到手动更换） */
-  private targetOf(connection: StoredConnection, roomId = connection.roomId): string | undefined {
+  private targetOf(
+    connection: StoredConnection,
+    roomId = connection.roomId,
+    agents?: Participant[],
+  ): string | undefined {
     const name = this.deps.store.kvGet(connection.id, `target:${roomId}`);
     // 对象被移出房间就当没选
-    return name && this.agentNames(roomId).includes(name) ? name : undefined;
+    return name && (agents ?? this.targetAgents(roomId)).some((agent) => agent.username === name)
+      ? name
+      : undefined;
   }
 
   /** 本机 Agent 改了名：各连接里选定它做对话对象的，换成新名字（不然下次就悄悄变成没选） */
@@ -4100,11 +4192,12 @@ export class ImHub {
   private setTarget(connection: StoredConnection, agent: string | undefined): void {
     if (!agent) {
       this.deps.store.kvDelete(connection.id, `target:${connection.roomId}`);
-      return;
+    } else {
+      this.deps.store.kvSet(connection.id, `target:${connection.roomId}`, agent);
+      // 选了这个房间的对象就是要和它说话：智能分配粘在别的房间时，没写去处的消息接下来也先进这里（和 switchRoom 一样）
+      this.rememberRoom(connection, connection.roomId);
     }
-    this.deps.store.kvSet(connection.id, `target:${connection.roomId}`, agent);
-    // 选了这个房间的对象就是要和它说话：智能分配粘在别的房间时，没写去处的消息接下来也先进这里（和 switchRoom 一样）
-    this.rememberRoom(connection, connection.roomId);
+    this.refreshBotMenu(connection.id);
   }
 
   /** 回复的是哪张卡片：Agent 的回复 / 提到你 → 它；进度卡片 → 这次派到的 Agent；提醒卡片 → 那个 Agent */
@@ -4295,10 +4388,8 @@ export class ImHub {
     connection: StoredConnection,
     title = this.t(connection, "im.agents.title"),
   ): ImRich {
-    const current = this.targetOf(connection);
-    const agents = this.deps
-      .participants(connection.roomId)
-      .filter((participant) => participant.type === "agent");
+    const agents = this.targetAgents(connection.roomId);
+    const current = this.targetOf(connection, connection.roomId, agents);
     const currentName = current ?? this.t(connection, "im.nobody");
     // Agent 多了：当前对象和忙着、在线的放按钮，其余收进下拉框；「不指定」一直是按钮
     const rank = (agent: Participant) =>
@@ -4320,7 +4411,7 @@ export class ImHub {
         agent.status === "online"
           ? agent.username
           : `${agent.username} · ${this.t(connection, `im.status.${agent.status}`)}`,
-      value: { do: "target", agent: agent.username },
+      value: { do: "target", room: connection.roomId, agent: agent.username, agentId: agent.id },
       style: agent.username === current ? ("primary" as const) : ("default" as const),
     });
     const note = [
@@ -4344,7 +4435,7 @@ export class ImHub {
         ...shown.map(action),
         {
           label: this.t(connection, "im.agents.nobody"),
-          value: { do: "target", agent: "" },
+          value: { do: "target", room: connection.roomId, agent: "" },
           style: current ? ("default" as const) : ("primary" as const),
         },
       ],
@@ -4361,11 +4452,11 @@ export class ImHub {
     };
   }
 
-  private memberRooms(connection: StoredConnection): Array<{ id: string; name: string }> {
-    return this.deps
-      .listRoomIds()
-      .filter((id) => Boolean(this.ownerOf(connection, id)))
-      .map((id) => ({ id, name: this.roomName(id) }));
+  private memberRooms(connection: StoredConnection) {
+    return this.deps.listRoomNames().flatMap((room) => {
+      const owner = this.ownerOf(connection, room.id);
+      return owner ? [{ ...room, ownerId: owner.id }] : [];
+    });
   }
 
   private roomPicker(connection: StoredConnection): ImRich {
@@ -4470,6 +4561,7 @@ export class ImHub {
       ),
     );
     this.deps.store.update(connection.id, { roomId: room.id });
+    this.refreshBotMenu(connection.id);
     this.deps.onConnectionsChanged(previous);
     this.deps.onConnectionsChanged(room.id);
     return undefined;
@@ -4504,7 +4596,11 @@ export class ImHub {
     connection: StoredConnection,
     menu: { kind: "room" | "target" | "pick"; items: string[]; id?: string },
   ): void {
-    this.deps.store.kvSet(connection.id, "menu", JSON.stringify({ ...menu, at: this.now() }));
+    this.deps.store.kvSet(
+      connection.id,
+      "menu",
+      JSON.stringify({ ...menu, roomId: connection.roomId, at: this.now() }),
+    );
   }
 
   private pickFromTextMenu(
@@ -4517,6 +4613,7 @@ export class ImHub {
     if (!raw) return false;
     const menu = JSON.parse(raw) as {
       kind: "room" | "target" | "pick";
+      roomId?: string;
       items: string[];
       id?: string;
       at: number;
@@ -4530,6 +4627,14 @@ export class ImHub {
       const failure = this.switchRoom(connection, item);
       say(failure ?? this.roomSwitchedText(connection));
     } else if (menu.kind === "target") {
+      if (
+        (menu.roomId && menu.roomId !== connection.roomId) ||
+        !this.liveRoom(connection.roomId) ||
+        (item && !this.canTarget(connection.roomId, item))
+      ) {
+        say(this.t(connection, "im.botMenu.stale"));
+        return true;
+      }
       this.setTarget(connection, item || undefined);
       say(
         item
@@ -5183,7 +5288,14 @@ export class ImHub {
     }
     if (op === "target") {
       const agent = action.value.agent ?? "";
-      if (agent && !this.agentNames(connection.roomId).includes(agent)) {
+      // 旧版卡片没带房间，仍按成员名校验。新卡片连「不指定」也只在原房间生效。
+      if (
+        (action.value.room && action.value.room !== connection.roomId) ||
+        !this.liveRoom(connection.roomId)
+      ) {
+        return { toast: { type: "error", text: t("im.botMenu.stale") } };
+      }
+      if (agent && !this.canTarget(connection.roomId, agent, action.value.agentId)) {
         return { toast: { type: "error", text: t("im.pick.notInRoom", { name: agent }) } };
       }
       this.setTarget(connection, agent || undefined);
@@ -5259,7 +5371,7 @@ export class ImHub {
       // 其他房间的回复卡片上点「继续问它」：先切到那个房间
       if (scoped.roomId !== connection.roomId && !this.switchRoom(connection, scoped.roomId)) {
         const current = this.deps.store.getConnection(connection.id) ?? connection;
-        if (this.agentNames(current.roomId).includes(agent)) {
+        if (this.canTarget(current.roomId, agent)) {
           this.setTarget(current, agent);
           return {
             toast: {
@@ -5273,7 +5385,7 @@ export class ImHub {
           };
         }
       }
-      if (!this.agentNames(connection.roomId).includes(agent)) {
+      if (!this.canTarget(connection.roomId, agent)) {
         return {
           toast: {
             type: "error",
@@ -7836,6 +7948,11 @@ export class ImHub {
     if (this.pumping || this.closed) return;
     this.pumping = true;
     try {
+      // 菜单下发失败时最多自动补两次。权限一直没开则等下次变化，避免成员上线时反复请求。
+      for (const [id, { failure }] of this.botMenus) {
+        if (failure && failure.attempts <= 2 && this.now() >= failure.retryAt)
+          this.refreshBotMenu(id);
+      }
       // 别人房间的 @：飞书断了一个小时还没发出去的，不再补发（正文也跟着从库里删掉）
       if (this.now() - this.transientSweptAt >= 60_000) {
         this.transientSweptAt = this.now();

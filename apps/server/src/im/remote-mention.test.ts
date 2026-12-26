@@ -82,7 +82,7 @@ async function setup(options: { channels?: Array<"feishu" | "wechat">; now?: () 
     store,
     drivers: { feishu: driver("feishu"), wechat: driver("wechat") },
     getRoom: (id) => database.getRoom(id),
-    listRoomIds: () => ["general"],
+    listRoomNames: () => database.listRoomNames(),
     findParticipant: (id, name) => database.findParticipant(id, name),
     getMessage: () => undefined,
     getInvocation: () => undefined,

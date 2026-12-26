@@ -51,7 +51,11 @@ The person who scans with Feishu sends messages as the room owner. Owner login a
 | `/web`                          | Get a link to the web app in a direct message           |
 | `pending`                       | Repost cards still waiting for you at the bottom        |
 
-In Feishu, these actions are also available as cards or menus. Once you've picked a target with `/to` for the current room, ordinary messages without `@` go to it; replying directly to an agent's card also determines the recipient. A uniquely matching `@` abbreviation is completed for you, but the first time it's still worth checking the full name.
+In a Feishu direct chat with the bot, tap the menu button to the left of the input box, then **Switch room** or **Pick agent**. Tap a name to switch. A ✓ marks your choice without adding a confirmation message to the chat. The current room and recently selected rooms appear first. Switching rooms updates the agent list and restores your choice for that room. Tap **No preference** to clear it.
+
+For longer lists, tap **View all rooms** or **View all agents** to open a selection card. With card buttons disabled, you get a numbered list. If an option has expired just after switching rooms, wait a moment and reopen the menu. For an older connection missing bot menu access, choose **Update permissions** in **Connect IM**.
+
+You can also use `/to` to pick an agent for the current room. Ordinary messages without `@` go to that agent. Replying directly to an agent's card also determines the recipient. A uniquely matching `@` abbreviation is completed for you, but the first time it's still worth checking the full name.
 
 With no default target or explicit recipient, the room's lead agent rules may take over. Don't casually mention a similar name in an ordinary sentence to probe the routing; use `/to` or an explicit `@` first.
 

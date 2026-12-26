@@ -10,6 +10,7 @@ import {
 import { Readable } from "node:stream";
 import { serverText } from "@superhive/protocol";
 import { imLocaleOf, imText, type ImLocale } from "./im-texts.js";
+import { FEISHU_MENU_CHILDREN, isBotMenuChoice } from "./im-bot-menu.js";
 import {
   FORWARD_LIMITS,
   SenderNames,
@@ -76,7 +77,6 @@ const BOT_MENU_SCOPE = "application:bot.menu:write";
  * 每个菜单项名字 2～60 个字符
  */
 const FEISHU_MENU_ITEMS = 3;
-const FEISHU_MENU_CHILDREN = 5;
 
 const ADDONS: lark.AppAddons = {
   scopes: {
@@ -224,7 +224,7 @@ const SDK_LOGGER: lark.Logger = {
   trace: () => undefined,
 };
 
-/** 机器人菜单的一项换成飞书要的形状：点了发事件（event_key 就是命令名），带子按钮的不带动作 */
+/** 机器人菜单的一项换成飞书要的形状：点了发事件（命令名或选择标识），带子按钮的不带动作 */
 function feishuMenuItem(item: ImBotMenuItem): Record<string, unknown> {
   return {
     name: item.name,
@@ -974,8 +974,7 @@ class FeishuTransport implements ImTransport {
         // 平台要求 3 秒内确认：要调接口补全的放到后面做，这里立即返回
         if (normalized) this.accept(normalized, events);
       },
-      // 机器人菜单（输入框左边那个菜单里的按钮）：连上后我们按命令名下发（room、to、who、menu、level……），
-      // 房主也可以在开发者后台自己配（事件 key 同样写命令名，如 status、help）；点了都当作这个人发来的对应命令
+      // 动态选项只透传短标识，中枢重新校验。旧版和房主在开发者后台配置的纯字母命令照常支持。
       "application.bot.menu_v6": (data: {
         event_key?: string;
         timestamp?: number | string;
@@ -983,7 +982,7 @@ class FeishuTransport implements ImTransport {
       }) => {
         const openId = data.operator?.operator_id?.open_id;
         const key = data.event_key?.trim().replace(/^\//, "");
-        if (!openId || !key || !/^[a-z]+$/i.test(key)) return;
+        if (!openId || !key || (!/^[a-z]+$/i.test(key) && !isBotMenuChoice(key))) return;
         events.onMessage({
           externalId: `menu:${key}:${String(data.timestamp ?? Date.now())}`,
           chatId: `${USER_TARGET}${openId}`,

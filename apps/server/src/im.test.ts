@@ -132,6 +132,7 @@ class FakeChannel {
   /** 机器人菜单按钮下发给谁、哪些按钮；menuError 模拟飞书没给权限 */
   menus: Array<{ owner: string; items: ImBotMenuItem[] }> = [];
   menuError: Error | undefined;
+  beforeMenu?: () => Promise<void>;
   /** 删连接时收回了谁的机器人菜单 */
   menusDeleted: string[] = [];
   private counter = 0;
@@ -249,6 +250,7 @@ class FakeChannel {
             return this.pending;
           },
           setBotMenu: async (owner: string, items: ImBotMenuItem[]) => {
+            await this.beforeMenu?.();
             if (this.menuError) throw this.menuError;
             this.menus.push({ owner, items });
           },
@@ -292,6 +294,20 @@ class FakeChannel {
   /** 群事件：机器人进群 / 被移出、群解散、群改名 */
   group(event: ImGroupEvent): void {
     this.events!.onGroupEvent!(event);
+  }
+
+  buttons(index: number): ImBotMenuItem[] {
+    return this.menus.at(-1)?.items[index]?.children ?? [];
+  }
+
+  tap(button: ImBotMenuItem, senderId = "owner-open-id"): string {
+    const key = button.command!;
+    return this.emit({
+      text: `/${key}`,
+      chatId: `user:${senderId}`,
+      senderId,
+      externalId: `menu:${key}:${this.counter + 1}`,
+    });
   }
 
   /** 在一张发出去的卡片上点按钮 */
@@ -497,6 +513,7 @@ describe("IM 连接", () => {
   it("旧版本里 Agent 建的房间没把房主加成成员：IM 连上时补成离线成员，房间卡片里列得出、切得过去；名字被同名访客占着的房间不补", async () => {
     const ctx = await start({ richCards: true });
     const { fake, api, port, join } = ctx;
+    fake.grant = ["cardCallbacks", "botMenu"];
     // 连接 IM 之前就有的房间：里面只有 Agent，房主从没进过（旧版本 hive_room_create 建出来就是这样）
     await api("POST", "/api/rooms", { id: "orphan", name: "孤儿房间" });
     await join("rd-omp", "agent", "orphan");
@@ -533,6 +550,7 @@ describe("IM 连接", () => {
     >;
     // 还是只有那个访客
     expect(taken.filter((participant) => participant.username === "rd")).toHaveLength(1);
+    expect(fake.buttons(0).map((item) => item.name)).toEqual(["✓ general", "孤儿房间"]);
 
     fake.emit({ text: "/room" });
     const picker = await until(() => fake.sent.find((item) => item.rich?.title === "切换房间"));
@@ -546,7 +564,7 @@ describe("IM 连接", () => {
     );
   });
 
-  it("机器人菜单：扫码时申请了菜单权限的连接，连上后给扫码的人下发 3 个一级按钮（切换房间、选对话对象、更多），其余 5 个收在「更多」里；飞书那边点了和发命令一样", async () => {
+  it("机器人菜单：三个入口都展开子菜单，没有 Agent 时仍显示不指定，旧菜单仍能打开卡片", async () => {
     const ctx = await start({ richCards: true });
     ctx.fake.grant = ["cardCallbacks", "botMenu"];
     const { fake, api } = ctx;
@@ -554,12 +572,13 @@ describe("IM 连接", () => {
     expect(fake.menus).toHaveLength(1);
     expect(fake.menus[0]!.owner).toBe("owner-open-id");
     const [menu] = fake.menus;
-    // 飞书默认的「可切换」样式只显示 3 个一级菜单：最常用的两个直接放，其余收进「更多」
     expect(menu!.items.map((item) => [item.command, item.name])).toEqual([
-      ["room", "切换房间"],
-      ["to", "选对话对象"],
+      [undefined, "切换房间"],
+      [undefined, "选对话对象"],
       [undefined, "更多"],
     ]);
+    expect(fake.buttons(0).map((item) => item.name)).toEqual(["✓ general"]);
+    expect(fake.buttons(1).map((item) => item.name)).toEqual(["✓ 不指定对象"]);
     expect(menu!.items[2]!.children!.map((item) => [item.command, item.name])).toEqual([
       ["who", "谁在忙"],
       ["menu", "控制面板"],
@@ -575,16 +594,244 @@ describe("IM 连接", () => {
     }
     // 名字中英各一份，默认按连接的语言：飞书按房主客户端的语言显示
     expect(menu!.items[0]!.i18nName).toEqual({ zh_cn: "切换房间", en_us: "Switch room" });
-    // 每个按钮都对应一条认得的命令，名字也在飞书要求的长度里
+    // 每个子按钮点了只发事件，标识最多 20 字符
     const flat = menu!.items.flatMap((item) => [item, ...(item.children ?? [])]);
-    for (const item of flat) expect(item.name.length).toBeGreaterThanOrEqual(2);
-    // 飞书把「点了切换房间」变成房主发来的一条 /room：和发命令一样出房间卡片
+    for (const item of flat) {
+      expect(item.name.length).toBeGreaterThanOrEqual(2);
+      if (!item.children) expect(item.command).toMatch(/^[a-z0-9]{1,20}$/);
+    }
+    expect(fake.sent).toEqual([]);
+    // 旧菜单和自己在飞书后台配置的按钮保留原本的命令行为
     fake.emit({ text: "/room", chatId: "user:owner-open-id", externalId: "menu:room:1" });
     const picker = await until(() => fake.sent.find((item) => item.rich?.title === "切换房间"));
     expect(picker.chatId).toBe("user:owner-open-id");
     // 连接正常，不缺能力
     const [connection] = (await api("GET", "/api/im/connections")).body.connections;
     expect(connection.missingCapabilities).toBeUndefined();
+  });
+
+  it("机器人菜单：点房间或成员静默切换、记住各房间对象，旧菜单不能跨房间选同名成员或清空", async () => {
+    const { fake, api, join, connect } = await start({ richCards: true });
+    fake.grant = ["cardCallbacks", "botMenu"];
+    await api("POST", "/api/rooms", { id: "proj", name: "项目" });
+    await join("helper", "agent");
+    const helper = await join("helper", "agent", "proj");
+    await join("agent-b", "agent", "proj");
+    await connect();
+    const [general, proj] = fake.buttons(0);
+    const [first, clear] = fake.buttons(1);
+    expect(proj?.name).toBe("项目");
+    expect(first?.name).toBe("helper");
+    fake.tap(first!);
+    await until(() => fake.buttons(1)[0]?.name === "✓ helper");
+    fake.tap(proj!);
+    await until(() => fake.buttons(0)[0]?.name === "✓ 项目");
+    expect(fake.buttons(1).map((item) => item.name)).toEqual(["agent-b", "helper", "✓ 不指定对象"]);
+    expect(fake.buttons(1)[1]!.command).not.toBe(first!.command);
+    fake.tap(fake.buttons(1)[0]!);
+    await until(() => fake.buttons(1)[0]?.name === "✓ agent-b");
+    expect(fake.sent).toEqual([]);
+    fake.tap(first!);
+    fake.tap(clear!);
+    expect(fake.sent.map((item) => item.text)).toEqual([
+      expect.stringContaining("失效"),
+      expect.stringContaining("失效"),
+    ]);
+    fake.tap(general!, "stranger");
+    expect((await api("GET", "/api/im/connections")).body.connections[0].roomId).toBe("proj");
+    fake.sent = [];
+    fake.tap(general!);
+    await until(() => fake.buttons(0)[0]?.name === "✓ general");
+    expect(fake.buttons(1)[0]?.name).toBe("✓ helper");
+    fake.tap(proj!);
+    await until(() => fake.buttons(0)[0]?.name === "✓ 项目");
+    expect(fake.buttons(1)[0]?.name).toBe("✓ agent-b");
+    fake.tap(fake.buttons(1).at(-1)!);
+    await until(() => fake.buttons(1).at(-1)?.name === "✓ 不指定对象");
+    fake.tap(fake.buttons(1).find((item) => item.name === "helper")!);
+    await until(() => fake.buttons(1)[0]?.name === "✓ helper");
+    expect(fake.sent).toEqual([]);
+    fake.emit({ text: "检查构建" });
+    const mentioned = await helper.next((event) => event.type === "agent.mentioned");
+    expect(mentioned).toMatchObject({ message: { roomId: "proj", content: "@helper 检查构建" } });
+  });
+
+  it("机器人菜单：放不下时才出现查看全部，复用完整选择卡片，最近切过的房间和当前对象优先", async () => {
+    const { fake, api, join, connect } = await start({ richCards: true });
+    fake.grant = ["cardCallbacks", "botMenu"];
+    for (let index = 1; index <= 6; index++) {
+      await api("POST", "/api/rooms", { id: `r${index}`, name: `房间${index}` });
+      await join(`bot-${index}`, "agent");
+    }
+    await join("bot-6", "agent", "r6");
+    await connect();
+    expect(fake.buttons(0)).toHaveLength(5);
+    expect(fake.buttons(0).at(-1)).toMatchObject({ name: "查看全部房间", command: "room" });
+    expect(fake.buttons(1).map((item) => item.name)).toEqual([
+      "bot-1",
+      "bot-2",
+      "bot-3",
+      "✓ 不指定对象",
+      "查看全部成员",
+    ]);
+    expect(fake.sent).toEqual([]);
+    fake.tap(fake.buttons(1).at(-1)!);
+    const agents = await until(() => fake.sent.find((item) => item.rich?.title === "选择对话对象"));
+    const pick = agents.rich!.actions!.find((action) => action.value.agent === "bot-6")!;
+    expect(fake.click(agents, pick.value)).toMatchObject({ rich: { tag: "当前：bot-6" } });
+    await until(() => fake.buttons(1)[0]?.name === "✓ bot-6");
+    fake.tap(fake.buttons(0).at(-1)!);
+    const rooms = await until(() => fake.sent.find((item) => item.rich?.title === "切换房间"));
+    const room = rooms.rich!.actions!.find((action) => action.value.room === "r6")!;
+    fake.click(rooms, room.value);
+    await until(() => fake.buttons(0)[0]?.name === "✓ 房间6");
+    expect(fake.buttons(0)[1]!.name).toBe("general");
+    expect(fake.click(agents, pick.value)).toMatchObject({ toast: { type: "error" } });
+    expect(fake.buttons(1).map((item) => item.name)).toEqual(["bot-6", "✓ 不指定对象"]);
+    fake.tap(fake.buttons(0)[1]!);
+    await until(() => fake.buttons(0)[0]?.name === "✓ general");
+    expect(fake.buttons(0)[1]!.name).toBe("房间6");
+    expect(fake.buttons(1)[0]!.name).toBe("✓ bot-6");
+    expect(fake.sent).toHaveLength(2);
+  });
+
+  it("机器人菜单：增删成员、建房、改名和归档都会刷新，客户端还没同步时也不能选失效项", async () => {
+    const { fake, api, join, connect, app } = await start({ richCards: true });
+    fake.grant = ["cardCallbacks", "botMenu"];
+    await connect();
+    await join("helper", "agent");
+    await until(() => fake.buttons(1)[0]?.name === "helper");
+    const oldAgent = fake.buttons(1)[0]!;
+    fake.tap(oldAgent);
+    await until(() => fake.buttons(1)[0]?.name === "✓ helper");
+    const { ownerToken } = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json().owner;
+    const { participants } = (await api("GET", "/api/rooms/general/participants")).body;
+    const member = participants.find((p: { username: string }) => p.username === "helper");
+    const removed = await app.inject({
+      method: "PATCH",
+      url: "/api/rooms/general",
+      headers: { authorization: "Bearer test-token", "x-hive-owner": ownerToken },
+      payload: { agentChanges: [{ id: member.id, join: false }] },
+    });
+    expect(removed.statusCode).toBe(200);
+    fake.tap(oldAgent);
+    expect(fake.sent.at(-1)?.text).toContain("失效");
+    await until(() => fake.buttons(1)[0]?.name === "✓ 不指定对象");
+    expect(fake.buttons(1)).toHaveLength(1);
+    await api("POST", "/api/rooms", { id: "proj", name: "新项目", createdBy: "rd" });
+    await until(() => fake.buttons(0)[1]?.name === "新项目");
+    const original = fake.buttons(0)[1]!;
+    await api("PATCH", "/api/rooms/proj", { name: "改名后" });
+    await until(() => fake.buttons(0)[1]?.name === "改名后");
+    expect(fake.buttons(0)[1]!.command).not.toBe(original.command);
+    const renamed = fake.buttons(0)[1]!;
+    await api("PATCH", "/api/rooms/proj", { archived: true });
+    fake.tap(renamed);
+    expect(fake.sent.at(-1)?.text).toContain("失效");
+    await until(() => fake.buttons(0).length === 1);
+    expect(fake.buttons(0)[0]?.name).toBe("✓ general");
+    expect((await api("GET", "/api/im/connections")).body.connections[0].roomId).toBe("general");
+  });
+
+  it("机器人菜单：网页、命令和语言变化保持同步，关闭卡片时查看全部用编号，跨房间的旧编号无效", async () => {
+    const { fake, api, join, connect } = await start({ richCards: true });
+    fake.grant = ["botMenu"];
+    await api("POST", "/api/rooms", { id: "proj", name: "项目" });
+    for (let index = 1; index <= 5; index++) await join(`bot-${index}`, "agent");
+    await join("bot-1", "agent", "proj");
+    const { connections } = await connect();
+    const path = `/api/im/connections/${connections[0]!.id}`;
+    fake.tap(fake.buttons(1).at(-1)!);
+    expect(fake.sent.at(-1)?.text).toContain("bot-5");
+    expect(fake.sent.at(-1)?.rich).toBeUndefined();
+    await api("POST", `${path}/room`, { roomId: "proj" });
+    await until(() => fake.buttons(0)[0]?.name === "✓ 项目");
+    fake.emit({ text: "1" });
+    expect(fake.sent.at(-1)?.text).toContain("失效");
+    fake.emit({ text: "/to bot-1" });
+    await until(() => fake.buttons(1)[0]?.name === "✓ bot-1");
+    fake.emit({ text: "/to off" });
+    await until(() => fake.buttons(1)[1]?.name === "✓ 不指定对象");
+    fake.emit({ text: "/room general" });
+    await until(() => fake.buttons(0)[0]?.name === "✓ general");
+    await api("POST", `${path}/locale`, { locale: "en" });
+    await until(() => fake.menus.at(-1)?.items[1]?.name === "Pick agent");
+    expect(fake.buttons(1).at(-2)).toMatchObject({
+      name: "✓ No preference",
+      i18nName: { zh_cn: "✓ 不指定对象", en_us: "✓ No preference" },
+    });
+    expect(fake.buttons(1).at(-1)?.name).toBe("View all agents");
+  });
+
+  it("机器人菜单：连续选择串行覆盖，只补最后一份，重复点击和相同内容不重发", async () => {
+    const { fake, join, connect } = await start({ richCards: true });
+    fake.grant = ["cardCallbacks", "botMenu"];
+    for (const name of ["alpha", "beta", "gamma"]) await join(name, "agent");
+    await connect();
+    const [a, b, c] = fake.buttons(1);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let attempts = 0;
+    fake.beforeMenu = async () => {
+      if (++attempts === 1) await gate;
+    };
+    const externalId = fake.tap(a!);
+    await until(() => attempts === 1);
+    fake.tap(b!);
+    await Promise.resolve();
+    fake.tap(c!);
+    await Promise.resolve();
+    expect(attempts).toBe(1);
+    release();
+    await until(() => fake.buttons(1)[0]?.name === "✓ gamma");
+    expect(attempts).toBe(2);
+    expect(fake.menus).toHaveLength(3);
+    expect(fake.menus[1]!.items[1]!.children![0]!.name).toBe("✓ alpha");
+    fake.emit({ text: `/${a!.command}`, externalId });
+    fake.tap(c!);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(attempts).toBe(2);
+    expect(fake.sent).toEqual([]);
+  });
+
+  it("机器人菜单：临时失败后补发最新选择，下一次下发尚未结束就删连接时最后才收回", async () => {
+    const logs: string[] = [];
+    const { fake, join, connect, api, clock } = await start({ richCards: true, logs });
+    fake.grant = ["cardCallbacks", "botMenu"];
+    await join("helper", "agent");
+    const { connections } = await connect();
+    fake.menuError = new Error("timeout");
+    fake.tap(fake.buttons(1)[0]!);
+    await until(() => logs.some((line) => line.includes("im bot menu failed")));
+    expect(fake.sent).toEqual([]);
+    expect(fake.menus).toHaveLength(1);
+    fake.menuError = undefined;
+    clock.offset += 4_000;
+    // 普通卡片唤醒发送队列，菜单重试不会再发一条聊天消息。
+    fake.emit({ text: "/menu" });
+    await until(() => fake.buttons(1)[0]?.name === "✓ helper");
+    await until(() => fake.sent.length === 1);
+    expect(fake.sent[0]!.rich?.title).toBe("控制面板");
+
+    let release: (() => void) | undefined;
+    fake.beforeMenu = () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    fake.tap(fake.buttons(1)[1]!);
+    const complete = await until(() => release);
+    expect((await api("DELETE", `/api/im/connections/${connections[0]!.id}`)).status).toBe(200);
+    expect(fake.menusDeleted).toEqual([]);
+    complete();
+    await until(() => fake.menusDeleted.length === 1);
+    expect(fake.menusDeleted).toEqual(["owner-open-id"]);
   });
 
   it("机器人菜单：旧连接（扫码时没有这项）不下发，网页提示更新授权；更新授权后有了就下发；飞书不给权限时只记日志，连接照常", async () => {

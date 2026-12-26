@@ -1791,6 +1791,13 @@ export class HiveDatabase {
     return rows.map(mapRoom);
   }
 
+  /** IM 菜单还要在成员变化时刷新，只读可用房间的名称，避免聚合整张消息表。 */
+  listRoomNames(): Array<{ id: string; name: string }> {
+    return this.db
+      .prepare("SELECT id, name FROM rooms WHERE archived_at IS NULL ORDER BY created_at, id")
+      .all() as Array<{ id: string; name: string }>;
+  }
+
   /**
    * 没归档、设了工作区的房间，只读 id 和工作区。定时看各房间分支变没变只要这两列：listRooms 要把所有消息
    * 按房间聚合一遍（几千条消息时要几十到几百毫秒），每 10 秒在主线程上跑一次不值

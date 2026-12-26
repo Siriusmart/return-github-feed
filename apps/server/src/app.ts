@@ -1436,6 +1436,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   function broadcast(roomId: string, event: ServerEvent): void {
+    if (event.type === "presence.changed")
+      imHub.scheduleBotMenus(event.participant.type === "agent" ? roomId : undefined);
     const deliver = workspaceAwareSender(roomId, event);
     // 白板变化另推给开在别的房间、又能看这个房间的网页：左侧「所有房间的进展」和它的阻塞角标跟着变，
     // 不用轮询。只给人：Agent（Bridge）只管自己房间的白板。任务目录登记不进总览，不往外推
@@ -1599,6 +1601,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   function broadcastAll(event: ServerEvent): void {
+    if (event.type === "rooms.changed" || event.type === "room.deleted") imHub.scheduleBotMenus();
     // 调用结束：那个 Agent 可能刚空闲下来，看看有没有等着它空闲的重启
     if (
       event.type === "invocation.updated" &&
@@ -8652,7 +8655,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     store: imStore,
     drivers: sandbox ? {} : (options.imDrivers ?? {}),
     getRoom: (roomId) => database.getRoom(roomId),
-    listRoomIds: () => database.listRooms(false).map((room) => room.id),
+    listRoomNames: () => database.listRoomNames(),
     findParticipant: (roomId, username) => database.findParticipant(roomId, username),
     // 有过访客会话（含已到期、被移除的）就是访客，不是房主本人
     isGuest: (participant) =>

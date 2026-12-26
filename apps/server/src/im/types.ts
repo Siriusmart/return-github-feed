@@ -22,7 +22,7 @@ export const GROUP_ALL_MESSAGES_CONFIG = "groupAllMessages";
  */
 export const GROUP_BOT_MESSAGES_CONFIG = "groupBotMessages";
 /**
- * 扫码时申请了机器人菜单：房主和机器人的单聊里有一排机器人菜单按钮（切换房间、选对话对象、更多……），点了和发命令一样。
+ * 扫码时申请了机器人菜单：房主和机器人的单聊里有一排机器人菜单按钮（切换房间、选对话对象、更多……）。
  * 飞书的「千人千面菜单」接口，只下发给扫码的那个人；Lark 国际版没有这个接口，Lark 的连接不要求它
  */
 export const BOT_MENU_CONFIG = "botMenu";
@@ -170,7 +170,7 @@ export type ImActionResult = {
 };
 
 /**
- * 机器人菜单的一项：点了当作房主发来的一条 /命令（command，不带斜杠），或者点开一组子按钮（children）。
+ * 机器人菜单的一项：点击上报 command（命令名或动态选择标识，不带斜杠），或者点开一组子按钮（children）。
  * 菜单最多两层，子按钮下面不能再分；每层几项由渠道按平台的上限校验（飞书驱动里是 FEISHU_MENU_ITEMS、FEISHU_MENU_CHILDREN）。
  * name 是按连接语言写的默认名字；i18nName 是各语言的名字，平台按用户客户端的语言挑，挑不到用 name
  */
@@ -412,7 +412,7 @@ export interface ImTransport {
   pendingCapabilities?(): Promise<string[] | undefined>;
   /**
    * 把那排机器人菜单按钮下发给房主（飞书默认收在单聊输入框左边的菜单里，点开才出来），只给 ownerActorId 这个人看；
-   * 点了按钮平台推菜单事件，渠道把它变成 ownerActorId 发来的一条 /命令。每次连上都调，重复调就是覆盖。没权限、平台不支持时抛错
+   * 点了按钮平台推菜单事件，渠道把它变成 ownerActorId 发来的一条 /命令。连上和菜单变化时整份覆盖。没权限、平台不支持时抛错
    */
   setBotMenu?(ownerActorId: string, items: ImBotMenuItem[]): Promise<void>;
   /** 收回下发给 ownerActorId 的那排机器人菜单按钮（连接删掉时调，见 setBotMenu）；失败抛错，由中枢记日志 */

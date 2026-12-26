@@ -99,6 +99,13 @@ export const imTexts = {
   /* ---------- 机器人菜单：单聊输入框左边那个菜单里的按钮 ---------- */
   "im.botMenu.more": { zh: "更多", en: "More" },
   "im.botMenu.pending": { zh: "待处理", en: "Pending" },
+  "im.botMenu.allRooms": { zh: "查看全部房间", en: "View all rooms" },
+  "im.botMenu.allAgents": { zh: "查看全部成员", en: "View all agents" },
+  "im.botMenu.noTarget": { zh: "不指定对象", en: "No preference" },
+  "im.botMenu.stale": {
+    zh: "这个选项已失效，请重新打开菜单再选。",
+    en: "This option has expired. Reopen the menu and choose again.",
+  },
   "im.button.switchAgent": { zh: "切换对象", en: "Switch agent" },
   "im.button.switchRoom": { zh: "切换房间", en: "Switch room" },
   "im.button.pickAgent": { zh: "选对话对象", en: "Pick agent" },
@@ -705,8 +712,8 @@ export const imTexts = {
   },
   "im.helpCard.menu.title": { zh: "📌 菜单按钮", en: "📌 Menu buttons" },
   "im.helpCard.menu.body": {
-    zh: "和机器人单聊时，点输入框左边的菜单按钮，上方出一排按钮：切换房间、选对话对象，「更多」里是谁在忙、控制面板、待处理、打开网页和使用说明，点了和发命令一样。旧连接点「更新授权」后出现（要飞书 7.22 以上）。还没更新授权的连接，可以在飞书开发者后台 → 机器人 → 自定义菜单里自己配：菜单项选「推送事件」，事件 key 填 `menu`（控制面板）、`to`、`room`、`who`、`level`、`help`、`pending`（待处理）",
-    en: 'In a direct chat with the bot, tap the menu button to the left of the input box and a row of buttons appears above it: switch room, pick agent, and "More" with who\'s busy, control panel, pending, open web app and help. Tapping one is the same as sending the command. On older connections it appears after "Update access" (Feishu 7.22 or newer). Until then you can set your own in the Feishu developer console → Bot → Custom menu: choose "Push event" and set the event key to `menu` (control panel), `to`, `room`, `who`, `level`, `help` or `pending`',
+    zh: "单聊时点输入框左边的菜单按钮，展开「切换房间」或「选对话对象」。点名称直接切换，✓ 标出当前选择，成功后不发消息。选项多时点「查看全部房间」或「查看全部成员」打开列表。「更多」里有谁在忙、控制面板、待处理、打开网页和使用说明。旧连接点「更新授权」后出现（要飞书 7.22 以上）。也可以在飞书开发者后台 → 机器人 → 自定义菜单里选「推送事件」，事件 key 填 `menu`（控制面板）、`to`、`room`、`who`、`level`、`help` 或 `pending`（待处理）",
+    en: 'In a direct chat, tap the menu button to the left of the input box, then "Switch room" or "Pick agent". Tap a name to switch silently. A ✓ marks your selection. For longer lists, tap "View all rooms" or "View all agents". "More" shows who is busy, the control panel, pending items, the web app and help. For older connections, choose "Update permissions" (Feishu 7.22 or newer). You can also go to Feishu developer console → Bot → Custom menu, choose "Push event" and set the event key to `menu` (control panel), `to`, `room`, `who`, `level`, `help` or `pending`',
   },
   "im.helpCard.note": {
     zh: "重新扫码连接飞书后，提问、提醒卡片上会出现可以点的按钮",
