@@ -13,6 +13,7 @@ import {
 } from "./hive-protocol.js";
 import {
   AgentCancelledError,
+  AgentUpstreamError,
   type AgentReply,
   type AgentReplyInput,
   type AgentResponder,
@@ -488,6 +489,36 @@ describe("AgentBridge 跨子会话并行执行", () => {
     expect(responders.get(s1)![0]!.calls[2]!.input.threadId).toBeUndefined();
     responders.get(s1)![0]!.finish(2, "sub-fresh", "th-sub-2");
     await waitUntil(() => room.statuses(mSub3.id).includes("completed"));
+  });
+
+  it("子会话退避只阻塞本会话和全房间换新，其他会话可以立即换新", async () => {
+    const sub = "44444444-4444-4444-8444-444444444450";
+    const { room, responders, store } = await makeBridge({
+      seedState: { threadId: "main-old", sessions: { [sub]: { threadId: "sub-old" } } },
+    });
+    await room.connect();
+    const message = chat({ sessionId: sub });
+    room.mention(message);
+    await waitUntil(() => responders.get(sub)?.[0]?.calls.length === 1);
+    responders.get(sub)![0]!.calls[0]!.reject(new AgentUpstreamError("ECONNRESET", "sub-old"));
+    await waitUntil(() => room.reports.some((r) => r.progress?.includes("自动继续")));
+
+    for (const scope of ["main", sub, undefined]) {
+      const id = scope ?? "all";
+      room.handlers.onNewSession?.(id, scope);
+      await waitUntil(() => room.newSessionAcks.some((ack) => ack.requestId === id));
+    }
+    expect(room.newSessionAcks).toEqual([
+      { requestId: "main", sessionId: "main", queued: false },
+      { requestId: sub, sessionId: sub, queued: true },
+      { requestId: "all", queued: true },
+    ]);
+    expect(room.newSessionApplied).toEqual([{ sessionId: "main" }]);
+    expect((await store.load())?.sessions?.[sub]?.threadId).toBe("sub-old");
+    room.handlers.onCancel(message.id);
+    await waitUntil(() => room.newSessionApplied.length === 3);
+    expect(room.newSessionApplied).toEqual([{ sessionId: "main" }, { sessionId: sub }, {}]);
+    expect((await store.load())?.processedMessageIds).toContain(message.id);
   });
 
   it("空闲非主槽位 Responder 超时自动关闭回收，再次唤醒时新建 Responder 且不影响主槽", async () => {

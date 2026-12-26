@@ -1498,6 +1498,335 @@ describe("AgentBridge", () => {
     expect(second.prompt).toContain("房主给你换了一个新会话");
   });
 
+  describe("自动重试期间换新会话", () => {
+    const requestId = "00000000-0000-4000-8000-000000000050";
+    const network = () => new AgentUpstreamError("ECONNRESET", "original");
+
+    function mention(content: string) {
+      const message = chat({ content: `@agent-a ${content}` });
+      room.messages.push(message);
+      room.handlers.onMention(message, message.seq, false);
+      return message;
+    }
+
+    async function begin(delay = 60_000) {
+      extraTuning = {
+        batchWindowMs: 5,
+        networkRetryDelaysMs: [delay],
+        transientRetryDelaysMs: [delay],
+      };
+      await startBridge({ ...baseState(), threadId: "original" });
+      const message = mention("原任务");
+      await waitUntil(() => responder.calls.length === 1);
+      return message;
+    }
+
+    async function fail(error: Error) {
+      responder.fail(error);
+      await waitUntil(() => room.reports.some((report) => report.progress?.includes("自动")));
+    }
+
+    async function renew() {
+      room.handlers.onNewSession?.(requestId);
+      await waitUntil(() => room.newSessionAcks.length === 1);
+      expect(room.newSessionAcks).toEqual([{ requestId, queued: true }]);
+      expect(room.newSessionApplied).toBe(0);
+    }
+
+    it.each([
+      ["断网", network(), false],
+      ["执行中先请求换新，再断网", network(), true],
+      ["暂时失败", new AgentTransientError("busy"), false],
+      ["普通异常", new Error("unexpected error"), false],
+    ] as const)("%s，保存重试结果后只换一次", async (_, error, before) => {
+      const message = await begin(150);
+      const events: string[] = [];
+      const save = store.save.bind(store);
+      store.save = async (state) => {
+        const done = state.processedMessageIds.includes(message.id);
+        await save(state);
+        if (done && !events.includes("saved")) events.push("saved");
+      };
+      const applied = room.reportNewSessionApplied.bind(room);
+      room.reportNewSessionApplied = () => {
+        events.push("applied");
+        applied();
+      };
+      if (before) await renew();
+      await fail(error);
+      if (!before) await renew();
+      await waitUntil(() => responder.calls.length === 2);
+      expect(responder.calls[1]!.threadId).toBe("original");
+      expect(responder.calls[1]!.prompt).not.toContain("房主给你换了一个新会话");
+      expect(events).toEqual([]);
+      responder.finish("重试完成", "original");
+      await waitUntil(() => room.newSessionApplied > 0);
+      const next = await completePromptTurn("fresh");
+      expect(next.threadId).toBeUndefined();
+      expect(next.prompt).toContain("房主给你换了一个新会话");
+      expect(events).toEqual(["saved", "applied"]);
+    });
+
+    it("重试已排到另一轮后面，上一轮结束不能提前换新", async () => {
+      const message = await begin(150);
+      await fail(network());
+      mention("另一件事");
+      await waitUntil(() => responder.calls.length === 2);
+      await waitUntil(() =>
+        room.reports.some((r) => r.messageId === message.id && r.progress?.includes("排在手上")),
+      );
+      await renew();
+      responder.finish("另一件完成", "original");
+      await waitUntil(() => responder.calls.length === 3);
+      expect(responder.calls[2]!.threadId).toBe("original");
+      expect(room.newSessionApplied).toBe(0);
+      responder.fail(new AgentNonRetryableError("不能重试"));
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("failed");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+    });
+
+    it("最后一次等待被停止，等停止记录写入再换新", async () => {
+      const message = await begin();
+      await fail(network());
+      await renew();
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => (release = resolve));
+      const save = store.save.bind(store);
+      let saving = false;
+      store.save = async (state) => {
+        if (state.processedMessageIds.includes(message.id)) {
+          saving = true;
+          await blocked;
+        }
+        await save(state);
+      };
+      room.handlers.onCancel?.(message.id);
+      try {
+        await waitUntil(() => saving);
+        expect(room.newSessionApplied).toBe(0);
+        expect((await store.load())?.threadId).toBe("original");
+      } finally {
+        release();
+      }
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(responder.calls).toHaveLength(1);
+    });
+
+    it.each(["退避", "终态"])("%s写入失败一次只补写，不重复执行和回复", async (phase) => {
+      const message = await begin(30);
+      await renew();
+      const save = store.save.bind(store);
+      let failed = false;
+      store.save = async (state) => {
+        const finished = state.processedMessageIds.includes(message.id);
+        if (!failed && !state.inflight && finished === (phase === "终态")) {
+          failed = true;
+          throw new Error("disk full");
+        }
+        await save(state);
+      };
+      responder.fail(network());
+      await waitUntil(() => responder.calls.length === 2);
+      expect(room.newSessionApplied).toBe(0);
+      responder.finish("重试完成", "original");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(failed).toBe(true);
+      expect(room.sent).toHaveLength(1);
+      expect(responder.calls).toHaveLength(2);
+      expect(room.statuses(message.id).at(-1)).toBe("completed");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+    });
+
+    it("持续写入失败不会提前换新，恢复后随下一次成功写入生效", async () => {
+      const message = await begin(30);
+      await fail(network());
+      await renew();
+      await waitUntil(() => responder.calls.length === 2);
+      const save = store.save.bind(store);
+      store.save = async (state) => {
+        if (state.processedMessageIds.includes(message.id)) throw new Error("disk full");
+        await save(state);
+      };
+      responder.finish("重试完成", "original");
+      await waitUntil(() => room.statuses(message.id).includes("uncertain"));
+      expect(room.newSessionApplied).toBe(0);
+      expect((await store.load())?.newSessionRequested).toBeTruthy();
+      store.save = save;
+      await room.handlers.onSnapshot({
+        self,
+        latestSeq: message.seq,
+        messages: [],
+        participants: [self],
+      });
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(room.sent).toHaveLength(1);
+      expect(responder.calls).toHaveLength(2);
+    });
+
+    it("停止等待时写入失败只报一次结果未知，补写后换新", async () => {
+      const message = await begin();
+      await fail(network());
+      await renew();
+      vi.spyOn(store, "save").mockRejectedValueOnce(new Error("disk full"));
+      room.handlers.onCancel?.(message.id);
+      await waitUntil(() => room.statuses(message.id).includes("uncertain"));
+      expect(room.newSessionApplied).toBe(0);
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).filter((s) => !["received", "running"].includes(s))).toEqual(
+        ["uncertain"],
+      );
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(responder.calls).toHaveLength(1);
+    });
+
+    it("停止的旧快照返回时，不能把已手动重试的新一轮也当作已结束", async () => {
+      const message = await begin();
+      await fail(network());
+      await renew();
+      const save = store.save.bind(store);
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => (release = resolve));
+      let saved = false;
+      vi.spyOn(store, "save").mockImplementationOnce(async (state) => {
+        await save(state);
+        saved = true;
+        await blocked;
+      });
+      room.handlers.onCancel?.(message.id);
+      try {
+        await waitUntil(() => saved);
+        room.handlers.onMention(
+          message,
+          message.seq,
+          true,
+          false,
+          false,
+          false,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          2,
+        );
+      } finally {
+        release();
+      }
+      await waitUntil(() => responder.calls.length === 2);
+      expect(room.reports.find((r) => r.status === "cancelled")?.attempt).toBe(1);
+      expect(room.newSessionApplied).toBe(0);
+      expect(responder.calls[1]?.threadId).toBe("original");
+      responder.finish("手动重试完成", "original");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect((await store.load())?.processedAttempts?.[message.id]).toBe(2);
+    });
+
+    it.each(["停止", "手动重试"])("普通异常退避时重复派发不抢跑，仍可%s", async (action) => {
+      const message = await begin();
+      await fail(new Error("ordinary"));
+      await renew();
+      room.handlers.onMention(message, message.seq, false);
+      expect(room.statuses(message.id).filter((s) => s === "received")).toHaveLength(1);
+      if (action === "停止") {
+        room.handlers.onCancel?.(message.id);
+        await waitUntil(() => room.newSessionApplied === 1);
+        expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+        expect(responder.calls).toHaveLength(1);
+      } else {
+        room.handlers.onMention(message, message.seq, true);
+        expect(room.statuses(message.id).at(-1)).toBe("received");
+        await waitUntil(() => responder.calls.length === 2);
+        expect(responder.calls[1]?.threadId).toBe("original");
+        expect(room.newSessionApplied).toBe(0);
+        responder.finish("手动重试完成", "original");
+        await waitUntil(() => room.newSessionApplied === 1);
+        expect(room.statuses(message.id).at(-1)).toBe("completed");
+      }
+    });
+
+    it("重试消息已撤回时跳过模型，处理记录写入后仍能换新", async () => {
+      const message = await begin(150);
+      await fail(network());
+      await renew();
+      room.handlers.onMessageDeleted?.(message);
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(responder.calls).toHaveLength(1);
+    });
+
+    it("失效的旧会话可以自动重开，房主要求的换新等重跑结束再生效", async () => {
+      await begin();
+      await renew();
+      responder.fail(new AgentSessionInvalidError("session expired"));
+      await waitUntil(() => responder.calls.length === 2);
+      expect(responder.calls[1]?.threadId).toBeUndefined();
+      expect(room.newSessionApplied).toBe(0);
+      responder.finish("重跑完成", "recovered");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect((await completePromptTurn("next")).threadId).toBeUndefined();
+    });
+
+    it("重试并入另一轮后被单独停止，下一次退避只等待同批剩余任务", async () => {
+      const message = await begin(150);
+      await fail(network());
+      const host = mention("同批任务");
+      await waitUntil(() => responder.calls.length === 2);
+      await waitUntil(() =>
+        room.reports.some((r) => r.messageId === message.id && r.progress?.includes("排在手上")),
+      );
+      await renew();
+      room.handlers.onMention(message, message.seq, false, true);
+      await waitUntil(() =>
+        room.reports.some(
+          (r) => r.messageId === message.id && r.detailText?.key === "bridge.steered",
+        ),
+      );
+      room.handlers.onCancel?.(message.id);
+      expect(room.reports.at(-1)?.stopDeferred).toBe(true);
+      responder.fail(new AgentTransientError("busy"));
+      await waitUntil(() => room.statuses(message.id).includes("cancelled"));
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(room.newSessionApplied).toBe(0);
+      await waitUntil(() => responder.calls.length === 3);
+      expect(responder.calls[2]?.threadId).toBe("original");
+      responder.finish("剩余任务完成", "original");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+      expect(room.statuses(host.id).at(-1)).toBe("completed");
+    });
+
+    it.each([false, true])(
+      "普通异常不因换新改变部分停止的重试名单（换新 %s）",
+      async (renewing) => {
+        const message = await begin();
+        const other = chat({ content: "@agent-a 同批任务" });
+        room.messages.push(other);
+        room.handlers.onMention(other, other.seq, false, true);
+        await waitUntil(() =>
+          room.reports.some(
+            (r) => r.messageId === other.id && r.detailText?.key === "bridge.steered",
+          ),
+        );
+        if (renewing) await renew();
+        room.handlers.onCancel?.(message.id);
+        expect(room.reports.at(-1)?.stopDeferred).toBe(true);
+        await fail(new Error("ordinary"));
+        await waitUntil(() => responder.calls.length === 2);
+        expect(responder.calls[1]?.threadId).toBe("original");
+        expect(responder.calls[1]?.prompt).toContain("原任务");
+        expect(responder.calls[1]?.prompt).toContain("同批任务");
+        responder.finish("共同完成", "original");
+        await waitUntil(() => room.statuses(other.id).includes("completed"));
+        expect(room.statuses(message.id).at(-1)).toBe("completed");
+        expect(room.newSessionApplied).toBe(Number(renewing));
+      },
+    );
+  });
+
   it("正忙时要求换新会话、落盘这一会儿任务刚好做完：按做完后的状态应答，不说成已安排", async () => {
     const NEW_SESSION = "00000000-0000-4000-8000-000000000015";
     await startBridge({ ...baseState(), threadId: "old-thread" });
