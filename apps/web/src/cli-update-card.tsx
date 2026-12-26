@@ -11,7 +11,14 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 import type { AgentCliJob } from "@superhive/protocol";
 import { Icon } from "./app-icons";
 import { Button } from "./button";
-import { JobOutput, RepairCommand, pending, retryLabel, useRestartAgents } from "./agent-clis";
+import {
+  JobOutput,
+  NpmRecoveryBackup,
+  RepairCommand,
+  pending,
+  retryLabel,
+  useRestartAgents,
+} from "./agent-clis";
 import { t } from "./i18n";
 import type { AgentCliWithAgents } from "./local-agents";
 import {
@@ -385,6 +392,11 @@ function BatchRow({
         <Button size="sm" variant="ghost" onClick={onRetry}>
           {t("重试")}
         </Button>
+      )}
+      {job?.recoveryBackup && (
+        <div className="cli-update-failure">
+          <NpmRecoveryBackup job={job} />
+        </div>
       )}
       {status === "failed" && (
         <div className="cli-update-failure">

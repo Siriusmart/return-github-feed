@@ -1085,7 +1085,17 @@ export function RepairCommand({ job }: { job: AgentCliJob }) {
   );
 }
 
-/** 卡住、网络错误时服务端会自动重试：第几次 */
+/** npm 自动恢复只移动旧备份，留出可检查的路径。 */
+export function NpmRecoveryBackup({ job }: { job: AgentCliJob }) {
+  if (!job.recoveryBackup) return null;
+  return (
+    <Disclosure className="agent-cli-full-output" summary={t("已保留 npm 旧包备份")}>
+      <pre className="agent-cli-output">{job.recoveryBackup}</pre>
+    </Disclosure>
+  );
+}
+
+/** 卡住、网络错误或安全恢复后服务端会自动重试：第几次 */
 export function retryLabel(job: AgentCliJob): string | undefined {
   return job.attempt && job.attempt > 1 ? t("重试中（第 {0} 次）", { 0: job.attempt }) : undefined;
 }
@@ -1156,6 +1166,7 @@ export function JobStatus({
               : t("升级失败：{0}", { 0: job.reason ?? "" })}
         </p>
         <RepairCommand job={job} />
+        <NpmRecoveryBackup job={job} />
         {job.output && job.error && <pre className="agent-cli-output">{job.error}</pre>}
         <JobOutput job={job} />
         {onRetry && job.action !== "uninstall" && (
@@ -1213,6 +1224,7 @@ export function JobStatus({
             })
           : t("这台电脑上还没有用 {0} 的 Agent。", { 0: info.name })}
       </p>
+      <NpmRecoveryBackup job={job} />
       {live.length > 0 && (
         <Button
           size="sm"

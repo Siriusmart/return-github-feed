@@ -29,6 +29,7 @@ import { applyProxyEnv, type ProxyEnvPatch } from "./network-proxy.js";
 import { limiter, type Limiter } from "./limiter.js";
 import { slowOps } from "./slow-ops.js";
 import { findWindowsCommand, resolveCommand } from "./windows-command.js";
+import { npmRenameCollision, recoverNpmRenameCollision } from "./npm-rename-recovery.js";
 
 /**
  * 本机装了哪些 Agent CLI、版本、从哪装的，以及一键升级。做法参考 cc-switch
@@ -1501,6 +1502,11 @@ export class AgentCliManager {
   private proxyCache: { at: number; patch: ProxyEnvPatch | undefined } | undefined;
   /** 升级前命令行默认那处的入口：失败后看它还在不在（npm 停在半路会把 bin 软链弄没） */
   private readonly binBefore = new Map<string, string>();
+  /** 已核对的一处直接 npm 全局升级；仅允许一次保留原包的 rename 冲突恢复。 */
+  private readonly npmRecovery = new Map<
+    string,
+    { root: string; real: string; bin: string; packageName: string }
+  >();
   /** Windows：探测时解析出的垫片目标（入口路径 → 真正运行的程序），算升级命令时确认是哪个包管理器装的 */
   private readonly windowsTargets = new Map<string, string>();
   private loginPathCache?: { at: number; value: Promise<string> };
@@ -2340,6 +2346,29 @@ export class AgentCliManager {
       // 升级命令是照着命令行默认那处算的：失败后就看这一处的入口还在不在
       if (action === "upgrade" && detected.primary) {
         this.binBefore.set(job.id, detected.primary.path);
+        const primary = detected.primary;
+        const pkg = spec.package;
+        // 只处理直接的 POSIX npm 全局升级。不猜其他包管理器、自升级脚本或 Windows 的文件占用。
+        if (
+          this.platform !== "win32" &&
+          pkg &&
+          primary.runnable &&
+          ["npm", "nvm", "fnm", "mise", "homebrew"].includes(primary.source) &&
+          job.command.includes("/npm' i -g ") &&
+          !job.command.includes(" || ") &&
+          job.command.endsWith(`${pkg}@latest${spec.npmArgs ?? ""}`)
+        ) {
+          const marker = `/lib/node_modules/${pkg}/`;
+          const index = primary.realPath.lastIndexOf(marker);
+          if (index > 0) {
+            this.npmRecovery.set(job.id, {
+              root: primary.realPath.slice(0, index + marker.length - 1),
+              real: primary.realPath,
+              bin: primary.path,
+              packageName: pkg,
+            });
+          }
+        }
       }
       return this.schedule(job, loginPath);
     } catch (error) {
@@ -2360,6 +2389,7 @@ export class AgentCliManager {
   /** 任务结束：放开这个 CLI 和并发名额，排队的接着跑 */
   private release(job: AgentCliJob) {
     if (job.action === "uninstall") this.detectCache = undefined;
+    this.npmRecovery.delete(job.id);
     for (const listener of this.finishedListeners) {
       try {
         listener({ ...job });
@@ -2507,12 +2537,40 @@ export class AgentCliManager {
           });
         return;
       }
+      const collision =
+        job.action !== "uninstall" &&
+        !error &&
+        code !== null &&
+        code !== 0 &&
+        this.platform !== "win32"
+          ? npmRenameCollision(output.replace(ANSI, ""))
+          : undefined;
+      if (collision) {
+        const recovery = this.npmRecovery.get(job.id);
+        // 无论是否成功，一次任务最多尝试一次恢复；只有 CLI 入口仍指向升级前原处才移动备份。
+        this.npmRecovery.delete(job.id);
+        if (
+          recovery &&
+          attempt < this.maxAttempts &&
+          this.isExecutable(recovery.bin) &&
+          this.realpath(recovery.bin) === recovery.real
+        ) {
+          const backup = recoverNpmRenameCollision(collision, recovery.root, recovery.packageName);
+          if (backup) {
+            job.recoveryBackup = backup;
+            fail(serverText("error.agentCli.npmRenameCollision"), tail, true);
+            return;
+          }
+        }
+      }
       const text: ServerText =
         error && "key" in error
           ? error
           : error
             ? serverText("error.agentCli.spawnFailed", { reason: error.message })
-            : exitFailure(output, code, this.platform, job.tool);
+            : collision
+              ? serverText("error.agentCli.npmRenameCollision")
+              : exitFailure(output, code, this.platform, job.tool);
       // 整体超时、没能启动不重试；卡住被停、网络错误重试
       const timedOut = Boolean(error && "key" in error && error.key === "error.agentCli.timeout");
       fail(text, tail, !timedOut && !(error instanceof Error) && retryableFailure(output, stalled));

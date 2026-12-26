@@ -130,8 +130,10 @@ export const agentCliJobSchema = z.object({
   error: z.string().optional(),
   /** 失败时的完整输出（去掉颜色，最多末尾 16000 字）；和末几行一样时不带 */
   output: z.string().optional(),
-  /** 第几次跑（卡住、网络错误时自动重试）；第一次不带 */
+  /** 第几次跑（卡住、网络错误或安全恢复后自动重试）；第一次不带 */
   attempt: z.number().int().positive().optional(),
+  /** npm rename 冲突恢复时保留的旧包路径（不删除旧文件） */
+  recoveryBackup: z.string().optional(),
   /** 失败后发现 CLI 的命令入口没了：在终端里跑这条就能装回来 */
   repairCommand: z.string().optional(),
   /** 升级前命令行默认那处的版本 */

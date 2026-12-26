@@ -2,6 +2,8 @@ import {
   accessSync,
   chmodSync,
   constants,
+  existsSync,
+  readFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -46,6 +48,7 @@ import {
   type SpawnUpgrade,
   type UpgradeChild,
 } from "./agent-clis.js";
+import { npmRenameCollision, npmRetirePath } from "./npm-rename-recovery.js";
 import type { AgentCliInfo, LocalProviderInfo } from "@superhive/protocol";
 import { BeeStatusProbe } from "./bee-config.js";
 import type { SpawnAgent } from "./local-agents.js";
@@ -1626,11 +1629,13 @@ describe("AgentCliManager upgrade", () => {
       downloadActivity?: () => string;
       activityPollMs?: number;
       maxAttempts?: number;
+      customPrefix?: boolean;
     } = {},
   ) {
     const { bin, script } = sandbox();
-    const nvm = bin(".nvm/versions/node/v22.1.0/bin");
-    const pkg = bin(".nvm/versions/node/v22.1.0/lib/node_modules/@openai/codex/bin");
+    const prefix = options.customPrefix ? "custom-prefix" : ".nvm/versions/node/v22.1.0";
+    const nvm = bin(`${prefix}/bin`);
+    const pkg = bin(`${prefix}/lib/node_modules/@openai/codex/bin`);
     const real = script(pkg, "codex.js", 'echo "codex-cli 0.160.0"');
     symlinkSync(real, path.join(nvm, "codex"));
     // 再装两个 npm 包：并发、排队用
@@ -1638,7 +1643,7 @@ describe("AgentCliManager upgrade", () => {
       ["gemini", "@google/gemini-cli", "0.70.0"],
       ["copilot", "@github/copilot", "1.0.1"],
     ] as const) {
-      const dir = bin(`.nvm/versions/node/v22.1.0/lib/node_modules/${pkgName}/bin`);
+      const dir = bin(`${prefix}/lib/node_modules/${pkgName}/bin`);
       symlinkSync(script(dir, `${name}.js`, `echo "${version}"`), path.join(nvm, name));
     }
     script(nvm, "npm", "exit 0");
@@ -1893,6 +1898,125 @@ describe("AgentCliManager upgrade", () => {
       },
       error: expect.stringContaining("ECONNRESET"),
     });
+  });
+
+  function npmCollisionOutput(from: string, dest = npmRetirePath(from)) {
+    return `npm error code ENOTEMPTY\nnpm error syscall rename\nnpm error path ${from}\nnpm error dest ${dest}\n`;
+  }
+
+  function staleCodex(real: string, staleName = "@openai/codex") {
+    const root = path.dirname(path.dirname(real));
+    const dest = npmRetirePath(root);
+    writeFileSync(
+      path.join(root, "package.json"),
+      JSON.stringify({ name: "@openai/codex", version: "0.160.0" }),
+    );
+    mkdirSync(dest);
+    writeFileSync(
+      path.join(dest, "package.json"),
+      JSON.stringify({ name: staleName, version: "0.156.1" }),
+    );
+    writeFileSync(path.join(dest, "keep.txt"), "old package");
+    return { root, dest };
+  }
+
+  it.each([false, true])(
+    "moves only the verified stale npm retire directory, retries once and confirms the upgraded version (custom prefix: %s)",
+    async (customPrefix) => {
+      const { clis, children, command, spawn, bump, real, nvm } = await setup({ customPrefix });
+      if (customPrefix) expect(command).toContain(`--prefix ${shellQuote(path.dirname(nvm))}`);
+      const { root, dest } = staleCodex(real);
+      const job = await clis.upgrade("codex", command);
+      children[0]!.write(npmCollisionOutput(root));
+      children[0]!.exit(190);
+      await vi.waitFor(() => expect(children).toHaveLength(2));
+      const backup = clis.job(job.id)!.recoveryBackup!;
+      expect(backup).toContain(".superhive-npm-backup-");
+      expect(existsSync(dest)).toBe(false);
+      expect(readFileSync(path.join(backup, "keep.txt"), "utf8")).toBe("old package");
+      expect(realpathSync(path.join(nvm, "codex"))).toBe(real);
+      expect(readFileSync(path.join(root, "package.json"), "utf8")).toContain("0.160.0");
+      expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual([command, command]);
+      bump();
+      children[1]!.exit(0);
+      await vi.waitFor(() =>
+        expect(clis.job(job.id)).toMatchObject({
+          state: "succeeded",
+          attempt: 2,
+          versionAfter: "0.170.0",
+          recoveryBackup: backup,
+        }),
+      );
+    },
+  );
+
+  it("does not move a stale directory with a different manifest or retry the collision blindly", async () => {
+    const { clis, children, command, real } = await setup();
+    const { root, dest } = staleCodex(real, "other-package");
+    const job = await clis.upgrade("codex", command);
+    children[0]!.write(npmCollisionOutput(root));
+    children[0]!.exit(190);
+    expect(clis.job(job.id)).toMatchObject({
+      state: "failed",
+      reasonText: { key: "error.agentCli.npmRenameCollision" },
+    });
+    expect(readFileSync(path.join(dest, "keep.txt"), "utf8")).toBe("old package");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(children).toHaveLength(1);
+  });
+
+  it("refuses a symlink as the npm retire target, even if its manifest matches", async () => {
+    const { clis, children, command, real } = await setup();
+    const { root, dest } = staleCodex(real);
+    const outside = path.join(path.dirname(root), "unrelated-backup");
+    mkdirSync(outside);
+    writeFileSync(
+      path.join(outside, "package.json"),
+      JSON.stringify({ name: "@openai/codex", version: "0.156.1" }),
+    );
+    rmSync(dest, { recursive: true });
+    symlinkSync(outside, dest);
+    const job = await clis.upgrade("codex", command);
+    children[0]!.write(npmCollisionOutput(root));
+    children[0]!.exit(190);
+    expect(clis.job(job.id)?.state).toBe("failed");
+    expect(realpathSync(dest)).toBe(outside);
+    expect(children).toHaveLength(1);
+  });
+
+  it("leaves the second collision untouched in the same job", async () => {
+    const { clis, children, command, real } = await setup();
+    const { root, dest } = staleCodex(real);
+    const job = await clis.upgrade("codex", command);
+    children[0]!.write(npmCollisionOutput(root));
+    children[0]!.exit(190);
+    await vi.waitFor(() => expect(children).toHaveLength(2));
+    staleCodex(real);
+    children[1]!.write(npmCollisionOutput(root));
+    children[1]!.exit(190);
+    expect(clis.job(job.id)).toMatchObject({ state: "failed", attempt: 2 });
+    expect(existsSync(dest)).toBe(true);
+    expect(children).toHaveLength(2);
+  });
+
+  it("refuses a matching npm error for a different package root or arbitrary path", async () => {
+    const { clis, children, command, real } = await setup();
+    const { root, dest } = staleCodex(real);
+    const job = await clis.upgrade("codex", command);
+    const outside = path.join(root, "unrelated");
+    children[0]!.write(npmCollisionOutput(outside));
+    children[0]!.exit(190);
+    expect(clis.job(job.id)?.state).toBe("failed");
+    expect(existsSync(dest)).toBe(true);
+    expect(children).toHaveLength(1);
+    expect(npmRenameCollision(npmCollisionOutput(root, "/tmp/arbitrary"))).toBeUndefined();
+    expect(npmRenameCollision("ENOTEMPTY")).toBeUndefined();
+    expect(
+      npmRenameCollision(npmCollisionOutput(root).replaceAll("npm error", "npm ERR!")),
+    ).toEqual({ from: root, dest });
+    expect(npmRetirePath("/usr/local/lib/node_modules/@openai/codex")).toBe(
+      "/usr/local/lib/node_modules/@openai/.codex-vdnmINeK",
+    );
   });
 
   it("doesn't retry deterministic errors such as a missing package or no permission", async () => {
@@ -2950,6 +3074,32 @@ describe("desktop bundled Node and npm", () => {
     expect(clis.job(job.id)).toMatchObject({ state: "failed" });
     expect(spawnUpgrade).toHaveBeenCalledTimes(1);
     expect((await clis.launchTargets()).codex).toBeUndefined();
+  });
+
+  it("does not treat a managed uninstall ENOTEMPTY rename failure as an upgrade backup collision", async () => {
+    const { clis, info, child, pkg, spawnUpgrade } = managed();
+    const { command } = (await info()).uninstall!;
+    const pkgReal = realpathSync(pkg);
+    const dest = npmRetirePath(pkgReal);
+    mkdirSync(dest);
+    writeFileSync(
+      path.join(dest, "package.json"),
+      JSON.stringify({ name: "@openai/codex", version: "0.156.1" }),
+    );
+    writeFileSync(path.join(dest, "keep.txt"), "old package");
+    const job = await clis.start("codex", "uninstall", command);
+    child().write(
+      `npm error code ENOTEMPTY\nnpm error syscall rename\nnpm error path ${pkgReal}\nnpm error dest ${dest}\n`,
+    );
+    child().exit(190);
+    expect(clis.job(job.id)).toMatchObject({
+      state: "failed",
+      reasonText: { key: "error.agentCli.exitCode", params: { code: "190" } },
+    });
+    expect(clis.job(job.id)?.recoveryBackup).toBeUndefined();
+    expect(existsSync(dest)).toBe(true);
+    expect(readFileSync(path.join(dest, "keep.txt"), "utf8")).toBe("old package");
+    expect(spawnUpgrade).toHaveBeenCalledTimes(1);
   });
 
   it("appends agent-clis and the bundled Node to the END of PATH, after the user's own", async () => {

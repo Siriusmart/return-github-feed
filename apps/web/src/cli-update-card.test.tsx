@@ -314,12 +314,22 @@ describe("CLI 更新提醒卡片", () => {
     expect(within(card()).getByRole("listitem", { name: "Gemini CLI" }).textContent).toContain(
       "reify: timing",
     );
-    api.jobs.set("job-gemini", job("gemini", { state: "succeeded", versionAfter: "0.71.0" }));
+    api.jobs.set(
+      "job-gemini",
+      job("gemini", {
+        state: "succeeded",
+        versionAfter: "0.71.0",
+        recoveryBackup: "/tmp/npm-backup/gemini-cli",
+      }),
+    );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(JOB_POLL_MS);
     });
     const done = card();
     expect(done.getAttribute("aria-label")).toBe("1 个 CLI 更新失败");
+    const geminiRow = within(done).getByRole("listitem", { name: "Gemini CLI" });
+    expect(within(geminiRow).getByText("已保留 npm 旧包备份")).toBeTruthy();
+    expect(geminiRow.textContent).toContain("/tmp/npm-backup/gemini-cli");
     const codexRow = within(done).getByRole("listitem", { name: "Codex" });
     expect(codexRow.textContent).toContain("卡住了");
     expect(within(codexRow).getByText("查看完整输出")).toBeTruthy();

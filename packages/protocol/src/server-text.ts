@@ -2441,6 +2441,10 @@ export const serverTexts = {
     zh: "命令出错退出（退出码 {code}）。",
     en: "The command failed (exit code {code}).",
   },
+  "error.agentCli.npmRenameCollision": {
+    zh: "npm 升级时旧包的临时备份目录发生冲突（ENOTEMPTY）。请先检查完整输出中的 path 和 dest，确认没有其他 npm 更新，再将残留备份移到安全位置后重试。不要删除当前安装目录。",
+    en: "npm found a conflicting temporary package backup (ENOTEMPTY). Check path and dest in the full output, make sure no other npm update is running, then move the stale backup to a safe location and retry. Do not delete the current installation.",
+  },
   "error.agentCli.windowsBusy": {
     zh: "{tool} 的文件正被占用，多半是有 Agent 或终端还开着它。先停掉用 {tool} 的 Agent、关掉开着它的终端，再试一次。",
     en: "{tool}'s files are in use, most likely by an agent or a terminal that still has it open. Stop the agents using {tool}, close terminals running it, then try again.",

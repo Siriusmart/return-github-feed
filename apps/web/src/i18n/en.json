@@ -3008,6 +3008,7 @@
   "更新": "Update",
   "稍后": "Later",
   "已升级到 {0}": "Updated to {0}",
+  "已保留 npm 旧包备份": "Preserved the old npm package backup",
   "这些 Agent 重启后才用上新版：{0}": "These agents use the new version after a restart: {0}",
   "正在升级 {0} 个 CLI…": "Updating {0} {0|CLI|CLIs}…",
   "{0} 个可以一键升级": "{0} can be updated in one click",
