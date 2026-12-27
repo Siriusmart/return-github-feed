@@ -9,13 +9,17 @@ on:
         description: "上传已有 Windows artifact 的 run ID；留空则只构建"
         type: string
         default: ""
+      check_updater:
+        description: "仅在两台临时 Windows 上实测应用内更新，不收集或上传安装包"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   windows:
-    if: github.event_name != 'workflow_dispatch' || inputs.source_run_id == ''
+    if: github.event_name != 'workflow_dispatch' || (inputs.source_run_id == '' && !inputs.check_updater)
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -54,8 +58,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  check-updater:
+    if: github.event_name == 'workflow_dispatch' && inputs.check_updater
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [local, fallback]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # 只在独立的临时 runner 上打低版本。这个 job 没有发布权限或产物上传步骤。
+      - name: Build installer with the candidate updater and a lower version
+        run: |
+          foreach ($file in 'apps/desktop/package.json', 'packages/superhive/package.json') {
+            $manifest = Get-Content -Raw $file | ConvertFrom-Json
+            $manifest.version = '0.0.1'
+            $manifest | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $file
+          }
+          pnpm --filter @superhive/desktop make --arch x64 --targets @electron-forge/maker-squirrel
+      - name: Test installed updater against the current GitHub release
+        env:
+          SUPERHIVE_UPDATER_RUNNER: ${{ runner.environment }}
+        run: pnpm --filter superhive exec tsx ../../apps/desktop/test/windows-updater.ts ${{ matrix.route }}
+
   upload:
-    if: github.event_name == 'workflow_dispatch' && inputs.source_run_id != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.source_run_id != '' && !inputs.check_updater
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
