@@ -4040,9 +4040,9 @@ export function App({
   const diagnosticsActions: DiagnosticsActions = {
     report: (target) => setFeedbackView({ target }),
     ...(local.enabled ? { openProxySettings } : {}),
-    ...(isOwner && !guest && local.enabled && local.canManage && local.mode === "local"
+    ...(isOwner && !guest && local.enabled && local.canManage
       ? {
-          loginAgentFor: (invocation: Invocation) => {
+          managedAgentFor: (invocation: Invocation) => {
             const member = participants.find((item) => item.id === invocation.agentId);
             const agent = localAgentFor(invocation.agentName);
             return invocation.roomId === currentRoomId &&

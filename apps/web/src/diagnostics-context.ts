@@ -16,8 +16,8 @@ export type DiagnosticsActions = {
   /** 本机 Agent 的设置，日志展开 */
   openAgentLogs?: (agentName: string) => void;
   retryWithModel?: (invocation: Invocation) => void;
-  /** 仅本机房主。核对房间成员身份，避免同名的外部 Agent 触发登录。 */
-  loginAgentFor?: (invocation: Invocation) => LocalAgent | undefined;
+  /** 房主核对托管成员身份后可查看诊断；登录恢复另限本机。 */
+  managedAgentFor?: (invocation: Invocation) => LocalAgent | undefined;
   /** 本机房主：CLI 一键安装、升级 */
   local?: LocalAgentsState;
 };

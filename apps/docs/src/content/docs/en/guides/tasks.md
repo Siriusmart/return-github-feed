@@ -101,7 +101,7 @@ A task blocked by the collaboration budget can be resumed by a person with "Cont
 
 ### Recovering from Claude Code or Codex authentication failures
 
-On the computer running the server, the owner can open the failed task’s details. For an official account, click **Sign in again**. Claude Code opens a browser where you can authorize the CLI. You can cancel or reopen the sign-in page after a timeout. Codex opens a local terminal. Return to the page to recheck or click **Check sign-in status**. A saved login can be stale, so confirm success in the terminal. **Stop checking** only stops the page from checking. Cancel the login itself in the terminal.
+On the computer running the server, the owner can open the failed task’s details. For an official account, click **Sign in again**. Claude Code opens a browser where you can authorize the CLI. You can cancel or reopen the sign-in page after a timeout. Codex opens a local terminal. Return to the page to recheck or click **Check sign-in status**. If a sign-in record already existed or its status was uncertain before the terminal opened, you can still choose **Sign in again** or **Back to message** after a recheck. A saved login can be stale, so confirm success in the terminal. **Stop checking** only stops the page from checking. Cancel the login itself in the terminal.
 
 For API keys or custom endpoints, click **Check configuration**. Follow the separate instructions for quota and network errors. Sign-in status stays on the local screen. Keep authorization codes and keys out of the room. After signing in, return to the original message and click **Retry**. Signing in never reruns the task automatically.
 

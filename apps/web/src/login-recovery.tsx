@@ -21,7 +21,8 @@ export function LoginRecovery({
   onSource: (() => void) | undefined;
   children: ReactNode;
 }) {
-  const [mode, setMode] = useState<RuntimeLoginRecovery["mode"] | "error">();
+  const [profile, setProfile] = useState<RuntimeLoginRecovery | { mode: "error" }>();
+  const mode = profile?.mode;
   const [done, setDone] = useState(false);
   const { runtimeLoginRecovery } = local;
   const inspect = useCallback(
@@ -32,10 +33,10 @@ export function LoginRecovery({
     let stopped = false;
     void inspect().then(
       (result) => {
-        if (!stopped) setMode(result.mode);
+        if (!stopped) setProfile(result);
       },
       () => {
-        if (!stopped) setMode("error");
+        if (!stopped) setProfile({ mode: "error" });
       },
     );
     return () => {
@@ -52,6 +53,11 @@ export function LoginRecovery({
       ? t("请在本机浏览器中重新登录 Claude Code 官方订阅。")
       : t("请在本机终端中完成 Codex 登录，再返回这里检查。");
   }
+  const back = onSource && (
+    <Button size="sm" onClick={onSource}>
+      {t("返回原消息")}
+    </Button>
+  );
   return (
     <>
       {!done && (
@@ -68,13 +74,9 @@ export function LoginRecovery({
                 ? t("登录已完成，请回到原消息手动点「重试」。")
                 : t("已检测到本机登录记录。确认终端登录成功后，回到原消息手动点「重试」。")}
             </span>
-            {onSource && (
-              <Button size="sm" onClick={onSource}>
-                {t("返回原消息")}
-              </Button>
-            )}
+            {back}
           </>
-        ) : mode === "official" ? (
+        ) : profile?.mode === "official" ? (
           provider === "claude" ? (
             <ClaudeRecovery local={local} complete={() => setDone(true)} />
           ) : (
@@ -82,7 +84,9 @@ export function LoginRecovery({
               local={local}
               inspect={inspect}
               complete={() => setDone(true)}
-              configuration={() => setMode("configuration")}
+              configuration={() => setProfile({ mode: "configuration" })}
+              initiallySignedOut={profile.login === "no"}
+              back={back}
             />
           )
         ) : mode ? (
@@ -129,16 +133,21 @@ function CodexRecovery({
   inspect,
   complete,
   configuration,
+  initiallySignedOut,
+  back,
 }: {
   local: LocalAgentsState;
   inspect: () => Promise<RuntimeLoginRecovery>;
   complete: () => void;
   configuration: () => void;
+  initiallySignedOut: boolean;
+  back: ReactNode;
 }) {
   const [phase, setPhase] = useState<"idle" | "opening" | "waiting" | "failed" | "timeout">("idle");
   const [notice, setNotice] = useState<string>();
   const [checking, setChecking] = useState(false);
   const attempt = useRef(0);
+  const canDetectNewLogin = useRef(false);
   const inFlight = useRef(false);
   useEffect(
     () => () => {
@@ -151,6 +160,12 @@ function CodexRecovery({
     setPhase("opening");
     setNotice(undefined);
     try {
+      // 终端不回报退出状态。旧登录记录即使过期或用户取消也会留在磁盘或钥匙串里。
+      // 仅在进卡和打开终端前都明确没有记录时，复检才足以判断出现了新记录。
+      const before = await inspect();
+      if (attempt.current !== id) return;
+      if (before.mode === "configuration") return configuration();
+      canDetectNewLogin.current = initiallySignedOut && before.login === "no";
       await local.openRuntimeLogin("codex");
       if (attempt.current === id) setPhase("waiting");
     } catch {
@@ -166,8 +181,11 @@ function CodexRecovery({
       const result = await inspect();
       if (attempt.current !== id) return;
       if (result.mode === "configuration") configuration();
-      else if (result.login === "yes") complete();
-      else setNotice(t("还没检测到已登录的官方订阅，完成登录后再点一次。"));
+      else if (result.login !== "yes")
+        setNotice(t("还没检测到已登录的官方订阅，完成登录后再点一次。"));
+      else if (canDetectNewLogin.current) complete();
+      else
+        setNotice(t("检测到的可能是旧登录记录。请以终端结果为准，确认成功后回到原消息手动重试。"));
     } catch {
       if (attempt.current === id) setNotice(t("无法检查登录状态，请稍后再试。"));
     } finally {
@@ -191,10 +209,21 @@ function CodexRecovery({
     }, 180_000);
     return () => window.clearTimeout(timeout);
   }, [phase]);
+  const loginButton = (
+    <Button
+      size="sm"
+      loading={phase === "opening"}
+      disabled={checking}
+      onClick={() => void start()}
+    >
+      {t("重新登录")}
+    </Button>
+  );
   if (phase === "waiting" || phase === "timeout") {
     return (
       <>
         {notice && <span role="status">{notice}</span>}
+        {loginButton}
         <Button size="sm" loading={checking} onClick={() => void check()}>
           {t("检查登录状态")}
         </Button>
@@ -209,15 +238,14 @@ function CodexRecovery({
         >
           {t("停止检测")}
         </Button>
+        {back}
       </>
     );
   }
   return (
     <>
       {phase === "failed" && <span role="alert">{t("未能完成登录，请在本机重试。")}</span>}
-      <Button size="sm" loading={phase === "opening"} onClick={() => void start()}>
-        {t("重新登录")}
-      </Button>
+      {loginButton}
     </>
   );
 }

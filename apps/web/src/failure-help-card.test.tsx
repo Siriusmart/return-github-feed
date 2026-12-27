@@ -198,17 +198,22 @@ describe("local sign-in recovery", () => {
     const leave = vi.fn();
     const actions = {
       local: state,
-      loginAgentFor: vi.fn(() => agent),
+      managedAgentFor: vi.fn(() => agent),
+      openAgentLogs: vi.fn(),
       openRuntimeSettings: vi.fn(),
       retryWithModel: vi.fn(),
     };
-    const show = (text = "HTTP 401", value: DiagnosticsActions = actions) =>
+    const show = (
+      text = "HTTP 401",
+      value: DiagnosticsActions = actions,
+      invocation: Invocation = failed,
+    ) =>
       render(
         <DiagnosticsContext.Provider value={value}>
           <FailureHelpCard
             provider={provider}
             agentName={agent.name}
-            invocation={failed}
+            invocation={invocation}
             leave={leave}
             help={explainFailure({ provider, text })!}
           />
@@ -217,24 +222,45 @@ describe("local sign-in recovery", () => {
     return { show, state, actions, leave };
   }
 
-  it("keeps login and account detection out of guest, device and unmanaged member views", () => {
-    for (const patch of [
-      { mode: "device" } as const,
-      { canManage: false },
-      { enabled: false },
-      {},
-    ]) {
+  it("shows only the auth label and guidance to guests and owners without a matching managed member", () => {
+    for (const patch of [{ canManage: false }, { enabled: false }, {}]) {
       const { show, state, actions } = recovery("claude", patch);
       show(
         "HTTP 401",
-        Object.keys(patch).length ? actions : { ...actions, loginAgentFor: () => undefined },
+        Object.keys(patch).length ? actions : { ...actions, managedAgentFor: () => undefined },
       );
+      expect(screen.getByText("认证失败").tagName).toBe("STRONG");
       expect(screen.queryByRole("button")).toBeNull();
       expect(state.runtimeLoginRecovery).not.toHaveBeenCalled();
       expect(screen.queryByText(/官方订阅/)).toBeNull();
       cleanup();
     }
+    const { show } = recovery("codex");
+    show("HTTP 401", {});
+    expect(screen.queryByRole("button")).toBeNull();
   });
+
+  it.each([
+    ["device", failed],
+    ["local", { ...failed, status: "running" }],
+    ["local", { ...failed, resolution: { kind: "dismissed", at: new Date().toISOString() } }],
+  ] as const)(
+    "keeps diagnostics for managed agents in %s mode without probing sign-in (%#)",
+    (mode, invocation) => {
+      const { show, state, actions, leave } = recovery("codex", { mode });
+      show("HTTP 401", actions, invocation);
+      expect(screen.getByText("认证失败").tagName).toBe("STRONG");
+      expect(screen.queryByText("重新登录")).toBeNull();
+      expect(screen.queryByText("检查登录状态")).toBeNull();
+      expect(state.runtimeLoginRecovery).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText("查看日志"));
+      expect(actions.openAgentLogs).toHaveBeenCalledWith("member");
+      fireEvent.click(screen.getByText("打开运行时设置"));
+      expect(actions.openRuntimeSettings).toHaveBeenCalledWith("codex");
+      expect(leave).toHaveBeenCalledTimes(2);
+      expect(state.openRuntimeLogin).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps network, quota and billing failures separate even when authentication is mentioned", () => {
     const { show, state } = recovery("codex");
@@ -301,6 +327,53 @@ describe("local sign-in recovery", () => {
     expect(document.body.textContent).not.toContain("secret-code");
   });
 
+  it.each([
+    ["yes", "yes"],
+    ["yes", "no"],
+    ["unknown", "no"],
+    ["no", "yes"],
+    ["no", "unknown"],
+  ] as const)(
+    "keeps Codex controls after an unchanged or uncertain login (%s at entry, %s before launch)",
+    async (initial, before) => {
+      const { show, state, actions, leave } = recovery("codex");
+      const inspect = vi
+        .mocked(state.runtimeLoginRecovery)
+        .mockResolvedValueOnce({ mode: "official", login: initial })
+        .mockResolvedValueOnce({ mode: "official", login: before })
+        .mockResolvedValue({ mode: "official", login: "yes" });
+      show();
+      fireEvent.click(await screen.findByText("重新登录"));
+      await screen.findByText("检查登录状态");
+      // 在终端取消后切回，旧记录仍然存在。手动复检也不能把它当作本轮成功。
+      fireEvent.focus(window);
+      expect(await screen.findByText(/可能是旧登录记录/)).toBeTruthy();
+      await act(async () => {
+        fireEvent.click(screen.getByText("检查登录状态"));
+      });
+      expect(inspect).toHaveBeenCalledTimes(4);
+      expect(screen.getByText(/可能是旧登录记录/)).toBeTruthy();
+      expect(screen.queryByText(/已检测到本机登录记录/)).toBeNull();
+      expect(leave).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText("重新登录"));
+      await screen.findByText("检查登录状态");
+      expect(state.openRuntimeLogin).toHaveBeenCalledTimes(2);
+      fireEvent.click(screen.getByText("返回原消息"));
+      expect(leave).toHaveBeenCalledTimes(1);
+      expect(actions.retryWithModel).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not open Codex login when the member changed to an API profile after the card opened", async () => {
+    const { show, state } = recovery("codex");
+    show();
+    const start = await screen.findByText("重新登录");
+    vi.mocked(state.runtimeLoginRecovery).mockResolvedValueOnce({ mode: "configuration" });
+    fireEvent.click(start);
+    expect(await screen.findByText("检查配置")).toBeTruthy();
+    expect(state.openRuntimeLogin).not.toHaveBeenCalled();
+  });
+
   it("rechecks Codex on focus and ignores responses after Stop checking", async () => {
     const { show, state, leave } = recovery("codex");
     show();
@@ -314,7 +387,7 @@ describe("local sign-in recovery", () => {
       }),
     );
     fireEvent.focus(window);
-    expect(state.runtimeLoginRecovery).toHaveBeenCalledTimes(2);
+    expect(state.runtimeLoginRecovery).toHaveBeenCalledTimes(3);
     fireEvent.click(screen.getByText("停止检测"));
     await act(async () => finish({ mode: "official", login: "yes" }));
     expect(screen.queryByText(/已检测到本机/)).toBeNull();
@@ -338,7 +411,7 @@ describe("local sign-in recovery", () => {
     await act(async () => vi.advanceTimersByTimeAsync(180_001));
     expect(screen.getByText(/自动检测已暂停/)).toBeTruthy();
     fireEvent.focus(window);
-    expect(state.runtimeLoginRecovery).toHaveBeenCalledTimes(1);
+    expect(state.runtimeLoginRecovery).toHaveBeenCalledTimes(2);
     await act(async () => {
       fireEvent.click(screen.getByText("检查登录状态"));
     });

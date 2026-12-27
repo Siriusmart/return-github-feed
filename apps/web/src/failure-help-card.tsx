@@ -83,16 +83,21 @@ export function FailureHelpCard({
   if (help.kind === "auth" && (tool === "claude" || tool === "codex")) {
     const local = actions.local;
     const agent =
-      invocation?.status === "failed" &&
-      !invocation.resolution &&
+      invocation &&
       local?.enabled &&
       local.canManage &&
-      local.mode === "local"
-        ? actions.loginAgentFor?.(invocation)
+      (local.mode === "local" || local.mode === "device")
+        ? actions.managedAgentFor?.(invocation)
         : undefined;
+    const canDiagnose = agent?.provider === tool;
+    const diagnostics = canDiagnose ? help.actions.map(button).filter(Boolean) : [];
     return (
       <section className="failure-help" aria-label={t("这是什么问题")}>
-        {local && agent?.provider === tool && actions.openRuntimeSettings ? (
+        {canDiagnose &&
+        local?.mode === "local" &&
+        invocation?.status === "failed" &&
+        !invocation.resolution &&
+        actions.openRuntimeSettings ? (
           <LoginRecovery
             key={JSON.stringify([
               invocation?.id,
@@ -110,9 +115,13 @@ export function FailureHelpCard({
             {button("logs")}
           </LoginRecovery>
         ) : (
-          <p className="failure-help-text">
-            {t("认证失败，请在运行这个 Agent 的电脑上检查接入配置。")}
-          </p>
+          <>
+            <p className="failure-help-text">
+              <strong>{help.tag}</strong>
+              {t("请在运行这个 Agent 的电脑上检查接入配置。")}
+            </p>
+            {diagnostics.length > 0 && <div className="failure-help-actions">{diagnostics}</div>}
+          </>
         )}
       </section>
     );
