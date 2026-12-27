@@ -14,6 +14,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { assertProxyFallback, unreachableProxy } from "../test/update-proxy.js";
 import type { InstallPackage } from "./update-check.js";
 import type { DownloadFetch, DownloadPolicy } from "./update-download.js";
 import { InstallError } from "./update-install.js";
@@ -341,6 +342,28 @@ describe("createWindowsUpdater", () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("系统兜底预检只接受指定的代理失败，不能把清单错误或直连当成通过", async () => {
+    const run = async (response: number | string) => {
+      const { backend, hooks, updater, log } = setup({
+        fetch: fakeFetch({ [`${FEED}/RELEASES`]: response }),
+      });
+      const done = backend.prepare(squirrelPkg, hooks);
+      await untilApplying(updater);
+      updater.emit("update-downloaded");
+      await done;
+      return logLines(log).join("\r\n");
+    };
+    const manual = `update network: manual ${unreachableProxy}\n`;
+    const proxy = await run(407);
+    const bad = await run("missing package");
+    expect(() => assertProxyFallback(manual + proxy, "0.4.8")).not.toThrow();
+    expect(() => assertProxyFallback(manual + bad, "0.4.8")).toThrow("首次失败原因");
+    expect(() => assertProxyFallback(manual + "update network: direct\n" + proxy, "0.4.8")).toThrow(
+      "测试代理",
+    );
+    expect(() => assertProxyFallback(manual + proxy, "0.4.9")).toThrow("目标版本");
   });
 
   it("兜底也没成功：报自己下载那次的原因（连不上代理），日志里两次都记下", async () => {

@@ -8,7 +8,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { desktopDir, enterRoom, ownerFetch, serverAlive } from "./flows.js";
-import { startUpdateProxy } from "./update-proxy.js";
+import { assertProxyFallback, startUpdateProxy, unreachableProxy } from "./update-proxy.js";
 import type { DesktopUpdate } from "../src/update-install.js";
 
 const route = process.argv[2];
@@ -164,7 +164,7 @@ try {
   if (route === "local") proxy = await startUpdateProxy(info.install.size);
   const result = await ownerFetch(page, "/api/local/network-proxy", {
     method: "PUT",
-    body: { mode: "manual", url: proxy?.url ?? "http://127.0.0.1:9" },
+    body: { mode: "manual", url: proxy?.url ?? unreachableProxy },
   });
   assert.equal(result.status, 200);
   if (proxy) {
@@ -229,7 +229,7 @@ try {
     assert.doesNotMatch(log, /改用系统自带的下载方式/);
   } else {
     assert.ok(fallback, "缺少系统下载状态");
-    assert.match(log, /已改用系统自带的下载方式装好/);
+    assertProxyFallback(log, version);
     expect((await snapshot())?.install.state).toMatchObject({ phase: "ready", auto: true });
   }
   // 重启会断开 CDP。最终以旧进程退出、新版本进程和服务重新就绪为准。

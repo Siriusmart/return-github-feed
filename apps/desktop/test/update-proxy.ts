@@ -14,6 +14,25 @@ export function assertResumedBytes(size: number, bytes: number) {
   );
 }
 
+export const unreachableProxy = "http://127.0.0.1:9";
+
+/** 清单错误等也会走系统兜底。核对第一次失败时实际启用的代理、失败原因及后续安装结果。 */
+export function assertProxyFallback(log: string, version: string) {
+  const lines = log.split(/\r?\n/);
+  const first = lines.findIndex((line) => line.includes("从本地目录装没走通（"));
+  assert.ok(first >= 0, "没有记录首次安装失败");
+  const network = lines.slice(0, first).findLast((line) => line.includes("update network: "));
+  assert.ok(
+    network?.endsWith(`update network: manual ${unreachableProxy}`),
+    "未使用指定的测试代理",
+  );
+  assert.ok(/从本地目录装没走通（proxy(?::|）)/.test(lines[first]!), "首次失败原因不是代理");
+  assert.ok(
+    lines.slice(first + 1).some((line) => line.endsWith(`已改用系统自带的下载方式装好 ${version}`)),
+    "没有通过系统兜底装好目标版本",
+  );
+}
+
 export async function startUpdateProxy(size: number) {
   const proxy = createServer((_req, res) => res.writeHead(405).end());
   const sockets = new Set<Duplex>();
