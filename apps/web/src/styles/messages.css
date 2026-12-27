@@ -1702,3 +1702,198 @@ button.message-quote:hover {
     padding-left: 10px;
   }
 }
+
+/* ---------- 同轮 Agent 过程折叠与紧邻回执并入（turn-fold-row.tsx） ---------- */
+.turn-fold {
+  margin: 16px 0 -16px 46px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.turn-fold.open {
+  margin-bottom: -10px;
+}
+
+:root[data-density="compact"] .turn-fold {
+  margin-top: 8px;
+  margin-bottom: -4px;
+}
+
+:root[data-density="compact"] .turn-fold.open {
+  margin-bottom: 0;
+}
+
+.turn-fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding: 2px 6px 2px 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.turn-fold-toggle:hover {
+  color: var(--text-secondary);
+}
+
+.turn-fold-caret {
+  display: inline-block;
+  flex: none;
+  transition: transform var(--duration-fast);
+}
+
+.turn-fold.open .turn-fold-caret {
+  transform: rotate(90deg);
+}
+
+.turn-fold-title {
+  flex: 0 0 auto;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.turn-fold-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-fold-body {
+  margin-top: 6px;
+  padding: 8px 14px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.turn-fold-body > .message {
+  margin-top: 12px;
+  margin-inline: -6px;
+  padding-inline: 6px;
+}
+
+.turn-fold-body > .message:first-child {
+  margin-top: 0;
+}
+
+.turn-fold-body > .message.grouped {
+  margin-top: 2px;
+}
+
+.turn-fold-trace {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-light);
+}
+
+/* 紧邻结果的紧凑子任务回执：并入原回复下方一行状态标 */
+.message-receipt-fold {
+  margin: 4px 0 0 46px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.message-receipt-toggle {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  gap: 5px;
+  padding: 2px 9px 2px 7px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.message-receipt-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.message-receipt-caret {
+  display: inline-block;
+  flex: none;
+  color: var(--text-tertiary);
+  transition: transform var(--duration-fast);
+}
+
+.message-receipt-fold.open .message-receipt-caret {
+  transform: rotate(90deg);
+}
+
+.message-receipt-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-receipt-seq {
+  flex: none;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.message-receipt-body {
+  margin-top: 6px;
+  padding: 8px 14px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.message-receipt-body > .message {
+  margin-top: 0;
+  margin-inline: -6px;
+  padding-inline: 6px;
+}
+
+.message-receipt-body > .message + .message {
+  margin-top: 10px;
+}
+
+@media (max-width: 720px) {
+  .turn-fold {
+    margin-top: 14px;
+    margin-bottom: -12px;
+    margin-left: 38px;
+  }
+
+  .turn-fold.open {
+    margin-bottom: -6px;
+  }
+
+  .turn-fold-body {
+    margin-left: -38px;
+    padding: 6px 10px 8px;
+  }
+
+  .message-receipt-fold {
+    margin-left: 38px;
+  }
+
+  .message-receipt-body {
+    margin-left: -38px;
+    padding: 6px 10px 8px;
+  }
+}

@@ -1,5 +1,12 @@
 import { isGroupChatter, type ChatMessage } from "@superhive/protocol";
 import type { TimelineEntry } from "./timeline";
+import {
+  canMergeReceiptInto,
+  compactReceiptMeta,
+  isSameAgentTurn,
+  isTurnProcessMessage,
+  isTurnReplyHost,
+} from "./turn-fold";
 
 /**
  * 飞书群闲聊折叠（docs/research/feishu-group-room.md）：连续的群闲聊（protocol 的 isGroupChatter）在消息流里
@@ -68,10 +75,39 @@ export function foldSummary(entries: readonly TimelineEntry[]): {
   };
 }
 
+/** 判断第 index 条消息是否会随它后面紧邻的最终回复一起折叠进同一行 */
+function foldsIntoLaterReply(messages: readonly ChatMessage[], index: number): boolean {
+  const message = messages[index];
+  if (!message || !isTurnProcessMessage(message)) return false;
+  for (let cursor = index + 1; cursor < messages.length; cursor += 1) {
+    const next = messages[cursor]!;
+    if (isTurnProcessMessage(next) && isSameAgentTurn(message, next)) continue;
+    return isTurnReplyHost(next) && isSameAgentTurn(message, next);
+  }
+  return false;
+}
+
+/** 判断第 index 条紧凑回执是否会并入紧邻的前一条结果消息（且同一天） */
+function mergesIntoPreviousResult(messages: readonly ChatMessage[], index: number): boolean {
+  if (index <= 0) return false;
+  const current = messages[index]!;
+  const meta = compactReceiptMeta(current);
+  if (!meta) return false;
+  const currentDay = new Date(current.createdAt).toDateString();
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const candidate = messages[cursor]!;
+    if (new Date(candidate.createdAt).toDateString() !== currentDay) return false;
+    if (candidate.id === meta.resultMessageId) return canMergeReceiptInto(candidate, current);
+    if (compactReceiptMeta(candidate)?.resultMessageId === meta.resultMessageId) continue;
+    return false;
+  }
+  return false;
+}
+
 /**
- * 渲染窗口从哪条开始：从最新往前数，一条消息算一行、一段连续的闲聊（折起来只占一行）也算一行，
- * 数够 rows 行为止；停在一段闲聊中间时把这段往前补齐，折叠行上的条数才是对的。
- * 群里刷屏时窗口按条数切，最近 25 条全是闲聊，就只看得到一行折叠
+ * 渲染窗口从哪条开始：从最新往前数，一条消息算一行、一段连续的闲聊（折起来只占一行）也算一行、
+ * 同轮折叠进最终回复的过程消息和并入结果消息的紧凑回执不另占行数；
+ * 数够 rows 行为止，停在折叠段或同轮合并组中间时往前补齐，避免截断分组。
  */
 export function windowStart(messages: readonly ChatMessage[], rows: number): number {
   let counted = 0;
@@ -80,9 +116,31 @@ export function windowStart(messages: readonly ChatMessage[], rows: number): num
     index -= 1;
     const message = messages[index]!;
     const later = messages[index + 1];
+    // 紧邻紧凑回执并入前一条结果消息，不单独占行
+    if (mergesIntoPreviousResult(messages, index)) continue;
+    // 同轮进度/委派折入后面的最终回复，不单独占行
+    if (foldsIntoLaterReply(messages, index)) continue;
     // 一段闲聊在它最后一条（最新的那条）那里算一行
     if (!foldable(message) || !later || !foldable(later)) counted += 1;
   }
-  while (index > 0 && foldable(messages[index]!) && foldable(messages[index - 1]!)) index -= 1;
+  while (index > 0 && index < messages.length) {
+    if (foldable(messages[index]!) && foldable(messages[index - 1]!)) {
+      index -= 1;
+      continue;
+    }
+    if (mergesIntoPreviousResult(messages, index)) {
+      index -= 1;
+      continue;
+    }
+    if (
+      (isTurnReplyHost(messages[index]!) || foldsIntoLaterReply(messages, index)) &&
+      isTurnProcessMessage(messages[index - 1]!) &&
+      isSameAgentTurn(messages[index - 1]!, messages[index]!)
+    ) {
+      index -= 1;
+      continue;
+    }
+    break;
+  }
   return index;
 }

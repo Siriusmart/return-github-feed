@@ -22,6 +22,7 @@ import type { ProgressTarget } from "./progress";
 import { t } from "./i18n";
 import { mergeMessages, buildTimeline, type TimelineEntry } from "./timeline";
 import { windowStart } from "./chatter-fold";
+import { compactReceiptMeta, isTurnProcessMessage } from "./turn-fold";
 import type { MessageScroll } from "./use-message-scroll";
 
 /** 跳转时短暂高亮的「另一头」：消息和调用（状态条、过程卡）各一组 */
@@ -148,6 +149,7 @@ export function useMessageJump({
   setExpandedTopicId,
   setOpenMachineIds,
   setExpandedChatterIds,
+  setExpandedTurnIds,
   closeMobilePanel,
   setError,
   setGotoNotice,
@@ -171,6 +173,7 @@ export function useMessageJump({
   setExpandedTopicId: Dispatch<SetStateAction<string | undefined>>;
   setOpenMachineIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
   setExpandedChatterIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setExpandedTurnIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
   closeMobilePanel: (restoreFocus?: boolean) => void;
   setError: Dispatch<SetStateAction<string | undefined>>;
   setGotoNotice: Dispatch<SetStateAction<string | undefined>>;
@@ -523,6 +526,9 @@ export function useMessageJump({
     // 跳到折起来的群闲聊：先把那一段展开（搜索结果、引用、#message 链接都走这里）
     if (isGroupChatter(message))
       setExpandedChatterIds((current) => new Set(current).add(messageId));
+    // 跳到折进同轮过程的进度/委派，或并入结果消息的紧凑回执：先把对应折叠块展开
+    if (isTurnProcessMessage(message) || compactReceiptMeta(message))
+      setExpandedTurnIds?.((current) => new Set(current).add(messageId));
     const topic = currentTopicRef.current;
     if (topic && index < topic.index) setExpandedTopicId(topic.id);
     const needed = visible.length - index;
