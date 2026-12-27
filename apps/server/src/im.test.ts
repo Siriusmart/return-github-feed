@@ -478,8 +478,11 @@ describe("IM 连接", () => {
         operatorId: "owner-open-id",
         name: "Keep Group",
       });
-      await until(() => first.fake.sent.find((item) => item.chatId === "oc_keep"));
-      const [group] = (await first.api("GET", "/api/rooms/keep-group/im/groups")).body.groups;
+      const group = await until(async () => {
+        const res = await first.api("GET", "/api/rooms/keep-group/im/groups");
+        return res.status === 200 ? res.body.groups?.[0] : undefined;
+      });
+      expect(first.fake.sent.filter((item) => item.chatId === "oc_keep")).toEqual([]);
       await first.api("PATCH", `/api/im/groups/${group.connectionId}/oc_keep`, {
         memberPolicy: "open",
       });
@@ -3999,7 +4002,7 @@ describe("IM 推送档位", () => {
 
   /* ---------- 一个飞书群对应一个房间 ---------- */
 
-  /** 把机器人拉进群：房主拉的自动建房，返回群绑到的房间 */
+  /** 把机器人拉进群：房主拉的自动建房并静默绑定，返回群绑到的房间 */
   async function ownerAddsBot(
     fake: FakeChannel,
     api: (method: string, url: string, body?: unknown) => Promise<{ status: number; body: any }>,
@@ -4008,17 +4011,31 @@ describe("IM 推送档位", () => {
   ) {
     fake.chatNames.set(chatId, name);
     fake.group({ kind: "bot_added", chatId, operatorId: "owner-open-id", name });
-    const welcome = await until(() =>
-      fake.sent.find((item) => item.chatId === chatId && item.rich?.title.includes("已连接到房间")),
-    );
-    const rooms = (await api("GET", "/api/rooms")).body.rooms as Array<Record<string, any>>;
-    const room = rooms.find((item) => item.name === name)!;
-    return { welcome, room };
+    const room = await until(async () => {
+      const rooms = (await api("GET", "/api/rooms")).body.rooms as Array<Record<string, any>>;
+      const found = rooms.find((item) => item.name === name && item.imGroups === 1);
+      return found;
+    });
+    return { room };
   }
 
-  it("群：房主把机器人拉进群，自动用群名建房间并绑定，侧栏有标记，群里发欢迎卡片", async () => {
-    const { fake, api, rd, join } = await setup({ richCards: true });
-    const { welcome, room } = await ownerAddsBot(fake, api);
+  it("群：房主把机器人拉进群，自动用群名建房间并绑定，侧栏有标记，群里静默不发任何消息", async () => {
+    const { fake, api, rd, join } = await setup({
+      richCards: true,
+      capabilities: ALL,
+      grant: ALL,
+    });
+    fake.history.set("oc_prod", [
+      {
+        externalId: "h-init",
+        chatId: "oc_prod",
+        chatType: "group",
+        senderId: "owner-open-id",
+        text: "拉机器人前说的话",
+        sentAt: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ]);
+    const { room } = await ownerAddsBot(fake, api);
     expect(room).toMatchObject({ id: "product-team", name: "Product Team", imGroups: 1 });
     const changed = await rd.next(
       (event) =>
@@ -4027,9 +4044,22 @@ describe("IM 推送档位", () => {
         Boolean(event.room.imGroups),
     );
     expect(changed).toBeDefined();
-    // 房间没工作区：欢迎卡片提醒房主去设置；群里谁都能看的卡片没有只有房主能点的按钮
-    expect(welcome.rich!.note).toContain("还没设工作区");
-    expect(welcome.rich!.actions).toBeUndefined();
+    // 网页房间里保留系统提示和补录历史；飞书群里彻底静默，不发欢迎卡片或同步提示
+    await until(async () => {
+      const messages = (await api("GET", "/api/rooms/product-team/messages?limit=20")).body
+        .messages as ChatMessage[];
+      return messages.some((item) => item.content === "拉机器人前说的话") ? messages : undefined;
+    });
+    const roomHistory = (await api("GET", "/api/rooms/product-team/messages?limit=20")).body
+      .messages as ChatMessage[];
+    expect(
+      roomHistory.some((item) => item.kind === "notice" && item.content.includes("自动建的")),
+    ).toBe(true);
+    expect(
+      roomHistory.some((item) => item.kind === "notice" && item.content.includes("补进了飞书群")),
+    ).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent).toEqual([]);
     const groups = (await api("GET", "/api/rooms/product-team/im/groups")).body;
     expect(groups.groups).toMatchObject([
       {
@@ -4060,6 +4090,29 @@ describe("IM 推送档位", () => {
       roomId: "product-team",
       senderName: "rd",
     });
+    await until(() =>
+      fake.sent.find((item) => item.chatId === "oc_prod" && item.text.includes("已派给 watcher")),
+    );
+    // 机器人被移出后房主再拉回：群里仍彻底静默不发任何消息
+    const sentBeforeRejoin = fake.sent.length;
+    fake.group({ kind: "bot_removed", chatId: "oc_prod" });
+    await until(async () =>
+      (await api("GET", "/api/rooms/product-team/im/groups")).body.groups.length === 0
+        ? true
+        : undefined,
+    );
+    fake.group({
+      kind: "bot_added",
+      chatId: "oc_prod",
+      operatorId: "owner-open-id",
+      name: "Product Team 3",
+    });
+    await until(async () => {
+      const list = (await api("GET", "/api/rooms")).body.rooms as Array<Record<string, any>>;
+      return list.find((item) => item.name === "Product Team 3" && item.imGroups === 1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.slice(sentBeforeRejoin)).toEqual([]);
   });
 
   it("群：侧栏「飞书」组能整组置顶，和房间存在同一份置顶顺序里；组里的房间摘要带上组的位置", async () => {
@@ -4124,7 +4177,8 @@ describe("IM 推送档位", () => {
       "ou_alice",
     );
     expect(denied?.toast?.text).toContain("房主");
-    // 房主点「绑定到 general」
+    // 房主点「绑定到 general」：私聊卡片原地结案，群里静默不发消息
+    const sentBeforeBind = fake.sent.length;
     const result = fake.click(card, {
       do: "group",
       chat: "oc_x",
@@ -4134,6 +4188,8 @@ describe("IM 推送档位", () => {
     expect(result?.rich?.resolved).toMatchObject({ ok: true });
     const groups = (await api("GET", "/api/rooms/general/im/groups")).body.groups;
     expect(groups).toMatchObject([{ chatId: "oc_x", status: "bound" }]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.slice(sentBeforeBind)).toEqual([]);
   });
 
   it("群：访客未批准被挡，房主私聊卡片「允许此人」后放行；同名的两个飞书用户各是各的成员", async () => {
@@ -4367,8 +4423,13 @@ describe("IM 推送档位", () => {
     expect((await api("GET", "/api/rooms/general/im/groups")).body.groups).toEqual([]);
   });
 
-  it("群：网页上改群的推送档位、成员授权，解绑", async () => {
-    const { fake, api } = await setup({ richCards: true });
+  it("群：网页上改群的推送档位、成员授权，解绑与删房均在群里静默不发消息", async () => {
+    const { fake, api, rd, app } = await setup({
+      richCards: true,
+      capabilities: ALL,
+      grant: ALL,
+      localAgents: true,
+    });
     fake.emit({ text: "/bind general", chatType: "group", chatId: "oc_g" });
     await until(() => fake.sent.find((item) => item.text.includes("已把这个群绑定到房间")));
     const [group] = (await api("GET", "/api/rooms/general/im/groups")).body.groups;
@@ -4380,12 +4441,39 @@ describe("IM 推送档位", () => {
     expect(
       (await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { level: "bogus" })).status,
     ).toBe(400);
+    const sentBeforeUnbind = fake.sent.length;
     expect((await api("DELETE", `/api/im/groups/${group.connectionId}/oc_g`)).status).toBe(200);
     expect((await api("GET", "/api/rooms/general/im/groups")).body.groups).toEqual([]);
-    const unbound = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.rich?.title.includes("已解绑")),
+    // 网页房内保留解绑记录，飞书群里不发解绑卡片
+    const notice = await rd.next(
+      (event) =>
+        event.type === "message.created" &&
+        event.message.kind === "notice" &&
+        event.message.content.includes("房主解绑"),
     );
-    expect(JSON.stringify(renderFeishuCard(unbound.rich!))).not.toContain("（无内容）");
+    expect(notice).toBeDefined();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.slice(sentBeforeUnbind)).toEqual([]);
+
+    // 删除绑了群的房间：自动解绑，飞书群里同样静默不发消息
+    const { room } = await ownerAddsBot(fake, api, "oc_del", "Delete Me");
+    const sentBeforeDelete = fake.sent.length;
+    const { ownerToken } = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as { ownerToken: string };
+    const deleted = await app.inject({
+      method: "POST",
+      url: `/api/local/rooms/${room.id}/delete`,
+      headers: { "x-hive-owner": ownerToken, "content-type": "application/json" },
+      payload: { username: "rd", confirmName: "Delete Me" },
+    });
+    expect(deleted.statusCode).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.slice(sentBeforeDelete)).toEqual([]);
+    expect(fake.sent.filter((item) => item.chatId === "oc_del")).toEqual([]);
   });
 
   /* ---------- Agent 照房主要求发进群（hive_message_send toImGroup） ---------- */
@@ -4793,11 +4881,9 @@ describe("IM 推送档位", () => {
     const group = await bindGeneral(fake, api);
     expect(group).toMatchObject({ syncAll: true });
     expect(group.allMessages).toBeUndefined();
-    // 欢迎卡片告诉群成员消息会同步
-    const welcome = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.rich?.title.includes("已连接到房间")),
-    );
-    expect(welcome.rich!.body).toContain("群里的消息会同步到 SuperHive 房间「general」");
+    // 绑定时不往群里追加欢迎或同步提示卡片（只有 /bind 命令本身的回复）
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.filter((item) => item.chatId === "oc_g")).toHaveLength(1);
     // 有主 Agent：普通的人话本来会交给它接
     expect((await api("PATCH", "/api/rooms/general", { leadAgent: "helper" })).status).toBe(200);
     const sentBefore = fake.sent.length;
@@ -5188,23 +5274,18 @@ describe("IM 推送档位", () => {
     expect(fake.sent.length).toBe(before);
   });
 
-  it("群全部消息：关掉开关后只收 @，群里说一声；再打开也说一声", async () => {
+  it("群全部消息：关掉开关后只收 @，再打开恢复同步，群里均静默不发提示", async () => {
     const { fake, api, helper, rd } = await setup({
       richCards: true,
       capabilities: ALL,
       grant: ALL,
     });
     const group = await bindGeneral(fake, api);
+    const sentBeforeOff = fake.sent.length;
     const off = await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { syncAll: false });
     expect(off.body).toMatchObject({ syncAll: false });
-    const stopped = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.text.includes("不再同步到房间")),
-    );
-    // 一句话的群说明：整句是卡片正文，不画标题栏，也没有「（无内容）」
-    const stoppedCard = renderFeishuCard(stopped.rich!) as any;
-    expect(stoppedCard.header).toBeUndefined();
-    expect(JSON.stringify(stoppedCard)).toContain("不再同步到房间");
-    expect(JSON.stringify(stoppedCard)).not.toContain("（无内容）");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.slice(sentBeforeOff)).toEqual([]);
     fake.emit({ text: "关掉以后的闲聊", chatType: "group", chatId: "oc_g", mentionsBot: false });
     await expect(
       rd.next(
@@ -5217,19 +5298,23 @@ describe("IM 推送档位", () => {
       (event) =>
         event.type === "agent.mentioned" && event.message.content === "@helper 关掉以后也能派活",
     );
-    // 再打开：群里说一声，之后的闲聊又进来了
-    await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { syncAll: true });
-    const started = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.text.includes("从现在起")),
+    await until(() =>
+      fake.sent.find(
+        (item) => item.chatId === "oc_g" && item.rich?.body?.includes("关掉以后也能派活"),
+      ),
     );
-    expect(JSON.stringify(renderFeishuCard(started.rich!))).not.toContain("（无内容）");
+    // 再打开：群里静默不发提示，之后的闲聊又进来了
+    const sentBeforeOn = fake.sent.length;
+    await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { syncAll: true });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.slice(sentBeforeOn)).toEqual([]);
     fake.emit({ text: "打开以后的闲聊", chatType: "group", chatId: "oc_g", mentionsBot: false });
     await rd.next(
       (event) => event.type === "message.created" && event.message.content === "打开以后的闲聊",
     );
   });
 
-  it("群全部消息：没申请到权限时只收 @；更新授权补上后，把群里最近的消息补进房间并在群里说一声", async () => {
+  it("群全部消息：没申请到权限时只收 @；更新授权补上后，把群里最近的消息补进房间，群里静默不发提示", async () => {
     const { fake, api, helper, rd, join, id } = await setup({
       richCards: true,
       capabilities: ALL,
@@ -5239,11 +5324,9 @@ describe("IM 推送档位", () => {
       missingCapabilities: ["groupAllMessages"],
     });
     const group = await bindGeneral(fake, api);
-    // 欢迎卡片不说会同步（还收不到）；群面板写明要更新授权
-    const welcome = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.rich?.title.includes("已连接到房间")),
-    );
-    expect(welcome.rich!.body).not.toContain("会同步");
+    // 绑定时不往群里追加欢迎或同步卡片；群面板写明要更新授权
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.sent.filter((item) => item.chatId === "oc_g")).toHaveLength(1);
     expect(group).toMatchObject({ syncAll: true, allMessages: "needs_upgrade" });
     expect(fake.historyCalls).toEqual([]);
     fake.emit({ text: "没授权时的闲聊", chatType: "group", chatId: "oc_g", mentionsBot: false });
@@ -5255,8 +5338,14 @@ describe("IM 推送档位", () => {
     ).rejects.toThrow();
     fake.emit({ text: "@helper 没授权也能派活", chatType: "group", chatId: "oc_g" });
     await helper.next((event) => event.type === "agent.mentioned");
+    await until(() =>
+      fake.sent.find(
+        (item) => item.chatId === "oc_g" && item.rich?.body?.includes("没授权也能派活"),
+      ),
+    );
 
     // 更新授权：这次申请了读全部消息；重连后补群里最近 7 天的历史
+    const sentBeforeUpgrade = fake.sent.length;
     const now = Date.now();
     fake.memberNames.set("ou_wang", "王五");
     fake.history.set("oc_g", [
@@ -5323,32 +5412,23 @@ describe("IM 推送档位", () => {
     const call = fake.historyCalls.at(-1)!;
     expect(call).toMatchObject({ chatId: "oc_g", limit: 200 });
     expect(Math.abs(now - 7 * 86_400_000 - call.sinceMs)).toBeLessThan(60_000);
-    // 群里说一声从现在起会同步；补进来的不派活
-    await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.text.includes("从现在起")),
-    );
+    // 补进来的不派活；群里也不发「从现在起会同步」等提示
     await expect(helper.next((event) => event.type === "agent.mentioned", 200)).rejects.toThrow();
     expect((await api("GET", "/api/rooms/general/im/groups")).body.groups[0].allMessages).toBe(
       undefined,
     );
-    // 只说这一次：之后再更新授权、重新扫码，群里都不再说
+    // 之后再更新授权、重新扫码，群里都不发任何消息
     await rescan(fake, api, id);
     await rescan(fake, api);
     await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(
-      fake.sent.filter((item) => item.chatId === "oc_g" && item.text.includes("从现在起")),
-    ).toHaveLength(1);
+    expect(fake.sent.slice(sentBeforeUpgrade)).toEqual([]);
   });
 
-  it("更新授权、重新扫码都不往群里发东西：欢迎卡片已经说过会同步、当时还没批下来的群，重连后补上历史也不再说「从现在起」", async () => {
+  it("更新授权、重新扫码都不往群里发东西：权限批下来后重连补上历史也不往群里发消息", async () => {
     const { fake, api, rd, id } = await setup({ richCards: true, capabilities: ALL, grant: ALL });
-    // 绑群时敏感权限还没批：欢迎卡片已经告诉群成员会同步，历史补不了
+    // 绑群时敏感权限还没批：历史补不了，群里不发欢迎或同步卡片
     fake.historyError = new ImHistoryDeniedError("230027 Lack of necessary permissions");
     await bindGeneral(fake, api);
-    const welcome = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.rich?.title.includes("已连接到房间")),
-    );
-    expect(welcome.rich!.body).toContain("群里的消息会同步到 SuperHive 房间「general」");
     await until(() => fake.historyCalls.length === 1);
     // 批下来了；房主接着点了「更新授权」
     fake.historyError = undefined;
@@ -5377,18 +5457,15 @@ describe("IM 推送档位", () => {
     // 再普通地重新扫一次码
     await rescan(fake, api);
     await new Promise((resolve) => setTimeout(resolve, 200));
-    // 群里、私聊里什么都没收到（「从现在起会同步」只在欢迎卡片上说过那一次）
+    // 群里、私聊里什么都没收到
     expect(fake.sent.slice(sentBefore)).toEqual([]);
   });
 
-  it("重新扫码不重新补历史：房主关掉同步那段时间的消息（群里说过「不再同步」）不会因为扫码补进房间", async () => {
+  it("重新扫码不重新补历史：房主关掉同步那段时间的消息不会因为扫码补进房间", async () => {
     const { fake, api, rd } = await setup({ richCards: true, capabilities: ALL, grant: ALL });
     const group = await bindGeneral(fake, api);
     await until(() => fake.historyCalls.length === 1);
     await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { syncAll: false });
-    await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.text.includes("不再同步到房间")),
-    );
     const off = fake.emit({
       text: "关掉同步时说的",
       chatType: "group",
@@ -5396,9 +5473,6 @@ describe("IM 推送档位", () => {
       mentionsBot: false,
     });
     await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { syncAll: true });
-    await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.text.includes("从现在起")),
-    );
     // 平台上的历史里有那一条
     fake.history.set("oc_g", [
       {
@@ -5597,8 +5671,10 @@ describe("IM 推送档位", () => {
     });
     const group = await bindGeneral(fake, api);
     expect(group.botMessages).toBeUndefined();
-    const welcome = await until(() =>
-      fake.sent.find((item) => item.chatId === "oc_g" && item.rich?.title.includes("已连接到房间")),
+    // 发一条 /who 让机器人在群里发一张卡片，用来验证别的机器人回复它也只记、不派活
+    fake.emit({ text: "/who", chatType: "group", chatId: "oc_g" });
+    const botCard = await until(() =>
+      fake.sent.find((item) => item.chatId === "oc_g" && item.rich && fake.sentIds.has(item)),
     );
     // 有主 Agent：人说的普通话本来会交给它接
     expect((await api("PATCH", "/api/rooms/general", { leadAgent: "helper" })).status).toBe(200);
@@ -5635,7 +5711,7 @@ describe("IM 推送档位", () => {
       ...bot,
       text: "收到你的卡片",
       mentionsBot: false,
-      replyToExternalId: fake.sentIds.get(welcome)!,
+      replyToExternalId: fake.sentIds.get(botCard)!,
     });
     expect((await created("收到你的卡片")).via).toMatchObject({ passive: true, bot: true });
     // 平台没给名字的机器人：叫「机器人-末 4 位」

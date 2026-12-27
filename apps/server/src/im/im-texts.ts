@@ -1271,26 +1271,6 @@ export const imTexts = {
     en: 'There are no cards to repost here. Things waiting for you are under "Needs you" on the web',
   },
   /* ---------- 一个群对应一个房间 ---------- */
-  "im.group.welcome.title": {
-    zh: "这个群已连接到房间「{room}」",
-    en: 'This group is now connected to the room "{room}"',
-  },
-  "im.group.welcome.body": {
-    zh: "在群里 **@我** 说要做的事，就会发进房间，交给房间里的 Agent；任务的进度、提问和结果会回到群里。\n- 回复我发的卡片也能接着说\n- 群里除了房主，其他人第一次 @我 时要房主同意\n- 发 **@我 /help** 看能用的命令",
-    en: "**@ me** in this group with what you need and it goes into the room for its agents; progress, questions and results come back here.\n- You can also reply to my cards to continue\n- Members other than the owner need the owner's OK the first time they @ me\n- Send **@me /help** to see the commands",
-  },
-  "im.group.welcome.syncAll": {
-    zh: "群里的消息会同步到 SuperHive 房间「{room}」，房间里的人和 Agent 都能看到；只有 **@我** 的消息才会派活。",
-    en: 'Messages in this group are synced to the SuperHive room "{room}", where its members and agents can read them. Only messages that **@ me** start a task.',
-  },
-  "im.group.syncStarted": {
-    zh: "从现在起，这个群的消息会同步到 SuperHive 房间「{room}」，房间里的人和 Agent 都能看到；只有 @我 的消息才会派活。房主可以在房间设置里关掉。",
-    en: 'From now on, messages in this group are synced to the SuperHive room "{room}", where its members and agents can read them. Only messages that @ me start a task. The owner can turn this off in the room settings.',
-  },
-  "im.group.syncStopped": {
-    zh: "这个群的消息不再同步到房间「{room}」，只有 @我 的消息才会发进去。",
-    en: 'Messages in this group are no longer synced to "{room}"; only messages that @ me go in.',
-  },
   "im.group.backfilledNotice": {
     zh: "补进了飞书群「{group}」最近的 {count} 条消息（从 {since} 起），只是记录，不会派活。",
     en: {
@@ -1298,10 +1278,6 @@ export const imTexts = {
       other:
         "Added {count} recent messages from the Feishu group \"{group}\" (since {since}). They're only a record and won't start any task.",
     },
-  },
-  "im.group.welcome.noWorkspace": {
-    zh: "房间还没设工作区，Agent 会在自己的默认目录里工作；房主可以在网页「管理房间」里设置。",
-    en: "The room has no workspace yet, so agents work in their own default folders. The owner can set one under Manage room on the web.",
   },
   "im.group.unbound.ownerText": {
     zh: "这个群还没绑定房间，消息没有发出去。已私聊你绑定选项；也可以在群里发「/bind 房间名」绑定到已有房间，或「/bind new」用群名新建一个房间。",
@@ -1358,10 +1334,6 @@ export const imTexts = {
   "im.group.unbound": {
     zh: "已解绑：这个群的消息不再进房间「{room}」，房间和记录都保留。",
     en: 'Disconnected: messages here no longer go into "{room}". The room and its history are kept.',
-  },
-  "im.group.roomDeleted": {
-    zh: "房间「{room}」已被房主删除，这个群已解绑，消息不再进 Hive。",
-    en: 'The owner deleted "{room}". This group is disconnected and messages no longer go into Hive.',
   },
   "im.group.notBound": { zh: "这个群没有绑定房间。", en: "This group isn't connected to a room." },
   "im.group.roomNotFound": {

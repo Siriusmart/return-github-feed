@@ -920,9 +920,9 @@ export class ImHub {
       }
       void this.disconnectTransport(existing.id);
       this.deps.store.updateSecret(existing.id, result.secret);
-      // 换了凭据，SDK 的旧状态作废；我们自己记的私聊 / 群、选过的对象、在群里说过什么留着，
+      // 换了凭据，SDK 的旧状态作废；我们自己记的私聊 / 群、选过的对象、补历史与防重复提醒记录留着，
       // 否则扫完码私聊里点出来的卡片会被当成群卡片、去掉只有房主能点的按钮，
-      // 每个群还会再收到一遍「从现在起会同步」（见 KV_KEPT_ON_RESCAN）
+      // 已经补过历史的群也会再翻一遍历史（见 KV_KEPT_ON_RESCAN）
       this.deps.store.kvDelete(existing.id, undefined, KV_KEPT_ON_RESCAN);
       // 重新扫码保留之前的设置（语言、接收范围等都在 config 里），扫码结果里的应用信息和新开通的能力覆盖上去
       const locale = existing.config.locale ?? login.locale;
@@ -2759,8 +2759,7 @@ export class ImHub {
         : { key: "im.group.boundNotice", params: { group: name } },
     );
     this.deps.onRoomGroupsChanged?.(roomId);
-    this.welcome(connection, chatId, roomId);
-    // 补群里最近的消息：换了房间也重新补（已经记进别的房间的不会重复）
+    // 补群里最近的消息：换了房间也重新补（已经记进别的房间的不会重复）；群里静默，不发欢迎或同步提示卡片
     this.deps.store.kvDelete(connection.id, `backfill:${chatId}`);
     void this.queuePassive(connection.id, chatId, () => this.backfillOnce(connection.id, chatId));
     return undefined;
@@ -2815,36 +2814,6 @@ export class ImHub {
     } finally {
       this.posting = undefined;
     }
-  }
-
-  /** 群里的欢迎卡片：怎么用；房间没工作区时提醒房主去设置 */
-  private welcome(connection: StoredConnection, chatId: string, roomId: string): void {
-    const room = this.deps.getRoom(roomId) as { name: string; workspace?: string } | undefined;
-    const t = (key: ImTextKey, params?: ImTextParams) => this.t(connection, key, params);
-    const title = t("im.group.welcome.title", { room: room?.name ?? roomId });
-    // 会同步群里全部消息：欢迎卡片上就告诉群成员，之后权限批下来时不再另外说
-    const syncAll = this.syncsAll(connection, chatId);
-    if (syncAll) this.deps.store.kvSet(connection.id, `announced:${chatId}`, String(this.now()));
-    const body = syncAll
-      ? `${t("im.group.welcome.body")}\n\n${t("im.group.welcome.syncAll", { room: room?.name ?? roomId })}`
-      : t("im.group.welcome.body");
-    if (!this.richCapable(connection)) {
-      this.deps.store.enqueue({
-        connectionId: connection.id,
-        eventKey: `ui:welcome:${randomUUID()}`,
-        chatId,
-        text: `${title}\n${plain(body)}`,
-      });
-      this.schedulePump();
-      return;
-    }
-    this.enqueueCard(connection, chatId, "welcome", undefined, {
-      title,
-      tone: "reply",
-      body,
-      ...(room?.workspace ? {} : { note: t("im.group.welcome.noWorkspace") }),
-      summary: title,
-    });
   }
 
   /* ---------- 同步群里全部消息 ---------- */
@@ -3242,7 +3211,6 @@ export class ImHub {
         since ??= item.sentAt;
       }
     }
-    this.announceSync(current, chatId);
     const roomId = this.boundRoom(this.deps.store.getGroup(current.id, chatId));
     const group = this.deps.store.getGroup(current.id, chatId);
     if (count && roomId && group) {
@@ -3262,42 +3230,6 @@ export class ImHub {
     if (this.deps.store.kvGet(connection.id, ALL_MESSAGES_DENIED_KEY)) {
       this.deps.store.kvDelete(connection.id, ALL_MESSAGES_DENIED_KEY);
     }
-  }
-
-  /**
-   * 第一次真的开始同步这个群（权限批下来、或旧的群补上授权）：在群里说一声，让群成员知道消息会进房间。
-   * 绑定时欢迎卡片上已经说过的不再说
-   */
-  private announceSync(connection: StoredConnection, chatId: string, force = false): void {
-    const key = `announced:${chatId}`;
-    if (!force && this.deps.store.kvGet(connection.id, key)) return;
-    this.deps.store.kvSet(connection.id, key, String(this.now()));
-    const roomId = this.boundRoom(this.deps.store.getGroup(connection.id, chatId));
-    if (!roomId) return;
-    this.groupSay(
-      connection,
-      chatId,
-      this.t(connection, "im.group.syncStarted", { room: this.roomName(roomId) }),
-    );
-  }
-
-  /** 群里一句说明（卡片能用就发卡片，否则发文字） */
-  private groupSay(connection: StoredConnection, chatId: string, text: string): void {
-    if (!this.richCapable(connection)) {
-      this.deps.store.enqueue({
-        connectionId: connection.id,
-        eventKey: `ui:group-note:${randomUUID()}`,
-        chatId,
-        text: plain(text),
-      });
-      this.schedulePump();
-      return;
-    }
-    this.enqueueCard(connection, chatId, "group-note", undefined, {
-      title: text,
-      tone: "digest",
-      summary: text,
-    });
   }
 
   /** 机器人进群 / 被移出、群解散、群改名 */
@@ -3779,18 +3711,11 @@ export class ImHub {
       // 重新打开同步：以房间现在的名字为准，之后群改名就跟着改
       ...(patch.syncName && room ? { syncedName: room.name } : {}),
     });
-    // 开关全部消息同步：群里说一声（群成员要知道自己的话会不会进房间）；重新打开时没补过历史的补上
-    if (patch.syncAll !== undefined && patch.syncAll !== group.syncAll) {
+    // 重新打开全部消息同步时，没补过历史的补上；群里静默，不发启停提示
+    if (patch.syncAll === true && !group.syncAll) {
       const updated = this.require(connectionId);
-      if (patch.syncAll && this.syncsAll(updated, chatId)) {
-        this.announceSync(updated, chatId, true);
+      if (this.syncsAll(updated, chatId)) {
         void this.queuePassive(updated.id, chatId, () => this.backfillOnce(updated.id, chatId));
-      } else if (!patch.syncAll && updated.config[GROUP_ALL_MESSAGES_CONFIG] === "1") {
-        this.groupSay(
-          updated,
-          chatId,
-          this.t(updated, "im.group.syncStopped", { room: this.roomName(group.roomId!) }),
-        );
       }
     }
     this.audit(
@@ -3809,13 +3734,7 @@ export class ImHub {
     if (!group || group.status !== "bound") {
       throw new HiveError("IM_NOT_FOUND", serverText("error.im.connectionNotFound"));
     }
-    const roomId = group.roomId!;
     this.unbindGroup(connection, chatId, "owner");
-    this.enqueueCard(connection, chatId, "unbound", undefined, {
-      title: this.t(connection, "im.group.unbound", { room: this.roomName(roomId) }),
-      tone: "digest",
-      summary: this.t(connection, "im.group.unbound", { room: this.roomName(roomId) }),
-    });
   }
 
   /* ---------- 房间被彻底删除 ---------- */
@@ -3850,23 +3769,16 @@ export class ImHub {
 
   /**
    * 房间要被彻底删除（删之前调），之后飞书等 IM 里的消息不会再投进这个房间：
-   * - 绑在这个房间的群解绑，群里说一声（和网页上点「解绑」一样）；
+   * - 绑在这个房间的群静默解绑，不往群里发提示；
    * - 默认发到这个房间的连接改发到 homeAfterDeletion 选的房间；
    * - 最近在聊的房间（15 分钟粘性）、改投记录、最近切过的房间、在这个房间选的对象、文字菜单里指向它的都清掉。
    * 推送记录、消息对应这些表里的行由 ImStore.deleteRoom 在删除事务里删
    */
   roomDeleting(roomId: string, fallback: string): void {
-    const roomName = this.roomName(roomId);
     for (const group of this.deps.store.groupsOfRoom(roomId)) {
       const connection = this.deps.store.getConnection(group.connectionId);
       if (!connection) continue;
       this.unbindGroup(connection, group.chatId, "owner");
-      const text = this.t(connection, "im.group.roomDeleted", { room: roomName });
-      this.enqueueCard(connection, group.chatId, "unbound", undefined, {
-        title: text,
-        tone: "digest",
-        summary: text,
-      });
     }
     const store = this.deps.store;
     for (const connection of store.listConnections()) {
@@ -8410,9 +8322,8 @@ const RECENT_ROOMS_MAX = 10;
  * 重新扫码 / 更新授权时保留的状态。扫码只是换凭据，不该往群里、别人那里发任何东西，
  * 所以「已经做过、记录没了就会再做一遍」的都留着：
  * - 会话是私聊还是群、每个房间选的对象、最近切过的房间；
- * - announced：群里说过「从现在起会同步」，清掉的话重连后每个群都再说一遍；
  * - backfill：群里的历史补过了。清掉的话重连后每个群重新补 7 天，房主关掉同步那段时间的消息
- *   （群里已经说过「不再同步」）也会被补进房间；
+ *   也会被补进房间；
  * - said：回过群成员的那句（「这个群还没绑定」等），清掉的话 10 分钟内 @ 一次又回一遍；
  * - reaction：在别人消息上加的「处理中」表情的 ID，清掉的话任务做完摘不掉；
  * - botAsk / botWake：Agent 在群里 @ 过哪个机器人、它接了几轮话，清掉的话正在来回的对话接不上、停下的又会接着刷；
@@ -8423,7 +8334,6 @@ const KV_KEPT_ON_RESCAN = [
   "chatType:",
   "target:",
   RECENT_ROOMS_KEY,
-  "announced:",
   "backfill:",
   "said:",
   "reaction:",

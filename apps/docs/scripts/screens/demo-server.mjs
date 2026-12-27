@@ -875,8 +875,7 @@ function seedFeishu(database, keyPath) {
       roomId: room.id,
       syncedName: room.name,
     });
-    for (const key of ["announced", "backfill"])
-      store.kvSet(connection.id, `${key}:${chatId}`, new Date().toISOString());
+    store.kvSet(connection.id, `backfill:${chatId}`, new Date().toISOString());
     store.kvSet(connection.id, `chatType:${chatId}`, "group");
 
     const members = new Map();
