@@ -3047,16 +3047,18 @@ export function App({
             </div>
           )}
           {/* 触屏和显示多个状态的窄行共用这个入口，菜单保留「新建子会话」和「管理房间…」。 */}
-          <IconButton
-            className="room-item-more"
-            label={t("{0} 房间的更多操作", { 0: room.name })}
-            tooltip={false}
-            aria-haspopup="menu"
-            aria-expanded={false}
-            onClick={(event) => openRoomMenu(event, room, event.currentTarget)}
-          >
-            <Icon name="more" size={16} />
-          </IconButton>
+          <div className="room-item-menu-slot" data-no-long-press="">
+            <IconButton
+              className="room-item-more"
+              label={t("{0} 房间的更多操作", { 0: room.name })}
+              tooltip={false}
+              aria-haspopup="menu"
+              aria-expanded={false}
+              onClick={(event) => openRoomMenu(event, room, event.currentTarget)}
+            >
+              <Icon name="more" size={16} />
+            </IconButton>
+          </div>
         </div>
         {expanded && (
           <SessionBranch

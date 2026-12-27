@@ -1523,7 +1523,9 @@ describe("侧栏房间行布局与置顶视觉（#25805）", () => {
     expect(narrow).toMatch(
       /\.has-task-pair:has\(\.room-item-manage\) \.btn\.room-item-more\s*\{[^}]*display: inline-flex/,
     );
-    expect(narrow).toContain(".has-task-pair:is(:hover, :has(:focus-visible)) .btn.room-item-more");
+    expect(narrow).toContain(
+      ".has-task-pair:is(:hover, :has(:focus-visible)) .room-item-menu-slot",
+    );
   });
 
   it("飞书组头、已置顶标题、带子会话与普通房间共用左侧 20px 垂直基准线（#25819）", () => {

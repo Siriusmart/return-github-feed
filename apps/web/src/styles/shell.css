@@ -2428,6 +2428,10 @@ div.member[role="button"] {
 }
 
 /* 触屏和放不下两个操作按钮的窄行共用同一个房间菜单。 */
+.room-item-menu-slot {
+  display: contents;
+}
+
 .room-item .btn.room-item-more {
   display: none;
 }
@@ -2455,6 +2459,10 @@ div.member[role="button"] {
     .has-task-pair:has(.room-item-manage) .btn.room-item-more {
       --btn-height: 24px;
       display: inline-flex;
+    }
+
+    .has-task-pair .room-item-menu-slot {
+      display: inline-flex;
       position: absolute;
       right: 2px;
       top: 50%;
@@ -2463,8 +2471,8 @@ div.member[role="button"] {
       pointer-events: none;
     }
 
-    .has-task-pair:is(:hover, :has(:focus-visible)) .btn.room-item-more,
-    .has-task-pair .btn.room-item-more[aria-expanded="true"] {
+    .has-task-pair:is(:hover, :has(:focus-visible)) .room-item-menu-slot,
+    .has-task-pair .room-item-menu-slot:has([aria-expanded="true"]) {
       opacity: 1;
       pointer-events: auto;
     }
