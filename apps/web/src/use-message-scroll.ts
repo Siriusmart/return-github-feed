@@ -4,6 +4,7 @@ import { createFrameClock, easeInOutCubic, easeOutQuint } from "./easing";
 import type { TimelineEntry } from "./timeline";
 import type { RoomScrollPosition } from "./room-cache";
 import { countsAsNewMessage } from "./read-state";
+import { EARLIER_AUTO_LOAD_PX } from "./use-earlier-messages";
 
 /** 自绘滚动动画单帧最多推进的时间：约两帧，主线程卡顿时动画放慢而不是跳跃 */
 const MAX_FRAME_STEP_MS = 32;
@@ -13,10 +14,14 @@ export function useMessageScroll({
   messages,
   username,
   timeline,
+  releaseWindow,
+  loadNewer,
 }: {
   messages: ChatMessage[];
   username: string;
   timeline: TimelineEntry[];
+  releaseWindow?: () => void;
+  loadNewer?: () => void;
 }) {
   const [pendingNewMessages, setPendingNewMessages] = useState(0);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
@@ -34,18 +39,22 @@ export function useMessageScroll({
   /** 上次看到的最后一条：只有末尾来了新消息才贴底、计新消息；往上插入更早的不算 */
   const lastSeqRef = useRef<number | undefined>(undefined);
   const roomScrollRestoreRef = useRef<RoomScrollPosition | undefined>(undefined);
-  const restoreRoomScroll = useCallback((position: RoomScrollPosition | undefined) => {
-    cancelAnimationFrame(bottomAnimationRef.current);
-    bottomAnimationRef.current = 0;
-    detachAnimationCancelRef.current?.();
-    roomScrollRestoreRef.current = position;
-    messageCountRef.current = 0;
-    nearBottomRef.current = position?.nearBottom ?? true;
-    pinReleasedRef.current = false;
-    earlierScrollAnchorRef.current = undefined;
-    setPendingNewMessages(0);
-    setShowJumpToBottom(false);
-  }, []);
+  const restoreRoomScroll = useCallback(
+    (position: RoomScrollPosition | undefined) => {
+      cancelAnimationFrame(bottomAnimationRef.current);
+      bottomAnimationRef.current = 0;
+      detachAnimationCancelRef.current?.();
+      roomScrollRestoreRef.current = position;
+      messageCountRef.current = 0;
+      nearBottomRef.current = position?.nearBottom ?? true;
+      pinReleasedRef.current = false;
+      releaseWindow?.();
+      earlierScrollAnchorRef.current = undefined;
+      setPendingNewMessages(0);
+      setShowJumpToBottom(false);
+    },
+    [releaseWindow],
+  );
   // 点「显示更早」把更早的消息插到上方：浏览器在贴顶（scrollTop=0，正是按钮的位置）时
   // 不会做滚动锚定，视口会落到插入内容的最顶部、读的位置被顶走。这里在点击瞬间记下
   // 「视口到内容底部的距离」（新消息只往上方插入，底部不动），渲染完成后按该距离恢复
@@ -149,6 +158,7 @@ export function useMessageScroll({
     const own = last.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
     if (nearBottomRef.current || own) {
       setPendingNewMessages(0);
+      releaseWindow?.();
       // 首屏（刷新、切换房间）：在首帧绘制前直接定位到底部，和 Slack / ChatGPT 打开会话一样，
       // 不从顶部播动画——那段动画正好落在启动渲染高峰里，任何长任务都会让它冻住再跳。
       // 随后 Markdown 替换占位导致的高度变化由下方 ResizeObserver 继续贴底
@@ -164,7 +174,7 @@ export function useMessageScroll({
       if (fresh > 0) setPendingNewMessages((current) => current + fresh);
     }
     return undefined;
-  }, [messages, username, scrollToBottom, scrollContentElement]);
+  }, [messages, username, scrollToBottom, scrollContentElement, releaseWindow]);
 
   const handleMessageListScroll = useCallback(() => {
     // 动画进行中的 scroll 事件是程序驱动的，不代表用户离开了底部
@@ -172,12 +182,19 @@ export function useMessageScroll({
     const list = messageListRef.current;
     if (!list) return;
     const distance = list.scrollHeight - list.scrollTop - list.clientHeight;
-    if (distance <= 1) pinReleasedRef.current = false;
+    if (loadNewer && distance < EARLIER_AUTO_LOAD_PX) {
+      loadNewer();
+      return;
+    }
+    if (distance <= 1) {
+      pinReleasedRef.current = false;
+      releaseWindow?.();
+    }
     const nearBottom = !pinReleasedRef.current && distance < 120;
     nearBottomRef.current = nearBottom;
     if (nearBottom) setPendingNewMessages(0);
     setShowJumpToBottom(distance > 320);
-  }, []);
+  }, [loadNewer, releaseWindow]);
 
   // 读者在底部附近点「展开全文」：内容变高时不能被贴底逻辑拉到底，停在原处继续读。
   // 之后滚回底部时 handleMessageListScroll 会恢复贴底
@@ -191,8 +208,9 @@ export function useMessageScroll({
 
   const jumpToLatest = useCallback(() => {
     setPendingNewMessages(0);
+    releaseWindow?.();
     scrollToBottom(true);
-  }, [scrollToBottom]);
+  }, [scrollToBottom, releaseWindow]);
 
   // 消息内容异步变高（懒加载的 Markdown 渲染、图片等）时，若用户本就在底部附近则保持贴底。
   // 列表自己变矮也一样：输入框上方的胶囊冒出来、换行，输入框打字变高，最后一条不能被压到下面看不见。
@@ -243,6 +261,7 @@ export function useMessageScroll({
     scrollToBottom,
     handleMessageListScroll,
     releaseBottomPin,
+    releaseWindow,
     jumpToLatest,
     restoreRoomScroll,
   };

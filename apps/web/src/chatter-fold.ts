@@ -83,8 +83,9 @@ export function windowStart(
   rows: number,
   isHuman?: (name: string) => boolean,
   byMessage?: InvocationsByMessage,
+  end = messages.length,
 ): number {
-  let index = messages.length;
+  let index = end;
   while (index > 0 && rows > 0) {
     const last = messages[index - 1]!;
     if (foldable(last)) {

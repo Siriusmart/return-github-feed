@@ -25,6 +25,7 @@ import { mergeMessages, buildTimeline, type TimelineEntry } from "./timeline";
 import { windowStart } from "./chatter-fold";
 import { groupInvocationsByMessage } from "./invocations";
 import { compactReceiptMeta, isTurnProcessMessage } from "./turn-fold";
+import { EARLIER_PAGE_SIZE } from "./use-earlier-messages";
 import type { MessageScroll } from "./use-message-scroll";
 
 /** 跳转时短暂高亮的「另一头」：消息和调用（状态条、过程卡）各一组 */
@@ -104,6 +105,13 @@ export function useMessageWindow({
   // 渲染窗口：只挂载最近的一段消息，重房间切换时的同步提交成本与内存尖峰被限定为常量；
   // 更早的消息按需点击展开（数据仍全量在 messages 中，仅渲染被窗口化）
   const [visibleLimit, setVisibleLimit] = useState(25);
+  // 手动展开过程或回执时保留窗口首条。新消息只追加，不裁掉上面的长消息，
+  // 否则原位再点可能命中另一项任务的「停止」。回到底部后恢复正常窗口。
+  const [readingStart, setReadingStart] = useState<{ id: string; limit: number; size: number }>();
+  const releaseWindow = useCallback(() => setReadingStart(undefined), []);
+  const extendWindow = useCallback(() => {
+    setReadingStart((held) => held && { ...held, size: held.size + EARLIER_PAGE_SIZE });
+  }, []);
   // 默认只显示当前话题（最近一条话题分隔之后）；更早的话题折叠，按需展开。
   // 展开状态绑定到分隔消息本身：开启新话题或切换房间后自动重新折叠
   const [expandedTopicId, setExpandedTopicId] = useState<string>();
@@ -131,25 +139,46 @@ export function useMessageWindow({
       ),
     [participants],
   );
-  const hiddenCount = useMemo(
-    () =>
-      windowStart(
-        topicMessages,
-        visibleLimit,
-        (name) => humanNames.has(name.toLocaleLowerCase()),
-        invocationsByMessage,
-      ),
-    [topicMessages, visibleLimit, humanNames, invocationsByMessage],
-  );
+  const { hiddenCount, end } = useMemo(() => {
+    const isHuman = (name: string) => humanNames.has(name.toLocaleLowerCase());
+    if (readingStart) {
+      const held = topicMessages.findIndex((message) => message.id === readingStart.id);
+      if (held >= 0) {
+        // 翻旧消息从原首行向前数。下方只预留一页，靠近末尾时再挂载下一页，
+        // 避免长时间停留时无限追加节点，或大批消息挤走正在读的回执。
+        const rows = visibleLimit - readingStart.limit;
+        return {
+          hiddenCount: windowStart(topicMessages, rows, isHuman, invocationsByMessage, held),
+          end: Math.min(held + readingStart.size, topicMessages.length),
+        };
+      }
+    }
+    return {
+      hiddenCount: windowStart(topicMessages, visibleLimit, isHuman, invocationsByMessage),
+      end: topicMessages.length,
+    };
+  }, [topicMessages, visibleLimit, humanNames, invocationsByMessage, readingStart]);
   const timeline = useMemo(
-    () => buildTimeline(hiddenCount > 0 ? topicMessages.slice(hiddenCount) : topicMessages),
-    [topicMessages, hiddenCount],
+    () => buildTimeline(topicMessages.slice(hiddenCount, end)),
+    [topicMessages, hiddenCount, end],
   );
+  function holdWindow() {
+    const first = timeline[0]?.message;
+    if (first && first.id !== readingStart?.id)
+      setReadingStart({
+        id: first.id,
+        limit: visibleLimit,
+        size: timeline.length + EARLIER_PAGE_SIZE,
+      });
+  }
 
   return {
     invocationsByMessage,
     visibleLimit,
     setVisibleLimit,
+    holdWindow,
+    releaseWindow,
+    loadNewer: end < topicMessages.length ? extendWindow : undefined,
     expandedTopicId,
     setExpandedTopicId,
     currentTopic,
@@ -550,6 +579,8 @@ export function useMessageJump({
     const visible = currentMessages.filter((item) => item.sessionId === activeSessionId);
     const index = visible.indexOf(message);
     if (index < 0) return;
+    // 搜索、提醒或引用的目标可能在阅读窗口之后，先恢复按最新消息定位。
+    scroll.releaseWindow?.();
     setOpenMachineIds((current) => new Set(current).add(messageId));
     // 跳到折起来的群闲聊：先把那一段展开（搜索结果、引用、#message 链接都走这里）
     if (isGroupChatter(message))

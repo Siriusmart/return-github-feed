@@ -395,7 +395,10 @@ export function MessageList({
   const toggleTurnFold = (ids: string[], open: boolean) => {
     const list = messageListRef.current;
     if (list) turnScroll.current = { list, top: list.scrollTop };
-    if (!open) scroll.releaseBottomPin();
+    if (!open) {
+      scroll.releaseBottomPin();
+      win.holdWindow();
+    }
     updateExpandedTurnIds((current) => {
       const next = new Set(current);
       if (open) {

@@ -416,7 +416,13 @@ export function useRoomWorkspace({
       }),
     [currentRoomId, whiteboard, room.invocations, room.messages, username, isOwner, progressNow],
   );
-  const scroll = useMessageScroll({ messages, username, timeline });
+  const scroll = useMessageScroll({
+    messages,
+    username,
+    timeline,
+    releaseWindow: messageWindow.releaseWindow,
+    loadNewer: messageWindow.loadNewer,
+  });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
   const earlierMessages = useEarlierMessages({
     sessionId: session?.id ?? sessionId,

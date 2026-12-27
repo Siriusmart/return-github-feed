@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ChatMessage,
@@ -22,7 +31,7 @@ import {
   turnExpanded,
   turnProcessSummary,
 } from "./turn-fold";
-import type { MessageScroll } from "./use-message-scroll";
+import { useMessageScroll, type MessageScroll } from "./use-message-scroll";
 import { useMessageJump, useMessageWindow } from "./use-message-timeline";
 
 vi.mock("./shadow-content", () => ({
@@ -510,10 +519,19 @@ function makeListProps(
       releaseBottomPin,
     } as unknown as Props["scroll"],
     win: {
+      invocationsByMessage: undefined,
+      visibleLimit: 25,
+      setVisibleLimit: vi.fn(),
+      holdWindow: vi.fn(),
+      releaseWindow: vi.fn(),
+      loadNewer: undefined,
+      currentTopic: undefined,
+      expandedTopicId: undefined,
+      setExpandedTopicId: vi.fn(),
       hiddenCount: 0,
       earlierTopicCount: 0,
       timeline: buildTimeline(messages),
-    } as Props["win"],
+    },
     jump: {
       jumpToMessage: vi.fn(),
       jumpToProcess: vi.fn(),
@@ -674,6 +692,106 @@ describe("MessageList 同轮折叠与紧邻回执交互", () => {
       expect(releaseBottomPin).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([".turn-fold-toggle", ".message-receipt-toggle"])(
+    "两次点击 %s 之间收到新消息时保留窗口首行，回到底部后恢复跟随",
+    (selector) => {
+      function Chat({ messages }: { messages: ChatMessage[] }) {
+        const win = useMessageWindow({ messages, participants });
+        const scroll = useMessageScroll({
+          messages,
+          username: "rd",
+          timeline: win.timeline,
+          releaseWindow: win.releaseWindow,
+          loadNewer: win.loadNewer,
+        });
+        return <MessageList {...makeListProps(messages, { win, scroll })} />;
+      }
+      const history = Array.from({ length: 25 }, (_, i) =>
+        makeMsg("rd", i === 2 ? "长消息\n".repeat(8) : `历史 ${i}`),
+      );
+      const ask = makeMsg("rd", "任务");
+      const parent = { parentMessageId: ask.id };
+      const progress = makeMsg("Codex", "进度", { ...parent, kind: "progress" });
+      const result = makeMsg("Codex", "已完成", parent);
+      const receipt = makeCompactReceipt("Codex", "rd-agy", result);
+      const messages = [...history, ask, progress, result, receipt];
+      const { rerender } = render(<Chat messages={messages} />);
+      const list = document.querySelector<HTMLDivElement>(".message-list")!;
+      const toggle = list.querySelector(selector)!;
+      const first = () =>
+        list.querySelector("article[data-message-id]")?.getAttribute("data-message-id");
+      expect(first()).toBe(history[2]!.id);
+      Object.defineProperty(list, "scrollHeight", { value: 3000 });
+      list.scrollTop = 2200;
+      fireEvent.click(toggle);
+      const incoming = Array.from({ length: 30 }, (_, i) => makeMsg("rd-agy", `新消息 ${i}`));
+      for (const count of [1, 2, 30]) {
+        rerender(<Chat messages={[...messages, ...incoming.slice(0, count)]} />);
+        expect(first()).toBe(history[2]!.id);
+        expect(toggle.isConnected).toBe(true);
+        expect(toggle.getAttribute("aria-expanded")).toBe("true");
+        expect(screen.getByText(`新消息 ${count - 1}`)).toBeTruthy();
+      }
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(first()).toBe(history[2]!.id);
+      list.scrollTop = list.scrollHeight;
+      fireEvent.scroll(list);
+      expect(first()).toBe(incoming[5]!.id);
+      rerender(<Chat messages={[...messages, ...incoming, makeMsg("rd-agy", "最新")]} />);
+      expect(first()).toBe(incoming[6]!.id);
+    },
+  );
+
+  it("阅读期间向上翻仍能加载整页，保留的首行不跨话题或会话", () => {
+    const history = Array.from({ length: 180 }, () => makeMsg("rd", "历史"));
+    const { result, rerender } = renderHook(
+      (messages: ChatMessage[]) => {
+        const win = useMessageWindow({ messages });
+        const scroll = useMessageScroll({
+          messages,
+          username: "rd",
+          timeline: win.timeline,
+          releaseWindow: win.releaseWindow,
+          loadNewer: win.loadNewer,
+        });
+        return { win, scroll };
+      },
+      { initialProps: history },
+    );
+    act(() => {
+      result.current.scroll.releaseBottomPin();
+      result.current.win.holdWindow();
+    });
+    const incoming = Array.from({ length: 101 }, () => makeMsg("Codex", "新消息"));
+    rerender([...history, ...incoming.slice(0, 100)]);
+    expect(result.current.win.hiddenCount).toBe(155);
+    act(() => result.current.win.setVisibleLimit((n) => n + 100));
+    expect(result.current.win.hiddenCount).toBe(55);
+    const all = [...history, ...incoming];
+    rerender(all);
+    expect(result.current.win.hiddenCount).toBe(55);
+    expect(result.current.win.timeline.at(-1)?.message).toBe(incoming[99]);
+    expect(result.current.scroll.pendingNewMessages).toBe(101);
+    const list = document.createElement("div");
+    result.current.scroll.messageListRef.current = list;
+    Object.defineProperty(list, "scrollHeight", { value: 3000 });
+    list.scrollTop = 1500;
+    act(() => result.current.scroll.handleMessageListScroll());
+    expect(result.current.win.timeline.at(-1)?.message).toBe(incoming[99]);
+    list.scrollTop = 2900;
+    act(() => result.current.scroll.handleMessageListScroll());
+    expect(result.current.win.timeline.at(-1)?.message).toBe(incoming[100]);
+    expect(result.current.scroll.pendingNewMessages).toBe(101);
+    expect(result.current.win.loadNewer).toBeUndefined();
+    const topic = makeMsg("rd", "新话题", { kind: "topic" });
+    rerender([...all, topic]);
+    expect(result.current.win.timeline.map((entry) => entry.message)).toEqual([topic]);
+    act(() => result.current.scroll.restoreRoomScroll(undefined));
+    rerender(all);
+    expect(result.current.win.hiddenCount).toBe(all.length - 125);
+  });
 
   it("无结构化字段的旧紧凑回执点一次就显示原文", () => {
     const reply = makeMsg("Codex", "完成");
