@@ -41,7 +41,7 @@ import { feedbackInfo, hostDiagnostics } from "./feedback-info.js";
 import type { NpmUpdates } from "./npm-updates.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { userFs, userFsPromises } from "./user-fs.js";
 import { appendVary, staticCacheControl } from "./static-web.js";
 import { hostname, tmpdir } from "node:os";
@@ -982,12 +982,46 @@ function incidentGit(repo: string | undefined, running: string | undefined): Inc
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
-  const sandbox = options.sandbox === true;
   const app = Fastify({
     // 错误对象换成安全的写法：平台 SDK 的 axios 错误里有带 token 的请求头（见 log-safety.ts）
     logger: withSafeErrorLogging(options.logger ?? false),
     bodyLimit: LIMITS.maxClientPayloadBytes,
   });
+  if (
+    options.databasePath !== ":memory:" ||
+    (options.attachmentsDir != null && options.attachmentFilesDir != null)
+  ) {
+    return configureApp(app, options);
+  }
+
+  // 内存库的默认附件和原名副本共用本实例独占的临时目录。
+  // 只回收这里创建的根目录，显式指定的路径由调用方管理。
+  const root = userFs.mkdtempSync(path.resolve(tmpdir(), "hive-server-"));
+  const cleanup = async () => {
+    try {
+      await userFsPromises.rm(root, { recursive: true, force: true, maxRetries: 3 });
+    } catch (err) {
+      app.log.warn({ err }, "Failed to remove temporary attachment directory");
+    }
+  };
+  // onClose 按注册的逆序执行，让使用附件的服务先关闭。
+  app.addHook("onClose", cleanup);
+  try {
+    return await configureApp(app, options, root);
+  } catch (error) {
+    // 启动失败时调用方拿不到 app，没法调用 close。
+    await cleanup();
+    throw error;
+  }
+}
+
+async function configureApp(
+  app: FastifyInstance,
+  options: BuildAppOptions,
+  tempRoot?: string,
+): Promise<FastifyInstance> {
+  const sandbox = options.sandbox === true;
+  const databasePath = options.databasePath ?? "./data/hive.sqlite";
   slowOps.configure({ ...slowOpsSettingsFromEnv(), ...options.slowOps }, app.log);
   // 主线程卡顿检测：HTTP 处理函数同步跑的那一段记下路由名，卡住时说得出是哪个请求
   const stopStallWatch = slowOps.watchStalls();
@@ -1059,7 +1093,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     done();
   });
-  const database = new HiveDatabase(options.databasePath ?? "./data/hive.sqlite");
+  const database = new HiveDatabase(databasePath);
   const pluginRegistry = options.plugins
     ? new PluginRegistry({
         ...options.plugins,
@@ -1332,13 +1366,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         ? options.publicUrlDetected()
         : options.publicUrlDetected,
     );
-  const databasePath = options.databasePath ?? "./data/hive.sqlite";
+  const attachmentRoot = tempRoot ?? path.dirname(databasePath);
   const attachments = new AttachmentStore(database.connection(), {
-    dir:
-      options.attachmentsDir ??
-      (databasePath === ":memory:"
-        ? mkdtempSync(path.join(tmpdir(), "hive-attachments-"))
-        : path.join(path.dirname(databasePath), "attachments")),
+    dir: options.attachmentsDir ?? path.join(attachmentRoot, "attachments"),
     ...(options.roomAttachmentQuotaBytes !== undefined
       ? { roomQuotaBytes: options.roomAttachmentQuotaBytes }
       : {}),
@@ -2939,11 +2969,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       : options.openWithDefaultApp
         ? { openWithDefaultApp: options.openWithDefaultApp }
         : {}),
-    attachmentFilesDir:
-      options.attachmentFilesDir ??
-      (databasePath === ":memory:"
-        ? mkdtempSync(path.join(tmpdir(), "hive-files-"))
-        : path.join(path.dirname(databasePath), "files")),
+    attachmentFilesDir: options.attachmentFilesDir ?? path.join(attachmentRoot, "files"),
     // 产物 / 附件「用本机应用打开」「在访达中显示」：只认这个房间里随消息发出、没撤回的
     roomAttachment: (roomId, attachmentId) => {
       const item = attachments.get(attachmentId);
