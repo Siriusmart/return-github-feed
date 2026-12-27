@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { serverText, zhText, type ChatMessage, type Participant } from "@superhive/protocol";
+import {
+  serverText,
+  zhText,
+  type ChatMessage,
+  type Participant,
+  type ServerText,
+} from "@superhive/protocol";
 import type { CreateMessageInput, HiveDatabase } from "./database.js";
 import { checkRun, parseRunUrl, POLL_MS } from "./github-actions.js";
 import type { FetchFn } from "./proxy-fetch.js";
@@ -43,6 +49,7 @@ export class ActionsWatches {
     private readonly fetch: FetchFn,
     private readonly now: () => number,
     private readonly post: (agent: Participant, input: CreateMessageInput) => void,
+    private readonly formatDeadline: (iso: string) => ServerText,
   ) {
     this.db = database.connection();
     this.blockedUntil = Number(database.getSetting(BACKOFF_KEY)) || 0;
@@ -106,6 +113,11 @@ export class ActionsWatches {
       );
     }
     const result = await this.check(target);
+    if (result.kind === "unavailable") {
+      throw new ToolInputError(
+        "无法公开访问或核对这次 GitHub Actions 运行，结果未知，未创建跟踪。",
+      );
+    }
     if (result.kind !== "run" || this.stop.signal.aborted) {
       throw new ToolInputError(
         "GitHub 查询失败，结果未知，未创建跟踪。请核对运行链接、公开访问权限或稍后重试。",
@@ -142,10 +154,13 @@ export class ActionsWatches {
         return { watch, created: false };
       }
     }
-    const active = this.db
-      .prepare("SELECT count(*) AS n FROM actions_watches WHERE next_at IS NOT NULL")
-      .get() as { n: number };
-    if (active.n >= 10) throw new ToolInputError("已有 10 条 GitHub Actions 跟踪，请稍后重试。");
+    const conclusion = run.status === "completed" ? run.conclusion : null;
+    if (!conclusion) {
+      const active = this.db
+        .prepare("SELECT count(*) AS n FROM actions_watches WHERE next_at IS NOT NULL")
+        .get() as { n: number };
+      if (active.n >= 10) throw new ToolInputError("已有 10 条 GitHub Actions 跟踪，请稍后重试。");
+    }
     const watch: Watch = {
       id: randomUUID(),
       repository: target.repository,
@@ -161,7 +176,7 @@ export class ActionsWatches {
       headSha: run.head_sha,
       runUrl,
       deadline: new Date(this.now() + timeoutMinutes * 60_000).toISOString(),
-      status: "watching",
+      ...(conclusion ? { status: "completed", conclusion } : { status: "watching" }),
     };
     const data = JSON.stringify(watch);
     this.receipt(agent, parent.sessionId ?? "main", watch, () => {
@@ -171,16 +186,16 @@ export class ActionsWatches {
           id, room_id, scope, requester_id, agent_id, origin_id, run_key, data, next_at
         ) VALUES (?,?,?,?,?,?,?,?,?)`,
         )
-        .run(watch.id, ...scopeOf(task), parent.id, key, data, this.now() + POLL_MS);
+        .run(
+          watch.id,
+          ...scopeOf(task),
+          parent.id,
+          key,
+          data,
+          conclusion ? null : this.now() + POLL_MS,
+        );
     });
-    const row = { agent_id: agent.id, scope: parent.sessionId ?? "main", data };
-    return {
-      created: true,
-      watch:
-        run.status === "completed" && run.conclusion
-          ? this.finish(row, "completed", run.conclusion)
-          : watch,
-    };
+    return { created: true, watch };
   }
 
   // 消息和状态同事务提交。崩溃后要么仍待查询，要么回执已经在原会话内，不会再发一次。
@@ -189,7 +204,7 @@ export class ActionsWatches {
     const text = serverText(`actions.${key}`, {
       run: `${watch.repository} · ${watch.workflow} · ${watch.headSha.slice(0, 7)} · #${watch.runId} (run_attempt ${watch.runAttempt})`,
       url: watch.runUrl,
-      deadline: watch.deadline,
+      ...(key === "created" ? { deadline: this.formatDeadline(watch.deadline) } : {}),
       conclusion: watch.conclusion ?? "",
     });
     this.post(agent, {

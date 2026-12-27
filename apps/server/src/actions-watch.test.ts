@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { serverText } from "@superhive/protocol";
 import { ActionsWatches } from "./actions-watch.js";
 import { HiveDatabase } from "./database.js";
 import { parseRunUrl, POLL_MS } from "./github-actions.js";
@@ -37,6 +38,7 @@ function setup() {
       fetch,
       () => time,
       (agent, input) => db.createMessage(agent, input),
+      (time) => serverText("schedule.time", { time, timeZone: "UTC" }),
     );
     return { db, watches };
   };
@@ -141,12 +143,93 @@ describe("GitHub Actions watches", () => {
       .mockResolvedValueOnce(done("failure"))
       .mockResolvedValueOnce(done("success", 2));
     const first = await s.create();
+    expect(first.watch).toMatchObject({ status: "completed", conclusion: "failure" });
+    expect(s.messages().map((m) => m.text?.key)).toEqual(["actions.completed"]);
+    s.restart();
     expect(await s.create()).toMatchObject({ created: false, watch: { id: first.watch.id } });
     const second = await s.watches.create(() => s.task, runUrl + "/attempts/2", 30);
     expect(second.watch).toMatchObject({ runAttempt: 2, conclusion: "success" });
     expect(s.fetch.mock.calls[2]![0]).toBe(api + "/attempts/2");
-    expect(s.messages()).toHaveLength(4);
+    expect(s.messages().map((m) => m.text?.key)).toEqual([
+      "actions.completed",
+      "actions.completed",
+    ]);
+    await s.tick();
+    expect(s.fetch).toHaveBeenCalledTimes(3);
   });
+
+  it("commits a new completed watch and its only receipt together", async () => {
+    const s = setup();
+    s.fetch.mockImplementation(async () => done("success"));
+    s.db.connection().exec(`CREATE TRIGGER fail_watch BEFORE INSERT ON actions_watches
+        BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
+    await expect(s.create()).rejects.toThrow("simulated error");
+    expect(s.messages()).toEqual([]);
+    expect(s.watches.list(s.task)).toEqual([]);
+    s.db.connection().exec("DROP TRIGGER fail_watch");
+    const { watch } = await s.create();
+    expect(s.watches.list(s.task)).toEqual([watch]);
+    expect(s.messages().map((m) => m.text?.key)).toEqual(["actions.completed"]);
+  });
+
+  it("reports a plain 403 as unavailable without delaying other watches or leaking the body", async () => {
+    const s = setup();
+    await s.create();
+    s.fetch.mockResolvedValueOnce(Response.json({ ...run, run_attempt: 2 }));
+    await s.watches.create(() => s.main, runUrl + "/attempts/2", 30);
+    s.fetch.mockImplementation(async (url) =>
+      url.endsWith("/attempts/1")
+        ? Response.json(
+            { message: "Repository access blocked. Secret detail" },
+            { status: 403, headers: { "x-ratelimit-remaining": "17" } },
+          )
+        : done("success", 2),
+    );
+    await s.tick();
+    expect(s.watches.list(s.task)[0]!.status).toBe("unavailable");
+    expect(s.messages()[1]!.content).toContain("无法公开访问");
+    expect(s.messages()[1]!.content).not.toContain("Secret detail");
+    expect(s.watches.list(s.main)[0]).toMatchObject({ status: "completed", conclusion: "success" });
+    s.restart();
+    await s.tick();
+    expect(s.fetch).toHaveBeenCalledTimes(4);
+    s.fetch.mockResolvedValueOnce(new Response("Secret detail", { status: 403 }));
+    await expect(s.create()).rejects.toThrow("无法公开访问");
+    expect(s.fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([
+    { message: "You have exceeded a secondary rate limit.", seconds: 0 },
+    { message: "API rate limit exceeded for this address", seconds: 0 },
+    { message: "Too many requests", seconds: 480 },
+  ])(
+    "backs off a rate-limited 403 ($message) even with quota left",
+    async ({ message, seconds }) => {
+      const s = setup();
+      await s.create();
+      s.fetch.mockResolvedValueOnce(
+        Response.json(
+          { message },
+          {
+            status: 403,
+            headers: {
+              "x-ratelimit-remaining": "23",
+              ...(seconds ? { "retry-after": String(seconds) } : {}),
+            },
+          },
+        ),
+      );
+      await s.tick();
+      expect(s.messages()).toHaveLength(1);
+      s.restart();
+      await s.tick(Math.max(POLL_MS, seconds * 1000) - 1);
+      await expect(s.create()).rejects.toThrow("限流");
+      expect(s.fetch).toHaveBeenCalledTimes(2);
+      s.fetch.mockResolvedValueOnce(done("success"));
+      await s.tick(1);
+      expect(s.messages()[1]!.text?.key).toBe("actions.completed");
+    },
+  );
 
   it("persists global backoff, handles transient errors, and reports deadline expiry as unknown", async () => {
     const s = setup();
@@ -252,6 +335,7 @@ describe("GitHub Actions watches", () => {
     const s = setup();
     const { watch } = await s.create();
     const other = s.db.upsertParticipant({ roomId: "general", username: "Bob", type: "human" });
+    expect(s.watches.list({ ...s.task, requester: other })).toEqual([]);
     expect(() => s.watches.cancel({ ...s.task, requester: other }, watch.id)).toThrow();
     let reply!: (r: Response) => void;
     s.fetch.mockImplementationOnce(

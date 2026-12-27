@@ -7597,6 +7597,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         options.actionsFetch ?? proxiedFetch(serverProxy),
         clock,
         (agent, input) => createAndDispatchMessage(agent, input, { receipt: true }),
+        (iso) => scheduleTime(iso, serverTimeZone),
       );
 
   let scheduleTimer: NodeJS.Timeout | undefined;

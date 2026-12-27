@@ -65,12 +65,20 @@ export async function checkRun(
     const reset = Number(response.headers.get("x-ratelimit-reset")) * 1000;
     const exhausted = response.headers.get("x-ratelimit-remaining") === "0";
     const wait = Number(response.headers.get("retry-after")) * 1000;
-    const limited = response.status === 429 || exhausted || response.status === 403;
-    if (limited || wait > 0) {
+    let limited = response.status === 429 || exhausted || wait > 0;
+    // 二级限流可能只在 403 的 message 里说明，不能把普通权限拒绝当成全局限流。
+    if (response.status === 403 && !limited) {
+      const body = await response.json().catch(() => null);
+      if (signal.aborted) return { kind: "retry" };
+      limited =
+        typeof body?.message === "string" &&
+        /\b(?:secondary rate limit|rate limit exceeded)\b/i.test(body.message);
+    }
+    if (limited) {
       backoff(Math.max(now() + POLL_MS, now() + (wait || 0), exhausted ? reset || 0 : 0));
     }
     if (!response.ok) {
-      await response.body?.cancel();
+      if (!response.bodyUsed) await response.body?.cancel();
       return limited || response.status >= 500 || response.status === 408
         ? { kind: "retry" }
         : { kind: "unavailable" };
