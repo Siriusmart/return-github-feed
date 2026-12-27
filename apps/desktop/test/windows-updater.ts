@@ -220,6 +220,8 @@ try {
   assert.ok(existsSync(app(version)));
   const log = readFileSync(path.join(user, "updates/install.log"), "utf8");
   if (route === "local") {
+    assert.ok(proxy);
+    proxy.verifyResumed();
     assert.ok(stalled && verifying, "缺少停传或安装阶段");
     assert.match(log, /\.nupkg 下载断了.*用 Range 接着下/);
     assert.match(log, /\.nupkg 下载卡住了.*用 Range 接着下/);

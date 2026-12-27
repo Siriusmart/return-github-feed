@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { assertResumedBytes } from "../test/update-proxy.js";
 import {
   downloadText,
   downloadVerified,
@@ -131,6 +132,36 @@ describe("downloadVerified 断线续传", () => {
     expect(received).toEqual([...received].sort((a, b) => a - b));
     expect(received.at(-1)).toBe(data.length);
   });
+
+  it.each([0, 1, 2])(
+    "Windows 预检：两次续传中第 %i 次返回 200 时不能误报成功（0 表示均返回 206）",
+    async (restart) => {
+      let bytes = 0;
+      const server = await serve((req, res, n) => {
+        const ranges = n !== restart;
+        const start = ranges ? Number(req.headers.range?.match(/bytes=(\d+)-/)?.[1] ?? 0) : 0;
+        const cut = [75_000, 60_000][n];
+        bytes += cut ?? data.length - start;
+        respond(req, res, data, { ranges, ...(cut ? { cut } : {}) });
+      });
+      const dest = tempFile();
+      const retries: RetryInfo[] = [];
+      await downloadVerified(nodeFetch, server.url, dest, expected, () => undefined, {
+        retryDelaysMs: [5, 5],
+        idleTimeoutMs: 2_000,
+        onRetry: (info) => retries.push(info),
+      });
+      expect(readFileSync(dest).equals(data)).toBe(true);
+      expect(retries.map((info) => info.received)).toEqual([
+        75_000,
+        restart === 1 ? 60_000 : 135_000,
+      ]);
+      expect(server.seen.slice(1).every((req) => req.range)).toBe(true);
+      const verify = () => assertResumedBytes(data.length, bytes);
+      if (restart) expect(verify).toThrow("续传流量异常");
+      else expect(verify).not.toThrow();
+    },
+  );
 
   it("服务器不支持 Range（回 200）：清空重新从头下，文件照样对", async () => {
     const server = await serve((req, res, n) =>

@@ -1,8 +1,18 @@
 /** 只用于临时 Windows 上的更新实测。隧道只转发 GitHub 的 HTTPS 流量，不解密。 */
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import net from "node:net";
 import { Transform, type Duplex } from "node:stream";
+
+// 重试日志只说明发起了 Range 请求。若服务端回 200，轮询进度可能错过归零，
+// 但重新下载必然多传至少约 25%。给 TLS、RELEASES 及未写入文件的尾块留 10%。
+export function assertResumedBytes(size: number, bytes: number) {
+  assert.ok(
+    size > 0 && bytes >= size && bytes <= size * 1.1,
+    `续传流量异常：安装包 ${size} 字节，重试期间共收到 ${bytes} 字节`,
+  );
+}
 
 export async function startUpdateProxy(size: number) {
   const proxy = createServer((_req, res) => res.writeHead(405).end());
@@ -73,6 +83,10 @@ export async function startUpdateProxy(size: number) {
     interruptNextDownload() {
       bytes = 0;
       phase = "drop";
+    },
+    verifyResumed() {
+      assert.equal(phase, "pass", "缺少断线或停传");
+      assertResumedBytes(size, bytes);
     },
     close() {
       proxy.close();
