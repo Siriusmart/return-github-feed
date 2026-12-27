@@ -1805,6 +1805,12 @@ button.message-quote:hover {
   font-size: var(--text-xs);
 }
 
+/* 末条收起时给按钮下方留出新消息提示的位置，让复点和键盘焦点都留在列表里。
+   状态条也算在最小高度内，已有足够内容时不再加空白。 */
+.message-receipt-fold[data-tail] {
+  min-block-size: calc(1.5em + var(--jump-row-height));
+}
+
 .message-receipt-toggle {
   display: inline-flex;
   align-items: center;

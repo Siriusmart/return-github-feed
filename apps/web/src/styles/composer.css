@@ -213,12 +213,20 @@
   opacity: 0.5;
 }
 
+/* 回底按钮和末条回执共用这一行的尺寸，含上下间距。 */
+.chat-main {
+  --jump-button-size: 36px;
+  --jump-gap-before: 4px;
+  --jump-gap-after: 8px;
+  --jump-row-height: calc(var(--jump-gap-before) + var(--jump-button-size) + var(--jump-gap-after));
+}
+
 /* 翻阅历史时在输入框上方单独占一行。不能覆盖最后一行消息的「更多」等操作。 */
 .jump-to-bottom,
 .jump-pill {
   display: block;
-  height: 36px;
-  margin: 4px auto 8px;
+  height: var(--jump-button-size);
+  margin: var(--jump-gap-before) auto var(--jump-gap-after);
   border: 0;
   background: var(--bg-elevated);
   color: var(--text);
@@ -227,7 +235,7 @@
 }
 
 .jump-to-bottom {
-  width: 36px;
+  width: var(--jump-button-size);
   display: grid;
   place-items: center;
   border-radius: 50%;

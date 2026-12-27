@@ -98,6 +98,7 @@ export function TurnProcessBar({
 export function MergedReceiptFold({
   hostMessageId,
   receiptEntries,
+  atEnd,
   open,
   onToggle,
   surfacedInvocations,
@@ -105,6 +106,7 @@ export function MergedReceiptFold({
 }: {
   hostMessageId: string;
   receiptEntries: readonly TimelineEntry[];
+  atEnd: boolean;
   open: boolean;
   onToggle: () => void;
   /** 收起态下需要直接露出的回执下游调用状态（排队、失败、待决定或无回复） */
@@ -135,7 +137,11 @@ export function MergedReceiptFold({
     .join("\n");
 
   return (
-    <div className={`message-receipt-fold${open ? " open" : ""}`} data-receipt-host={hostMessageId}>
+    <div
+      className={`message-receipt-fold${open ? " open" : ""}`}
+      data-receipt-host={hostMessageId}
+      data-tail={(atEnd && !open) || undefined}
+    >
       <Tooltip content={tooltip}>
         <Pressable
           className="message-receipt-toggle"

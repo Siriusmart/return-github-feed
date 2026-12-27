@@ -1051,6 +1051,11 @@ export function MessageList({
                       <MergedReceiptFold
                         hostMessageId={host.id}
                         receiptEntries={receiptEntries}
+                        atEnd={
+                          index === displayItems.length - 1 &&
+                          pendingMessages.length === 0 &&
+                          hoistedCards.length === 0
+                        }
                         open={receiptOpen}
                         onToggle={() => toggleTurnFold(receiptIds, receiptOpen)}
                         surfacedInvocations={

@@ -108,6 +108,8 @@ describe("列表自己变矮（输入框上方的胶囊冒出来、输入框变�
 it("「回到底部」与新消息提示在输入框上方等高占位，不浮在消息操作上", () => {
   const style = document.createElement("style");
   style.textContent = readFileSync(path.join(import.meta.dirname, "styles/composer.css"), "utf8");
+  const main = document.createElement("div");
+  main.className = "chat-main";
   const composer = document.createElement("div");
   composer.className = "composer";
   const jump = document.createElement("button");
@@ -115,18 +117,22 @@ it("「回到底部」与新消息提示在输入框上方等高占位，不浮�
   const pill = document.createElement("button");
   pill.className = "jump-pill";
   document.head.append(style);
-  document.body.append(composer);
+  main.append(composer);
+  document.body.append(main);
   try {
     composer.append(jump);
     const arrow = getComputedStyle(jump);
     expect(arrow.position).not.toMatch(/absolute|fixed/);
-    expect(parseFloat(arrow.height)).toBeGreaterThan(0);
+    // jsdom 保留 var(...)，从消息列表和输入区共同的父级读取实际尺寸。
+    const size = getComputedStyle(main).getPropertyValue("--jump-button-size");
+    expect(parseFloat(size)).toBeGreaterThan(0);
+    expect(arrow.height.replace("var(--jump-button-size)", size)).toBe(size);
     composer.append(pill);
     expect(getComputedStyle(jump).display).toBe("none");
     expect(getComputedStyle(pill).position).not.toMatch(/absolute|fixed/);
     expect(getComputedStyle(pill).height).toBe(arrow.height);
   } finally {
-    composer.remove();
+    main.remove();
     style.remove();
   }
 });

@@ -744,6 +744,29 @@ describe("MessageList 同轮折叠与紧邻回执交互", () => {
     },
   );
 
+  it("只有末条收起的回执为新消息提示留位，来信后收起仍保持原按钮焦点", () => {
+    const result = makeMsg("Codex", "复验完成");
+    const receipt = makeCompactReceipt("Codex", "rd-agy", result);
+    const stopped = makeInvocation(receipt.id, "rd-agy", { status: "cancelled" });
+    const messages = [result, receipt];
+    const view = (items: ChatMessage[]) => (
+      <MessageList {...makeListProps(items, { invocationList: [stopped] })} />
+    );
+    const { rerender } = render(view(messages));
+    const reserved = () => document.querySelector(".message-receipt-fold[data-tail]");
+    const toggle = document.querySelector<HTMLButtonElement>(".message-receipt-toggle")!;
+    expect(reserved()?.contains(toggle)).toBe(true);
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(reserved()).toBeNull();
+    rerender(view([...messages, makeMsg("rd", "下一条")]));
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(toggle);
+    expect(reserved()).toBeNull();
+  });
+
   it("阅读期间向上翻仍能加载整页，保留的首行不跨话题或会话", () => {
     const history = Array.from({ length: 180 }, () => makeMsg("rd", "历史"));
     const { result, rerender } = renderHook(
