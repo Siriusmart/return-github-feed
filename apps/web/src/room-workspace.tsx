@@ -246,6 +246,8 @@ export function useRoomWorkspace({
   const [openMachineIds, setOpenMachineIds] = useState<ReadonlySet<string>>(new Set());
   // 飞书群闲聊默认折成一行；展开的那几段记下段里的消息 id（换房间回来还展开着，刷新后收起）
   const [expandedChatterIds, setExpandedChatterIds] = useState<ReadonlySet<string>>(new Set());
+  // 同轮 Agent 过程与紧邻紧凑回执默认收拢；点开或跳转展开的记下其中消息 id
+  const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
   const pendingRef = useRef<PendingMessages | undefined>(undefined);
   const share = useShareSelection({ messages, currentRoomId, currentRoomName });
   /** 访客在这个房间自己那一行（成员列表里的）：期限、能不能看工作区文件以它为准，房主改了马上跟着变 */
@@ -393,7 +395,7 @@ export function useRoomWorkspace({
     currentRoom?.leadAgent?.toLocaleLowerCase() === participant.username.toLocaleLowerCase();
   // 主 Agent 被删掉后服务端不再派给它：输入框不再这么提示
   const currentLeadAgent = participants.find(isLeadAgent)?.username;
-  const messageWindow = useMessageWindow({ messages });
+  const messageWindow = useMessageWindow({ messages, invocations, participants });
   const { visibleLimit, setVisibleLimit, setExpandedTopicId, currentTopic, timeline } =
     messageWindow;
   // 「在做」超过 1 天没更新要标灰：房间整天没动静时也得重算，每 10 分钟走一次
@@ -561,6 +563,7 @@ export function useRoomWorkspace({
     setExpandedTopicId,
     setOpenMachineIds,
     setExpandedChatterIds,
+    setExpandedTurnIds,
     closeMobilePanel,
     setError,
     setGotoNotice,
@@ -921,6 +924,8 @@ export function useRoomWorkspace({
     setOpenMachineIds,
     expandedChatterIds,
     setExpandedChatterIds,
+    expandedTurnIds,
+    setExpandedTurnIds,
     pendingRef,
     pendingMessages,
     share,
@@ -1170,6 +1175,8 @@ export function RoomWorkspace({
     setOpenMachineIds,
     expandedChatterIds,
     setExpandedChatterIds,
+    expandedTurnIds,
+    setExpandedTurnIds,
     pendingMessages,
     share,
     workspaceOpen,
@@ -1426,6 +1433,8 @@ export function RoomWorkspace({
               setOpenMachineIds={setOpenMachineIds}
               expandedChatterIds={expandedChatterIds}
               setExpandedChatterIds={setExpandedChatterIds}
+              expandedTurnIds={expandedTurnIds}
+              setExpandedTurnIds={setExpandedTurnIds}
               openSenderMenu={openSenderMenu}
               openContextMenu={setContextMenu}
               locateMessageFromMarkdown={locateMessageFromMarkdown}

@@ -673,6 +673,41 @@ export function withoutFinalReply(steps: readonly TraceStep[], replyText?: strin
   return steps.filter((step) => step !== lastText);
 }
 
+/** 计算单轮调用回顾的异常结果、过程汇总与耗时（供 TraceRecap 与同轮折叠过程栏共用） */
+export function traceRecapParts(
+  invocation: Invocation,
+  steps: readonly TraceStep[],
+  now: number,
+): { outcome?: string; traceText?: string; durationText?: string } {
+  const start = Date.parse(invocation.startedAt ?? invocation.createdAt);
+  const end = Date.parse(invocation.finishedAt ?? invocation.updatedAt);
+  const total = Number.isFinite(start) && Number.isFinite(end) ? end - start : 0;
+  const outcome = needsDecision(invocation) ? t("等你决定") : outcomeLabels[invocation.status]?.();
+  const traceText = steps.length > 0 ? traceSummary(steps, now) : "";
+  const durationText = total > 0 ? t("用时 {0}", { 0: formatDuration(total) }) : undefined;
+  return {
+    ...(outcome ? { outcome } : {}),
+    ...(traceText ? { traceText } : {}),
+    ...(durationText ? { durationText } : {}),
+  };
+}
+
+/** 展开态的执行过程正文（与 TraceRecap 共用，供同轮折叠过程栏在展开后复用） */
+export function TraceRecapBody({
+  invocation,
+  steps: allSteps,
+  replyText,
+}: {
+  invocation: Invocation;
+  steps: readonly TraceStep[];
+  replyText?: string | undefined;
+}) {
+  const steps = withoutFinalReply(allSteps, replyText);
+  const now = useTraceClock(invocation);
+  if (!steps.length) return null;
+  return <CardBody invocation={invocation} steps={steps} now={now} />;
+}
+
 export function TraceRecap({
   invocation,
   steps: allSteps,
@@ -697,17 +732,8 @@ export function TraceRecap({
     onOpenChange?.(next);
   };
   const now = useTraceClock(invocation);
-  const start = Date.parse(invocation.startedAt ?? invocation.createdAt);
-  const end = Date.parse(invocation.finishedAt ?? invocation.updatedAt);
-  const total = Number.isFinite(start) && Number.isFinite(end) ? end - start : 0;
-  const outcome = needsDecision(invocation) ? t("等你决定") : outcomeLabels[invocation.status]?.();
-  const summary = [
-    outcome,
-    traceSummary(steps, now),
-    total > 0 ? t("用时 {0}", { 0: formatDuration(total) }) : undefined,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const { outcome, traceText, durationText } = traceRecapParts(invocation, steps, now);
+  const summary = [outcome, traceText, durationText].filter(Boolean).join(" · ");
   return (
     <div className={`trace-recap${open ? " open" : ""}`} data-invocation-id={invocation.id}>
       <Pressable className="trace-recap-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>

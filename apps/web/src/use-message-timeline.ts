@@ -14,6 +14,7 @@ import {
   type Invocation,
   type MessagesResponse,
   type MetaResponse,
+  type Participant,
 } from "@superhive/protocol";
 import { attentionKind, attentionTarget, unloadedQuestion } from "./attention";
 import { fetchLatestAgentMessage, findLatestAgentMessage } from "./agent-latest-message";
@@ -22,6 +23,8 @@ import type { ProgressTarget } from "./progress";
 import { t } from "./i18n";
 import { mergeMessages, buildTimeline, type TimelineEntry } from "./timeline";
 import { windowStart } from "./chatter-fold";
+import { groupInvocationsByMessage } from "./invocations";
+import { compactReceiptMeta, isTurnProcessMessage } from "./turn-fold";
 import type { MessageScroll } from "./use-message-scroll";
 
 /** 跳转时短暂高亮的「另一头」：消息和调用（状态条、过程卡）各一组 */
@@ -89,7 +92,15 @@ function revealMessage(
 }
 
 /** 消息列表的渲染窗口：只挂载当前话题里最近的一段，更早的按需展开 */
-export function useMessageWindow({ messages }: { messages: ChatMessage[] }) {
+export function useMessageWindow({
+  messages,
+  invocations,
+  participants,
+}: {
+  messages: ChatMessage[];
+  invocations?: ReadonlyMap<string, Invocation>;
+  participants?: readonly Participant[];
+}) {
   // 渲染窗口：只挂载最近的一段消息，重房间切换时的同步提交成本与内存尖峰被限定为常量；
   // 更早的消息按需点击展开（数据仍全量在 messages 中，仅渲染被窗口化）
   const [visibleLimit, setVisibleLimit] = useState(25);
@@ -108,10 +119,27 @@ export function useMessageWindow({ messages }: { messages: ChatMessage[] }) {
     () => (earlierTopicCount > 0 ? messages.slice(earlierTopicCount) : messages),
     [messages, earlierTopicCount],
   );
-  // visibleLimit 数的是行：一段连续的群闲聊折起来只占一行（见 chatter-fold.ts）
+  // 计行和消息列表共用调用分组，避免把运行中的进度当作已经收起。
+  const invocationsByMessage = useMemo(
+    () => invocations && groupInvocationsByMessage(invocations),
+    [invocations],
+  );
+  const humanNames = useMemo(
+    () =>
+      new Set(
+        participants?.filter((p) => p.type === "human").map((p) => p.username.toLocaleLowerCase()),
+      ),
+    [participants],
+  );
   const hiddenCount = useMemo(
-    () => windowStart(topicMessages, visibleLimit),
-    [topicMessages, visibleLimit],
+    () =>
+      windowStart(
+        topicMessages,
+        visibleLimit,
+        (name) => humanNames.has(name.toLocaleLowerCase()),
+        invocationsByMessage,
+      ),
+    [topicMessages, visibleLimit, humanNames, invocationsByMessage],
   );
   const timeline = useMemo(
     () => buildTimeline(hiddenCount > 0 ? topicMessages.slice(hiddenCount) : topicMessages),
@@ -119,6 +147,7 @@ export function useMessageWindow({ messages }: { messages: ChatMessage[] }) {
   );
 
   return {
+    invocationsByMessage,
     visibleLimit,
     setVisibleLimit,
     expandedTopicId,
@@ -148,6 +177,7 @@ export function useMessageJump({
   setExpandedTopicId,
   setOpenMachineIds,
   setExpandedChatterIds,
+  setExpandedTurnIds,
   closeMobilePanel,
   setError,
   setGotoNotice,
@@ -171,6 +201,7 @@ export function useMessageJump({
   setExpandedTopicId: Dispatch<SetStateAction<string | undefined>>;
   setOpenMachineIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
   setExpandedChatterIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setExpandedTurnIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
   closeMobilePanel: (restoreFocus?: boolean) => void;
   setError: Dispatch<SetStateAction<string | undefined>>;
   setGotoNotice: Dispatch<SetStateAction<string | undefined>>;
@@ -523,6 +554,9 @@ export function useMessageJump({
     // 跳到折起来的群闲聊：先把那一段展开（搜索结果、引用、#message 链接都走这里）
     if (isGroupChatter(message))
       setExpandedChatterIds((current) => new Set(current).add(messageId));
+    // 跳到折进同轮过程的进度/委派，或并入结果消息的紧凑回执：先把对应折叠块展开
+    if (isTurnProcessMessage(message) || compactReceiptMeta(message))
+      setExpandedTurnIds?.((current) => new Set(current).add(messageId));
     const topic = currentTopicRef.current;
     if (topic && index < topic.index) setExpandedTopicId(topic.id);
     const needed = visible.length - index;

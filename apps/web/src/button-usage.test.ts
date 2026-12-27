@@ -135,6 +135,9 @@ const RAW_BUTTON_CLASSES = new Set([
   "trace-recap-toggle",
   // 飞书群闲聊折成的一行：整行点开、收起
   "chatter-fold-toggle",
+  // 同轮 Agent 过程折叠栏、并入结果消息的紧凑回执：整行点开、收起，和 trace-recap-toggle / chatter-fold-toggle 同款
+  "turn-fold-toggle",
+  "message-receipt-toggle",
   // 看图：大图上的半透明浮层控件
   "attachment-lightbox-nav",
   "attachment-lightbox-zoom",

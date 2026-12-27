@@ -49,7 +49,7 @@ import { QuestionOptions, QuestionWithdrawnNote } from "./question-options";
 import { messageBodyContent } from "./server-text";
 import type { GuestAccess } from "./access-gate";
 import { MessageAttachments } from "./attachments";
-import { useLiveCards } from "./live-cards";
+import { useLiveCards, type LiveCard } from "./live-cards";
 import { IM_CHANNEL_LABELS } from "./im-api";
 import { t } from "./i18n";
 import type { TimeFormat } from "./app-storage";
@@ -66,6 +66,8 @@ import {
 } from "./message-time";
 import { foldExpanded, foldTimeline } from "./chatter-fold";
 import { ChatterFold } from "./chatter-fold-row";
+import { mergeTurnEntries, turnExpanded, type DisplayItem } from "./turn-fold";
+import { MergedReceiptFold, TurnProcessBar } from "./turn-fold-row";
 import type { PendingMessage } from "./pending-messages";
 import { MessageMarkdown } from "./message-markdown-lazy";
 import { MentionMembers } from "./message-mention";
@@ -106,6 +108,21 @@ import type { SeenTarget } from "./attention-alerts";
 import { useSeenOnScreen } from "./seen-on-screen";
 
 const noSeenTargets: readonly SeenTarget[] = [];
+
+/** 过程和回执收起后，仍显示进行中、待处理及没有回复正文的状态条。 */
+function needsSurfacedTurnChip(invocation: Invocation): boolean {
+  if (invocation.resolution) return false;
+  return (
+    invocation.status === "queued" ||
+    invocation.status === "running" ||
+    invocation.status === "cancelling" ||
+    invocation.status === "waiting_human" ||
+    invocation.status === "blocked" ||
+    invocation.status === "failed" ||
+    invocation.status === "timed_out" ||
+    (invocation.status === "completed" && !invocation.replyMessageId)
+  );
+}
 
 function DateDivider({ at, now }: { at: string; now: Date }) {
   return (
@@ -205,6 +222,8 @@ export function MessageList({
   setOpenMachineIds,
   expandedChatterIds = noExpandedChatter,
   setExpandedChatterIds,
+  expandedTurnIds,
+  setExpandedTurnIds,
   openSenderMenu,
   openContextMenu,
   locateMessageFromMarkdown,
@@ -258,6 +277,9 @@ export function MessageList({
   /** 展开着的飞书群闲聊：段里任何一条在这里就算这段展开着（见 chatter-fold.ts） */
   expandedChatterIds?: ReadonlySet<string>;
   setExpandedChatterIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  /** 展开着的同轮折叠过程或并入的紧凑回执：组里任一条在这里就算展开着（见 turn-fold.ts） */
+  expandedTurnIds?: ReadonlySet<string>;
+  setExpandedTurnIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
   openSenderMenu: SenderMenuOpener;
   /** 消息、执行中卡片的右键菜单：和成员右键用同一个菜单组件 */
   openContextMenu: MenuOpener;
@@ -327,7 +349,10 @@ export function MessageList({
     () => new Map(participants.map((member) => [member.username.toLocaleLowerCase(), member])),
     [participants],
   );
-  const invocationsByMessage = useMemo(() => groupInvocationsByMessage(invocations), [invocations]);
+  const invocationsByMessage = useMemo(
+    () => win.invocationsByMessage ?? groupInvocationsByMessage(invocations),
+    [win.invocationsByMessage, invocations],
+  );
   const recalledMessageIds = useMemo(
     () => new Set(messages.filter((message) => message.deletedAt).map((message) => message.id)),
     [messages],
@@ -357,6 +382,12 @@ export function MessageList({
   );
   // 展开着的「这一轮过程」回顾：回复的右键「看这一轮过程」从这里打开
   const [openRecapIds, setOpenRecapIds] = useState<ReadonlySet<string>>(() => new Set());
+  // 未从外部受控时（例如独立单测）在本地维护同轮过程与紧邻回执的展开集合
+  const [localExpandedTurnIds, setLocalExpandedTurnIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const effectiveExpandedTurnIds = expandedTurnIds ?? localExpandedTurnIds;
+  const updateExpandedTurnIds = setExpandedTurnIds ?? setLocalExpandedTurnIds;
   const setRecapOpen = useCallback((invocationId: string, open: boolean) => {
     setOpenRecapIds((current) => {
       if (current.has(invocationId) === open) return current;
@@ -369,6 +400,7 @@ export function MessageList({
   /** 展开回复上方的过程回顾并滚到它 */
   const revealRecap = useCallback(
     (invocationId: string) => {
+      scroll.releaseBottomPin();
       setRecapOpen(invocationId, true);
       window.requestAnimationFrame(() => {
         const list = messageListRef.current;
@@ -378,7 +410,26 @@ export function MessageList({
           ?.scrollIntoView({ block: "nearest" });
       });
     },
-    [setRecapOpen, messageListRef],
+    [scroll, setRecapOpen, messageListRef],
+  );
+  /** 展开同轮折叠过程栏并滚到它（回复右键「看这一轮过程」） */
+  const revealTurnProcess = useCallback(
+    (hostMessageId: string, firstProcessId: string, invocationId?: string) => {
+      scroll.releaseBottomPin();
+      updateExpandedTurnIds((current) => {
+        if (current.has(firstProcessId)) return current;
+        return new Set(current).add(firstProcessId);
+      });
+      if (invocationId) setRecapOpen(invocationId, true);
+      window.requestAnimationFrame(() => {
+        const list = messageListRef.current;
+        const root = list?.shadowRoot ?? list;
+        root
+          ?.querySelector<HTMLElement>(`.turn-fold[data-turn-host="${hostMessageId}"]`)
+          ?.scrollIntoView({ block: "nearest" });
+      });
+    },
+    [scroll, updateExpandedTurnIds, setRecapOpen, messageListRef],
   );
   const traceAllowed = !guest || guest.showTrace !== false;
   // 访客邀请没开「可以 @ Agent」时，菜单里不给 @ Agent、引用 Agent 也不自动补 @
@@ -640,35 +691,53 @@ export function MessageList({
   const today = useToday();
   const timeOptions = useMemo(() => ({ now: today, timeFormat }), [today, timeFormat]);
   /**
-   * 时间线里的一条消息。separated：和上一条隔开了（上一条下面挂着过程卡、上面是一段群闲聊），
-   * 重新带上头像和名字；withDivider：跨天时在前面画日期分隔线（折叠段自己画，段里的不再画）
+   * 时间线里的一条消息。separated：和上一条隔开了（上一条下面挂着过程卡、上面是一段群闲聊或折叠过程），
+   * 重新带上头像和名字；withDivider：跨天时在前面画日期分隔线（折叠段自己画，段里的不再画）；
+   * suppressCards：折进同轮过程或回执的消息，其活动过程卡由宿主条目统一挂在底部，避免重复挂载；
+   * suppressRecap：宿主消息上方已由 TurnProcessBar 合并展示过程时，不再另画单独的 TraceRecap。
    */
   const renderEntry = (
     { message, newDay, grouped: groupedWithPrevious }: TimelineEntry,
-    { separated = false, withDivider = true }: { separated?: boolean; withDivider?: boolean } = {},
+    {
+      separated = false,
+      withDivider = true,
+      suppressCards = false,
+      suppressRecap = false,
+      extraInvocations = [],
+      onRevealTurnProcess,
+    }: {
+      separated?: boolean;
+      withDivider?: boolean;
+      suppressCards?: boolean;
+      suppressRecap?: boolean;
+      extraInvocations?: Invocation[];
+      onRevealTurnProcess?: (() => void) | undefined;
+    } = {},
   ) => {
     const grouped = groupedWithPrevious && !separated;
     const target = questionTargets.get(message.id);
-    const remaining = (invocationsByMessage.get(message.id) ?? []).filter(
-      (item) => !inlineIds.has(item.id),
-    );
+    const remaining = [
+      ...(invocationsByMessage.get(message.id) ?? []).filter((item) => !inlineIds.has(item.id)),
+      ...extraInvocations,
+    ];
     return (
       <Fragment key={message.id}>
         {withDivider && newDay && <DateDivider at={message.createdAt} now={today} />}
-        {(() => {
-          // 这条是某次调用的回复：上方收着这一轮的过程（只在内存里，刷新后没有）
-          const source = message.deletedAt ? undefined : invocationByReply.get(message.id);
-          const steps = source ? traces.get(source.id) : undefined;
-          return source && steps?.length ? (
-            <TraceRecap
-              invocation={source}
-              steps={steps}
-              replyText={message.content}
-              open={openRecapIds.has(source.id)}
-              onOpenChange={(open) => setRecapOpen(source.id, open)}
-            />
-          ) : null;
-        })()}
+        {!suppressRecap &&
+          (() => {
+            // 这条是某次调用的回复：上方收着这一轮的过程（只在内存里，刷新后没有）
+            const source = message.deletedAt ? undefined : invocationByReply.get(message.id);
+            const steps = source ? traces.get(source.id) : undefined;
+            return source && steps?.length ? (
+              <TraceRecap
+                invocation={source}
+                steps={steps}
+                replyText={message.content}
+                open={openRecapIds.has(source.id)}
+                onOpenChange={(open) => setRecapOpen(source.id, open)}
+              />
+            ) : null;
+          })()}
         {message.kind === "topic" ? (
           <div className="topic-divider" role="separator" data-message-id={message.id}>
             <span>
@@ -726,6 +795,7 @@ export function MessageList({
             canMentionAgents={canMentionAgents}
             guestName={guest ? username : undefined}
             revealRecap={revealRecap}
+            onRevealTurnProcess={onRevealTurnProcess}
             releaseBottomPin={scroll.releaseBottomPin}
             locateMessageFromMarkdown={locateMessageFromMarkdown}
             onRecordTodo={onRecordTodo}
@@ -737,11 +807,32 @@ export function MessageList({
           />
         )}
         {/* 在处理这条消息的 Agent：过程卡就挂在它下面，回复出来后收成回复上方的一行 */}
-        {cardsUnder.get(message.id)?.map(renderLiveCard)}
+        {!suppressCards && cardsUnder.get(message.id)?.map(renderLiveCard)}
       </Fragment>
     );
   };
-  const foldedTimeline = useMemo(() => foldTimeline(timeline), [timeline]);
+  const displayItems = useMemo(
+    () =>
+      mergeTurnEntries(
+        foldTimeline(timeline),
+        (name) => membersByName.get(name.toLocaleLowerCase())?.type === "human",
+        invocationsByMessage,
+      ),
+    [timeline, membersByName, invocationsByMessage],
+  );
+  const cardsForItem = (item: DisplayItem): LiveCard[] => {
+    if (item.type === "fold") return [];
+    const seen = new Set<string>();
+    const cards: LiveCard[] = [];
+    for (const part of [...item.processEntries, item.entry, ...item.receiptEntries]) {
+      for (const card of cardsUnder.get(part.message.id) ?? []) {
+        if (seen.has(card.invocation.id)) continue;
+        seen.add(card.invocation.id);
+        cards.push(card);
+      }
+    }
+    return cards;
+  };
   return (
     <div
       ref={(element) => {
@@ -841,13 +932,149 @@ export function MessageList({
                 <div className="load-earlier-status">{t("已经是最早的消息了")}</div>
               )
             )}
-            {foldedTimeline.map((item, index) => {
-              const before = foldedTimeline[index - 1];
-              // 上一条消息下面挂着过程卡、上面是一段群闲聊时，这一条和它隔开了：重新带上头像和名字
+            {displayItems.map((item, index) => {
+              const before = displayItems[index - 1];
+              // 上一条消息下面挂着过程卡、并入了回执，或上面是一段群闲聊时，这一条和它隔开了：重新带上头像和名字
               const separated =
                 before?.type === "fold" ||
-                (before?.type === "entry" && cardsUnder.has(before.entry.message.id));
-              if (item.type === "entry") return renderEntry(item.entry, { separated });
+                (before?.type === "entry" &&
+                  (cardsForItem(before).length > 0 || before.receiptEntries.length > 0)) ||
+                (item.type === "entry" && item.processEntries.length > 0);
+              if (item.type === "entry") {
+                const { entry, processEntries, receiptEntries, newDay } = item;
+                if (processEntries.length === 0 && receiptEntries.length === 0) {
+                  return renderEntry(entry, { separated });
+                }
+                const host = entry.message;
+                const source = host.deletedAt ? undefined : invocationByReply.get(host.id);
+                const traceSteps = source ? traces.get(source.id) : undefined;
+                const processIds = processEntries.map((step) => step.message.id);
+                const processOpen =
+                  processEntries.length > 0 &&
+                  (turnExpanded(processIds, effectiveExpandedTurnIds) ||
+                    (source !== undefined && openRecapIds.has(source.id)));
+                const receiptIds = receiptEntries.map((receipt) => receipt.message.id);
+                const receiptOpen =
+                  receiptEntries.length > 0 && turnExpanded(receiptIds, effectiveExpandedTurnIds);
+                const hoistedCards = cardsForItem(item);
+                const surfacedProcessInvocations =
+                  processEntries.length > 0 && !processOpen
+                    ? processEntries.flatMap((step) =>
+                        (invocationsByMessage.get(step.message.id) ?? []).filter(
+                          (inv) => !inlineIds.has(inv.id) && needsSurfacedTurnChip(inv),
+                        ),
+                      )
+                    : [];
+                const surfacedReceiptInvocations =
+                  receiptEntries.length > 0 && !receiptOpen
+                    ? receiptEntries.flatMap((receipt) =>
+                        (invocationsByMessage.get(receipt.message.id) ?? []).filter(
+                          (inv) => !inlineIds.has(inv.id) && needsSurfacedTurnChip(inv),
+                        ),
+                      )
+                    : [];
+                const surfacedReceiptRecaps = surfacedReceiptInvocations.filter(
+                  (inv) =>
+                    !inv.messageRecalled &&
+                    !inv.replyMessageId &&
+                    !showsLiveCard(inv) &&
+                    inv.status !== "queued" &&
+                    Boolean(traces.get(inv.id)?.length),
+                );
+                return (
+                  <Fragment key={host.id}>
+                    {newDay && <DateDivider at={host.createdAt} now={today} />}
+                    {processEntries.length > 0 && (
+                      <TurnProcessBar
+                        hostMessageId={host.id}
+                        agentName={host.senderName}
+                        processEntries={processEntries}
+                        invocation={source}
+                        traceSteps={traceSteps}
+                        replyText={host.content}
+                        traceAllowed={traceAllowed}
+                        open={processOpen}
+                        timeOptions={timeOptions}
+                        onToggle={() => {
+                          if (!processOpen) scroll.releaseBottomPin();
+                          updateExpandedTurnIds((current) => {
+                            const next = new Set(current);
+                            if (processOpen) {
+                              for (const id of processIds) next.delete(id);
+                            } else if (processIds[0]) {
+                              next.add(processIds[0]);
+                            }
+                            return next;
+                          });
+                          if (source) setRecapOpen(source.id, !processOpen);
+                        }}
+                      >
+                        {processEntries.map((step, position) =>
+                          renderEntry(step, {
+                            separated: position === 0,
+                            withDivider: false,
+                            suppressCards: true,
+                          }),
+                        )}
+                      </TurnProcessBar>
+                    )}
+                    {renderEntry(entry, {
+                      separated,
+                      withDivider: false,
+                      suppressCards: true,
+                      suppressRecap: processEntries.length > 0,
+                      extraInvocations: surfacedProcessInvocations,
+                      onRevealTurnProcess:
+                        processEntries.length > 0 && processIds[0]
+                          ? () => revealTurnProcess(host.id, processIds[0]!, source?.id)
+                          : undefined,
+                    })}
+                    {receiptEntries.length > 0 && (
+                      <MergedReceiptFold
+                        hostMessageId={host.id}
+                        receiptEntries={receiptEntries}
+                        open={receiptOpen}
+                        onToggle={() => {
+                          if (!receiptOpen) scroll.releaseBottomPin();
+                          updateExpandedTurnIds((current) => {
+                            const next = new Set(current);
+                            if (receiptOpen) {
+                              for (const id of receiptIds) next.delete(id);
+                            } else if (receiptIds[0]) {
+                              next.add(receiptIds[0]);
+                            }
+                            return next;
+                          });
+                        }}
+                        surfacedInvocations={
+                          (surfacedReceiptInvocations.length > 0 ||
+                            surfacedReceiptRecaps.length > 0) && (
+                            <>
+                              {renderInvocations(surfacedReceiptInvocations)}
+                              {surfacedReceiptRecaps.map((inv) => (
+                                <TraceRecap
+                                  key={`recap-${inv.id}`}
+                                  invocation={inv}
+                                  steps={traces.get(inv.id)!}
+                                />
+                              ))}
+                            </>
+                          )
+                        }
+                      >
+                        {receiptEntries.map((receipt) =>
+                          renderEntry(receipt, {
+                            separated: true,
+                            withDivider: false,
+                            suppressCards: true,
+                          }),
+                        )}
+                      </MergedReceiptFold>
+                    )}
+                    {hoistedCards.map(renderLiveCard)}
+                  </Fragment>
+                );
+              }
               const open = foldExpanded(item, expandedChatterIds);
               const first = item.entries[0]!;
               return (
@@ -1029,6 +1256,7 @@ function MessageItem({
   canMentionAgents,
   guestName,
   revealRecap,
+  onRevealTurnProcess,
   releaseBottomPin,
   locateMessageFromMarkdown,
   onRecordTodo,
@@ -1077,6 +1305,8 @@ function MessageItem({
   /** 访客的名字：访客只能停全是自己发起的一轮 */
   guestName: string | undefined;
   revealRecap: (invocationId: string) => void;
+  /** 本条回复上方有折叠的同轮进度/委派时，右键「看这一轮过程」展开它 */
+  onRevealTurnProcess?: (() => void) | undefined;
   releaseBottomPin: () => void;
   locateMessageFromMarkdown: (target: { messageId: string; messageSeq: number }) => void;
   onContinueSession?: ((message: ChatMessage) => void) | undefined;
@@ -1268,20 +1498,22 @@ function MessageItem({
           !readOnly && !self && (message.senderType === "human" || canMentionAgents)
             ? () => appendMention(message.senderName)
             : undefined,
-        showProcess: !traceAllowed
-          ? undefined
-          : replySource && replySteps?.length
-            ? () => revealRecap(replySource.id)
-            : cardInvocation
-              ? () => {
-                  if (cardInvocation.status === "waiting_human")
-                    jump.locateAttention(cardInvocation);
-                  else
-                    jumpToProcess(processCardOf.get(cardInvocation.id)!, {
-                      invocationIds: [cardInvocation.id],
-                    });
-                }
-              : undefined,
+        showProcess: onRevealTurnProcess
+          ? onRevealTurnProcess
+          : !traceAllowed
+            ? undefined
+            : replySource && replySteps?.length
+              ? () => revealRecap(replySource.id)
+              : cardInvocation
+                ? () => {
+                    if (cardInvocation.status === "waiting_human")
+                      jump.locateAttention(cardInvocation);
+                    else
+                      jumpToProcess(processCardOf.get(cardInvocation.id)!, {
+                        invocationIds: [cardInvocation.id],
+                      });
+                  }
+                : undefined,
         viewChanges:
           message.senderType === "agent" && canViewWorkspace && currentRoomWorkspace
             ? () => openWorkspaceFor(message.senderName)

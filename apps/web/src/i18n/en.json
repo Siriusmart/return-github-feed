@@ -4542,5 +4542,15 @@
   "后台自动下载 · {0}": "Background download · {0}",
   "后台自动下载": "Background download",
   "后台自动下载没成功：{0}当前版本不受影响，可以重试或下载安装包手动更新。": "Background download didn't finish: {0} Your current version is unchanged. You can retry or download the installer manually.",
-  "当前安装位置暂不能自动下载，只会提示有新版本。": "Automatic downloads aren't available from this install location; you'll only be notified."
+  "当前安装位置暂不能自动下载，只会提示有新版本。": "Automatic downloads aren't available from this install location; you'll only be notified.",
+  "{0} 条进度": "{0} {0|progress update|progress updates}",
+  "{0} 次委派": "{0} {0|delegation|delegations}",
+  "点击展开本轮的进度与委派": "Click to expand progress updates and delegations from this turn",
+  "点击收起本轮过程": "Click to collapse this turn's process",
+  "已交回给 @{0}": "Delivered to @{0}",
+  "已交回给 @{0} · {1}": "Delivered to @{0} · {1}",
+  "子任务回执 {0}": "Subtask receipt {0}",
+  "委派：{0}": "Task: {0}",
+  "点击展开原回执": "Click to expand the original receipt",
+  "点击收起原回执": "Click to collapse the original receipt"
 }

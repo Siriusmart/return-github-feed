@@ -2,6 +2,7 @@ import type { ChatMessage } from "@superhive/protocol";
 import { t } from "./i18n";
 import { maskNonMentionText } from "./mention-mask";
 import { serverString } from "./server-text";
+import { compactReceiptMeta } from "./turn-fold";
 
 /**
  * Agent 之间往来的「机器消息」：hive_invoke 派出的委派、服务端代发的子任务回执。
@@ -11,7 +12,7 @@ export function isMachineMessage(
   message: ChatMessage,
   isAgent: (name: string) => boolean,
 ): boolean {
-  if (message.text?.key === "receipt.compact") return false;
+  if (message.text?.key === "receipt.compact" || compactReceiptMeta(message)) return false;
   if (message.kind !== "receipt" && message.kind !== "delegation") return false;
   return message.mentions.length > 0 && message.mentions.every(isAgent);
 }

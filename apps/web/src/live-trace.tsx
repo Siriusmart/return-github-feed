@@ -280,15 +280,15 @@ export function isLiveInvocation(invocation: Invocation): boolean {
 }
 
 /** 执行中每秒走一次；结束后停在结束时刻 */
-export function useTraceClock(invocation: Invocation): number {
-  const live = isLiveInvocation(invocation);
+export function useTraceClock(invocation: Invocation | undefined): number {
+  const live = invocation ? isLiveInvocation(invocation) : false;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [live]);
-  if (live) return now;
+  if (live || !invocation) return now;
   const end = Date.parse(invocation.finishedAt ?? invocation.updatedAt);
   return Number.isFinite(end) ? end : now;
 }
