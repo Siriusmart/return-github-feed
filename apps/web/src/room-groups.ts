@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import type { RoomGroupPinId } from "@superhive/protocol";
 import { storedRoomGroupsCollapsedKey } from "./app-storage";
-import type { RunningAgentItem } from "./room-running";
+import { sortRunningAgents, type RunningAgentItem } from "./room-running";
 
 /**
  * 侧栏里按 IM 平台分的组。现在只有飞书能把群绑到房间（微信是私聊，不绑房间），
@@ -146,6 +146,7 @@ export function summarizeRoomGroup(statuses: readonly RoomRowStatus[]): {
     summary.unseenAgents.push(...(status.unseenAgents ?? []));
     if (status.unread) summary.unread += 1;
   }
+  summary.runningAgents = sortRunningAgents(summary.runningAgents);
   return summary;
 }
 

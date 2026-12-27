@@ -8,12 +8,23 @@ import {
   resolveRunningAgentLogo,
   runningIconSlots,
   runningTasksLabel,
+  sortRunningAgents,
 } from "./room-running";
 import { hoverTooltip } from "./test-hover";
+
+// jsdom 没有 PointerEvent，fireEvent 造出来的事件不带 pointerType
+class TestPointerEvent extends MouseEvent {
+  pointerType: string;
+  constructor(type: string, init: PointerEventInit = {}) {
+    super(type, init);
+    this.pointerType = init.pointerType ?? "";
+  }
+}
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   delete document.documentElement.dataset.reduceMotion;
   Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
   setLocalePreference("zh-CN");
@@ -301,6 +312,134 @@ describe("RoomRunningMark", () => {
     });
     act(() => {
       vi.advanceTimersByTime(RUNNING_ICON_CAROUSEL_MS * 3);
+    });
+    expect(activeLogo(container)).toBe("codex");
+  });
+
+  it("sortRunningAgents 按任务开始时间与调用 ID 稳定排序，未提供时保持原顺序", () => {
+    const a = {
+      id: "inv-2",
+      name: "Deepseek",
+      logo: "deepseek" as const,
+      startedAt: "2026-12-28T03:00:02.000Z",
+    };
+    const b = {
+      id: "inv-1",
+      name: "Gemini",
+      logo: "gemini" as const,
+      startedAt: "2026-12-28T03:00:01.000Z",
+    };
+    const c = {
+      id: "inv-0",
+      name: "Codex",
+      logo: "codex" as const,
+      startedAt: "2026-12-28T03:00:01.000Z",
+    };
+    expect(sortRunningAgents([a, b, c]).map((item) => item.id)).toEqual([
+      "inv-0",
+      "inv-1",
+      "inv-2",
+    ]);
+    expect(sortRunningAgents([c, a, b]).map((item) => item.id)).toEqual([
+      "inv-0",
+      "inv-1",
+      "inv-2",
+    ]);
+    expect(
+      sortRunningAgents([
+        { name: "second", logo: "codex" },
+        { name: "first", logo: "claude" },
+      ]).map((item) => item.name),
+    ).toEqual(["second", "first"]);
+  });
+
+  it("悬停在单图标上时新增不同图标仍保持暂停，移开指针后才开始轮播；触屏点击不暂停", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("PointerEvent", TestPointerEvent);
+    const { container, rerender } = render(
+      <RoomRunningMark
+        count={2}
+        agents={[
+          { name: "Nova", logo: "codex" },
+          { name: "Nova2", logo: "codex" },
+        ]}
+        tooltip={runningTasksLabel(2, [
+          { name: "Nova", logo: "codex" },
+          { name: "Nova2", logo: "codex" },
+        ])}
+        label="# build：2 个任务进行中"
+      />,
+    );
+    const mark = screen.getByRole("img", { name: "# build：2 个任务进行中" });
+    expect(activeLogo(container)).toBe("codex");
+
+    // 单图标时先悬停，保持指针不动，随后新增不同图标 Grok
+    fireEvent.pointerEnter(mark, { pointerType: "mouse" });
+    fireEvent.mouseEnter(mark);
+    rerender(
+      <RoomRunningMark
+        count={3}
+        agents={[
+          { name: "Nova", logo: "codex" },
+          { name: "Nova2", logo: "codex" },
+          { name: "Grok", logo: "grok" },
+        ]}
+        tooltip={runningTasksLabel(3, [
+          { name: "Nova", logo: "codex" },
+          { name: "Nova2", logo: "codex" },
+          { name: "Grok", logo: "grok" },
+        ])}
+        label="# build：3 个任务进行中"
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(RUNNING_ICON_CAROUSEL_MS * 3);
+    });
+    expect(activeLogo(container)).toBe("codex");
+
+    // 悬停期间退回单图标再增回多图标，仍保持暂停
+    rerender(
+      <RoomRunningMark
+        count={1}
+        agents={[{ name: "Nova", logo: "codex" }]}
+        tooltip={runningTasksLabel(1, [{ name: "Nova", logo: "codex" }])}
+        label="# build：1 个任务进行中"
+      />,
+    );
+    rerender(
+      <RoomRunningMark
+        count={2}
+        agents={[
+          { name: "Nova", logo: "codex" },
+          { name: "Grok", logo: "grok" },
+        ]}
+        tooltip={runningTasksLabel(2, [
+          { name: "Nova", logo: "codex" },
+          { name: "Grok", logo: "grok" },
+        ])}
+        label="# build：2 个任务进行中"
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(RUNNING_ICON_CAROUSEL_MS * 2);
+    });
+    expect(activeLogo(container)).toBe("codex");
+
+    // 鼠标移开后才开始轮播
+    const currentMark = screen.getByRole("img", { name: "# build：2 个任务进行中" });
+    fireEvent.pointerLeave(currentMark, { pointerType: "mouse" });
+    fireEvent.mouseLeave(currentMark);
+    act(() => {
+      vi.advanceTimersByTime(RUNNING_ICON_CAROUSEL_MS);
+    });
+    expect(activeLogo(container)).toBe("grok");
+
+    // 触屏触发 pointerEnter + 兼容 mouseEnter 不应锁死轮播
+    fireEvent.pointerEnter(currentMark, { pointerType: "touch" });
+    fireEvent.pointerLeave(currentMark, { pointerType: "touch" });
+    fireEvent.mouseEnter(currentMark);
+    act(() => {
+      vi.advanceTimersByTime(RUNNING_ICON_CAROUSEL_MS);
     });
     expect(activeLogo(container)).toBe("codex");
   });

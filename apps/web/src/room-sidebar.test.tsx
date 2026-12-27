@@ -1002,6 +1002,81 @@ describe("sidebar 飞书房间分组", () => {
     expect(running?.querySelector(".room-task-count")?.textContent).toBe("2");
   });
 
+  it("减少动态效果下，折叠飞书组里的房间因普通消息重排时，组头图标与名单顺序保持稳定", () => {
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    document.documentElement.dataset.reduceMotion = "true";
+    try {
+      const roomStatusOf = (item: RoomSummary) =>
+        item.id === "dafront"
+          ? {
+              ...idle,
+              running: 1,
+              runningAgents: [
+                {
+                  id: "inv-early",
+                  name: "Gemini",
+                  logo: "gemini" as const,
+                  startedAt: "2026-12-28T03:00:01.000Z",
+                },
+              ],
+            }
+          : item.id === "ddd"
+            ? {
+                ...idle,
+                running: 1,
+                runningAgents: [
+                  {
+                    id: "inv-late",
+                    name: "Deepseek",
+                    logo: "deepseek" as const,
+                    startedAt: "2026-12-28T03:00:02.000Z",
+                  },
+                ],
+              }
+            : idle;
+      const reordered = [...others].reverse();
+      const { rerender } = render(
+        <RoomSidebar
+          {...props({
+            renderRoomItem,
+            currentRoomId: "zbot",
+            roomStatusOf,
+            sidebarRooms: entries(others),
+          })}
+        />,
+      );
+      const activeIcon = () =>
+        screen
+          .getByRole("button", { name: /^飞书，3 个房间/ })
+          .querySelector<HTMLElement>('.room-task-spinner-icon[data-active="true"]')
+          ?.getAttribute("data-running-logo");
+      expect(activeIcon()).toBe("gemini");
+      expect(
+        screen.getByRole("button", { name: /^飞书，3 个房间/ }).getAttribute("aria-label"),
+      ).toBe("飞书，3 个房间，2 个任务进行中：Gemini、Deepseek");
+
+      // 两个隐藏房间交替有新消息导致活跃顺序翻转，运行任务不变时组头图标与名单都不跳变
+      for (const list of [reordered, others, reordered]) {
+        rerender(
+          <RoomSidebar
+            {...props({
+              renderRoomItem,
+              currentRoomId: "zbot",
+              roomStatusOf,
+              sidebarRooms: entries(list),
+            })}
+          />,
+        );
+        expect(activeIcon()).toBe("gemini");
+        expect(
+          screen.getByRole("button", { name: /^飞书，3 个房间/ }).getAttribute("aria-label"),
+        ).toBe("飞书，3 个房间，2 个任务进行中：Gemini、Deepseek");
+      }
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+    }
+  });
+
   it("组放在跟着鼠标冻结顺序的那个列表里：停在飞书房间上时，新消息也不会把它们顶走", () => {
     const freezeRoomList = vi.fn();
     render(

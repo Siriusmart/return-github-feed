@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { resolveAgentAvatar, type AgentAvatar, type Invocation } from "@superhive/protocol";
 import { t } from "./i18n";
 import { ProviderLogo, providerLogoName, type ProviderLogoName } from "./provider-logos";
@@ -7,11 +13,39 @@ import { Tooltip } from "./tooltip";
 /** 多个不同 Agent 图标在同一个房间环内轮播的间隔（毫秒） */
 export const RUNNING_ICON_CAROUSEL_MS = 2_500;
 
-/** 正在运行的单个任务对应的 Agent 展示信息：name 用于悬停名单，logo 为空时显示极简兜底标识 */
+/** 正在运行的单个任务对应的 Agent 展示信息：name 用于悬停名单，logo 为空时显示极简兜底标识，startedAt / id 用于跨房间聚合后的稳定排序 */
 export type RunningAgentItem = {
   name: string;
   logo?: ProviderLogoName;
+  startedAt?: string;
+  id?: string;
 };
+
+/**
+ * 按任务开始先后与调用 ID 稳定排序；用于折叠分组跨房间汇总，
+ * 避免仅因房间收到普通消息重排活跃顺序就改变组头图标与名单顺序。
+ * 未提供 startedAt / id（如精简测试替身）时保持原顺序。
+ */
+export function sortRunningAgents(agents: readonly RunningAgentItem[]): RunningAgentItem[] {
+  if (agents.length <= 1 || !agents.some((agent) => agent.startedAt || agent.id)) {
+    return [...agents];
+  }
+  return agents
+    .map((agent, index) => ({ agent, index }))
+    .sort((a, b) => {
+      const aHasKey = Boolean(a.agent.startedAt || a.agent.id);
+      const bHasKey = Boolean(b.agent.startedAt || b.agent.id);
+      if (aHasKey !== bHasKey) return aHasKey ? -1 : 1;
+      if (aHasKey && bHasKey) {
+        const byTime = (a.agent.startedAt ?? "").localeCompare(b.agent.startedAt ?? "");
+        if (byTime !== 0) return byTime;
+        const byId = (a.agent.id ?? "").localeCompare(b.agent.id ?? "");
+        if (byId !== 0) return byId;
+      }
+      return a.index - b.index;
+    })
+    .map(({ agent }) => agent);
+}
 
 /** 去重后的图标轮播项：同一图标的多个 Agent 合并为一项，不做无意义切换 */
 export type RunningIconSlot = {
@@ -185,26 +219,38 @@ export function RoomRunningMark({
 }) {
   const slots = useMemo(() => (agents?.length ? runningIconSlots(agents) : []), [agents]);
   const [paused, setPaused] = useState(false);
-  useEffect(() => {
-    if (slots.length <= 1) setPaused(false);
-  }, [slots.length]);
+  const lastTouchAtRef = useRef(-Infinity);
   const { activeIndex, reducedMotion } = useCarouselState(slots.length, paused);
   const canCarousel = slots.length > 1;
   const displayedSlots = canCarousel && !reducedMotion ? slots : slots.slice(0, 1);
 
   const handlePointerEnter = (event: ReactPointerEvent<HTMLSpanElement>) => {
-    if (event.pointerType !== "touch") setPaused(true);
+    if (event.pointerType === "touch") {
+      lastTouchAtRef.current = Date.now();
+      return;
+    }
+    setPaused(true);
   };
-  const handlePointerLeave = () => setPaused(false);
+  const handlePointerLeave = (event: ReactPointerEvent<HTMLSpanElement>) => {
+    if (event.pointerType === "touch") {
+      lastTouchAtRef.current = Date.now();
+    }
+    setPaused(false);
+  };
+  const handleMouseEnter = () => {
+    if (Date.now() - lastTouchAtRef.current < 1000) return;
+    setPaused(true);
+  };
+  const handleMouseLeave = () => setPaused(false);
 
   const mark = (
     <span
       className="room-task running"
       {...(label ? { role: "img", "aria-label": label } : { "aria-hidden": true })}
-      onPointerEnter={canCarousel ? handlePointerEnter : undefined}
-      onPointerLeave={canCarousel ? handlePointerLeave : undefined}
-      onMouseEnter={canCarousel ? () => setPaused(true) : undefined}
-      onMouseLeave={canCarousel ? () => setPaused(false) : undefined}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
     >
       {displayedSlots.length > 0 ? (
         <span className="room-task-spinner has-icon" aria-hidden="true">

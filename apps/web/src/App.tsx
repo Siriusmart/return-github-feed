@@ -2411,7 +2411,9 @@ export function App({
       map.set(
         roomId,
         list.map((invocation) => ({
+          id: invocation.id,
           name: invocation.agentName,
+          startedAt: invocation.startedAt ?? invocation.createdAt ?? "",
           logo: resolveRunningAgentLogo(invocation, {
             currentRoomId: viewingRoomId,
             currentRoomAvatars: agentAvatarByName,

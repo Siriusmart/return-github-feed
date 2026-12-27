@@ -724,13 +724,16 @@
   margin-left: auto;
 }
 
-/* 房间名占满标记左侧，分支和人数放在悬停提示中 */
+/* 房间名占满标记左侧，分支和人数放在悬停提示中；建内联容器供飞书标签在极窄时先收起文字，避免挤掉房名或盖住右侧状态 */
 .room-item-label {
   min-width: 0;
   display: flex;
   flex: 1;
   flex-direction: column;
   justify-content: center;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: room-label;
 }
 
 .chat-title-branch {
@@ -780,9 +783,26 @@
   flex: 0 0 auto;
 }
 
-/* 名字至少露出 5 个字宽（「# 」加四个汉字），再放不下先省略标签里的字 */
-.room-item-title > .room-item-name {
-  min-width: 5em;
+/* 窄侧栏叠加悬停操作与多枚状态徽章时：先收起飞书标签文字、只留三色图标；空间极窄时再让位给房名，避免重叠或房名消失 */
+@container room-label (max-width: 124px) {
+  .room-item-title {
+    gap: 4px;
+  }
+
+  .room-item-feishu {
+    gap: 0;
+    padding: 0 3px;
+  }
+
+  .room-item-feishu > span {
+    display: none;
+  }
+}
+
+@container room-label (max-width: 56px) {
+  .room-item-feishu {
+    display: none;
+  }
 }
 
 /* 别人的房间：名字右边只有一个淡的 ↗ 小图标，不加边框、不写地址（对方 Hive 是谁在悬停里），行高和本机房间一样。
@@ -801,11 +821,6 @@
 
 .room-item-remote svg {
   flex: 0 0 auto;
-}
-
-/* 只剩图标时紧跟在名字后面：名字不用再留出 5 个字宽（那是给长标签让位的），太长照旧省略 */
-.room-item.remote-room .room-item-title > .room-item-name {
-  min-width: 0;
 }
 
 /* 写了服务器名时先缩它，缩到只剩图标和两三个字再缩房间名 */
