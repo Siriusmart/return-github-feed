@@ -627,6 +627,54 @@ describe("MessageList 同轮折叠与紧邻回执交互", () => {
     }
   });
 
+  it.each([".turn-fold-toggle", ".message-receipt-toggle"])(
+    "手动开合 %s 时恢复状态条换位导致的滚动偏移，不干预之后的滚动",
+    (selector) => {
+      const ask = makeMsg("rd", "任务");
+      const delegation = makeMsg("Nova", "@Raven 检查", {
+        kind: "delegation",
+        parentMessageId: ask.id,
+        mentions: ["Raven"],
+      });
+      const result = makeMsg("Nova", "已交检查", { parentMessageId: ask.id });
+      const receipt = makeCompactReceipt("Nova", "Raven", result);
+      const props = makeListProps([ask, delegation, result, receipt], {
+        invocationList: [
+          makeInvocation(delegation.id, "Raven", { status: "timed_out" }),
+          makeInvocation(receipt.id, "Nova", { status: "timed_out" }),
+        ],
+      });
+      const { rerender } = render(<MessageList {...props} />);
+      const list = props.scroll.messageListRef.current!;
+      const toggle = list.querySelector(selector)!;
+      // jsdom 没有布局。在状态条移出旧位置后模拟浏览器按临时高度限制滚动位置。
+      let top = 1549;
+      let previous = toggle.getAttribute("aria-expanded");
+      Object.defineProperty(list, "scrollTop", {
+        get() {
+          const expanded = toggle.getAttribute("aria-expanded");
+          if (expanded !== previous) top -= 39;
+          previous = expanded;
+          return top;
+        },
+      });
+      list.scrollTo = vi.fn((options?: ScrollToOptions | number) => {
+        if (typeof options === "object" && options.behavior === "instant") top = options.top ?? top;
+      });
+      for (const open of ["true", "false"]) {
+        const before = list.scrollTop;
+        fireEvent.click(toggle);
+        expect(toggle.getAttribute("aria-expanded")).toBe(open);
+        expect(list.scrollTop).toBe(before);
+        top -= 180;
+        rerender(<MessageList {...props} />);
+        expect(list.scrollTop).toBe(before - 180);
+      }
+      expect(list.scrollTo).toHaveBeenCalledTimes(2);
+      expect(releaseBottomPin).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("无结构化字段的旧紧凑回执点一次就显示原文", () => {
     const reply = makeMsg("Codex", "完成");
     const legacy = makeCompactReceipt("Codex", "rd-agy", reply, { legacy: true });

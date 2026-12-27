@@ -388,6 +388,30 @@ export function MessageList({
   );
   const effectiveExpandedTurnIds = expandedTurnIds ?? localExpandedTurnIds;
   const updateExpandedTurnIds = setExpandedTurnIds ?? setLocalExpandedTurnIds;
+  // 状态条在摘要和原消息之间换位时，列表会短暂变矮，WebKit 会把 scrollTop
+  // 限制在临时底部。手动开合后在绘制前恢复原位，避免再点时误触上方的「停止」。
+  // 搜索、提醒和右键定位不经过这里，它们仍滚到指定目标。
+  const turnScroll = useRef<{ list: HTMLDivElement; top: number } | null>(null);
+  const toggleTurnFold = (ids: string[], open: boolean) => {
+    const list = messageListRef.current;
+    if (list) turnScroll.current = { list, top: list.scrollTop };
+    if (!open) scroll.releaseBottomPin();
+    updateExpandedTurnIds((current) => {
+      const next = new Set(current);
+      if (open) {
+        for (const id of ids) next.delete(id);
+      } else if (ids[0]) {
+        next.add(ids[0]);
+      }
+      return next;
+    });
+  };
+  useLayoutEffect(() => {
+    const saved = turnScroll.current;
+    turnScroll.current = null;
+    if (saved && saved.list === messageListRef.current && saved.list.scrollTop !== saved.top)
+      saved.list.scrollTo({ top: saved.top, behavior: "instant" });
+  }, [effectiveExpandedTurnIds, messageListRef]);
   const setRecapOpen = useCallback((invocationId: string, open: boolean) => {
     setOpenRecapIds((current) => {
       if (current.has(invocationId) === open) return current;
@@ -996,16 +1020,7 @@ export function MessageList({
                         open={processOpen}
                         timeOptions={timeOptions}
                         onToggle={() => {
-                          if (!processOpen) scroll.releaseBottomPin();
-                          updateExpandedTurnIds((current) => {
-                            const next = new Set(current);
-                            if (processOpen) {
-                              for (const id of processIds) next.delete(id);
-                            } else if (processIds[0]) {
-                              next.add(processIds[0]);
-                            }
-                            return next;
-                          });
+                          toggleTurnFold(processIds, processOpen);
                           if (source) setRecapOpen(source.id, !processOpen);
                         }}
                       >
@@ -1034,18 +1049,7 @@ export function MessageList({
                         hostMessageId={host.id}
                         receiptEntries={receiptEntries}
                         open={receiptOpen}
-                        onToggle={() => {
-                          if (!receiptOpen) scroll.releaseBottomPin();
-                          updateExpandedTurnIds((current) => {
-                            const next = new Set(current);
-                            if (receiptOpen) {
-                              for (const id of receiptIds) next.delete(id);
-                            } else if (receiptIds[0]) {
-                              next.add(receiptIds[0]);
-                            }
-                            return next;
-                          });
-                        }}
+                        onToggle={() => toggleTurnFold(receiptIds, receiptOpen)}
                         surfacedInvocations={
                           (surfacedReceiptInvocations.length > 0 ||
                             surfacedReceiptRecaps.length > 0) && (
