@@ -1880,7 +1880,7 @@ button.message-quote:hover {
   container: folded-row / inline-size;
 }
 
-@container folded-row (max-width: 580px) {
+@container folded-row (max-width: 720px) {
   .invocation-chip:has(.btn) {
     flex-wrap: wrap;
     padding: 2px 6px 6px;
