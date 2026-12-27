@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyPinOrder, sidebarEntries, type SidebarEntry } from "./room-groups";
+import {
+  applyPinOrder,
+  sidebarEntries,
+  summarizeRoomGroup,
+  type RoomRowStatus,
+  type SidebarEntry,
+} from "./room-groups";
 import { orderRooms, sortRoomsForSidebar } from "./room-reorder";
 
 type Room = {
@@ -126,5 +132,44 @@ describe("侧栏分组排位", () => {
     expect(pinned.find((item) => item.id === "frontend")).not.toHaveProperty("pinned");
     // 没变的房间原样返回，不触发重渲染
     expect(applyPinOrder(pinned, ["docs", "group:feishu"])[0]).toBe(pinned[0]);
+  });
+
+  it("summarizeRoomGroup 聚合运行任务时按任务开始先后稳定排序，不受房间活跃顺序翻转影响", () => {
+    const early: RoomRowStatus = {
+      running: 1,
+      runningAgents: [
+        {
+          id: "inv-a",
+          name: "Gemini",
+          logo: "gemini",
+          startedAt: "2026-12-28T03:00:01.000Z",
+        },
+      ],
+      attention: 0,
+      unseenDone: 0,
+      unread: false,
+    };
+    const late: RoomRowStatus = {
+      running: 1,
+      runningAgents: [
+        {
+          id: "inv-b",
+          name: "Deepseek",
+          logo: "deepseek",
+          startedAt: "2026-12-28T03:00:02.000Z",
+        },
+      ],
+      attention: 0,
+      unseenDone: 0,
+      unread: false,
+    };
+    expect(summarizeRoomGroup([early, late]).runningAgents.map((item) => item.name)).toEqual([
+      "Gemini",
+      "Deepseek",
+    ]);
+    expect(summarizeRoomGroup([late, early]).runningAgents.map((item) => item.name)).toEqual([
+      "Gemini",
+      "Deepseek",
+    ]);
   });
 });

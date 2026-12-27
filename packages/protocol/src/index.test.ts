@@ -25,6 +25,7 @@ import {
   newSessionLocalAgentRequestSchema,
   localAgentNewSessionResponseSchema,
   participantSchema,
+  invocationSchema,
 } from "./index.js";
 
 /** 一个合法的成员记录（换新会话那组用例往上面加字段） */
@@ -511,5 +512,39 @@ describe("飞书群闲聊", () => {
         chatMessageSchema.parse({ ...message, via: { channel: "feishu", passive: true } }),
       ),
     ).toBe(false);
+  });
+});
+
+describe("invocation appearance wire compatibility", () => {
+  const baseInvocation = {
+    id: "00000000-0000-4000-8000-000000000401",
+    roomId: "build",
+    messageId: "00000000-0000-4000-8000-000000000402",
+    agentId: "00000000-0000-4000-8000-000000000403",
+    agentName: "rd-agy",
+    requesterName: "rd",
+    requesterType: "human" as const,
+    status: "running" as const,
+    attempts: 1,
+    createdAt: "2026-12-28T00:00:00.000Z",
+    updatedAt: "2026-12-28T00:00:01.000Z",
+  };
+
+  it("parses optional agentAvatar and agentProvider and degrades unrecognized values safely", () => {
+    expect(invocationSchema.parse(baseInvocation)).toEqual(baseInvocation);
+    expect(
+      invocationSchema.parse({
+        ...baseInvocation,
+        agentAvatar: "zhipu",
+        agentProvider: "omp",
+      }),
+    ).toMatchObject({ agentAvatar: "zhipu", agentProvider: "omp" });
+    const unknown = invocationSchema.parse({
+      ...baseInvocation,
+      agentAvatar: "future-vendor",
+      agentProvider: "bad provider name!",
+    });
+    expect(unknown.agentAvatar).toBeUndefined();
+    expect(unknown.agentProvider).toBeUndefined();
   });
 });

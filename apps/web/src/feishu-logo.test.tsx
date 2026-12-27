@@ -32,18 +32,25 @@ describe("飞书标识", () => {
     expect(two.querySelector(".feishu-logo")).toBeTruthy();
   });
 
-  it("房间名太长时先省略名字：标签不收缩，名字可收缩", () => {
+  it("房间名太长时先省略名字，窄侧栏再收缩飞书标签且不溢出盖住状态标", () => {
     const css = readFileSync(path.resolve(import.meta.dirname, "styles/shell.css"), "utf8");
     const rule = (selector: string) =>
       css.match(new RegExp(`\\n${selector.replaceAll(".", "\\.")} \\{([^}]*)\\}`))?.[1] ?? "";
+    expect(rule(".room-item-label")).toMatch(/overflow: hidden/);
+    expect(rule(".room-item-label")).toMatch(/container-type: inline-size/);
+    expect(rule(".room-item-label")).toMatch(/container-name: room-label/);
     expect(rule(".room-item-feishu")).toMatch(/flex: 0 0 auto/);
-    // 飞书标签旁的房间名至少留 5 个字宽
-    expect(rule(".room-item-title > .room-item-name")).toMatch(/min-width: 5em/);
-    // 别人的房间名右边只有 ↗ 图标：不收缩，名字不用再留 5 个字宽，图标紧跟在名字后面
-    expect(rule(".room-item-remote")).toMatch(/flex: 0 0 auto/);
-    expect(rule(".room-item.remote-room .room-item-title > .room-item-name")).toMatch(
-      /min-width: 0/,
+    // 不强制给普通房名设 5em 最小宽度，避免 220px 窄侧栏悬停时撞上右侧运行转圈
+    expect(rule(".room-item-title > .room-item-name")).not.toMatch(/min-width: 5em/);
+    // 窄侧栏先收起飞书文字、保留图标，极窄时再让位给房名
+    expect(css).toMatch(
+      /@container room-label \(max-width: 124px\) \{[\s\S]*?\.room-item-feishu > span \{\s*display: none;/,
     );
+    expect(css).toMatch(
+      /@container room-label \(max-width: 70px\) \{\s*\.room-item-feishu \{\s*display: none;/,
+    );
+    // 别人的房间名右边只有 ↗ 图标：不收缩，图标紧跟在名字后面
+    expect(rule(".room-item-remote")).toMatch(/flex: 0 0 auto/);
     // 撞名时图标后写的服务器名：先缩它（留下图标和几个字），省略号截断
     expect(rule(".room-item-remote.named")).toMatch(/flex: 0 1000 auto/);
     expect(rule(".room-item-remote.named")).toMatch(/min-width: 3\.5em/);

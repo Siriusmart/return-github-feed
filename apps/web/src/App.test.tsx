@@ -9763,6 +9763,86 @@ describe("App mention autocomplete", () => {
     // 失败的计数和转圈并排：房间里还有 Agent 在干活，不能因为一条失败就看不出来
     expect(await screen.findByRole("img", { name: "# frontend：1 个任务需要处理" })).toBeTruthy();
     expect(screen.getByRole("img", { name: "# frontend：1 个任务进行中" })).toBeTruthy();
+    const row = screen.getByText("# frontend").closest(".room-item-row")!;
+    expect(row.classList.contains("has-task-pair")).toBe(true);
+    const more = row.querySelector<HTMLButtonElement>(".room-item-more")!;
+    const user = userEvent.setup();
+    await user.click(more);
+    const menu = screen.getByRole("menu", { name: "# frontend" });
+    expect(within(menu).getByRole("menuitem", { name: /新建子会话/ })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: /管理房间/ })).toBeTruthy();
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    await user.click(more);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    await user.click(more);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(more));
+  });
+
+  it("房间行运行环内嵌跨房间 Agent 图标，并在悬停提示中列出正在运行的 Agent 名单", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    const at = new Date().toISOString();
+    crossRoom.invocations = [
+      {
+        id: "00000000-0000-4000-8000-000000000391",
+        roomId: "frontend",
+        messageId: "00000000-0000-4000-8000-000000000201",
+        agentId: "00000000-0000-4000-8000-000000000105",
+        agentName: "rd-claude",
+        agentProvider: "claude",
+        requesterName: "Alice",
+        requesterType: "human",
+        status: "running",
+        attempts: 1,
+        createdAt: at,
+        updatedAt: at,
+        startedAt: "2026-12-28T00:00:01.000Z",
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000392",
+        roomId: "frontend",
+        messageId: "00000000-0000-4000-8000-000000000202",
+        agentId: "00000000-0000-4000-8000-000000000106",
+        agentName: "glm",
+        agentAvatar: "zhipu",
+        agentProvider: "omp",
+        requesterName: "Alice",
+        requesterType: "human",
+        status: "running",
+        attempts: 1,
+        createdAt: at,
+        updatedAt: at,
+        startedAt: "2026-12-28T00:00:02.000Z",
+      },
+    ];
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self: participant("00000000-0000-4000-8000-000000000001", "Alice", "human"),
+        participants: [],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+
+    const mark = await screen.findByRole("img", { name: "# frontend：2 个任务进行中" });
+    expect(mark.closest(".room-item-row")?.classList.contains("has-task-pair")).toBe(false);
+    expect(mark.querySelector(".room-task-spinner.has-icon")).not.toBeNull();
+    expect(
+      mark.querySelector('.room-task-spinner-icon[data-running-logo="claude"][data-active="true"]'),
+    ).not.toBeNull();
+    expect(mark.querySelector('.room-task-spinner-icon[data-running-logo="zhipu"]')).not.toBeNull();
+    expect(mark.querySelector(".room-task-count")?.textContent).toBe("2");
+
+    expect(await hoverTooltip(mark, { from: mark.closest("button")! })).toBe(
+      "2 个任务进行中：rd-claude、glm",
+    );
   });
 
   it("spins only for tasks that have started: queued ones (delivered or not) don't count as running", async () => {
@@ -10677,6 +10757,7 @@ describe("App mention autocomplete", () => {
       });
     });
     const mark = await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" });
+    expect(mark.closest(".room-item-row")?.classList.contains("has-task-pair")).toBe(true);
     // 绿底的勾后面跟条数，不再是贴在一起的「✓2」
     expect(mark.querySelector("svg")).toBeTruthy();
     expect(mark.textContent).toBe("2");

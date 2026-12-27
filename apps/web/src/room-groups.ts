@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import type { RoomGroupPinId } from "@superhive/protocol";
 import { storedRoomGroupsCollapsedKey } from "./app-storage";
+import { sortRunningAgents, type RunningAgentItem } from "./room-running";
 
 /**
  * 侧栏里按 IM 平台分的组。现在只有飞书能把群绑到房间（微信是私聊，不绑房间），
@@ -111,6 +112,8 @@ export function visibleGroupRooms<T extends { id: string }>(
 /** 房间行右边那几个状态：转圈（进行中）、要处理的计数、做完没看的 ✓、未读蓝点 */
 export type RoomRowStatus = {
   running: number;
+  /** 正在运行的任务对应的 Agent（按开始先后排），用于转圈内嵌图标、轮播与悬停名单 */
+  runningAgents?: readonly RunningAgentItem[];
   attention: number;
   unseenDone: number;
   /** 做完没看的是哪些 Agent 做的：每条一个名字，最早做完的在前，✓ 的悬停说明用 */
@@ -121,6 +124,7 @@ export type RoomRowStatus = {
 /** 折叠后藏起来的那些房间合起来的状态，显示在组头上；unread 是有未读的房间个数 */
 export function summarizeRoomGroup(statuses: readonly RoomRowStatus[]): {
   running: number;
+  runningAgents: RunningAgentItem[];
   attention: number;
   unseenDone: number;
   unseenAgents: string[];
@@ -128,6 +132,7 @@ export function summarizeRoomGroup(statuses: readonly RoomRowStatus[]): {
 } {
   const summary = {
     running: 0,
+    runningAgents: [] as RunningAgentItem[],
     attention: 0,
     unseenDone: 0,
     unseenAgents: [] as string[],
@@ -135,11 +140,13 @@ export function summarizeRoomGroup(statuses: readonly RoomRowStatus[]): {
   };
   for (const status of statuses) {
     summary.running += status.running;
+    summary.runningAgents.push(...(status.runningAgents ?? []));
     summary.attention += status.attention;
     summary.unseenDone += status.unseenDone;
     summary.unseenAgents.push(...(status.unseenAgents ?? []));
     if (status.unread) summary.unread += 1;
   }
+  summary.runningAgents = sortRunningAgents(summary.runningAgents);
   return summary;
 }
 

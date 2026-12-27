@@ -967,6 +967,116 @@ describe("sidebar 飞书房间分组", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("折叠的组头汇总藏起来房间的运行 Agent 图标，并在 aria-label 与悬停提示里列出名单", () => {
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    render(
+      <RoomSidebar
+        {...props({
+          renderRoomItem,
+          currentRoomId: "zbot",
+          roomStatusOf: (item) =>
+            item.id === "dafront"
+              ? {
+                  ...idle,
+                  running: 1,
+                  runningAgents: [{ name: "rd-claude", logo: "claude" }],
+                }
+              : item.id === "ddd"
+                ? {
+                    ...idle,
+                    running: 1,
+                    runningAgents: [{ name: "Codex", logo: "codex" }],
+                  }
+                : idle,
+          sidebarRooms: entries(others),
+        })}
+      />,
+    );
+    const toggle = screen.getByRole("button", { name: /^飞书，3 个房间/ });
+    expect(toggle.getAttribute("aria-label")).toBe(
+      "飞书，3 个房间，2 个任务进行中：rd-claude、Codex",
+    );
+    const running = toggle.querySelector(".room-task.running");
+    expect(running?.querySelector(".room-task-spinner.has-icon")).not.toBeNull();
+    expect(running?.querySelector('.provider-logo[data-logo="claude"]')).not.toBeNull();
+    expect(running?.querySelector(".room-task-count")?.textContent).toBe("2");
+  });
+
+  it("减少动态效果下，折叠飞书组里的房间因普通消息重排时，组头图标与名单顺序保持稳定", () => {
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    document.documentElement.dataset.reduceMotion = "true";
+    try {
+      const roomStatusOf = (item: RoomSummary) =>
+        item.id === "dafront"
+          ? {
+              ...idle,
+              running: 1,
+              runningAgents: [
+                {
+                  id: "inv-early",
+                  name: "Gemini",
+                  logo: "gemini" as const,
+                  startedAt: "2026-12-28T03:00:01.000Z",
+                },
+              ],
+            }
+          : item.id === "ddd"
+            ? {
+                ...idle,
+                running: 1,
+                runningAgents: [
+                  {
+                    id: "inv-late",
+                    name: "Deepseek",
+                    logo: "deepseek" as const,
+                    startedAt: "2026-12-28T03:00:02.000Z",
+                  },
+                ],
+              }
+            : idle;
+      const reordered = [...others].reverse();
+      const { rerender } = render(
+        <RoomSidebar
+          {...props({
+            renderRoomItem,
+            currentRoomId: "zbot",
+            roomStatusOf,
+            sidebarRooms: entries(others),
+          })}
+        />,
+      );
+      const activeIcon = () =>
+        screen
+          .getByRole("button", { name: /^飞书，3 个房间/ })
+          .querySelector<HTMLElement>('.room-task-spinner-icon[data-active="true"]')
+          ?.getAttribute("data-running-logo");
+      expect(activeIcon()).toBe("gemini");
+      expect(
+        screen.getByRole("button", { name: /^飞书，3 个房间/ }).getAttribute("aria-label"),
+      ).toBe("飞书，3 个房间，2 个任务进行中：Gemini、Deepseek");
+
+      // 两个隐藏房间交替有新消息导致活跃顺序翻转，运行任务不变时组头图标与名单都不跳变
+      for (const list of [reordered, others, reordered]) {
+        rerender(
+          <RoomSidebar
+            {...props({
+              renderRoomItem,
+              currentRoomId: "zbot",
+              roomStatusOf,
+              sidebarRooms: entries(list),
+            })}
+          />,
+        );
+        expect(activeIcon()).toBe("gemini");
+        expect(
+          screen.getByRole("button", { name: /^飞书，3 个房间/ }).getAttribute("aria-label"),
+        ).toBe("飞书，3 个房间，2 个任务进行中：Gemini、Deepseek");
+      }
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+    }
+  });
+
   it("组放在跟着鼠标冻结顺序的那个列表里：停在飞书房间上时，新消息也不会把它们顶走", () => {
     const freezeRoomList = vi.fn();
     render(
@@ -1399,6 +1509,21 @@ describe("侧栏房间行布局与置顶视觉（#25805）", () => {
     expect(touchIdx).toBeGreaterThan(-1);
     const touchSlice = shellCss.slice(touchIdx, touchIdx + 600);
     expect(touchSlice).toMatch(/\.room-item\s+\.room-item-actions\s*\{[^}]*display:\s*none;/);
+  });
+
+  it("按实际行宽收起多个状态旁的双按钮，保留房间菜单和键盘入口", () => {
+    expect(shellCss).toMatch(/\.room-item-row\s*\{[^}]*container: room-row \/ inline-size;/);
+    const narrow = shellCss
+      .split("@container room-row (max-width: 224px)")[1]
+      ?.split("@container")[0];
+    expect(narrow).toContain("--room-action-space: 30px");
+    expect(narrow).toMatch(
+      /\.has-task-pair \.room-item-actions:has\(\.room-item-manage\)\s*\{\s*display: none/,
+    );
+    expect(narrow).toMatch(
+      /\.has-task-pair:has\(\.room-item-manage\) \.btn\.room-item-more\s*\{[^}]*display: inline-flex/,
+    );
+    expect(narrow).toContain(".has-task-pair:is(:hover, :has(:focus-visible)) .btn.room-item-more");
   });
 
   it("飞书组头、已置顶标题、带子会话与普通房间共用左侧 20px 垂直基准线（#25819）", () => {
