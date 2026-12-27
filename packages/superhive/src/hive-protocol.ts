@@ -218,6 +218,8 @@ export type Invocation = {
   messageId: string;
   agentId: string;
   agentName: string;
+  agentAvatar?: string;
+  agentProvider?: string;
   status: InvocationStatus;
   messageRecalled?: boolean;
   blockReason?: string;

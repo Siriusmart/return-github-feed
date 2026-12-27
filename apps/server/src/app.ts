@@ -3298,16 +3298,45 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 再没有用已经拉到的运行时默认模型，不为此起 CLI），不是运行时自家的模型才换成厂商图标。按模型名认不出（seed-2.0-code、k3 这类）再查 models.dev 资料库的厂商。
    * 返回 undefined 时界面按 provider 显示运行时图标
    */
-  function avatarOf(participant: Participant): AgentAvatar | undefined {
-    if (participant.type !== "agent") return undefined;
-    const local = localAgents?.appearanceByName(participant.username);
+  function avatarForAgent(username: string, participantProvider?: string): AgentAvatar | undefined {
+    const local = localAgents?.appearanceByName(username);
     if (local?.avatar) return local.avatar;
     // 成员列表在没设模型、没跑过时显示的也是运行时默认模型：两边一致
-    const model = local?.model || latestModelNamed(participant.username)?.id || local?.defaultModel;
-    const provider = local?.provider ?? participant.provider;
+    const model = local?.model || latestModelNamed(username)?.id || local?.defaultModel;
+    const provider = local?.provider ?? participantProvider;
     const catalogVendor =
       model && !modelVendor(model) ? modelCatalog?.lookup(model, provider)?.vendor : undefined;
     return resolveAgentAvatar({ model, provider, catalogVendor });
+  }
+
+  function avatarOf(participant: Participant): AgentAvatar | undefined {
+    if (participant.type !== "agent") return undefined;
+    return avatarForAgent(participant.username, participant.provider);
+  }
+
+  type InvocationAppearance = { agentAvatar?: AgentAvatar; agentProvider?: string };
+
+  /** 调用目标 Agent 的展示头像与运行时：跨房间和折叠分组无需成员快照也能显示真实图标 */
+  function invocationAppearance(
+    invocation: Pick<Invocation, "agentId" | "agentName">,
+    cache?: Map<string, InvocationAppearance>,
+  ): InvocationAppearance {
+    const cached = cache?.get(invocation.agentId);
+    if (cached) return cached;
+    const participant = database.getParticipant(invocation.agentId);
+    const name = participant?.username ?? invocation.agentName;
+    const local = localAgents?.appearanceByName(name);
+    const agentProvider = local?.provider ?? participant?.provider;
+    const agentAvatar =
+      participant && participant.type !== "agent"
+        ? undefined
+        : avatarForAgent(name, participant?.provider);
+    const appearance: InvocationAppearance = {
+      ...(agentAvatar ? { agentAvatar } : {}),
+      ...(agentProvider ? { agentProvider } : {}),
+    };
+    cache?.set(invocation.agentId, appearance);
+    return appearance;
   }
 
   /** 头像变了：这个名字在各房间的成员信息都重新下发 */
@@ -3654,11 +3683,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   >();
   const TRACE_LIVE_STATUSES: readonly Invocation["status"][] = ["running", "cancelling"];
 
-  function visibleInvocation(invocation: Invocation, recalled?: boolean): Invocation {
+  function visibleInvocation(
+    invocation: Invocation,
+    recalled?: boolean,
+    appearanceCache?: Map<string, InvocationAppearance>,
+  ): Invocation {
+    const appearance = invocationAppearance(invocation, appearanceCache);
+    let enriched = invocation;
+    if (
+      invocation.agentAvatar !== appearance.agentAvatar ||
+      invocation.agentProvider !== appearance.agentProvider
+    ) {
+      enriched = { ...invocation };
+      if (appearance.agentAvatar) enriched.agentAvatar = appearance.agentAvatar;
+      else delete enriched.agentAvatar;
+      if (appearance.agentProvider) enriched.agentProvider = appearance.agentProvider;
+      else delete enriched.agentProvider;
+    }
     if (!(recalled ?? Boolean(database.getMessage(invocation.messageId)?.deletedAt)))
-      return invocation;
+      return enriched;
     return {
-      ...invocation,
+      ...enriched,
       messageRecalled: true,
       detail: undefined,
       detailText: undefined,
@@ -3672,10 +3717,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
   }
 
-  /** 一批调用：撤回标记一次查完（快照里有 200 条，逐条读消息在多个 Agent 同时重连时会把主线程占满） */
+  /** 一批调用：撤回标记一次查完、同一 Agent 头像按 ID 缓存（快照里有 200 条，避免重连风暴占满主线程） */
   function visibleInvocations(invocations: Invocation[]): Invocation[] {
     const recalled = database.recalledMessageIds(invocations.map((item) => item.messageId));
-    return invocations.map((item) => visibleInvocation(item, recalled.has(item.messageId)));
+    const appearanceCache = new Map<string, InvocationAppearance>();
+    return invocations.map((item) =>
+      visibleInvocation(item, recalled.has(item.messageId), appearanceCache),
+    );
   }
 
   /**
@@ -11915,9 +11963,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get("/api/invocations", async (request, reply) => {
     const principal = guard(request, reply);
     if (!principal) return reply;
-    const invocations = database
-      .listActiveInvocations()
-      .filter((invocation) => canAccessRoom(principal, invocation.roomId));
+    const invocations = visibleInvocations(
+      database
+        .listActiveInvocations()
+        .filter((invocation) => canAccessRoom(principal, invocation.roomId)),
+    );
     // 附带触发消息，任务列表无需逐条再查
     const messages = invocations
       .map((invocation) => database.getMessage(invocation.messageId))
@@ -12010,7 +12060,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         if (error instanceof HiveError) return reply.code(409).send(hiveErrorBody(error));
         throw error;
       }
-      return { invocation: database.getInvocation(invocation.id) ?? invocation };
+      return { invocation: visibleInvocation(database.getInvocation(invocation.id) ?? invocation) };
     },
   );
 

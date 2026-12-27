@@ -11,7 +11,7 @@ import type {
 import type { LoadSearchMembers, SearchFn } from "./activity-search";
 import { localizeServerPayload } from "./server-text";
 import { isInFlight, needsAttention } from "./activity";
-import { countTasks, type TaskCounts } from "./activity-tasks";
+import { countTasks, taskSection, type TaskCounts } from "./activity-tasks";
 import type { useAttention } from "./attention-alerts";
 import { t } from "./i18n";
 import type { ReadStateApi } from "./read-state";
@@ -312,6 +312,24 @@ export function useActivityData({
       [...byRoom].map(([roomId, list]) => [roomId, countTasks(list)]),
     );
   }, [activeInvocations]);
+  /** 每个房间正在运行的任务（与 roomTaskCounts.running 口径一致，按开始先后稳定排序，不受心跳刷新的 updatedAt 影响） */
+  const roomRunningInvocations = useMemo(() => {
+    const byRoom = new Map<string, Invocation[]>();
+    for (const invocation of activeInvocations.values()) {
+      if (taskSection(invocation) !== "running") continue;
+      const list = byRoom.get(invocation.roomId);
+      if (list) list.push(invocation);
+      else byRoom.set(invocation.roomId, [invocation]);
+    }
+    for (const list of byRoom.values()) {
+      list.sort(
+        (a, b) =>
+          (a.startedAt ?? a.createdAt ?? "").localeCompare(b.startedAt ?? b.createdAt ?? "") ||
+          a.id.localeCompare(b.id),
+      );
+    }
+    return byRoom;
+  }, [activeInvocations]);
 
   function markMentionsRead() {
     const rooms: Record<string, number> = {};
@@ -339,6 +357,7 @@ export function useActivityData({
     unreadMentionCount,
     taskCounts,
     roomTaskCounts,
+    roomRunningInvocations,
     markMentionsRead,
     schedules,
     whiteboardOverview,

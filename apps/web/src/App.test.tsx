@@ -9765,6 +9765,69 @@ describe("App mention autocomplete", () => {
     expect(screen.getByRole("img", { name: "# frontend：1 个任务进行中" })).toBeTruthy();
   });
 
+  it("房间行运行环内嵌跨房间 Agent 图标，并在悬停提示中列出正在运行的 Agent 名单", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    const at = new Date().toISOString();
+    crossRoom.invocations = [
+      {
+        id: "00000000-0000-4000-8000-000000000391",
+        roomId: "frontend",
+        messageId: "00000000-0000-4000-8000-000000000201",
+        agentId: "00000000-0000-4000-8000-000000000105",
+        agentName: "rd-claude",
+        agentProvider: "claude",
+        requesterName: "Alice",
+        requesterType: "human",
+        status: "running",
+        attempts: 1,
+        createdAt: at,
+        updatedAt: at,
+        startedAt: "2026-12-28T00:00:01.000Z",
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000392",
+        roomId: "frontend",
+        messageId: "00000000-0000-4000-8000-000000000202",
+        agentId: "00000000-0000-4000-8000-000000000106",
+        agentName: "glm",
+        agentAvatar: "zhipu",
+        agentProvider: "omp",
+        requesterName: "Alice",
+        requesterType: "human",
+        status: "running",
+        attempts: 1,
+        createdAt: at,
+        updatedAt: at,
+        startedAt: "2026-12-28T00:00:02.000Z",
+      },
+    ];
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self: participant("00000000-0000-4000-8000-000000000001", "Alice", "human"),
+        participants: [],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+
+    const mark = await screen.findByRole("img", { name: "# frontend：2 个任务进行中" });
+    expect(mark.querySelector(".room-task-spinner.has-icon")).not.toBeNull();
+    expect(
+      mark.querySelector('.room-task-spinner-icon[data-running-logo="claude"][data-active="true"]'),
+    ).not.toBeNull();
+    expect(mark.querySelector('.room-task-spinner-icon[data-running-logo="zhipu"]')).not.toBeNull();
+    expect(mark.querySelector(".room-task-count")?.textContent).toBe("2");
+
+    expect(await hoverTooltip(mark, { from: mark.closest("button")! })).toBe(
+      "2 个任务进行中：rd-claude、glm",
+    );
+  });
+
   it("spins only for tasks that have started: queued ones (delivered or not) don't count as running", async () => {
     localStorage.setItem("superhive.username", "Alice");
     const at = new Date().toISOString();

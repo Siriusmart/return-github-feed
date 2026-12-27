@@ -967,6 +967,41 @@ describe("sidebar 飞书房间分组", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("折叠的组头汇总藏起来房间的运行 Agent 图标，并在 aria-label 与悬停提示里列出名单", () => {
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    render(
+      <RoomSidebar
+        {...props({
+          renderRoomItem,
+          currentRoomId: "zbot",
+          roomStatusOf: (item) =>
+            item.id === "dafront"
+              ? {
+                  ...idle,
+                  running: 1,
+                  runningAgents: [{ name: "rd-claude", logo: "claude" }],
+                }
+              : item.id === "ddd"
+                ? {
+                    ...idle,
+                    running: 1,
+                    runningAgents: [{ name: "Codex", logo: "codex" }],
+                  }
+                : idle,
+          sidebarRooms: entries(others),
+        })}
+      />,
+    );
+    const toggle = screen.getByRole("button", { name: /^飞书，3 个房间/ });
+    expect(toggle.getAttribute("aria-label")).toBe(
+      "飞书，3 个房间，2 个任务进行中：rd-claude、Codex",
+    );
+    const running = toggle.querySelector(".room-task.running");
+    expect(running?.querySelector(".room-task-spinner.has-icon")).not.toBeNull();
+    expect(running?.querySelector('.provider-logo[data-logo="claude"]')).not.toBeNull();
+    expect(running?.querySelector(".room-task-count")?.textContent).toBe("2");
+  });
+
   it("组放在跟着鼠标冻结顺序的那个列表里：停在飞书房间上时，新消息也不会把它们顶走", () => {
     const freezeRoomList = vi.fn();
     render(

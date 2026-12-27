@@ -164,6 +164,12 @@ import { systemNoticeSource } from "./system-notify";
 import { AgentAccessMode, AgentSetupStep } from "./agent-setup";
 import { DragDotsGlyph, Icon } from "./app-icons";
 import {
+  RoomRunningMark,
+  resolveRunningAgentLogo,
+  runningTasksLabel,
+  type RunningAgentItem,
+} from "./room-running";
+import {
   UnseenDoneMark,
   isUnseenDoneClick,
   nextUnseenDone,
@@ -1172,6 +1178,7 @@ export function App({
     unreadMentionCount,
     taskCounts,
     roomTaskCounts,
+    roomRunningInvocations,
     markMentionsRead,
     schedules,
     whiteboardOverview,
@@ -2377,6 +2384,45 @@ export function App({
     unseen: [...attention.unseenByRoom.values()].reduce((sum, count) => sum + count, 0),
   });
 
+  const localAgentsByName = useMemo(
+    () => new Map(local.agents.map((agent) => [agent.name.toLocaleLowerCase(), agent])),
+    [local.agents],
+  );
+  const localAppearanceKey = useMemo(
+    () =>
+      local.agents
+        .map(
+          (agent) => `${agent.name}:${agent.avatar ?? ""}:${agent.model ?? ""}:${agent.provider}`,
+        )
+        .join("|"),
+    [local.agents],
+  );
+  const prevLocalAppearanceRef = useRef(localAppearanceKey);
+  useEffect(() => {
+    const prev = prevLocalAppearanceRef.current;
+    prevLocalAppearanceRef.current = localAppearanceKey;
+    if (prev && prev !== localAppearanceKey && activeInvocations.size > 0) {
+      void refreshTasks().catch(() => undefined);
+    }
+  }, [localAppearanceKey, activeInvocations.size, refreshTasks]);
+  const runningAgentsByRoom = useMemo(() => {
+    const map = new Map<string, RunningAgentItem[]>();
+    for (const [roomId, list] of roomRunningInvocations) {
+      map.set(
+        roomId,
+        list.map((invocation) => ({
+          name: invocation.agentName,
+          logo: resolveRunningAgentLogo(invocation, {
+            currentRoomId: viewingRoomId,
+            currentRoomAvatars: agentAvatarByName,
+            localAgents: localAgentsByName,
+          }),
+        })),
+      );
+    }
+    return map;
+  }, [agentAvatarByName, localAgentsByName, roomRunningInvocations, viewingRoomId]);
+
   // 首次引导的「连 IM」一步：看这个房间有没有连上飞书或微信。
   // 服务端说这个 Hive 做过引导了就一次都不挂（挂上再收起会闪）；isOwner 本来就要等 /api/meta 回来
   const showOnboarding =
@@ -2698,9 +2744,11 @@ export function App({
   function roomStatusOf(room: RoomSummary): RoomRowStatus {
     if (room.archivedAt) return { running: 0, attention: 0, unseenDone: 0, unread: false };
     const counts = roomTaskCounts.get(room.id);
+    const runningAgents = runningAgentsByRoom.get(room.id);
     const unseen = attention.unseenItemsByRoom.get(room.id) ?? [];
     return {
       running: counts?.running ?? 0,
+      ...(runningAgents?.length ? { runningAgents } : {}),
       attention: attention.byRoom.get(room.id)?.count ?? 0,
       unseenDone: unseen.length,
       unseenAgents: unseen.map((invocation) => invocation.agentName),
@@ -2916,19 +2964,15 @@ export function App({
                 <span className="room-item-status">
                   {room.archivedAt && <span className="room-item-meta">{t("已归档")}</span>}
                   {!room.archivedAt && status.running > 0 && (
-                    <Tooltip content={t("{0} 个任务进行中", { 0: status.running })}>
-                      <span
-                        className="room-task running"
-                        role="img"
-                        aria-label={t("# {0}：{1} 个任务进行中", {
-                          0: room.name,
-                          1: status.running,
-                        })}
-                      >
-                        <span className="room-task-spinner" aria-hidden="true" />
-                        {status.running > 1 && status.running}
-                      </span>
-                    </Tooltip>
+                    <RoomRunningMark
+                      count={status.running}
+                      agents={status.runningAgents}
+                      tooltip={runningTasksLabel(status.running, status.runningAgents)}
+                      label={t("# {0}：{1} 个任务进行中", {
+                        0: room.name,
+                        1: status.running,
+                      })}
+                    />
                   )}
                   {!room.archivedAt && status.attention > 0 ? (
                     <Tooltip content={t("{0} 个任务需要处理", { 0: status.attention })}>

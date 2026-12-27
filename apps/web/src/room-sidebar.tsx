@@ -66,6 +66,7 @@ import {
   type SidebarEntry,
 } from "./room-groups";
 import { Pressable } from "./pressable";
+import { RoomRunningMark, runningTasksLabel } from "./room-running";
 import { UnseenDoneMark, isUnseenDoneClick, unseenDoneTitle } from "./unseen-done";
 
 /** 浏览器里「下载客户端」指向的地方：GitHub Releases 最新版（有 Windows 安装包和 macOS dmg） */
@@ -758,7 +759,11 @@ function RoomGroupSection({
     openMenu(event, { id, label, rooms, collapsed, toggle: onToggle }, anchor);
   // 和房间行同一个规则：有要处理的就不再标做完没看的 ✓
   const text = {
-    running: summary.running ? t("{0} 个任务进行中", { 0: summary.running }) : undefined,
+    running: summary.running
+      ? summary.runningAgents.length === summary.running
+        ? runningTasksLabel(summary.running, summary.runningAgents)
+        : t("{0} 个任务进行中", { 0: summary.running })
+      : undefined,
     attention: summary.attention ? t("{0} 个任务需要处理", { 0: summary.attention }) : undefined,
     done:
       !summary.attention && summary.unseenDone
@@ -821,12 +826,11 @@ function RoomGroupSection({
               // 名字里已经念过这些数，标记本身不再给读屏；鼠标停上去看说明，和房间行一样
               <span className="room-group-status" aria-hidden="true">
                 {text.running && (
-                  <Tooltip content={text.running}>
-                    <span className="room-task running">
-                      <span className="room-task-spinner" />
-                      {summary.running > 1 && badge(summary.running)}
-                    </span>
-                  </Tooltip>
+                  <RoomRunningMark
+                    count={summary.running}
+                    agents={summary.runningAgents.length > 0 ? summary.runningAgents : undefined}
+                    tooltip={text.running}
+                  />
                 )}
                 {text.attention && (
                   <Tooltip content={text.attention}>

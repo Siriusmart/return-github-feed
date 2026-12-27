@@ -973,6 +973,10 @@ export const invocationSchema = z.object({
   messageId: z.string().uuid(),
   agentId: z.string().uuid(),
   agentName: z.string(),
+  /** 目标 Agent 显示用的头像图标（服务端按设置或模型算出；老服务端或认不出时没有，网页按 agentProvider 兜底） */
+  agentAvatar: agentAvatarSchema.optional().catch(undefined),
+  /** 目标 Agent 的运行时（provider），跨房间展示运行图标时兜底；老服务端或认不出时没有 */
+  agentProvider: agentProviderSchema.optional().catch(undefined),
   /** 发起方成员 ID；同名成员改名或重建后仍能准确追溯 */
   requesterId: z.string().uuid().optional(),
   requesterName: z.string(),
