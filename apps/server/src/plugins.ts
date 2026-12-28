@@ -818,7 +818,7 @@ export function registerPluginLocalRoutes(
           file.file.resume();
           return reply.code(422).send({
             code: "PLUGIN_MARKET_INTEGRITY_FAILED",
-            message: "ZIP 压缩包超过 5 MB 大小限制。",
+            message: "ZIP 压缩包超过 5 MiB 大小限制。",
           });
         }
         chunks.push(buf);
@@ -826,7 +826,7 @@ export function registerPluginLocalRoutes(
       if (file.file.truncated) {
         return reply.code(422).send({
           code: "PLUGIN_MARKET_INTEGRITY_FAILED",
-          message: "ZIP 压缩包超过 5 MB 大小限制。",
+          message: "ZIP 压缩包超过 5 MiB 大小限制。",
         });
       }
     } catch {

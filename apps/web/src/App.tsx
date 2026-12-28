@@ -5003,6 +5003,28 @@ export function App({
           closeSettings={closeSettings}
           openRuntimeHub={openRuntimeHub}
           openMembers={openMembersFromSettings}
+          openPlugin={(pluginId, target) => {
+            const room = target ? rooms.find((item) => item.id === target.id) : currentRoom;
+            if (
+              !isOwner ||
+              !room ||
+              room.archivedAt ||
+              (target && room.createdAt !== target.createdAt)
+            ) {
+              return false;
+            }
+            returnToAgentDialogRef.current = false;
+            setSettingsOpen(false);
+            setRuntimesFocus(undefined);
+            setRemoteJoinFocus(undefined);
+            setWorkspaceOpen(false);
+            setArtifactsOpen(false);
+            setWorktreesOpen(false);
+            setProgressPanel(undefined);
+            switchRoom(room.id);
+            workspace.openRoomPlugin(pluginId, room);
+            return true;
+          }}
           currentRoomId={currentRoomId}
           draft={draft}
           ensureNotificationPermission={ensureNotificationPermission}

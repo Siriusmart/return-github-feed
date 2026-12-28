@@ -15,6 +15,20 @@ A plugin is a folder containing a `superhive-plugin.json` manifest. It can provi
 
 ## Install and approve
 
+On the Server computer or a paired owner device, open **Settings → Plugins** and choose a source.
+
+- For a listed plugin, open **Plugin Market**, review its permissions and click **Install**.
+- For a public GitHub repository, go to **Installed → Import plugin → From GitHub**. Paste the repository or plugin subdirectory, such as `wangrongding/SuperHive-Plugins/plugins/kanban`, and click **Import**.
+- For a ZIP, choose **Import plugin → From local → Upload .zip package**. On the Server computer you can also enter a folder path and click **Import from folder**.
+
+The **Installed** tab highlights the plugin. Only import plugins you trust. Installation, updates and reimports require approval. Replacing a plugin with the same ID revokes its old grants and removes the MCP entries it installed.
+
+1. Review the requested permissions. For v2, choose a room. Only the owner has access by default. Grant access to guests and agents as needed, then click **Approve and enable**. Clicking **Approve** for a v1 plugin enables it in all rooms.
+2. For a plugin with a panel, click **Open in room** to go to the selected room. A v1 plugin opens in the current room. Save any edits to permissions first.
+3. A pinned panel opens in its own sidebar tab. Other panels open under **Plugins**. If the only panel is pinned, **Plugins** still offers a button to open that tab.
+
+### Using the plugin directory
+
 Place the plugin folder under `plugins/` in the data directory next to `hive.sqlite`. Its name must match the manifest `id`. Administrators can set `HIVE_PLUGINS_DIR` to change the location or `HIVE_PLUGINS=0` to disable plugins.
 
 On the Server computer or a paired owner device, open **Settings → Plugins**, click **Refresh** and review the permissions. Approve a legacy plugin directly or enable a v2 plugin room by room. Guests and agents cannot approve plugins. Panel and record management also work with local agents disabled. Adding local MCP tools requires local agents and separate confirmation for each runtime.
@@ -22,6 +36,10 @@ On the Server computer or a paired owner device, open **Settings → Plugins**, 
 Disabling a plugin in one room affects only that room. Revoking it closes its panels, commands and data access across rooms and removes the MCP entries it installed. Existing records remain available for a later authorized installation.
 
 ## Create and check a plugin
+
+Market, GitHub, ZIP and folder imports accept up to 64 files including `superhive-plugin.json`, with a limit of 1 MiB per file and 5 MiB in total. The ZIP itself must also fit within 5 MiB. Put the manifest at the archive root or inside a single top-level folder. Avoid hidden paths, symbolic links and filenames that differ only in case.
+
+Before submitting to the [plugin repository](https://github.com/wangrongding/SuperHive-Plugins/blob/main/CONTRIBUTING.md), run `npm run build:registry` and `npm test` in that repository to check the package, manifest, catalog metadata and file hashes.
 
 Run these commands at the repository root. The checker shares the Server's parser and verifies host compatibility, folder names and panel entries without running plugin code.
 
@@ -199,7 +217,7 @@ Each record has a 16 KiB limit. Each plugin in a room can store up to 20,000 rev
 
 ## Slash commands
 
-When you type `/roll 2d6` and send it, and an approved plugin in the current room declares `roll`, the text isn't posted to the room. SuperHive opens the **Plugins** tab in the right sidebar, switches to that panel, and sends it `{ name: "roll", args: "2d6" }`. If the panel is still loading, the command waits until it's ready.
+When you type `/roll 2d6` and send it, and an approved plugin in the current room declares `roll`, the text isn't posted to the room. SuperHive opens the panel in its pinned tab or under **Plugins** in the sidebar and sends it `{ name: "roll", args: "2d6" }`. If the panel is still loading, the command waits until it's ready.
 
 A `/something` that no plugin claims is sent as a normal message. Messages with attachments are never treated as commands.
 

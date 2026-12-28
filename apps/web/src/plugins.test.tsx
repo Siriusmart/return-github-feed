@@ -543,7 +543,7 @@ describe("设置 · 插件", () => {
     fireEvent.click(screen.getByRole("button", { name: "安装" }));
     await waitFor(() => expect(api.installPlugin).toHaveBeenCalledWith("kanban"));
     expect(
-      await screen.findByText("已下载到本机插件目录，请核对下方权限后批准启用。"),
+      (await screen.findByText(/按房间启用。默认只有房主/)).closest(".plugin-row.highlighted"),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "批准并启用" })).toBeTruthy();
   });
@@ -760,4 +760,99 @@ it("discards unsaved access when a new room reuses the same id", () => {
   rerender(editor(createdAt));
   fireEvent.click(screen.getByText("批准并启用"));
   expect(save.mock.calls[0]![0].rooms).toMatchObject([{ roomId: "lab", createdAt, guest: [] }]);
+});
+
+describe("从插件管理页导入和打开", () => {
+  const rooms = ["general", "lab"].map((id) => ({
+    id,
+    name: id,
+    createdAt: "2026-12-01T00:00:00.000Z",
+  }));
+
+  it("已有插件时可直接导入，配对设备只显示 GitHub 和 ZIP，无需请求市场", async () => {
+    const api = settingsApi([localPlugin()]);
+    api.mode = "device";
+    render(<PluginsSettingsPanel api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "导入插件" }));
+    expect(screen.getByRole("textbox", { name: "GitHub 仓库地址" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /已安装/ }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(screen.getByRole("tab", { name: "从本地导入" }));
+    expect(screen.queryByLabelText("本地插件文件夹路径")).toBeNull();
+    expect(screen.queryByText("打开插件目录")).toBeNull();
+    expect(screen.getByText(/1 MiB/).textContent).toContain("5 MiB");
+    const file = new File(["zip"], "demo.zip", { type: "application/zip" });
+    fireEvent.change(screen.getByLabelText("上传 .zip 插件包"), { target: { files: [file] } });
+    await screen.findByText(/已导入 压缩包插件/);
+    expect(api.importPluginZip).toHaveBeenCalledWith(file);
+    expect(api.pluginMarket).not.toHaveBeenCalled();
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("上传 .zip 插件包")).toBeNull();
+  });
+
+  it("只在批准成功后打开所选房间，未授权房间和同名重建的房间不显示入口", async () => {
+    let plugin = localPlugin({ apiVersion: 2, revision: "v2", guests: true });
+    let currentRooms = rooms;
+    const openPlugin = vi.fn(() => true);
+    const api: LocalPluginsApi = {
+      ...settingsApi([]),
+      plugins: async () => ({
+        dir: "/plugins",
+        mcpProviders: [],
+        plugins: [plugin],
+        rooms: currentRooms,
+      }),
+      grantPlugin: vi.fn(async (_, approval) => {
+        plugin = {
+          ...plugin,
+          state: "enabled",
+          grant: {
+            ...approval!,
+            version: "0.2.0",
+            grantedAt: plugin.grant ? "later" : "now",
+            permissions: plugin.requested,
+          },
+        };
+        return plugin;
+      }),
+    };
+    render(<PluginsSettingsPanel api={api} openPlugin={openPlugin} />);
+    const select = async (name: string) => {
+      fireEvent.click(await screen.findByRole("combobox", { name: "启用房间" }));
+      fireEvent.click(screen.getByRole("option", { name: new RegExp("#" + name) }));
+    };
+    await select("lab");
+    expect(screen.getByText(/默认只有房主/)).toBeTruthy();
+    expect(screen.queryByText("去房间打开")).toBeNull();
+    fireEvent.click(screen.getByText("批准并启用"));
+    const open = await screen.findByRole("button", { name: "去房间打开" });
+    expect(openPlugin).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    expect(openPlugin).toHaveBeenCalledWith("dice", rooms[1]);
+    expect(api.grantPlugin).toHaveBeenCalledOnce();
+    expect(screen.getByText("已在 #lab 启用，面板在右侧栏「插件」。")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("访客 · 查看"));
+    expect(screen.queryByText("去房间打开")).toBeNull();
+    fireEvent.click(screen.getByText("保存权限"));
+    await screen.findByText("去房间打开");
+    await select("general");
+    expect(screen.queryByText("去房间打开")).toBeNull();
+    await select("lab");
+    currentRooms = rooms.map((r) => ({ ...r, createdAt: "2026-12-02T00:00:00.000Z" }));
+    fireEvent.click(screen.getByText("刷新"));
+    await waitFor(() => expect(screen.queryByText("去房间打开")).toBeNull());
+  });
+
+  it("旧版面板批准后在当前房间打开，纯 MCP 插件不显示打开入口", async () => {
+    const openPlugin = vi.fn(() => true);
+    const api = settingsApi([
+      localPlugin({ state: "enabled" }),
+      localPlugin({ id: "mcp-only", name: "工具", state: "enabled", panels: [], commands: [] }),
+      localPlugin({ id: "pending", name: "待审批" }),
+    ]);
+    render(<PluginsSettingsPanel api={api} openPlugin={openPlugin} />);
+    fireEvent.click(await screen.findByRole("button", { name: "去房间打开" }));
+    expect(openPlugin).toHaveBeenCalledWith("dice");
+    expect(screen.getByText(/批准后在所有房间/)).toBeTruthy();
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+  });
 });

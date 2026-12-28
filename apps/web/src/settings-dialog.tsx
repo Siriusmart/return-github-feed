@@ -47,7 +47,7 @@ import { MailImagesSetting } from "./mail-reader";
 import { RemoteJoinsGroup } from "./remote-joins-settings";
 import { RemoteMentionsSettingsGroup } from "./remote-mentions";
 import { AgentTunnelsGroup } from "./agent-tunnels-settings";
-import { PluginsSettingsPanel } from "./plugins";
+import { PluginsSettingsPanel, type OpenRoomPlugin } from "./plugins";
 import { AgentRuntimesPanel } from "./agent-runtimes-panel";
 import type { RefObject, Dispatch, SetStateAction } from "react";
 import { useFingerTyping } from "./touch-input";
@@ -67,6 +67,7 @@ export function SettingsDialog({
   closeSettings,
   openRuntimeHub,
   openMembers,
+  openPlugin,
   currentRoomId,
   draft,
   ensureNotificationPermission,
@@ -126,6 +127,7 @@ export function SettingsDialog({
   openRuntimeHub?: () => void;
   /** 「查看全部 Agent」：关掉设置，打开成员面板 */
   openMembers?: () => void;
+  openPlugin?: OpenRoomPlugin;
   currentRoomId: string;
   draft: string;
   ensureNotificationPermission: () => Promise<boolean>;
@@ -634,7 +636,9 @@ export function SettingsDialog({
                 openHub={openRuntimeHub}
               />
             )}
-            {settingsTab === "plugins" && local.ownerAccess && <PluginsSettingsPanel api={local} />}
+            {settingsTab === "plugins" && local.ownerAccess && (
+              <PluginsSettingsPanel api={local} openPlugin={openPlugin} />
+            )}
             {settingsTab === "appearance" && (
               <section id="settings-panel-appearance" role="tabpanel" aria-label={t("外观")}>
                 <div className="settings-panel-heading">

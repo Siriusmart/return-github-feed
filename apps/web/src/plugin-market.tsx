@@ -20,8 +20,8 @@ function iconHue(id: string): number {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
   return `${bytes} B`;
 }
 
@@ -49,39 +49,23 @@ function safeExternalUrl(url: string | undefined): string | undefined {
   }
 }
 
-export function PluginMarketBrowser({
-  market,
-  loading,
-  error,
+export function PluginImport({
   actingId,
   canImportFolder,
   importOpen,
   onToggleImport,
-  permissionLabels,
-  onRetry,
-  onInstall,
   onImportGitHub,
   onImportFolder,
   onImportZip,
-  onManage,
 }: {
-  market: PluginMarketResponse | undefined;
-  loading: boolean;
-  error: string | undefined;
   actingId: string | undefined;
   canImportFolder: boolean;
   importOpen: boolean;
   onToggleImport: () => void;
-  permissionLabels: Record<PluginPermission, { label: string; detail: string }>;
-  onRetry: () => void;
-  onInstall: (item: PluginMarketItem) => void;
   onImportGitHub: (spec: string) => void;
   onImportFolder: (dir: string) => void;
   onImportZip: (file: File) => void;
-  onManage: (pluginId: string) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [category, setCategory] = useState("all");
   const [importMode, setImportMode] = useState<"github" | "local">("github");
   const [githubSpec, setGithubSpec] = useState("");
   const [folderPath, setFolderPath] = useState("");
@@ -92,40 +76,15 @@ export function PluginMarketBrowser({
   const importingFolder = actingId === "__import_folder__";
   const importingZip = actingId === "__import_zip__";
 
-  const categoryMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const item of market?.categories ?? []) map.set(item.id, categoryLabel(item));
-    return map;
-  }, [market?.categories]);
-
-  const filtered = useMemo(() => {
-    const list = market?.plugins ?? [];
-    const needle = query.trim().toLowerCase();
-    return list.filter((item) => {
-      if (category !== "all" && item.category !== category) return false;
-      if (!needle) return true;
-      const haystack = [
-        item.id,
-        item.name,
-        item.nameEn ?? "",
-        item.description,
-        item.descriptionEn ?? "",
-        item.author ?? "",
-        ...item.tags,
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(needle);
-    });
-  }, [market?.plugins, category, query]);
-
-  const customImportPanel = (
+  return (
     <div className={`plugin-custom-import${importOpen ? " open" : ""}`}>
       <div className="plugin-custom-import-head">
         <div>
           <strong>{t("从 GitHub 或本地导入")}</strong>
           <small>
-            {t("无需经过官方审核，可直接安装任意公开 GitHub 插件仓库、本机文件夹或 .zip 包。")}
+            {canImportFolder
+              ? t("可从公开 GitHub 仓库、ZIP 包或本机文件夹导入。")
+              : t("可从公开 GitHub 仓库或 ZIP 包导入。文件夹导入仅限 Server 所在电脑。")}
           </small>
         </div>
         <Button
@@ -189,11 +148,6 @@ export function PluginMarketBrowser({
                   {t("导入")}
                 </Button>
               </div>
-              <p className="settings-note warning plugin-import-note">
-                {t(
-                  "来自第三方仓库的插件不会自动启用；导入后会切到「已安装」页签，请核对权限清单后再批准。",
-                )}
-              </p>
             </form>
           ) : (
             <div className="plugin-import-local">
@@ -202,6 +156,7 @@ export function PluginMarketBrowser({
                   ref={zipInputRef}
                   type="file"
                   accept=".zip,application/zip"
+                  disabled={Boolean(actingId)}
                   className="sr-only"
                   aria-label={t("上传 .zip 插件包")}
                   onChange={(event) => {
@@ -219,7 +174,11 @@ export function PluginMarketBrowser({
                 >
                   {t("上传 .zip 插件包")}
                 </Button>
-                <small>{t("支持包含 superhive-plugin.json 的 .zip 压缩包（最大 5 MB）。")}</small>
+                <small>
+                  {t(
+                    "ZIP 包内须有 superhive-plugin.json。最多 64 个文件，单个不超过 1 MiB，压缩包和解压后各不超过 5 MiB。",
+                  )}
+                </small>
               </div>
 
               {canImportFolder && (
@@ -270,23 +229,70 @@ export function PluginMarketBrowser({
                   </div>
                 </form>
               )}
-
-              <p className="settings-note plugin-import-note">
-                {t(
-                  "导入前会自动校验清单、文件类型白名单与路径安全；导入后仍需在「已安装」页签批准启用。",
-                )}
-              </p>
             </div>
           )}
+          <p className="settings-note warning plugin-import-note">
+            {t(
+              "请只导入可信插件。导入后需由房主核对权限并批准。相同 ID 的插件会被替换，旧授权会撤销。",
+            )}
+          </p>
         </div>
       )}
     </div>
   );
+}
+
+export function PluginMarketBrowser({
+  market,
+  loading,
+  error,
+  actingId,
+  permissionLabels,
+  onRetry,
+  onInstall,
+  onManage,
+}: {
+  market: PluginMarketResponse | undefined;
+  loading: boolean;
+  error: string | undefined;
+  actingId: string | undefined;
+  permissionLabels: Record<PluginPermission, { label: string; detail: string }>;
+  onRetry: () => void;
+  onInstall: (item: PluginMarketItem) => void;
+  onManage: (pluginId: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("all");
+  const categoryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of market?.categories ?? []) map.set(item.id, categoryLabel(item));
+    return map;
+  }, [market?.categories]);
+
+  const filtered = useMemo(() => {
+    const list = market?.plugins ?? [];
+    const needle = query.trim().toLowerCase();
+    return list.filter((item) => {
+      if (category !== "all" && item.category !== category) return false;
+      if (!needle) return true;
+      const haystack = [
+        item.id,
+        item.name,
+        item.nameEn ?? "",
+        item.description,
+        item.descriptionEn ?? "",
+        item.author ?? "",
+        ...item.tags,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [market?.plugins, category, query]);
 
   if (loading && !market) {
     return (
       <div className="plugin-market">
-        {customImportPanel}
         <p className="settings-note plugin-market-empty">{t("正在加载插件市场…")}</p>
       </div>
     );
@@ -295,7 +301,6 @@ export function PluginMarketBrowser({
   if (error && !market) {
     return (
       <div className="plugin-market">
-        {customImportPanel}
         <div className="plugin-market-error">
           <p className="settings-note error" role="alert">
             {error}
@@ -312,8 +317,6 @@ export function PluginMarketBrowser({
 
   return (
     <div className="plugin-market">
-      {customImportPanel}
-
       <div className="plugin-market-bar">
         <Input
           type="search"

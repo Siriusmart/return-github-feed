@@ -843,6 +843,62 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
     });
   });
 
+  it("ZIP 包和解压后的文件分别按 5 MiB 校验，包含清单最多 64 个文件、每个最多 1 MiB", async () => {
+    const MiB = 1024 * 1024;
+    const manifest = Buffer.from(JSON.stringify(customManifest));
+    const files = [
+      { name: "superhive-plugin.json", data: manifest },
+      { name: "panel.html", data: Buffer.alloc(MiB - manifest.length), deflate: true },
+      ...Array.from({ length: 62 }, (_, i) => ({
+        name: `${i}.txt`,
+        data: Buffer.alloc(i < 4 ? MiB : 0),
+        deflate: true,
+      })),
+    ];
+    const zip = buildZip(files);
+    expect((await market.installFromZip(zip)).plugin.state).toBe("needs-approval");
+    const extra = { name: "extra.txt", data: Buffer.alloc(1) };
+    expect(() => extractPluginZip(buildZip([...files, extra]))).toThrow(/64 个/);
+    expect(() => extractPluginZip(buildZip([...files.slice(0, -1), extra]))).toThrow(
+      /解压后.*5 MiB/,
+    );
+    expect(() =>
+      extractPluginZip(buildZip([{ ...extra, data: Buffer.alloc(MiB + 1), deflate: true }])),
+    ).toThrow(/单个文件 1 MiB/);
+
+    const server = Fastify();
+    await server.register(multipart);
+    registerPluginLocalRoutes(server, {
+      registry,
+      market,
+      authorizeLocal: () => true,
+      authorizeHere: () => true,
+    });
+    try {
+      const upload = (bytes: Buffer) => {
+        const mp = buildMultipart("notes.zip", bytes);
+        return server.inject({
+          method: "POST",
+          url: "/api/local/plugins/import-zip",
+          headers: { "content-type": mp.contentType },
+          payload: mp.payload,
+        });
+      };
+      // 不压缩，减去 ZIP 头和目录，构造恰好 5 MiB 的合法压缩包。
+      const stored = files.slice(0, 6).map(({ name, data }) => ({ name, data }));
+      const overhead = buildZip(stored.map(({ name }) => ({ name, data: Buffer.alloc(0) }))).length;
+      stored[1]!.data = stored[1]!.data.subarray(overhead);
+      const exact = buildZip(stored);
+      expect(exact.length).toBe(5 * MiB);
+      expect((await upload(exact)).statusCode).toBe(200);
+      const tooLarge = await upload(Buffer.concat([exact, Buffer.alloc(1)]));
+      expect(tooLarge.statusCode).toBe(422);
+      expect(tooLarge.json().message).toContain("5 MiB");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("支持本机文件夹导入、ZIP 上传导入与打开插件目录，并拦截 Zip Slip / 软链 / 炸弹 / 远端越权", async () => {
     const openDirSpy = vi.fn(async () => undefined);
     const phase2App = Fastify();

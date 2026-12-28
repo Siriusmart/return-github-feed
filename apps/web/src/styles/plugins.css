@@ -368,6 +368,7 @@ body:has(.plugin-access) .select-filter-list {
 
 .plugin-tabs-tools {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -401,6 +402,7 @@ body:has(.plugin-access) .select-filter-list {
   font-size: var(--text-sm);
 }
 
+.plugin-open-banner,
 .plugin-update-banner {
   display: flex;
   flex-wrap: wrap;
@@ -411,6 +413,11 @@ body:has(.plugin-access) .select-filter-list {
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   font-size: var(--text-sm);
+}
+
+.plugin-open-banner {
+  background: var(--success-soft);
+  color: var(--text);
 }
 
 .plugin-badge {
@@ -679,6 +686,7 @@ body:has(.plugin-access) .select-filter-list {
 .plugin-custom-import {
   display: flex;
   flex-direction: column;
+  margin-bottom: 12px;
   gap: 10px;
   padding: 12px 14px;
   border: 1px solid var(--border-light);
