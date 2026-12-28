@@ -1,0 +1,318 @@
+.agent-room {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--chat-paper);
+}
+
+/* 被遮住的过程卡和成员栏重复的呼吸灯也会唤醒合成器。工位可见时保持忙碌实心点。 */
+:host(.message-list[inert]) .message-shadow-inner *,
+.chat-views.in-room > .message-list .message-shadow-inner * {
+  animation-play-state: paused;
+}
+
+.chat-panel:has(.chat-views.in-room) ~ .members-panel .status-dot.busy {
+  animation: none;
+}
+
+.office-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+}
+
+.office-tools .control {
+  width: 170px;
+  margin-left: auto;
+}
+
+.office-tools .icon {
+  flex: none;
+}
+
+/* 舞台铺满对话流的位置，滚动只发生在这一层。 */
+.office-floor {
+  --plank: #f0d6ad;
+  --seam: #9f6c4826;
+  --name: #fffdf8;
+  --desk-label: #20589c;
+  --rim: #7653323b;
+  --meeting: #106657;
+  --speaker: #1156a7;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  contain: layout paint;
+  background:
+    linear-gradient(
+      110deg,
+      transparent 18%,
+      #ffffff2e 18% 30%,
+      transparent 30% 34%,
+      #ffffff24 34% 50%,
+      transparent 50%
+    ),
+    linear-gradient(90deg, #402b2721, transparent 6% 94%, #402b2721),
+    repeating-linear-gradient(0deg, var(--seam) 0 1px, transparent 1px 27px, #ffffff24 27px 28px),
+    repeating-linear-gradient(118deg, transparent 0 163px, var(--seam) 163px 164px), var(--plank);
+}
+
+:root[data-theme="dark"] .office-floor {
+  --plank: #363848;
+  --seam: #13182544;
+  --name: #20293c;
+  --desk-label: #91c6ff;
+  --rim: #7788a75e;
+  --meeting: #84dfc6;
+  background:
+    linear-gradient(
+      110deg,
+      transparent 18%,
+      #6c9af119 18% 30%,
+      transparent 30% 34%,
+      #578ed319 34% 50%,
+      transparent 50%
+    ),
+    linear-gradient(90deg, #0c102432, transparent 8% 92%, #0c102432),
+    repeating-linear-gradient(0deg, var(--seam) 0 1px, transparent 1px 27px, #ffffff09 27px 28px),
+    repeating-linear-gradient(118deg, transparent 0 163px, var(--seam) 163px 164px), var(--plank);
+}
+
+.office-art {
+  display: block;
+  width: 100%;
+  aspect-ratio: 164 / 136;
+  pointer-events: none;
+}
+
+.office-art.wall {
+  height: 118px;
+  flex: none;
+}
+
+.office-layout {
+  display: grid;
+  flex: none;
+  width: calc(100% - 18px);
+  margin: auto;
+  row-gap: 10px;
+  padding: 8px 0 18px;
+  align-items: center;
+}
+
+.office-station {
+  container: seat / inline-size;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.office-screen {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  background: none;
+  padding: 0;
+  border: none;
+}
+
+.office-tag {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: calc(100% - 6px);
+  position: relative;
+  height: 26px;
+  padding: 0 7px;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  color: var(--chat-ink);
+  background: var(--name);
+  border: 1px solid var(--rim);
+  border-radius: 9px;
+  box-shadow: 0 2px 0 var(--rim);
+}
+
+.office-tag b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: var(--weight-semibold);
+}
+
+.office-avatar {
+  display: grid;
+  flex: none;
+  place-items: center;
+  font-size: 10px;
+}
+
+.office-avatar svg {
+  width: 14px;
+  height: 14px;
+}
+
+.office-state {
+  color: var(--text-secondary);
+}
+
+.office-station[data-mode="desk"] .office-state {
+  color: var(--desk-label);
+}
+
+.office-station[data-mode="offline"] .office-art {
+  filter: grayscale(0.8);
+  opacity: 0.78;
+}
+
+.office-meeting {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  padding-bottom: 4px;
+  justify-items: center;
+  border-radius: 38px;
+  background: linear-gradient(transparent 10%, var(--rim) 70%, transparent);
+}
+
+.office-meeting-row {
+  position: relative;
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  padding-bottom: 12px;
+}
+
+.office-meeting-row .office-station {
+  flex: 1;
+  max-width: 225px;
+}
+
+.office-meeting-row .office-state {
+  color: var(--meeting);
+}
+
+.office-art.table {
+  position: absolute;
+  bottom: 0;
+  height: 62px;
+}
+
+@container seat (max-width: 136px) {
+  .office-tag {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+    gap: 1px 4px;
+    height: 40px;
+    padding: 2px 5px;
+  }
+
+  .office-state {
+    grid-column: 1/-1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+  }
+}
+
+.office-meeting-row + .office-meeting-row {
+  margin-top: 6px;
+}
+
+.office-meeting-row .office-art.meeting {
+  max-width: 190px;
+}
+
+.office-meeting-row:has(.office-station:nth-child(3)) {
+  container: discussion / inline-size;
+}
+
+@container discussion (max-width: 410px) {
+  .office-art.table {
+    height: 46px;
+  }
+}
+
+.office-speech {
+  max-width: calc(100% - 24px);
+}
+
+.office-speech span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.office-station[data-state="error"] .office-tag {
+  border-color: var(--danger);
+}
+
+.office-station[data-state="error"] .office-state {
+  color: var(--chat-danger);
+}
+
+.office-station[data-state="speaker"] .office-tag {
+  color: white;
+  background: var(--speaker);
+}
+
+.office-station[data-state="attention"] .office-tag {
+  color: var(--badge-warning-text);
+  background: var(--badge-warning-bg);
+  font-weight: var(--weight-semibold);
+}
+
+.office-station:is([data-state="attention"], [data-state="speaker"]) .office-state {
+  color: inherit;
+}
+
+.office-empty {
+  margin: auto;
+  padding: 24px;
+  color: var(--chat-ink);
+}
+
+.office-caption {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.office-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-message);
+  line-height: 1.65;
+  margin: 6px 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .office-screen .office-art {
+    transition: transform var(--duration) var(--ease-out);
+    animation: office-arrive 360ms var(--ease-out);
+  }
+  :root:not([data-reduce-motion="true"]) .office-screen:hover .office-art {
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes office-arrive {
+  from {
+    transform: translateY(-10px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}

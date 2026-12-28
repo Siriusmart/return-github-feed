@@ -189,6 +189,7 @@ type QuoteState = {
 
 /** 对话流：消息、日期与话题分隔、Agent 的「思考中」卡片和「正在处理」一行 */
 export function MessageList({
+  coveredHeight,
   scroll,
   win,
   earlier,
@@ -240,6 +241,8 @@ export function MessageList({
   seenTargets = noSeenTargets,
   onSeenOnScreen,
 }: {
+  /** 切换到 3D 房间前的阅读窗口高度。 */
+  coveredHeight?: number;
   scroll: MessageScroll;
   win: ReturnType<typeof useMessageWindow>;
   /** 往上翻加载更早的消息（含向服务器取上一页）；不给时只展开已载入的 */
@@ -319,7 +322,12 @@ export function MessageList({
     timeline,
   } = win;
   const { jumpToMessage } = jump;
-  useSeenOnScreen({ rootRef: messageListRef, targets: seenTargets, onSeen: onSeenOnScreen });
+  const covered = coveredHeight !== undefined;
+  useSeenOnScreen({
+    rootRef: messageListRef,
+    targets: covered ? noSeenTargets : seenTargets,
+    onSeen: onSeenOnScreen,
+  });
   const loadEarlier = () => {
     if (earlier) {
       earlier.loadEarlier();
@@ -867,9 +875,11 @@ export function MessageList({
         setShadowHost((current) => (current === element ? current : element));
       }}
       className="message-list"
+      style={covered ? { height: coveredHeight } : undefined}
+      inert={covered || undefined}
       role="log"
       aria-label={t("聊天室消息")}
-      aria-live="polite"
+      aria-live={covered ? "off" : "polite"}
       onScroll={handleScroll}
     >
       {inspected &&

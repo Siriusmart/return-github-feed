@@ -37,6 +37,7 @@ import { Pressable } from "./pressable";
 
 /** 对话区顶栏：房间名、在线人数、工作区与分支（房主可点开任务目录下拉），以及新话题、产物、代码、分享等入口 */
 export function ChatHeader({
+  roomView,
   sessionTitle,
   roomsCollapsed,
   setRoomsCollapsed,
@@ -74,6 +75,7 @@ export function ChatHeader({
   terminal,
   remote,
 }: {
+  roomView?: { open: boolean; setOpen: (open: boolean) => void };
   roomsCollapsed: boolean;
   setRoomsCollapsed: Dispatch<SetStateAction<boolean>>;
   /**
@@ -135,7 +137,12 @@ export function ChatHeader({
       : t("隐藏成员与白板");
   const newTopicDisabled = messages.length === 0 || messages.at(-1)?.kind === "topic";
   const shareLabel = shareMode ? t("退出分享模式") : t("分享对话");
-  const toggleShare = () => (shareMode ? exitShareMode() : setShareMode(true));
+  const toggleShare = () => {
+    roomView?.setOpen(false);
+    if (shareMode) exitShareMode();
+    else setShareMode(true);
+  };
+  const viewLabel = roomView?.open ? t("切换到对话流") : t("切换到 3D 房间");
   const toggleWorkspace = () => {
     setArtifactsOpen(false);
     setWorkspaceOpen((current) => !current);
@@ -245,6 +252,38 @@ export function ChatHeader({
         </span>
       </div>
       <div className="chat-header-actions">
+        {roomView && !shareMode && (
+          <Tooltip content={viewLabel}>
+            <Pressable
+              className="header-button room-view-toggle"
+              aria-label={viewLabel}
+              onClick={() => roomView.setOpen(!roomView.open)}
+            >
+              {roomView.open ? (
+                <Icon name="message" size={17} />
+              ) : (
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 2 22 7v10l-10 5-10-5V7zM2 7l10 5 10-5M12 12v10" />
+                </svg>
+              )}
+              <span className="room-view-label">{roomView.open ? t("对话流") : t("3D 房间")}</span>
+              {!roomView.open && (
+                <span className="room-view-short" aria-hidden="true">
+                  3D
+                </span>
+              )}
+            </Pressable>
+          </Tooltip>
+        )}
         {!remote && (
           <Tooltip
             content={

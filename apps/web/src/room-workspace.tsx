@@ -115,6 +115,8 @@ export type RoomSource = {
 };
 
 export type RoomWorkspaceOptions = {
+  /** 远端与本机共用页面，切走时卸载场景，保留对话窗口。 */
+  active?: boolean;
   sessionNav?: {
     id: string | undefined;
     select: (id: string | undefined) => void;
@@ -152,6 +154,7 @@ export type RoomWorkspaceOptions = {
  * App 里全局的东西（⌘K、右下角提示、各个对话框）也从这里取当前房间的
  */
 export function useRoomWorkspace({
+  active = true,
   sessionNav,
   source,
   room,
@@ -189,6 +192,30 @@ export function useRoomWorkspace({
     changeWhiteboardArchive,
   } = room;
   const sessionId = sessionNav?.id;
+  const [roomView, setRoomView] = useState<{ key: string; chatHeight: number }>();
+  const viewKey = sessionReadKey(sourceRoomKey, sessionId);
+  const roomViewOpen = active && roomView?.key === viewKey;
+  if (roomView !== undefined && !roomViewOpen) setRoomView(undefined);
+  const showConversation = useCallback(() => setRoomView(undefined), []);
+  // 按需下载，首次进入不等 Suspense 的占位界面停留时间。切走后迟到的结果不能打开房间。
+  const [AgentRoom, setAgentRoom] = useState<typeof import("./agent-room").default>();
+  useEffect(() => {
+    if (!roomViewOpen || AgentRoom) return;
+    let cancelled = false;
+    import("./agent-room").then(
+      (module) => {
+        if (!cancelled) setAgentRoom(() => module.default);
+      },
+      () => {
+        if (cancelled) return;
+        showConversation();
+        setError(t("3D 房间加载失败，请重试"));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [roomViewOpen, AgentRoom, setError, showConversation]);
   const session = currentRoom?.sessions?.find((item) => item.id === (sessionId ?? "main"));
   // 连接、缓存、成员和提醒仍属房间。时间线、输入和任务卡只接收当前会话。
   const messages = useMemo(
@@ -548,6 +575,7 @@ export function useRoomWorkspace({
     setGotoNotice(undefined);
   }
   const jump = useMessageJump({
+    onNavigate: showConversation,
     sessionId,
     ...(sessionNav &&
     (currentRoom?.sessions?.length ||
@@ -849,6 +877,7 @@ export function useRoomWorkspace({
    */
   const enterRoom = useCallback(
     (roomId: string, nextSourceId?: string) => {
+      showConversation();
       if (sessionNav) {
         rememberScroll();
         sessionNav.select(undefined);
@@ -874,6 +903,7 @@ export function useRoomWorkspace({
     },
     [
       room.activateRoom,
+      showConversation,
       enteringRoom,
       scroll.restoreRoomScroll,
       visibleLimit,
@@ -885,6 +915,22 @@ export function useRoomWorkspace({
 
   return {
     source,
+    AgentRoom,
+    roomViewOpen,
+    // 隐藏输入框上方的忙碌名单时保留原阅读高度，否则浏览器会把接近底部的正文吸到底。
+    coveredHeight: roomViewOpen ? roomView.chatHeight : undefined,
+    setRoomViewOpen: (open: boolean) =>
+      setRoomView(
+        open
+          ? {
+              key: viewKey,
+              chatHeight: scroll.messageListRef.current?.getBoundingClientRect().height ?? 0,
+            }
+          : undefined,
+      ),
+    canShowRoomTrace: currentGuest?.showTrace !== false && guestSelfAccess?.showTrace !== false,
+    agentTasksByName,
+    otherSessionActiveAgents,
     remote,
     readOnly: Boolean(source.readOnly),
     room,
@@ -1232,6 +1278,7 @@ export function RoomWorkspace({
     readOnly,
   } = workspace;
   const { appendMention } = composer;
+  const { roomViewOpen, setRoomViewOpen, AgentRoom } = workspace;
   const { extendAgentBudget, removeWhiteboardEntry, startNewTopic } = actions;
   const { locateProgress } = jump;
   const online = participants.filter((participant) => participant.status !== "offline");
@@ -1309,6 +1356,7 @@ export function RoomWorkspace({
         tabIndex={-1}
       >
         <ChatHeader
+          roomView={{ open: roomViewOpen, setOpen: setRoomViewOpen }}
           sessionTitle={
             sessionNav ? (
               <SessionTitle
@@ -1403,69 +1451,98 @@ export function RoomWorkspace({
                 jump={locateMessageFromMarkdown}
               />
             ) : null}
-            <MessageList
-              scroll={scroll}
-              win={messageWindow}
-              earlier={earlierMessages}
-              jump={jump}
-              share={share}
-              composer={composer}
-              actions={actions}
-              messages={messages}
-              pendingMessages={pendingMessages.visible.filter(
-                (item) => item.payload.sessionId === sessionNav?.id,
-              )}
-              onRetryPending={pendingMessages.retry}
-              messagesLoaded={room.messagesLoaded}
-              initialLoading={!room.hasLoadedRoomRef.current}
-              loadingStatus={loadingStatus}
-              readOnly={readOnly}
-              currentRoomName={currentRoomName}
-              currentRoomId={currentRoomId}
-              currentRoomWorkspace={currentRoomWorkspace}
-              username={username}
-              guest={currentGuest}
-              isOwner={isOwner}
-              base={base}
-              authToken={authToken}
-              connectionState={connectionState}
-              participants={participants}
-              invocations={invocations}
-              traces={room.traces}
-              pendingApprovals={room.pendingApprovals}
-              agentAvatarByName={agentAvatarByName}
-              timeFormat={timeFormat}
-              openMachineIds={openMachineIds}
-              setOpenMachineIds={setOpenMachineIds}
-              expandedChatterIds={expandedChatterIds}
-              setExpandedChatterIds={setExpandedChatterIds}
-              expandedTurnIds={expandedTurnIds}
-              setExpandedTurnIds={setExpandedTurnIds}
-              openSenderMenu={openSenderMenu}
-              openContextMenu={setContextMenu}
-              locateMessageFromMarkdown={locateMessageFromMarkdown}
-              onContinueSession={sessionNav?.create}
-              onQuoteInMain={
-                sessionNav?.id
-                  ? (source) => {
-                      composer.quoteInMain(source);
-                      switchSession();
+            <div className={roomViewOpen ? "chat-views in-room" : "chat-views"}>
+              <MessageList
+                coveredHeight={workspace.coveredHeight}
+                scroll={scroll}
+                win={messageWindow}
+                earlier={earlierMessages}
+                jump={jump}
+                share={share}
+                composer={composer}
+                actions={actions}
+                messages={messages}
+                pendingMessages={pendingMessages.visible.filter(
+                  (item) => item.payload.sessionId === sessionNav?.id,
+                )}
+                onRetryPending={pendingMessages.retry}
+                messagesLoaded={room.messagesLoaded}
+                initialLoading={!room.hasLoadedRoomRef.current}
+                loadingStatus={loadingStatus}
+                readOnly={readOnly}
+                currentRoomName={currentRoomName}
+                currentRoomId={currentRoomId}
+                currentRoomWorkspace={currentRoomWorkspace}
+                username={username}
+                guest={currentGuest}
+                isOwner={isOwner}
+                base={base}
+                authToken={authToken}
+                connectionState={connectionState}
+                participants={participants}
+                invocations={invocations}
+                traces={room.traces}
+                pendingApprovals={room.pendingApprovals}
+                agentAvatarByName={agentAvatarByName}
+                timeFormat={timeFormat}
+                openMachineIds={openMachineIds}
+                setOpenMachineIds={setOpenMachineIds}
+                expandedChatterIds={expandedChatterIds}
+                setExpandedChatterIds={setExpandedChatterIds}
+                expandedTurnIds={expandedTurnIds}
+                setExpandedTurnIds={setExpandedTurnIds}
+                openSenderMenu={openSenderMenu}
+                openContextMenu={setContextMenu}
+                locateMessageFromMarkdown={locateMessageFromMarkdown}
+                onContinueSession={sessionNav?.create}
+                onQuoteInMain={
+                  sessionNav?.id
+                    ? (source) => {
+                        composer.quoteInMain(source);
+                        switchSession();
+                      }
+                    : undefined
+                }
+                onRecordTodo={
+                  isOwner && !readOnly && connectionState === "online"
+                    ? recordMessageTodo
+                    : undefined
+                }
+                dockPreview={dockPreview}
+                setRetryModelFor={setRetryModelFor}
+                localAgentFor={localAgentFor}
+                openAgentTerminal={openAgentTerminal}
+                {...(local.enabled && !remote ? { openProxySettings } : {})}
+                canViewWorkspace={canViewWorkspace}
+                openWorkspaceFor={openWorkspaceFor}
+                seenTargets={attention.seenTargets}
+                onSeenOnScreen={attention.markSeenOnScreen}
+              />
+              {roomViewOpen &&
+                (AgentRoom ? (
+                  <AgentRoom
+                    roomId={currentRoomId}
+                    sessionId={sessionNav?.id}
+                    participants={participants}
+                    messages={messages}
+                    invocations={invocations}
+                    tasks={workspace.agentTasksByName}
+                    busyElsewhere={workspace.otherSessionActiveAgents}
+                    pendingApprovals={room.pendingApprovals}
+                    traces={workspace.canShowRoomTrace ? room.traces : undefined}
+                    username={username}
+                    isOwner={isOwner}
+                    onMessage={(message) => jump.jumpToMessage(message.id, { focus: true })}
+                    onTask={(task) =>
+                      jump.locateAttention(task, workspace.taskMessageSeq(task), { focus: true })
                     }
-                  : undefined
-              }
-              onRecordTodo={
-                isOwner && !readOnly && connectionState === "online" ? recordMessageTodo : undefined
-              }
-              dockPreview={dockPreview}
-              setRetryModelFor={setRetryModelFor}
-              localAgentFor={localAgentFor}
-              openAgentTerminal={openAgentTerminal}
-              {...(local.enabled && !remote ? { openProxySettings } : {})}
-              canViewWorkspace={canViewWorkspace}
-              openWorkspaceFor={openWorkspaceFor}
-              seenTargets={attention.seenTargets}
-              onSeenOnScreen={attention.markSeenOnScreen}
-            />
+                  />
+                ) : (
+                  <div className="chat-room-loading" role="status">
+                    {t("正在加载 3D 房间")}
+                  </div>
+                ))}
+            </div>
             <ShareBar
               share={share}
               messages={messages}
@@ -1482,8 +1559,8 @@ export function RoomWorkspace({
               <ReadOnlyComposer
                 gone={Boolean(remoteView?.gone)}
                 openOnPeer={remoteView?.openOnPeer}
-                showJumpToBottom={scroll.showJumpToBottom}
-                pendingNewMessages={scroll.pendingNewMessages}
+                showJumpToBottom={!roomViewOpen && scroll.showJumpToBottom}
+                pendingNewMessages={roomViewOpen ? 0 : scroll.pendingNewMessages}
                 jumpToLatest={scroll.jumpToLatest}
               />
             ) : (
@@ -1492,8 +1569,8 @@ export function RoomWorkspace({
                 {...(isOwner && !currentGuest && local.ownerAccess && !remote
                   ? { storageOwner: local }
                   : {})}
-                showJumpToBottom={scroll.showJumpToBottom}
-                pendingNewMessages={scroll.pendingNewMessages}
+                showJumpToBottom={!roomViewOpen && scroll.showJumpToBottom}
+                pendingNewMessages={roomViewOpen ? 0 : scroll.pendingNewMessages}
                 jumpToLatest={scroll.jumpToLatest}
                 connectionState={connectionState}
                 sendShortcut={composerSendShortcut}
@@ -1502,18 +1579,20 @@ export function RoomWorkspace({
                 currentRoomId={currentRoomId}
                 onOpenSendSettings={openSendSettings}
                 status={
-                  <RunningChips
-                    messageList={scroll.shadowHost}
-                    participants={participants}
-                    invocations={invocations}
-                    roomInvocations={room.invocations}
-                    messages={messages}
-                    roomId={currentRoomId}
-                    sessionId={sessionNav?.id}
-                    username={username}
-                    isOwner={isOwner}
-                    jump={jump}
-                  />
+                  !roomViewOpen && (
+                    <RunningChips
+                      messageList={scroll.shadowHost}
+                      participants={participants}
+                      invocations={invocations}
+                      roomInvocations={room.invocations}
+                      messages={messages}
+                      roomId={currentRoomId}
+                      sessionId={sessionNav?.id}
+                      username={username}
+                      isOwner={isOwner}
+                      jump={jump}
+                    />
+                  )
                 }
               />
             )}

@@ -445,6 +445,34 @@ describe("用本机界面看别人的房间", () => {
     delete (Element.prototype as Partial<Element>).scrollIntoView;
   });
 
+  it("切到 3D 房间不把遮住的新消息记已读，返回对话流再更新", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { socket, container } = await open();
+      const toggle = container.querySelector<HTMLButtonElement>(".room-view-toggle")!;
+      fireEvent.click(toggle);
+      await screen.findByText("房间里还没有 Agent");
+      const puts = () =>
+        (fetchMock.mock.calls as Array<[RequestInfo | URL, RequestInit?]>)
+          .filter(
+            ([url, init]) => String(url).endsWith("/api/read-state") && init?.method === "PUT",
+          )
+          .map(([, init]) => JSON.parse(String(init?.body)).rooms.general);
+      vi.useFakeTimers();
+      act(() =>
+        socket.receive({ type: "message.created", message: message("general", 2, "新消息") }),
+      );
+      act(() => vi.advanceTimersByTime(1000));
+      expect(puts()).not.toContain(2);
+      fireEvent.click(toggle);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(puts()).toContain(2);
+    } finally {
+      vi.useRealTimers();
+      canvas.mockRestore();
+    }
+  });
+
   it("看着的时候把读到的位置写回对方（经本机转接）", async () => {
     await open({}, [message("general", 1, "早"), message("general", 2, "午")]);
     await act(async () => {

@@ -1373,8 +1373,31 @@
 
 /* 对话和桌面端终端的容器：浏览器里没有终端，这两层不参与排版，和以前完全一样 */
 .chat-body,
-.chat-main {
+.chat-main,
+.chat-views {
   display: contents;
+}
+
+/* 保留同样大小的阅读窗口和锚点，切回时无需重建长对话或重新定位。 */
+.chat-views.in-room {
+  display: grid;
+  overflow: clip;
+  flex: 1;
+  min-height: 0;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.chat-views.in-room > * {
+  grid-area: 1 / 1;
+}
+
+.chat-views.in-room > .message-list {
+  visibility: hidden;
+}
+
+.chat-room-loading {
+  place-self: center;
+  color: var(--text-secondary);
 }
 
 /* 桌面端：对话（chat-main）和终端面板上下排；终端在右侧时左右排 */
@@ -1497,6 +1520,26 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 2px;
+}
+
+.room-view-toggle {
+  white-space: nowrap;
+}
+
+.room-view-short {
+  display: none;
+}
+
+@container chat-header (max-width: 780px) {
+  .room-view-toggle .room-view-label,
+  .room-view-toggle:has(.room-view-short) svg {
+    display: none;
+  }
+
+  .room-view-short {
+    display: inline;
+    font-weight: var(--weight-semibold);
+  }
 }
 
 /* 「更多」菜单只在窄档出现，收着被藏起来的按钮 */

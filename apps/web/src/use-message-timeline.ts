@@ -190,6 +190,7 @@ export function useMessageWindow({
 
 /** 跳到某条消息：扩大渲染窗口、补拉还没载入的更早消息、切房间后再定位，滚过去并短暂高亮 */
 export function useMessageJump({
+  onNavigate,
   sessionId,
   switchSession,
   messages,
@@ -214,6 +215,8 @@ export function useMessageJump({
   timeline,
   prunedThrough,
 }: {
+  /** 搜索、提醒、成员和消息链接的定位都要先露出对话流。 */
+  onNavigate?: () => void;
   messages: ChatMessage[];
   messagesLoaded: boolean;
   sessionId?: string | undefined;
@@ -265,17 +268,21 @@ export function useMessageJump({
 
   // 手动切换或发起另一次定位时，旧请求和已排队的跳转一起失效。即使切回原会话也不能恢复旧请求。
   const navigationRef = useRef<Navigation>({ roomId: currentRoomId });
-  const beginNavigation = useCallback((roomId: string) => {
-    searchAbortRef.current?.abort();
-    searchAbortRef.current = undefined;
-    const navigation = { roomId };
-    navigationRef.current = navigation;
-    setPendingJump(undefined);
-    setPendingLocate(undefined);
-    setAttentionJump(undefined);
-    setCrossRoomTarget(undefined);
-    return navigation;
-  }, []);
+  const beginNavigation = useCallback(
+    (roomId: string) => {
+      onNavigate?.();
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = undefined;
+      const navigation = { roomId };
+      navigationRef.current = navigation;
+      setPendingJump(undefined);
+      setPendingLocate(undefined);
+      setAttentionJump(undefined);
+      setCrossRoomTarget(undefined);
+      return navigation;
+    },
+    [onNavigate],
+  );
   useEffect(() => () => searchAbortRef.current?.abort(), []);
   // 从提醒或搜索结果跨房间跳转时，目标会先于新房间快照登记，保留这一次定位。
   const enteringRoom = useCallback(

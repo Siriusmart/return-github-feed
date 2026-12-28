@@ -1209,6 +1209,7 @@ export function App({
   );
   // 右边那一块（对话流、输入框、右侧栏、代码 / 产物 / 任务目录面板）按房间的状态
   const workspace = useRoomWorkspace({
+    active: !awayFromLocal,
     sessionNav: {
       id: sessionId,
       select: setSessionId,
@@ -1742,7 +1743,8 @@ export function App({
     return () => window.removeEventListener("keydown", handleSettingsKeyDown);
   }, [closeSettings, settingsOpen]);
 
-  const seenSeq = workspace.messages.at(-1)?.seq ?? 0;
+  // 三维视图仍接收实时消息，但被盖住的正文不能推进会话已读位置。
+  const seenSeq = workspace.roomViewOpen ? 0 : (workspace.messages.at(-1)?.seq ?? 0);
   const markSessionRead = useCallback(
     () => markRoomRead(readKey, seenSeq),
     [markRoomRead, readKey, seenSeq],

@@ -88,7 +88,7 @@ export function useMessageScroll({
     pinReleasedRef.current = false;
     nearBottomRef.current = true;
     const reduceMotion = document.documentElement.dataset.reduceMotion === "true";
-    if (!animated || reduceMotion) {
+    if (!animated || reduceMotion || list.inert) {
       list.scrollTo({ top: list.scrollHeight, behavior: "instant" });
       return;
     }
