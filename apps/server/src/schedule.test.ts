@@ -211,7 +211,7 @@ describe("hive_actions_watch", () => {
     expect(actionsFetch).not.toHaveBeenCalled();
   });
 
-  it("polls at the quota reset without a schedule or manual sweep and posts exactly one result", async () => {
+  it.each([false, true])("auto-polls at reset (rollback=%s)", async (rollback) => {
     const actionsFetch = vi
       .fn<FetchFn>()
       .mockResolvedValueOnce(
@@ -241,10 +241,22 @@ describe("hive_actions_watch", () => {
       expect(db.listSchedules("general")).toEqual([]);
       await vi.advanceTimersByTimeAsync(174_999);
       expect(actionsFetch).toHaveBeenCalledTimes(1);
+      if (rollback) {
+        db.connection().exec(`CREATE TRIGGER fail_once BEFORE INSERT ON messages
+          WHEN NEW.kind='receipt' BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
+      }
       await vi.advanceTimersByTimeAsync(1);
       expect(actionsFetch).toHaveBeenCalledTimes(2);
       expect(actionsFetch.mock.calls[1]?.[0]).toMatch(/\/attempts\/1$/);
+      if (rollback) {
+        await vi.advanceTimersByTimeAsync(1);
+        db.connection().exec("DROP TRIGGER fail_once");
+        expect(db.getMessages("general", 0, 100).filter((m) => m.kind === "receipt")).toHaveLength(
+          1,
+        );
+      }
       await vi.advanceTimersByTimeAsync(180_000);
+      expect(actionsFetch).toHaveBeenCalledTimes(2);
       expect(
         db
           .getMessages("general", 0, 100)
@@ -301,25 +313,34 @@ describe("hive_actions_watch", () => {
     },
   );
 
-  it("also stops delegated watches when the owner recalls the original request", async () => {
-    const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(queuedRun));
-    const { client, alice, trigger, app, join, mcp } = await executingRoom({ actionsFetch });
-    const { peer: worker } = await join("worker", "agent");
-    const delegated = await client.callTool({
+  async function delegate(
+    room: Awaited<ReturnType<typeof executingRoom>>,
+    from: Client,
+    agent: string,
+  ) {
+    const { peer: worker } = await room.join(agent, "agent");
+    const delegated = await from.callTool({
       name: "hive_invoke",
-      arguments: { agent: "worker", task: "请跟踪这次运行" },
+      arguments: { agent, task: "请跟踪这次运行" },
     });
     expect(delegated.isError).toBeFalsy();
     const mention = await worker.next((e) => e.type === "agent.mentioned");
     if (mention.type !== "agent.mentioned") throw new Error("Missing delegation");
     worker.send({ type: "invocation.report", messageId: mention.message.id, status: "running" });
-    await alice.next(
+    await room.alice.next(
       (e) =>
         e.type === "invocation.updated" &&
-        e.invocation.agentName === "worker" &&
+        e.invocation.agentName === agent &&
         e.invocation.status === "running",
     );
-    const assignee = await mcp("worker");
+    return { messageId: mention.message.id, worker: await room.mcp(agent) };
+  }
+
+  it("also stops delegated watches when the owner recalls the original request", async () => {
+    const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(queuedRun));
+    const room = await executingRoom({ actionsFetch });
+    const { client, alice, trigger, app } = room;
+    const { worker: assignee } = await delegate(room, client, "worker");
     const [name, args] = watchCalls[0];
     expect((await assignee.callTool({ name, arguments: args })).isError).toBeFalsy();
     const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
@@ -333,6 +354,77 @@ describe("hive_actions_watch", () => {
     expect((await assignee.callTool({ name, arguments: args })).isError).toBe(true);
     expect(actionsFetch).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["before", "registering", "waiting", "polling"])(
+    "stops only the affected delegation when its middle message is recalled (%s)",
+    async (stage) => {
+      const actionsFetch = vi
+        .fn<FetchFn>()
+        .mockImplementation(async () => Response.json(queuedRun));
+      const room = await executingRoom({ actionsFetch, now: () => Date.now() });
+      const { client, helper, alice, app } = room;
+      const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+      const middle = await delegate(room, client, "worker1");
+      const last = await delegate(room, middle.worker, "worker2");
+      const recall = async () => {
+        helper.send({ type: "message.delete", messageId: middle.messageId });
+        await alice.next((e) => e.type === "message.deleted");
+        expect(db.getMessage(middle.messageId)?.deletedAt).toBeTruthy();
+      };
+      const [name, args] = watchCalls[0];
+      const register = (actor: Client) => actor.callTool({ name, arguments: args });
+      const pending = db
+        .connection()
+        .prepare("SELECT origin_id FROM actions_watches WHERE next_at IS NOT NULL");
+      const completed = () =>
+        Response.json({ ...queuedRun, status: "completed", conclusion: "success" });
+      if (stage === "before") {
+        await recall();
+        expect((await register(last.worker)).isError).toBe(true);
+        expect(actionsFetch).not.toHaveBeenCalled();
+        return;
+      }
+      let release!: (r: Response) => void;
+      const held = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      if (stage === "registering") {
+        actionsFetch.mockReturnValueOnce(held);
+        const registering = register(last.worker);
+        await vi.waitFor(() => expect(actionsFetch).toHaveBeenCalledOnce());
+        await recall();
+        release(completed());
+        expect((await registering).isError).toBe(true);
+        expect(pending.all()).toEqual([]);
+        expect(db.getMessages("general", 0, 100).some((m) => m.kind === "receipt")).toBe(false);
+        return;
+      }
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      try {
+        expect((await register(last.worker)).isError).toBeFalsy();
+        expect((await register(client)).isError).toBeFalsy();
+        expect(pending.all()).toHaveLength(2);
+        actionsFetch.mockReturnValueOnce(held);
+        if (stage === "polling") {
+          await vi.advanceTimersByTimeAsync(120_000);
+          expect(actionsFetch).toHaveBeenCalledTimes(3);
+        }
+        await recall();
+        expect(pending.all()).toHaveLength(1);
+        release(completed());
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(actionsFetch).toHaveBeenCalledTimes(3);
+        expect(
+          db
+            .getMessages("general", 0, 100)
+            .filter((m) => m.text?.key === "actions.completed")
+            .map((m) => m.senderName),
+        ).toEqual(["helper"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["requester", "agent"])(
     "denies a guest %s despite permission to mention agents",

@@ -11288,19 +11288,13 @@ async function configureApp(
           "NOT_EXECUTING",
           serverText("error.room.outsideTask", { action: serverText("action.actionsWatch") }),
         );
-      const { requester, parent, invocation } = ownerTask(
+      const { requester, parent } = ownerTask(
         participant,
         serverText("action.actionsWatch"),
         { relay: "forbid" },
         requestedScope,
       );
-      const requestId =
-        parent.senderId === requester.id
-          ? parent.id
-          : database
-              .invocationAncestors(invocation.id)
-              .find((item) => item.requesterId === requester.id)?.messageId;
-      return { requester, parent, agent: participant, ...(requestId ? { requestId } : {}) };
+      return { requester, parent, agent: participant };
     };
     const mcpServer = createHiveMcpServer({
       compact: request.headers["x-hive-tools"] === "compact",

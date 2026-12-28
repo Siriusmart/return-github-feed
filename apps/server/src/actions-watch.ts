@@ -11,7 +11,7 @@ import { checkRun, parseRunUrl, POLL_MS } from "./github-actions.js";
 import type { FetchFn } from "./proxy-fetch.js";
 import { ToolInputError } from "./tool-input-error.js";
 
-type Task = { agent: Participant; requester: Participant; parent: ChatMessage; requestId?: string };
+type Task = { agent: Participant; requester: Participant; parent: ChatMessage };
 /** 由 GitHub 连接器提供。重新授权会换 ID，不能用同名仓库接续旧订阅。 */
 export type ActionsAccess = {
   resolve(roomId: string, repository: string): { id: string; repositoryId: number } | undefined;
@@ -38,12 +38,14 @@ type Origin = {
   requester_id: string;
   origin_id: string;
   request_id: string | null;
+  via_ids: string | null;
   scope: string;
 };
 type Row = Origin & {
   id: string;
   grant_id: string | null;
   data: string;
+  observed_at: number | null;
 };
 type Pending = Row & { next_at: number; run_key: string };
 const read = (row: { data: string }) => JSON.parse(row.data) as Watch;
@@ -95,9 +97,11 @@ export class ActionsWatches {
         agent_id TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
         origin_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
         request_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+        via_ids TEXT,
         grant_id TEXT,
         run_key TEXT NOT NULL,
         data TEXT NOT NULL,
+        observed_at INTEGER,
         next_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS actions_due ON actions_watches(next_at);
@@ -114,8 +118,30 @@ export class ActionsWatches {
         "ALTER TABLE actions_watches ADD COLUMN request_id TEXT REFERENCES messages(id) ON DELETE CASCADE",
       );
     }
+    if (!columns.some(({ name }) => name === "observed_at")) {
+      this.db.exec("ALTER TABLE actions_watches ADD COLUMN observed_at INTEGER");
+    }
+    if (!columns.some(({ name }) => name === "via_ids")) {
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE actions_watches ADD COLUMN via_ids TEXT");
+        // 旧订阅只记了首尾。仅在能从原调用链核实同一条房主请求时补齐。
+        const delegated = this.db
+          .prepare("SELECT * FROM actions_watches WHERE origin_id <> request_id")
+          .all() as Row[];
+        for (const row of delegated) {
+          const source = this.delegation(row.origin_id, row.agent_id, row.requester_id);
+          if (source && source.request_id === row.request_id) {
+            this.db
+              .prepare("UPDATE actions_watches SET via_ids=? WHERE id=?")
+              .run(source.via_ids, row.id);
+          }
+        }
+      })();
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS actions_request ON actions_watches(request_id);
+      CREATE INDEX IF NOT EXISTS actions_active_via ON actions_watches(id)
+        WHERE next_at IS NOT NULL AND via_ids IS NOT NULL;
 
       -- 撤回保留消息占位，移出又加回会复用成员 ID。必须随原操作一起清理，不能等下次扫描。
       CREATE TRIGGER IF NOT EXISTS actions_recalled AFTER UPDATE OF deleted_at ON messages
@@ -130,6 +156,16 @@ export class ActionsWatches {
         DELETE FROM actions_watches WHERE agent_id = NEW.id AND next_at IS NOT NULL;
       END;
     `);
+    // 中间委派没有首尾消息的外键。撤回和永久删除时，只需检查仍待查询或投递的订阅（最多十条）。
+    for (const [name, event] of [
+      ["recalled", "UPDATE OF deleted_at ON messages WHEN NEW.deleted_at IS NOT NULL"],
+      ["deleted", "DELETE ON messages"],
+    ]) {
+      this.db.exec(`CREATE TRIGGER IF NOT EXISTS actions_via_${name} AFTER ${event} BEGIN
+        DELETE FROM actions_watches WHERE next_at IS NOT NULL AND via_ids IS NOT NULL
+          AND OLD.id IN (SELECT value FROM json_each(via_ids));
+      END;`);
+    }
   }
 
   close() {
@@ -173,6 +209,20 @@ export class ActionsWatches {
     return query;
   }
 
+  private delegation(originId: string, agentId: string, requesterId: string) {
+    const invocation = this.database.getInvocationFor(originId, agentId);
+    if (!invocation) return;
+    const ancestors = this.database.invocationAncestors(invocation.id);
+    // 和 ownerTask 一样止于最近的人类请求，不把它之前的对话算作本次委派。
+    const index = ancestors.findIndex((item) => item.requesterType === "human");
+    const root = ancestors[index];
+    if (!root || root.requesterId !== requesterId) return;
+    return {
+      request_id: root.messageId,
+      via_ids: JSON.stringify(ancestors.slice(0, index).map((item) => item.messageId)),
+    };
+  }
+
   private recipient(origin: Origin) {
     const { room_id: roomId, scope } = origin;
     const agent = this.database.getParticipant(origin.agent_id);
@@ -188,17 +238,30 @@ export class ActionsWatches {
       owner.type !== "human" ||
       owner.hidden ||
       this.isGuest(owner) ||
+      (origin.request_id !== origin.origin_id && origin.via_ids === null) ||
       (scope !== "main" && !this.database.session(roomId, scope))
     )
       return;
-    // 委派时，本轮的触发消息和房主的原话不同。任意一条被撤回，均不能再登记或投递。
+    // 查询前后均复核整条委派链，覆盖尚未落库、撤回触发器还无法清理的首次查询。
     const live = this.db
       .prepare(
         `SELECT 1 FROM messages AS m JOIN messages AS r ON r.id=?
          WHERE m.id=? AND m.room_id=? AND COALESCE(m.session_id,'main')=? AND m.deleted_at IS NULL AND m.seq>?
-           AND r.room_id=m.room_id AND r.sender_id=? AND r.deleted_at IS NULL`,
+           AND r.room_id=m.room_id AND r.sender_id=? AND r.deleted_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM json_each(?) AS via LEFT JOIN messages AS v ON v.id=via.value
+             WHERE v.room_id IS NOT m.room_id OR v.deleted_at IS NOT NULL
+           )`,
       )
-      .get(origin.request_id, origin.origin_id, roomId, scope, agent.roomSinceSeq ?? 0, owner.id);
+      .get(
+        origin.request_id,
+        origin.origin_id,
+        roomId,
+        scope,
+        agent.roomSinceSeq ?? 0,
+        owner.id,
+        origin.via_ids,
+      );
     return live ? agent : undefined;
   }
 
@@ -211,8 +274,10 @@ export class ActionsWatches {
   private pending(row: Row) {
     if (
       !this.db
-        .prepare("SELECT 1 FROM actions_watches WHERE id=? AND next_at IS NOT NULL")
-        .get(row.id)
+        .prepare(
+          "SELECT 1 FROM actions_watches WHERE id=? AND next_at IS NOT NULL AND observed_at IS ?",
+        )
+        .get(row.id, row.observed_at)
     )
       return;
     const agent = this.authorized(row);
@@ -253,19 +318,23 @@ export class ActionsWatches {
       throw new ToolInputError("本房间未授权此 GitHub 仓库，未创建跟踪。");
     }
     const { id: grantId, repositoryId } = grant;
+    const source =
+      parent.senderId === initial.requester.id
+        ? { request_id: parent.id, via_ids: null }
+        : this.delegation(parent.id, initial.agent.id, initial.requester.id);
+    if (!source) throw new ToolInputError("原任务已失效，未创建跟踪。");
     const origin: Origin = {
       room_id: initial.agent.roomId,
       scope: parent.sessionId ?? "main",
       requester_id: initial.requester.id,
       agent_id: initial.agent.id,
       origin_id: parent.id,
-      request_id: initial.requestId ?? parent.id,
+      ...source,
     };
     const ensureCurrent = (task: Task) => {
       if (
         this.stop.signal.aborted ||
         task.parent.id !== origin.origin_id ||
-        (task.requestId ?? task.parent.id) !== origin.request_id ||
         task.agent.id !== origin.agent_id ||
         task.requester.id !== origin.requester_id ||
         !this.recipient(origin) ||
@@ -283,6 +352,7 @@ export class ActionsWatches {
     }
     const query = this.check(target, grantId);
     const result = await query.result;
+    const observedAt = this.now();
     if (query.revoked) throw new ToolInputError("仓库授权已失效，未创建跟踪。");
     if (
       result.kind === "unavailable" ||
@@ -311,16 +381,22 @@ export class ActionsWatches {
       .get(...scopeOf(task), key, grantId) as Row | undefined;
     if (existing && this.authorized(existing)) {
       const watch = read(existing);
-      const expired = this.now() >= Date.parse(watch.deadline);
+      const expired = observedAt >= Date.parse(watch.deadline);
       if (
         watch.status === "watching" &&
         (expired || (run.status === "completed" && run.conclusion))
       ) {
-        const finished = expired
-          ? this.finish(existing, "timeout")
-          : this.finish(existing, "completed", run.conclusion!);
-        this.reschedule();
-        return { watch: finished, created: false };
+        try {
+          const finished = expired
+            ? this.finish(existing, "timeout")
+            : this.finish(this.observe(existing, observedAt, run.conclusion!), "observed");
+          return { watch: finished, created: false };
+        } catch (error) {
+          this.retryAt.set(existing.id, this.now() + 5_000);
+          throw error;
+        } finally {
+          this.reschedule();
+        }
       }
       if (
         existing.origin_id === parent.id ||
@@ -359,17 +435,19 @@ export class ActionsWatches {
       this.db
         .prepare(
           `INSERT INTO actions_watches(
-          id, room_id, scope, requester_id, agent_id, origin_id, request_id, grant_id, run_key, data, next_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+          id, room_id, scope, requester_id, agent_id, origin_id, request_id, via_ids, grant_id, run_key, data, observed_at, next_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           watch.id,
           ...scopeOf(task),
           parent.id,
           origin.request_id,
+          origin.via_ids,
           grantId,
           key,
           data,
+          conclusion ? observedAt : null,
           conclusion ? null : this.now() + POLL_MS,
         );
     });
@@ -377,7 +455,7 @@ export class ActionsWatches {
     return { created: true, watch };
   }
 
-  // 消息和状态同事务提交。崩溃后要么仍待查询，要么回执已经在原会话内，不会再发一次。
+  // 回执和投递标记同事务提交。回滚时保留已确认的结果，重启后只补投本条回执。
   private receipt(agent: Participant, scope: string, watch: Watch, onInsert: () => void) {
     const key = watch.status === "watching" ? "created" : watch.status;
     const text = serverText(`actions.${key}`, {
@@ -396,16 +474,39 @@ export class ActionsWatches {
     });
   }
 
-  private finish(row: Row, status: Exclude<Watch["status"], "watching">, conclusion?: string) {
+  // 先于回执事务持久化结果。next_at 非空表示订阅仍有效，可在补投前撤回、撤权或取消。
+  private observe(row: Row, at: number, conclusion?: string): Row {
+    const watch = read(row);
+    if (conclusion) {
+      watch.status = "completed";
+      watch.conclusion = conclusion;
+    } else {
+      watch.status = "unavailable";
+    }
+    const data = JSON.stringify(watch);
+    const saved = this.db
+      .prepare(
+        "UPDATE actions_watches SET data=?, observed_at=? WHERE id=? AND next_at IS NOT NULL AND observed_at IS NULL",
+      )
+      .run(data, at, row.id);
+    if (!saved.changes) throw new ToolInputError("这条跟踪已结束。");
+    return { ...row, data, observed_at: at };
+  }
+
+  private finish(row: Row, status: "cancelled" | "timeout" | "observed") {
     const agent = this.pending(row);
     if (!agent) throw new ToolInputError("当前会话中没有你可操作的这条跟踪。");
-    const watch: Watch = { ...read(row), status, ...(conclusion ? { conclusion } : {}) };
+    const watch = read(row);
+    if (status !== "observed") {
+      watch.status = status;
+      delete watch.conclusion;
+    }
     this.receipt(agent, row.scope, watch, () => {
       const updated = this.db
         .prepare(
-          "UPDATE actions_watches SET data=?, next_at=NULL WHERE id=? AND next_at IS NOT NULL",
+          "UPDATE actions_watches SET data=?, observed_at=?, next_at=NULL WHERE id=? AND next_at IS NOT NULL",
         )
-        .run(JSON.stringify(watch), watch.id);
+        .run(JSON.stringify(watch), status === "observed" ? row.observed_at : null, watch.id);
       if (!updated.changes) throw new ToolInputError("这条跟踪已结束。");
     });
     return watch;
@@ -437,7 +538,8 @@ export class ActionsWatches {
     let next = Infinity;
     for (const row of rows) {
       const checkAt = this.checking ? Infinity : Math.max(row.next_at, this.blockedUntil);
-      const due = Math.min(Date.parse(read(row).deadline), checkAt);
+      const due =
+        row.observed_at !== null ? now : Math.min(Date.parse(read(row).deadline), checkAt);
       next = Math.min(next, Math.max(due, this.retryAt.get(row.id) ?? 0));
     }
     if (!Number.isFinite(next)) return;
@@ -451,16 +553,17 @@ export class ActionsWatches {
     this.checking = true;
     const errors: unknown[] = [];
     // 回执回滚后 next_at 仍已到期。只推迟出错的那条，避免空转或挡住其他会话。
-    const retry = (row: Pending, error: unknown) => {
+    const retry = (row: Row, error: unknown) => {
       errors.push(error);
       this.retryAt.set(row.id, this.now() + 5_000);
     };
     // 网络等待前后都复核。某个会话写回执失败，保留它重试，其他会话仍可用这次结果。
-    const ready = (row: Pending) => {
+    const ready = (row: Pending, at = this.now()) => {
       try {
-        if ((this.retryAt.get(row.id) ?? 0) > this.now() || !this.pending(row)) return false;
-        if (Date.parse(read(row).deadline) > this.now()) return true;
-        this.finish(row, "timeout");
+        if ((this.retryAt.get(row.id) ?? 0) > at || !this.pending(row)) return false;
+        if (row.observed_at !== null) this.finish(row, "observed");
+        else if (Date.parse(read(row).deadline) <= at) this.finish(row, "timeout");
+        else return true;
       } catch (error) {
         retry(row, error);
       }
@@ -487,20 +590,22 @@ export class ActionsWatches {
         const result = await this.check(read(due), due.grant_id!).result;
         if (this.stop.signal.aborted) return;
         // 同一轮里即使登记时间错开，也只查一次。只处理请求发出前已存在的订阅。
+        const observedAt = this.now();
+        const receipts: Row[] = [];
         for (const row of group) {
-          if (!ready(row)) continue;
+          if (!ready(row, observedAt)) continue;
           try {
             if (
               result.kind === "unavailable" ||
               (result.kind === "run" && result.run.repository.id !== read(row).repositoryId)
             ) {
-              this.finish(row, "unavailable");
+              receipts.push(this.observe(row, observedAt));
             } else if (
               result.kind === "run" &&
               result.run.status === "completed" &&
               result.run.conclusion
             ) {
-              this.finish(row, "completed", result.run.conclusion);
+              receipts.push(this.observe(row, observedAt, result.run.conclusion));
             } else {
               const next =
                 result.kind === "retry" && this.blockedUntil > this.now()
@@ -510,6 +615,14 @@ export class ActionsWatches {
                 .prepare("UPDATE actions_watches SET next_at=? WHERE id=? AND next_at IS NOT NULL")
                 .run(next, row.id);
             }
+          } catch (error) {
+            retry(row, error);
+          }
+        }
+        // 同一次响应共用确认时刻，先记下各订阅的结论，再分别投递。
+        for (const row of receipts) {
+          try {
+            this.finish(row, "observed");
           } catch (error) {
             retry(row, error);
           }

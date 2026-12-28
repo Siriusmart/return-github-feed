@@ -112,6 +112,12 @@ function setup(automatic = false) {
   };
 }
 
+function failSessionReceipt(db: HiveDatabase) {
+  db.connection().exec(`CREATE TRIGGER fail_receipt BEFORE INSERT ON messages
+    WHEN NEW.session_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
+  return () => db.connection().exec("DROP TRIGGER fail_receipt");
+}
+
 describe("GitHub Actions watches", () => {
   it("rejects non-run URLs, credentials, redirects via path components and unsafe IDs", () => {
     for (const url of [
@@ -296,6 +302,68 @@ describe("GitHub Actions watches", () => {
     expect((await s.create()).created).toBe(true);
     expect(s.failed).not.toHaveBeenCalled();
   });
+
+  it.each(["intact", "broken", "recalled", "deleted", "retry"])(
+    "checks intermediate delegations across a schema upgrade and restart (%s)",
+    async (change) => {
+      const s = setup(true);
+      const { agent, parent } = s.task;
+      const participant = (username: string) =>
+        s.db.upsertParticipant({ roomId: "general", username, type: "agent" });
+      const helper = participant("helper");
+      const worker = participant("worker");
+      const root = s.db.createInvocation({ message: parent, agent: helper, status: "queued" });
+      const delegate = (sender: typeof agent, target: typeof agent, parentInvocationId: string) => {
+        const { message } = s.db.createMessage(sender, {
+          clientMessageId: target.id,
+          content: "delegate",
+          sessionId: s.sessionId,
+        });
+        return s.db.createInvocation({
+          message,
+          agent: target,
+          status: "queued",
+          parentInvocationId,
+        }).invocation;
+      };
+      const middle = delegate(helper, worker, root.invocation.id);
+      const last = delegate(worker, agent, middle.id);
+      const task = { ...s.task, parent: s.db.getMessage(last.messageId)! };
+      await s.watches.create(() => task, runUrl, 3);
+      s.watches.close();
+      // 模拟上一版只存首尾两条消息的跟踪表。
+      s.db.connection().exec(`
+        DROP TRIGGER actions_via_recalled;
+        DROP TRIGGER actions_via_deleted;
+        DROP INDEX actions_active_via;
+        ALTER TABLE actions_watches DROP COLUMN via_ids;
+        ALTER TABLE actions_watches DROP COLUMN observed_at;
+      `);
+      if (change === "broken")
+        s.db.connection().prepare("DELETE FROM invocations WHERE id=?").run(middle.id);
+      s.restart();
+      expect(s.watches.list(task)).toHaveLength(change === "broken" ? 0 : 1);
+      s.fetch.mockResolvedValueOnce(done("success"));
+      if (change === "retry") {
+        const restore = failSessionReceipt(s.db);
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(s.failed).toHaveBeenCalledOnce();
+        restore();
+      }
+      if (change === "recalled" || change === "retry") s.db.deleteMessage(helper, middle.messageId);
+      if (change === "deleted")
+        s.db.connection().prepare("DELETE FROM messages WHERE id=?").run(middle.messageId);
+      expect(s.db.connection().prepare("SELECT id FROM actions_watches").all()).toHaveLength(
+        change === "intact" ? 1 : 0,
+      );
+      s.restart();
+      await vi.advanceTimersByTimeAsync(200_000);
+      expect(s.fetch).toHaveBeenCalledTimes(change === "intact" || change === "retry" ? 2 : 1);
+      expect(s.messages().map((m) => m.text?.key)).toEqual(
+        change === "intact" ? ["actions.created", "actions.completed"] : ["actions.created"],
+      );
+    },
+  );
 
   it("stops an in-flight registration immediately on the connector's revocation callback", async () => {
     const s = setup();
@@ -549,21 +617,114 @@ describe("GitHub Actions watches", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("keeps the first confirmed result when a repeated registration races a slower poll and delivery fails twice", async () => {
+    const s = setup(true);
+    await s.create(3);
+    const reply = s.holdQuery();
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    const restore = failSessionReceipt(s.db);
+    s.fetch.mockResolvedValueOnce(done("success"));
+    await expect(s.create()).rejects.toThrow("simulated error");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(s.failed).toHaveBeenCalledOnce();
+    restore();
+    reply(done("failure"));
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(s.messages()).toHaveLength(2);
+    expect(s.messages()[1]?.content).toContain("success");
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { at: 174, restart: false, limit: false },
+    { at: 175, restart: false, limit: false },
+    { at: 179, restart: false, limit: false },
+    { at: 175, restart: true, limit: false },
+    { at: 120, restart: false, limit: true },
+    { at: 175, restart: true, limit: true },
+  ])(
+    "replays the result observed at $at seconds (restart=$restart, limit=$limit)",
+    async ({ at, restart, limit }) => {
+      const s = setup(true);
+      s.fetch.mockResolvedValueOnce(Response.json(run, { headers: { "retry-after": String(at) } }));
+      await s.create(3);
+      const restore = failSessionReceipt(s.db);
+      const conclusion = limit ? "failure" : "success";
+      const result = done(conclusion);
+      if (limit) result.headers.set("retry-after", "500");
+      s.fetch.mockResolvedValueOnce(result);
+      await vi.advanceTimersByTimeAsync(at * 1000 + 1);
+      expect(s.failed).toHaveBeenCalledOnce();
+      expect(s.messages()).toHaveLength(1);
+      restore();
+      if (restart) {
+        s.watches.close();
+        await vi.advanceTimersByTimeAsync((181 - at) * 1000);
+        s.restart();
+      } else {
+        await vi.advanceTimersByTimeAsync(4_999);
+      }
+      expect(s.messages().map((m) => m.text?.key)).toEqual([
+        "actions.created",
+        "actions.completed",
+      ]);
+      expect(s.messages()[1]!.content).toContain(conclusion);
+      expect(s.watches.list(s.task)[0]).toMatchObject({ status: "completed", conclusion });
+      s.restart();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(s.messages()).toHaveLength(2);
+      expect(s.fetch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each(["cancel", "recall", "regrant", "revoke", "remove"])(
+    "discards an undelivered result on %s, including after a restart",
+    async (action) => {
+      const s = setup(true);
+      const { watch } = await s.create(3);
+      const restore = failSessionReceipt(s.db);
+      s.fetch.mockResolvedValueOnce(done("success"));
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      expect(s.failed).toHaveBeenCalledOnce();
+      restore();
+      if (action === "cancel") {
+        expect(s.watches.cancel(s.task, watch.id).conclusion).toBeUndefined();
+      }
+      if (action === "recall") s.db.deleteMessage(s.task.requester, s.task.parent.id);
+      if (action === "regrant") s.grants.set("general", "grant-2");
+      if (action === "revoke") s.watches.revoke(["grant-1"]);
+      if (action === "remove") s.db.setRoomBlocked(s.task.agent, true);
+      s.restart();
+      await vi.advanceTimersByTimeAsync(200_000);
+      expect(s.messages().map((m) => m.text?.key)).toEqual(
+        action === "cancel" ? ["actions.created", "actions.cancelled"] : ["actions.created"],
+      );
+      expect(s.fetch).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it("retries a rolled-back receipt without spinning or delaying a second subscriber", async () => {
     const s = setup(true);
-    await s.create();
-    await s.watches.create(() => s.main, runUrl, 30);
-    s.db.connection().exec(`CREATE TRIGGER fail_receipt BEFORE INSERT ON messages
-      WHEN NEW.session_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
-    s.fetch.mockImplementation(async () => done("success"));
-    await vi.advanceTimersByTimeAsync(POLL_MS + 1_000);
+    await s.create(3);
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.fetch.mockResolvedValueOnce(Response.json(run, { headers: { "retry-after": "174" } }));
+    await s.watches.create(() => s.main, runUrl, 3);
+    const restore = failSessionReceipt(s.db);
+    s.fetch.mockResolvedValueOnce(done("success"));
+    await vi.advanceTimersByTimeAsync(174_001);
     expect(s.failed).toHaveBeenCalledTimes(1);
     expect(s.messages()).toHaveLength(1);
     expect(s.messages("main")).toHaveLength(2);
-    s.db.connection().exec("DROP TRIGGER fail_receipt");
-    await vi.advanceTimersByTimeAsync(5_000);
+    restore();
+    await vi.advanceTimersByTimeAsync(4_999);
     expect(s.messages()).toHaveLength(2);
     expect(s.messages("main")).toHaveLength(2);
+    expect(s.messages()[1]?.content).toContain("success");
+    expect(s.messages("main")[1]?.content).toContain("success");
+    expect(s.fetch).toHaveBeenCalledTimes(3);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -728,13 +889,12 @@ describe("GitHub Actions watches", () => {
     const s = setup();
     await s.create();
     await s.watches.create(() => s.main, runUrl, 30);
-    s.db.connection().exec(`CREATE TRIGGER fail_receipt BEFORE INSERT ON messages
-        WHEN NEW.session_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
+    const restore = failSessionReceipt(s.db);
     s.fetch.mockImplementation(async () => done("success"));
     await expect(s.tick()).rejects.toThrow();
     expect(s.messages()).toHaveLength(1);
     expect(s.messages("main")).toHaveLength(2);
-    s.db.connection().exec("DROP TRIGGER fail_receipt");
+    restore();
     await s.tick();
     expect(s.messages()).toHaveLength(2);
     expect(s.messages("main")).toHaveLength(2);
