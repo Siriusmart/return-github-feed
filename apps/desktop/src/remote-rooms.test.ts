@@ -40,6 +40,14 @@ const room = (id: string, extra: Record<string, unknown> = {}) => ({
 });
 
 describe("parseRoomsMessage：收得下的", () => {
+  it("旧页选择仅接收主框架的有效房间和会话 ID，忽略附加字段", () => {
+    const target = { kind: "legacy-session", roomId: "build", sessionId: "main" };
+    expect(fromRemote(line({ ...target, title: "不透传", action: "create" }))).toEqual(target);
+    expect(fromRemote(line(target), { mainFrame: false })).toBeUndefined();
+    expect(fromRemote(line({ ...target, roomId: "../build" }))).toBeUndefined();
+    expect(fromRemote(line({ ...target, sessionId: "other" }))).toBeUndefined();
+  });
+
   it("一份房间汇报：只留显示要用的字段，缺的按没有", () => {
     expect(
       fromRemote(

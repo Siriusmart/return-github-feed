@@ -272,6 +272,8 @@ export type DesktopRemoteServer = {
   shown?: boolean;
   /** 正显示在主窗口右边的是哪个房间（对方页面地址里的） */
   shownRoom?: string;
+  /** 旧页面不会汇报会话列表，桌面端只确认了它当前选中的房间和会话。 */
+  legacySession?: { roomId: string; sessionId: string };
   /** 对方 Hive 的名字；没有就只显示地址 */
   name?: string;
   /** 对方页面上次汇报的房间；窗口没开着时是上次的 */
@@ -834,6 +836,16 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
     const server = item as Record<string, unknown>;
     if (typeof server.origin !== "string" || !/^https?:\/\//.test(server.origin)) return [];
     const rooms = Array.isArray(server.rooms) ? sanitizeRemoteRooms(server.rooms) : [];
+    const legacy = plain(server.legacySession);
+    const legacySession =
+      server.open === true &&
+      !rooms.some((room) => room.sessions) &&
+      typeof legacy?.roomId === "string" &&
+      rooms.some((room) => room.id === legacy.roomId) &&
+      typeof legacy.sessionId === "string" &&
+      REMOTE_SESSION_ID.test(legacy.sessionId)
+        ? { roomId: legacy.roomId, sessionId: legacy.sessionId.toLowerCase() }
+        : undefined;
     return [
       {
         origin: server.origin,
@@ -846,6 +858,7 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
           ? { window: true }
           : {}),
         ...(server.shown === true ? { shown: true } : {}),
+        ...(legacySession ? { legacySession } : {}),
         ...(server.shown === true &&
         typeof server.shownRoom === "string" &&
         /^[A-Za-z0-9_-]{1,64}$/.test(server.shownRoom)
@@ -878,6 +891,7 @@ const REMOTE_SESSION_STATUSES = new Set<string>([
 
 function sanitizeRemoteSessions(value: unknown): DesktopRemoteSession[] | undefined {
   if (!Array.isArray(value)) return undefined;
+  if (!value.length) return []; // 桌面端明确汇报了空列表
   const sessions: DesktopRemoteSession[] = [];
   const seen = new Set<string>();
   const nonNegative = (input: unknown) =>

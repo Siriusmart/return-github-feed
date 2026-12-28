@@ -103,8 +103,12 @@ export type RemoteRoomView = {
 /** 一份汇报：对方 Hive 的名字（可选）和房间 */
 export type RemoteRoomsReport = { name?: string; rooms: RemoteRoomView[] };
 
+export type LegacySession = { roomId: string; sessionId: string };
+
 export type RemoteRoomsMessage =
   | { kind: "rooms"; report: RemoteRoomsReport }
+  /** 旧页面没有会话汇报，兼容脚本只回传所选房间和会话编号。 */
+  | ({ kind: "legacy-session" } & LegacySession)
   /** 点了系统通知：打开这个房间（要不要把窗口提到前面由 RemoteOpenGate 决定） */
   | { kind: "open"; roomId: string }
   /** 页面弹了这个房间的系统通知：之后点通知打开这个房间时可以抢一次焦点 */
@@ -203,6 +207,7 @@ function parseSession(value: unknown): RemoteSessionView | undefined {
 
 function parseSessions(value: unknown): RemoteSessionView[] | undefined {
   if (!Array.isArray(value)) return undefined;
+  if (!value.length) return []; // 显式清空不能当成旧版缺字段
   const sessions: RemoteSessionView[] = [];
   const seen = new Set<string>();
   for (const item of value) {
@@ -296,6 +301,13 @@ export function parseRoomsMessage(input: RoomsConsoleInput): RemoteRoomsMessage 
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const parsed = value as Record<string, unknown>;
+  if (parsed.kind === "legacy-session") {
+    const roomId = roomIdOf(parsed.roomId);
+    const id = parsed.sessionId;
+    return roomId && typeof id === "string" && SESSION_ID.test(id)
+      ? { kind: parsed.kind, roomId, sessionId: id.toLowerCase() }
+      : undefined;
+  }
   if (parsed.kind === "open" || parsed.kind === "notify") {
     const roomId = roomIdOf(parsed.roomId);
     return roomId ? { kind: parsed.kind, roomId } : undefined;

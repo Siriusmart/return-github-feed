@@ -402,6 +402,32 @@ describe("sanitizeJoinView / sanitizeJoinResult", () => {
 });
 
 describe("sanitizeRemoteServers", () => {
+  it("旧版标识仅当页面打开、房间存在且未汇报会话时有效", () => {
+    const room = { id: "zbot", name: "Zbot", current: true, unread: false, mention: false };
+    const legacySession = { roomId: "zbot", sessionId: "main" };
+    const read = (change: Record<string, unknown> = {}) =>
+      sanitizeRemoteServers([
+        {
+          origin: "https://peer.test",
+          host: "peer.test",
+          url: "https://peer.test/#zbot",
+          lastOpenedAt: "2026-12-04T00:00:00Z",
+          rooms: [room],
+          open: true,
+          legacySession,
+          ...change,
+        },
+      ])[0];
+    expect(read()?.legacySession).toEqual(legacySession);
+    expect(read({ open: false })?.legacySession).toBeUndefined();
+    expect(read({ rooms: [{ ...room, id: "build" }] })?.legacySession).toBeUndefined();
+    expect(
+      read({ legacySession: { ...legacySession, sessionId: "?" } })?.legacySession,
+    ).toBeUndefined();
+    const cleared = read({ rooms: [{ ...room, sessions: [] }] });
+    expect(cleared?.legacySession).toBeUndefined();
+    expect(cleared?.rooms?.[0]?.sessions).toEqual([]);
+  });
   it("keeps well-formed servers and rooms, drops malformed rooms, servers and fields", () => {
     expect(
       sanitizeRemoteServers([

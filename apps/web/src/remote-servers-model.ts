@@ -250,14 +250,24 @@ export function buildRemoteGroups(
     const fromHive = hiveByOrigin.get(server.origin);
     const hiveRoomsById = new Map(fromHive?.rooms.map((item) => [item.id, item]) ?? []);
     const stale = staleKind(server.open, server.reportedAt);
+    // 新版删掉最后一个子会话时也不带 sessions。仅在桌面端确认本次载入的页面
+    // 不支持会话汇报时，才用同一台、同一房间的有效同步结果补在线汇报。
+    const legacy = server.legacySession;
+    const canSupplement =
+      fromHive?.status === "ok" &&
+      (!fromHive.expiresAt || Date.parse(fromHive.expiresAt) > now) &&
+      (stale !== undefined || (legacy && !hiveStale(fromHive, now)));
     // 你的 Agent 也在你去过的房间里：并到那一行上，剩下的才是「只有 Agent 在」的
     const desktopRooms: RemoteGuestRoom[] = (server.rooms ?? []).map((room) => {
       const inRoom = agents.find((row) => row.roomId === room.id);
-      // 对方页面没开着或还没汇报时，如果本机 Hive 轮询到了子会话而桌面缓存还没有，则顺手补上
       const fallbackSessions =
-        stale !== undefined && !room.sessions?.length
+        canSupplement && !room.sessions
           ? hiveSessions(hiveRoomsById.get(room.id)?.sessions)
           : undefined;
+      if (fallbackSessions && legacy?.roomId === room.id) {
+        const selected = fallbackSessions.find((item) => item.id === legacy.sessionId);
+        if (selected) selected.current = true;
+      }
       return {
         kind: "remote",
         id: remoteGuestRoomId(server.origin, room.id),

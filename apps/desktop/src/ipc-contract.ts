@@ -1,5 +1,5 @@
 import type { InstallFailure, ProxyView } from "./update-install.js";
-import type { BringAgentAsk, RemoteRoomView } from "./remote-rooms.js";
+import type { BringAgentAsk, LegacySession, RemoteRoomView } from "./remote-rooms.js";
 import type { TakeoverView } from "./version-skew.js";
 
 /** 主进程与 preload 共用的 IPC 通道名和数据形状（preload 只引类型和常量，打包时内联） */
@@ -235,6 +235,8 @@ export type RemoteServerView = {
   shown?: boolean;
   /** 正显示在主窗口右边时，显示的是哪个房间（对方页面地址里的；停在登录页这类时没有） */
   shownRoom?: string;
+  /** 当前页面不支持会话汇报。仅内存有效，刷新后重新判断。 */
+  legacySession?: LegacySession;
   /** 对方 Hive 的名字（对方页面汇报的）；没有就只显示地址 */
   name?: string;
   /** 对方页面上次汇报的房间（你去过的、有访客身份的）：窗口没开时是上次的 */

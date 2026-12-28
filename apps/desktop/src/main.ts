@@ -100,6 +100,7 @@ import {
   type RemoteSessionTarget,
 } from "./remote-embed.js";
 import { keychainSwitches } from "./keychain.js";
+import { remotePageSessions } from "./legacy-remote-sessions.js";
 import { createPickFilesHandler, createWorkspaceLookup, readPickedFiles } from "./file-picker.js";
 import { createPickFolderHandler } from "./folder-picker.js";
 import { createLocalHiveGet, createLocalHiveRequest, localBrowserUrl } from "./local-hive.js";
@@ -1234,7 +1235,11 @@ function runApp(): void {
         message: details.message,
       });
       if (!origin || !parsed) return;
-      if (parsed.kind === "rooms") receiveRoomsReport(origin, parsed.report);
+      const page = remotePages.get(contents);
+      if (parsed.kind === "rooms") {
+        if (page) page.rooms(parsed.report);
+        else receiveRoomsReport(origin, parsed.report);
+      } else if (parsed.kind === "legacy-session") page?.select(parsed);
       else if (parsed.kind === "notify") noteRemoteNotification(origin, parsed.roomId);
       else if (parsed.kind === "toast") toaster.receive(origin, parsed);
       else if (parsed.kind === "toast-close") toaster.close(origin, parsed);
@@ -1284,6 +1289,7 @@ function runApp(): void {
    * 侧栏把它的房间当「旧的数」标出来。只在内存里，不存盘——存着的那份时间和房间还是上次汇报的
    */
   const silentRemote = new Set<string>();
+  const remotePages = new WeakMap<WebContents, ReturnType<typeof remotePageSessions>>();
   const isRemoteOpen = (origin: string): boolean =>
     Boolean(remoteWindows.get(origin) && !remoteWindows.get(origin)!.isDestroyed());
 
@@ -1308,6 +1314,11 @@ function runApp(): void {
    */
   let hostCanEmbed = false;
   let lastSidebarAt = 0;
+  const legacySelection = (origin: string) => {
+    const contents = remoteWindows.get(origin)?.webContents ?? embeds.get(origin)?.view.webContents;
+    const page = contents && remotePages.get(contents);
+    return page?.selection ? { legacySession: page.selection } : {};
+  };
   /**
    * 本机页面这次载入后接着「带入我的 Agent」（见 preload 的 onBringAgent）：接着才告诉嵌着的对方页面交给桌面端，
    * 不然对方页面照旧弹它自己的对话框（老网页、刷新中）
@@ -1326,6 +1337,7 @@ function runApp(): void {
       open: isRemoteOpen(server.origin) || embeds.has(server.origin),
       // 一直带上：老版本桌面端不带这一项，网页把没有它的 open 当成窗口开着
       window: isRemoteOpen(server.origin),
+      ...legacySelection(server.origin),
       ...(shownOrigin === server.origin
         ? {
             shown: true,
@@ -1378,6 +1390,10 @@ function runApp(): void {
     const now = Date.now();
     const entry = roomsReports.get(origin) ?? { last: 0 };
     if (now - entry.last >= ROOMS_REPORT_MIN_GAP_MS) {
+      // 事件循环繁忙时，上一份延迟汇报的定时器可能尚未执行，不能盖回已删除的会话。
+      if (entry.timer) clearTimeout(entry.timer);
+      delete entry.timer;
+      delete entry.pending;
       entry.last = now;
       commitRoomsReport(origin, report);
     } else {
@@ -1536,9 +1552,22 @@ function runApp(): void {
     target: { origin: string; url: string },
     actions: { close: () => void; setTitle?: (title: string | undefined) => void },
   ): void {
+    contents.once("destroyed", () => remotePages.get(contents)?.dispose());
     // 页面整个重新载入（刷新、换成出错页）：新页面还没汇报，之前记着的房间当旧的数标出来；同页切房间不算
-    contents.on("did-navigate", (_event, _url, _code, isMainFrame) => {
-      if (!isMainFrame || !remoteServers.some((server) => server.origin === target.origin)) return;
+    contents.on("did-navigate", () => {
+      if (!remoteServers.some((server) => server.origin === target.origin)) return;
+      remotePages.get(contents)?.dispose();
+      remotePages.set(
+        contents,
+        remotePageSessions(
+          (script) => contents.executeJavaScript(script),
+          (report) => receiveRoomsReport(target.origin, report),
+          pushRemoteViews,
+        ),
+      );
+      const pending = roomsReports.get(target.origin);
+      if (pending?.timer) clearTimeout(pending.timer);
+      roomsReports.delete(target.origin);
       silentRemote.add(target.origin);
       pushRemoteViews();
     });

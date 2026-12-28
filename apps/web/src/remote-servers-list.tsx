@@ -256,16 +256,20 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
   useEffect(() => {
     if (!remote) return;
     let alive = true;
+    let pushed = false;
     void remote.list().then(
       (list) => {
         if (!alive) return;
-        setServers(sanitizeRemoteServers(list));
+        if (!pushed) setServers(sanitizeRemoteServers(list));
         setListed(true);
       },
       // 拉不到也不一直等着：当作到了，列表照常
       () => alive && setListed(true),
     );
-    const off = remote.onChange((list) => setServers(sanitizeRemoteServers(list)));
+    const off = remote.onChange((list) => {
+      pushed = true;
+      setServers(sanitizeRemoteServers(list));
+    });
     return () => {
       alive = false;
       off();
@@ -314,12 +318,26 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
     let alive = true;
     /** 旧版 Server 没有 @ 你的摘要（404）：以后不再问 */
     let mentionsMissing = false;
-    const refresh = () =>
-      Promise.all([
+    // 列表请求发出后收到的变更优先，尤其是删除最后一个子会话时的空列表。
+    let inflight: Map<string, GuestServer> | undefined;
+    const refresh = () => {
+      const changes = new Map<string, GuestServer>();
+      inflight = changes;
+      return Promise.all([
         guestApi.list().then(
-          (list) => alive && setHive(sanitizeGuestServers(list)),
+          (list) => {
+            if (!alive || inflight !== changes) return;
+            inflight = undefined;
+            let next = sanitizeGuestServers(list);
+            for (const server of changes.values()) next = replaceGuestServer(next, server);
+            setHive(next);
+          },
           // 拉不到（旧版 Server、一时连不上）：有上次的就留着，没有就当空的，房间列表照常
-          () => alive && setHive((current) => current ?? []),
+          () => {
+            if (!alive || inflight !== changes) return;
+            inflight = undefined;
+            setHive((current) => current ?? [...changes.values()]);
+          },
         ),
         // 后台连接记的最近 @ 你的：断线期间漏掉的 remote.mention 也补回来
         mentionsMissing
@@ -335,6 +353,7 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
               },
             ),
       ]);
+    };
     hiveRefresh.current = () => void refresh();
     void refresh();
     // 回到这一页时马上拉一次：刚在别的标签页里看过对方的房间，未读变了
@@ -353,7 +372,10 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
       }
       const [server] = sanitizeGuestServers([event.server]);
       // 列表还没到时不先放一台进去：免得列表到齐前就当到齐了
-      if (server) setHive((current) => current && replaceGuestServer(current, server));
+      if (server) {
+        inflight?.set(server.origin, server);
+        setHive((current) => current && replaceGuestServer(current, server));
+      }
     });
     return () => {
       alive = false;
@@ -364,7 +386,9 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
     };
   }, [guestApi]);
   // 有一台没有后台连接（太旧、太新的档位，沙箱预览）：它的未读只能靠轮询，照旧 30 秒
-  const relaxed = live && hiveAllLinked(hive ?? []);
+  // 旧页面的会话树只来自本机同步。两分钟的兜底间隔正好会跨过同步有效期，
+  // 让它和没有后台连接时一样按常规间隔取数，避免下一次同步前先收起整棵树。
+  const relaxed = live && hiveAllLinked(hive ?? []) && !servers.some((s) => s.legacySession);
   useEffect(() => {
     if (!guestApi) return;
     const timer = window.setInterval(
@@ -421,13 +445,16 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
       (server.shownRoom ? server.rooms?.find((room) => room.id === server.shownRoom) : undefined) ??
       server.rooms?.find((room) => room.current);
     const roomId = server.shownRoom ?? currentRoom?.id;
-    const sessionId = currentRoom?.sessions?.find((session) => session.current)?.id;
+    const selected = server.legacySession
+      ? guest.find((entry) => entry.origin === server.origin && entry.room.id === roomId)?.room
+      : currentRoom;
+    const sessionId = selected?.sessions?.find((session) => session.current)?.id;
     return {
       origin: server.origin,
       ...(roomId ? { roomId } : {}),
       ...(sessionId ? { sessionId } : {}),
     };
-  }, [servers]);
+  }, [servers, guest]);
   useEffect(() => {
     if (!pendingSession) return;
     if (

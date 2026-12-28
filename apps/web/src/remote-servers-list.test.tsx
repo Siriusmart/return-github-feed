@@ -767,6 +767,21 @@ describe("浏览器里（网页版）：本机 Hive 记着的你以访客身份�
       expect(live.guestRooms.mentions).toHaveBeenCalledTimes(2);
       cleanup();
 
+      // 对方页面不会汇报会话时，后台即使有连接也需要在列表过期前刷新。
+      const bridge = installBridge([
+        { ...servers[0], legacySession: { roomId: "kx001", sessionId: "main" } },
+      ]);
+      const legacy = installHive(linked);
+      render(<Harness local={legacy.local} />);
+      await act(async () => undefined);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(legacy.guestRooms.list).toHaveBeenCalledTimes(2);
+      bridge.push(servers);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(legacy.guestRooms.list).toHaveBeenCalledTimes(2);
+      cleanup();
+      delete window.superhiveDesktop;
+
       // 有一台是太新的档位（没有后台连接）、或本机 Hive 没开后台连接（沙箱预览，不报条数）：照旧 30 秒
       for (const list of [
         [linked[0]!, { ...linked[1]!, tier: "too-new" as const }],
@@ -1225,6 +1240,66 @@ describe("远程房间侧栏折叠子会话树", () => {
       </div>
     );
   }
+
+  it("旧页载入前后保留会话，回报选择后高亮；删空后迟到的轮询和重复汇报不能恢复旧树", async () => {
+    const { show, push, list } = installEmbedWithSessions();
+    const desktop = { ...list[0]!, rooms: [room("kx001", { current: true, running: 3 })] };
+    const legacy = { ...desktop, legacySession: { roomId: "kx001", sessionId: "main" } };
+    const sync: GuestServer = {
+      origin,
+      key: "6c67d0d5187e",
+      host: desktop.host,
+      addedAt: new Date().toISOString(),
+      status: "ok",
+      pushMentions: true,
+      refreshedAt: new Date().toISOString(),
+      rooms: [{ id: "kx001", name: "测试", unread: true, sessions }],
+    };
+    const local = {
+      ...installLocal([]).local,
+      ownerAccess: true,
+      guestRooms: { list: vi.fn(async () => [sync]), mentions: async () => [] },
+    };
+    render(<SessionHarness local={local} />);
+    await act(async () => undefined);
+    const loading = { ...desktop };
+    delete loading.reportedAt;
+    push([loading]);
+    const trigger = screen.getByRole("button", { name: "收起 房间 kx001 的会话" });
+    const row = screen.getByRole("button", { name: /^接口联调/ });
+    push([legacy]);
+    expect(screen.getByRole("button", { name: /^接口联调/ })).toBe(row);
+    expect(trigger.isConnected).toBe(true);
+    fireEvent.click(row);
+    expect(show).toHaveBeenLastCalledWith({ origin, roomId: "kx001", sessionId: subA });
+    push([{ ...legacy, legacySession: { roomId: "kx001", sessionId: subA } }]);
+    await act(async () => undefined);
+    expect(row.getAttribute("aria-current")).toBe("true");
+    push([{ ...legacy, legacySession: { roomId: "kx001", sessionId: subB } }]);
+    expect(screen.getByRole("button", { name: /^方案评审/ }).getAttribute("aria-current")).toBe(
+      "true",
+    );
+
+    let finish!: (result: GuestServer[]) => void;
+    local.guestRooms.list.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    act(() => notifyGuestRoomsChanged());
+    const cleared = { ...sync, rooms: [{ id: "kx001", name: "测试", unread: false }] };
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: cleared }));
+    expect(trigger.isConnected).toBe(false);
+    await act(async () => finish([sync]));
+    push([legacy]);
+    expect(document.querySelector(".session-expand")).toBeNull();
+    expect(document.querySelector(".session-branch")).toBeNull();
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: sync }));
+    expect(document.querySelector(".session-expand")).not.toBeNull();
+    // 切到支持会话的新页面后，没有列表就是没有子会话。
+    push([desktop]);
+    expect(document.querySelector(".session-expand")).toBeNull();
+  });
 
   it("有子会话时显示左侧展开箭头与缩进树；支持切换子会话、主对话、查看全部会话与新建，且访客菜单不展示归档和删除", async () => {
     const { show, push, list } = installEmbedWithSessions();
