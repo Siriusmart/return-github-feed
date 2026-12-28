@@ -1466,6 +1466,47 @@ describe("worktree MCP permissions and bindings", () => {
     expect(await pending).toBe(409);
   });
 
+  it("rechecks on a manual refresh and ignores older list/cache results still in flight", async () => {
+    const server = await start();
+    const db = new HiveDatabase(server.filename);
+    const manager = new WorktreeManager({ database: db, activeInvocations: () => [] });
+    try {
+      const agent = db.upsertParticipant({ roomId: "general", username: "helper", type: "agent" });
+      const { worktree } = await manager.create(server.repo, agent, "Alice", [], { slug: "fresh" });
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const status = manager.status.bind(manager);
+      const checks = vi.spyOn(manager, "status").mockImplementationOnce(async (...args) => {
+        const value = await status(...args);
+        started();
+        await gate;
+        return value;
+      });
+      const original = manager.list(server.repo);
+      try {
+        await ready;
+        writeFileSync(path.join(worktree.path, "late.txt"), "preserve\n");
+        const fresh = manager.list(server.repo, { fresh: true });
+        await vi.waitFor(() => expect(checks).toHaveBeenCalledTimes(2));
+        expect((await fresh)[0]?.untracked).toBe(true);
+        expect((await manager.list(server.repo))[0]?.untracked).toBe(true);
+      } finally {
+        release();
+        await original;
+      }
+      expect((await manager.list(server.repo))[0]?.untracked).toBe(true);
+      expect(checks).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
   it.each(["cleanup", "discard"])(
     "requires the owner to review a legacy checkout again after replacement before %s",
     async (action) => {
@@ -1504,8 +1545,8 @@ describe("worktree MCP permissions and bindings", () => {
       await (server.app as unknown as { runWorktreeCleanup(): Promise<void> }).runWorktreeCleanup();
       const headers = await ownerSession(server.app);
       const url = "/api/local/worktrees/general";
-      const list = async () =>
-        (await server.app.inject({ url: url + "?fresh=1", headers })).json()
+      const list = async (fresh = true) =>
+        (await server.app.inject({ url: fresh ? url + "?fresh=1" : url, headers })).json()
           .worktrees[0] as WorktreeStatus;
       const first = await list();
       expect(first.legacyCheckout).toBeTruthy();
@@ -1521,8 +1562,12 @@ describe("worktree MCP permissions and bindings", () => {
         expect([200, 409]).toContain(result.statusCode);
         return result.statusCode === 200;
       };
-      expect(await remove()).toBe(false);
       await rebuild();
+      // 替换前后的分支和提交完全相同。普通轮询也要在缓存到期前撤销旧选择。
+      const second = await list(false);
+      expect(second.legacyCheckout).toBeTruthy();
+      expect(second.legacyCheckout).not.toBe(first.legacyCheckout);
+      expect(await remove()).toBe(false);
       expect(await remove(first.legacyCheckout)).toBe(false);
       expect(existsSync(w.path)).toBe(true);
       expect(await remove((await list()).legacyCheckout)).toBe(true);

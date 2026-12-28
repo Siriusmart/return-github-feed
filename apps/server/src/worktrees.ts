@@ -33,7 +33,7 @@ const { lstat, mkdir, readFile, realpath } = userFsPromises;
 
 type GitResult = { code: number; stdout: string; stderr: string };
 
-/** 仅在后台自动批次尚未执行删除时使用，保留当前项等待下一次扫描。 */
+/** 自动批次尚未执行删除时遇到临时故障，保留当前项等待下一次扫描。 */
 class CleanupDeferred extends Error {}
 
 /**
@@ -49,10 +49,15 @@ export class WorktreeIdentityError extends HiveError {
   }
 }
 
-/** 只有明确缺失或不匹配的标记才能结束恢复。临时锁、Git/文件读取失败仍等下轮重查。 */
-class CheckoutMarkerMismatch extends WorktreeIdentityError {}
-const markerMismatch = Symbol("markerMismatch");
-type InspectedStatus = WorktreeStatus & { [markerMismatch]?: true };
+/** 仅供后台批次区分已被替换的目录与暂时无法核对的工作树，不通过接口传递。 */
+class ReplacedCheckout extends WorktreeIdentityError {}
+class CheckoutUnavailable extends WorktreeIdentityError {}
+const cleanupIssue = Symbol("cleanupIssue");
+const legacyGitDir = Symbol("legacyGitDir");
+type InspectedStatus = WorktreeStatus & {
+  [cleanupIssue]?: "replaced" | "retry";
+  [legacyGitDir]?: string;
+};
 
 /** 没沿用「上次用的任务目录」的原因，交给 Bridge 写进这次开工的提示和任务卡片 */
 export type FocusDropped = {
@@ -526,7 +531,7 @@ export async function worktreeRepository(workspace: string): Promise<Repository>
 }
 
 /** fingerprint：目标分支名和两边分支的提交；有人提交或合入就对不上，立刻重新检查 */
-type CachedStatus = { status: WorktreeStatus; at: number; fingerprint: string };
+type CachedStatus = { status: InspectedStatus; at: number; fingerprint: string };
 
 /** 同时检查几条任务线：一条要跑十几个 git 进程，全部并发会把机器拖慢，逐条串行又太久 */
 const STATUS_CONCURRENCY = 4;
@@ -715,7 +720,10 @@ function discardable(status: WorktreeStatus): boolean {
     !status.untracked &&
     !status.ignored &&
     status.activeInvocationIds.length === 0 &&
-    !unfinished(status.worktree)
+    (status.worktree.phase === "ready" ||
+      (status.worktree.phase === "error" &&
+        status.worktree.discardFailed === true &&
+        !status.worktree.pendingRemoval))
   );
 }
 
@@ -1170,7 +1178,7 @@ export class WorktreeManager {
     const recovering = new Map<string, string>();
     const mismatched = new Map(
       statuses
-        .filter((status) => status[markerMismatch])
+        .filter((status) => status[cleanupIssue] === "replaced")
         .map((status) => [status.worktree.id, status]),
     );
     for (const record of this.allRecords()) {
@@ -1191,6 +1199,7 @@ export class WorktreeManager {
           // 已向原批次报告保留，不能在后续扫描中按旧凭据静默重试。
           delete record.pendingRemoval;
           record.phase = "error";
+          this.invalidate(record.id);
           this.save(record);
           this.saveBatch(batch);
         })();
@@ -1237,6 +1246,7 @@ export class WorktreeManager {
           const interrupted = this.records(item.repo).find((record) => record.id === item.id);
           if (
             error instanceof CleanupDeferred ||
+            (batch.automatic && error instanceof CheckoutUnavailable) ||
             (batch.automatic && interrupted?.pendingRemoval?.batchId === batch.id)
           ) {
             waiting = true;
@@ -2214,6 +2224,7 @@ export class WorktreeManager {
           this.assertRegistered(existing);
           existing.phase = "ready";
           delete existing.pendingRemoval;
+          delete existing.discardFailed;
           existing.invocationIds = [...new Set([...existing.invocationIds, ...invocationIds])];
           const board = this.options.database.upsertWhiteboardEntry(actor, {
             key: `worktree:${existing.id}`,
@@ -2351,7 +2362,7 @@ export class WorktreeManager {
     install = false,
   ): Promise<string | undefined> {
     const text = serverText("error.worktree.unverifiedMarker", { path: record.path });
-    const unverified = () => new CheckoutMarkerMismatch(text);
+    const unverified = () => new ReplacedCheckout(text);
     if (install && record.phase !== "creating") throw unverified();
     const previous = record.pendingRemoval?.legacyCheckout;
     if (!record.checkoutMarked && record.pendingRemoval && !previous) throw unverified();
@@ -2389,12 +2400,9 @@ export class WorktreeManager {
       )
         throw unverified();
     } catch (error) {
-      if (
-        error instanceof CheckoutMarkerMismatch ||
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-      )
+      if (error instanceof ReplacedCheckout || (error as NodeJS.ErrnoException).code === "ENOENT")
         throw unverified();
-      throw new WorktreeIdentityError(text);
+      throw new CheckoutUnavailable(text);
     }
   }
 
@@ -2410,15 +2418,32 @@ export class WorktreeManager {
   ): Promise<{ gitDir: string; operation: GitOperation | undefined }> {
     const params = { path: record.path, branch: record.branch };
     const stat = await lstat(record.path).catch(() => undefined);
-    if (!stat?.isDirectory() && !stat?.isSymbolicLink())
+    if (!stat)
       throw new WorktreeIdentityError(serverText("error.worktree.missingDirectory", params));
-    if (stat.isSymbolicLink() || (await realpath(record.path)) !== record.path)
-      throw new WorktreeIdentityError(serverText("error.worktree.replaced", params));
+    if (!stat.isDirectory() || (await realpath(record.path)) !== record.path)
+      throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
     const checkout = (listed ?? (await checkouts(record.repo))).find(
       (item) => item.path === record.path,
     );
-    if (!checkout)
+    if (checkout?.locked)
+      throw new CheckoutUnavailable(serverText("error.worktree.locked", params));
+    // Git 已移除工作树但还未写回执，原路径可能已换成普通目录或独立仓库。
+    // linked worktree 的 .git 必须是文件。若整个路径消失，仍交给 reconcileRemoval 核实；
+    // 无权读取等错误不能当成缺失。
+    if (record.pendingRemoval) {
+      const link = await lstat(path.join(record.path, ".git")).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        },
+      );
+      if (!link && (await pathMissing(record.path)))
+        throw new WorktreeIdentityError(serverText("error.worktree.missingDirectory", params));
+      if (!link?.isFile())
+        throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
+    } else if (!checkout) {
       throw new WorktreeIdentityError(serverText("error.worktree.notCheckout", params));
+    }
     // 一条 rev-parse 同时问两件事，按参数顺序各输出一行：仓库共用的 .git，和这个目录自己的 gitdir
     const [commonDir, gitDir] = await git(record.path, [
       "rev-parse",
@@ -2436,9 +2461,10 @@ export class WorktreeManager {
         throw new WorktreeIdentityError(serverText("error.worktree.replaced", params));
       });
     if (commonDir !== record.commonDir)
-      throw new WorktreeIdentityError(serverText("error.worktree.otherRepository", params));
-    if (checkout.locked)
-      throw new WorktreeIdentityError(serverText("error.worktree.locked", params));
+      throw new ReplacedCheckout(serverText("error.worktree.otherRepository", params));
+    // 恢复时，另一仓库的工作树也有 .git 文件。只用仓库归属确认替换，不因原仓库的列表漏项而继续删除。
+    if (!checkout)
+      throw new WorktreeIdentityError(serverText("error.worktree.notCheckout", params));
     if (record.checkoutMarked || record.pendingRemoval) await this.checkoutMarker(record, gitDir);
     const operation = await gitOperation(gitDir);
     if (!checkout.branch) {
@@ -2835,13 +2861,15 @@ export class WorktreeManager {
       const { dirty, untracked, ignoredFiles } = await this.changes(
         record.path,
         !!record.checkoutMarked && !!interruptedRemoval(record, headCommit),
-      );
+      ).catch((error: unknown) => {
+        throw new CleanupDeferred(error instanceof Error ? error.message : String(error));
+      });
       const ignored = ignoredFiles.length > 0;
       const merged = await this.merged(record, target ? { tip: headCommit, target } : undefined);
       return {
         worktree: record,
         dirty,
-        ...(legacyCheckout ? { legacyCheckout } : {}),
+        ...(legacyCheckout ? { legacyCheckout, [legacyGitDir]: gitDir } : {}),
         untracked,
         ignored,
         ...(ignored ? { ignoredFiles: ignoredFiles.slice(0, IGNORED_FILES_LIMIT) } : {}),
@@ -2871,7 +2899,11 @@ export class WorktreeManager {
         activeInvocationIds,
         removable: false,
         error: error instanceof Error ? error.message : String(error),
-        ...(error instanceof CheckoutMarkerMismatch ? { [markerMismatch]: true as const } : {}),
+        ...(error instanceof ReplacedCheckout
+          ? { [cleanupIssue]: "replaced" as const }
+          : error instanceof CheckoutUnavailable || error instanceof CleanupDeferred
+            ? { [cleanupIssue]: "retry" as const }
+            : {}),
         ...(switched ? { branchSwitched: switched } : {}),
       };
     }
@@ -2939,7 +2971,7 @@ export class WorktreeManager {
   async list(workspace: string, options: { fresh?: boolean } = {}): Promise<WorktreeStatus[]> {
     // 同一个目录同时来的请求共用一次仓库识别（rev-parse、worktree list、找默认分支）
     let pending = this.repositoryInflight.get(workspace);
-    if (!pending) {
+    if (!pending || options.fresh) {
       pending = worktreeRepository(workspace);
       const current = pending;
       this.repositoryInflight.set(workspace, current);
@@ -2997,6 +3029,11 @@ export class WorktreeManager {
 
   private async listIn(repository: Repository, fresh = false): Promise<WorktreeStatus[]> {
     const records = this.records(repository.repo);
+    // 刷新不能沿用之前在途的检查。读快照之前就记下版本，排队的旧检查也不能覆盖刷新结果。
+    const epochs = records.map(({ id }) => {
+      if (fresh) this.invalidate(id);
+      return this.statusEpochs.get(id) ?? 0;
+    });
     const snapshot = await this.buildSnapshot(repository);
     const { tips } = snapshot;
     const statuses: Array<WorktreeStatus | undefined> = Array.from({ length: records.length });
@@ -3015,7 +3052,7 @@ export class WorktreeManager {
           repository.target,
           fingerprint,
           snapshot,
-          fresh,
+          epochs[index]!,
         );
       }
     };
@@ -3089,20 +3126,26 @@ export class WorktreeManager {
     record: ManagedWorktree,
     expectedTarget: string,
     fingerprint: string,
-    snapshot?: RepositorySnapshot,
-    fresh = false,
+    snapshot: RepositorySnapshot,
+    epoch: number,
   ): Promise<WorktreeStatus> {
     // 分支提交变化会立刻通过 fingerprint 失效，写操作通过 invalidate() 立即失效；
     // 60s TTL 仅缓冲未提交文件状态，且以完成时间计，避免耗时较长的冷扫描未返回就先过期
     const ttl = this.options.statusCacheMs ?? 60_000;
     const cached = this.statusCache.get(record.id);
-    if (!fresh && cached && cached.fingerprint === fingerprint && Date.now() - cached.at < ttl)
-      return this.live(cached.status, record);
+    if (cached && cached.fingerprint === fingerprint && Date.now() - cached.at < ttl) {
+      if (record.checkoutMarked) return this.live(cached.status, record);
+      // 旧登记同名重建后两个提交号都可能不变。用上次验证过的 gitdir 核对当前实例，不重跑 Git。
+      const gitDir = cached.status[legacyGitDir];
+      if (gitDir && cached.status.legacyCheckout) {
+        const current = await this.checkoutMarker(record, gitDir).catch(() => undefined);
+        if (current === cached.status.legacyCheckout) return this.live(cached.status, record);
+      }
+    }
     // 同一时刻几个人同时打开列表：同一条任务线只检查一次，大家共用结果
-    const key = `${record.id}\0${fingerprint}`;
+    const key = `${record.id}\0${epoch}\0${fingerprint}`;
     const pending = this.statusInflight.get(key);
     if (pending) return this.live(await pending, record);
-    const epoch = this.statusEpochs.get(record.id) ?? 0;
     const running = this.status(record, expectedTarget, snapshot);
     this.statusInflight.set(key, running);
     try {
@@ -3264,7 +3307,9 @@ export class WorktreeManager {
         const automaticBatch = input.automatic && input.batchId && record.phase === "ready";
         if (
           automaticBatch &&
-          (status.activeInvocationIds.length || this.dependencyJobs.has(record.id))
+          (status[cleanupIssue] === "retry" ||
+            status.activeInvocationIds.length ||
+            this.dependencyJobs.has(record.id))
         )
           throw new CleanupDeferred();
         if (!status.removable || this.dependencyJobs.has(record.id)) throw unsafe();
@@ -3350,6 +3395,7 @@ export class WorktreeManager {
             if ((await recheck(true)).missingTracked.length || !held()) throw unsafe();
           }
           // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
+          delete record.discardFailed;
           record.pendingRemoval =
             input.resume && pending
               ? pending
@@ -3514,6 +3560,7 @@ export class WorktreeManager {
         )
           throw unsafe();
         delete record.pendingRemoval;
+        delete record.discardFailed;
         record.phase = "removing";
         this.save(record);
         try {
@@ -3522,6 +3569,7 @@ export class WorktreeManager {
         } catch (error) {
           if (this.stillRegistered(record)) {
             record.phase = "error";
+            record.discardFailed = true;
             this.save(record);
           }
           throw error;

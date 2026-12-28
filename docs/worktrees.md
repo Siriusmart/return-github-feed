@@ -91,9 +91,13 @@ Hive records the room, branch, commit, batch and whether to keep the branch. Res
 
 If Git already removed the checkout before a restart, Hive verifies that the path and checkout are gone and the branch is absent or unchanged. A broken or unreadable branch reference prevents this step. Hive releases the verified registration and records the batch result together, even when automatic cleanup is off. A remaining branch is left in place. A temporary worktree lock or read failure during recovery keeps the original batch pending until the check succeeds. The completion notice counts each removed checkout once.
 
+If Hive can verify that a different directory now occupies the path, it leaves the replacement in place, cancels the old removal request for that item and excludes it from the removal count. The rest of the batch can finish normally.
+
 The target lock protects the Git reference only. An external reset that fails to update the reference may already have changed the index. Check staged changes before retrying. Avoid writing files during removal, as external programs can still write after the final check.
 
 **Discard an unmerged task line.** A branch that was rebased or had conflicts resolved before merging no longer matches main by commit or patch, so it stays unmerged and none of the paths above can remove it. For such entries the web Task directories panel offers the local owner (or an approved owner device) **Discard and delete**, shown only when the checkout is unmerged, clean (no tracked changes, untracked or blocking ignored files), idle and not mid-dependency-install. Clicking it lists the commits that exist only on that branch (hash and subject, up to 20, plus a count of the rest); after confirmation the server rechecks everything, refuses if the branch tip differs from the one shown, removes the checkout without `--force` and deletes the branch with `git branch -D`. The server log records who discarded which task line and every dropped commit hash. Agents have no equivalent tool: dropping unmerged commits is the owner's decision.
+
+If Git refuses to remove a checkout during discard, Hive records the failure and leaves automatic retries off for that operation. After resolving the issue, the owner can refresh the list, review the unmerged commits again and confirm a new discard request.
 
 Manual cleanup also removes those checkouts from pending batch notices. Empty batches or notices for older branch tips expire and cannot be requested again; a partially cleaned batch retains only its remaining checkouts. The web refreshes eligibility and clears expired notices without dismissing a newer batch for the same room. Temporarily occupied or dirty entries are not offered for cleanup.
 

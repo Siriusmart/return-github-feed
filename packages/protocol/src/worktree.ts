@@ -43,6 +43,8 @@ export const managedWorktreeSchema = z.object({
   phase: z.enum(["creating", "ready", "removing", "error"]),
   /** 该登记的 id 已写入当前工作树独有的 Git 管理目录。旧版登记没有此字段。 */
   checkoutMarked: z.literal(true).optional(),
+  /** 仅表示房主确认的丢弃在移除目录时失败。允许重新预览和确认，不能自动重试。 */
+  discardFailed: z.literal(true).optional(),
   /** 仅在通过全部检查、即将执行清理时记录。仅凭 error 或 removing 无法区分创建失败、丢弃和清理中断。 */
   pendingRemoval: z
     .object({
