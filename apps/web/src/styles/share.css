@@ -39,7 +39,8 @@
 }
 
 .message.selectable.own {
-  padding-right: 38px;
+  /* 右边距 10px、勾选圈 20px，窄屏连发日期最多伸出头像栏 10px，再留 4px 间隔。 */
+  padding-right: 44px;
 }
 
 /* 操作条：安静的浅底胶囊条，按钮为幽灵胶囊 */
