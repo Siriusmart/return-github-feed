@@ -9,6 +9,22 @@ import { EARLIER_AUTO_LOAD_PX } from "./use-earlier-messages";
 /** 自绘滚动动画单帧最多推进的时间：约两帧，主线程卡顿时动画放慢而不是跳跃 */
 const MAX_FRAME_STEP_MS = 32;
 
+// 读到一条跨屏消息的中间时，前后段落的换行数可能变化不同。
+// 记下视口中间的文字位置，不改变选区或焦点。
+function captureReadingLine(row: Element, top: number, height: number) {
+  const root = row.getRootNode();
+  const body = row.querySelector(".message-body");
+  if (!(root instanceof ShadowRoot) || !body) return;
+  const box = body.getBoundingClientRect();
+  const caret = document.caretPositionFromPoint?.(box.left + box.width / 2, top + height / 2, {
+    shadowRoots: [root],
+  });
+  if (caret?.offsetNode.nodeType !== Node.TEXT_NODE || !body.contains(caret.offsetNode)) return;
+  const line = caret.getClientRect?.();
+  if (!line || line.top < top || line.bottom > top + height) return;
+  return { caret, offset: line.top - top };
+}
+
 /** 消息列表的滚动：贴底、新消息计数、「回到最新」，以及展开更早消息时保持阅读位置 */
 export function useMessageScroll({
   messages,
@@ -224,10 +240,36 @@ export function useMessageScroll({
       (child) => child.getBoundingClientRect().bottom > top,
     );
     if (!row) return;
-    const offset = row.getBoundingClientRect().top - top;
+    const before = row.getBoundingClientRect();
+    const offset = before.top - top;
+    const bottom = before.bottom - top;
+    const viewportHeight = list.clientHeight;
+    const reading =
+      offset < 0 && bottom > viewportHeight
+        ? captureReadingLine(row, top, viewportHeight)
+        : undefined;
     return () => {
       if (list !== messageListRef.current || !row.isConnected) return;
-      const delta = row.getBoundingClientRect().top - list.getBoundingClientRect().top - offset;
+      const after = row.getBoundingClientRect();
+      let target = offset;
+      if (offset < 0 && before.height !== after.height) {
+        // 一行以内的小变化沿用原位置。多行重排或整条将移出视口时，
+        // 保住可见的末段或正在读的那一行。量不到文字时按消息内的阅读比例定位。
+        const body = row.querySelector(".message-body") ?? row;
+        const lineHeight = parseFloat(getComputedStyle(body).lineHeight) || 0;
+        if (Math.abs(after.height - before.height) > lineHeight || offset + after.height <= 0) {
+          const line =
+            reading && body.contains(reading.caret.offsetNode) && reading.caret.getClientRect();
+          if (bottom <= Math.min(viewportHeight, list.clientHeight)) {
+            target = Math.min(0, bottom - after.height);
+          } else if (reading && line && line.top >= after.top && line.bottom <= after.bottom) {
+            target = reading.offset - (line.top - after.top);
+          } else {
+            target = (offset / before.height) * after.height;
+          }
+        }
+      }
+      const delta = after.top - list.getBoundingClientRect().top - target;
       if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
     };
   }

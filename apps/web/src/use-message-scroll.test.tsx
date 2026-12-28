@@ -119,6 +119,76 @@ describe("进出分享模式", () => {
       list.remove();
     }
   });
+
+  it.each([
+    { name: "保留正在读的末行", top: -446, height: 541, next: 297, bottom: 95 },
+    { name: "保留可见的末段", top: -380, height: 541, next: 297, bottom: 161 },
+    { name: "避免只剩消息头", top: -281, height: 541, next: 297, bottom: 260 },
+    { name: "缩短后整条能放下时最多移到顶部", top: -60, height: 280, next: 180, bottom: 180 },
+    { name: "量不到中间的文字时仍读到三分之一处", top: -300, height: 900, next: 600, bottom: 400 },
+    {
+      name: "前半段换行更多时保留屏内文字",
+      top: -300,
+      height: 900,
+      next: 600,
+      bottom: 450,
+      anchor: true,
+    },
+    { name: "消息顶部可见时沿用顶部", top: 15, height: 240, next: 130, bottom: 145 },
+    { name: "变动不到一行时沿用顶部", top: -60, height: 96, next: 75, bottom: 15 },
+    { name: "只少一行也不能移出视口", top: -80, height: 96, next: 75, bottom: 16 },
+  ])("退出分享后，$name", ({ top, height, next, bottom, anchor }) => {
+    const { result, list, content, box, share } = setupShare();
+    const row = document.createElement("article");
+    row.style.lineHeight = "25px";
+    content.append(row);
+    list.attachShadow({ mode: "open" }).append(content);
+    document.body.append(list);
+    result.current.messageScrollContentRef.current = content;
+    let rowHeight = height;
+    row.getBoundingClientRect = () => new DOMRect(0, 800 - box.scrollTop, 320, rowHeight);
+    if (anchor) {
+      const body = document.createElement("div");
+      body.className = "message-body";
+      body.textContent = "正在读的这句话";
+      row.append(body);
+      // 原来屏内 140px 处的文字，重排后相对消息顶部从 440px 变为 290px。
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({
+          offsetNode: body.firstChild,
+          getClientRect: () =>
+            new DOMRect(
+              0,
+              row.getBoundingClientRect().top + (rowHeight === height ? 440 : 290),
+              1,
+              25,
+            ),
+        }),
+      });
+    }
+    try {
+      act(() => {
+        share.current.setShareMode(true);
+        box.scrollHeight = 2500;
+        box.clientHeight = 278;
+      });
+      box.scrollTop = 800 - top;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.exitShareMode();
+        rowHeight = next;
+        box.scrollHeight += next - height;
+        box.clientHeight = 407;
+      });
+      act(() => resize([], {} as ResizeObserver));
+      expect(row.getBoundingClientRect().bottom).toBe(bottom);
+      expect(result.current.nearBottomRef.current).toBe(false);
+    } finally {
+      if (anchor) Reflect.deleteProperty(document, "caretPositionFromPoint");
+      list.remove();
+    }
+  });
 });
 
 describe("展开和收起过程", () => {
