@@ -4516,6 +4516,8 @@
   "插件市场有新版本 v{0}（要求 SuperHive {1}）": "Update available in Plugin Market: v{0} (requires SuperHive {1})",
   "从 GitHub 或本地导入": "Import from GitHub or local",
   "导入插件": "Import plugin",
+  "暂时无法核对插件权限，请在「已安装」中点「刷新」后重试。": "Plugin permissions couldn't be verified. Click Refresh under Installed and try again.",
+  "无法核对插件清单。请更新 Server 和客户端后再批准。": "The plugin manifest couldn't be verified. Update the Server and client before approving.",
   "正在打开插件面板…": "Opening plugin panel…",
   "去房间打开": "Open in room",
   "房间已变更，请刷新后重新选择。": "This room has changed. Refresh and choose a room again.",

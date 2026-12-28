@@ -921,6 +921,78 @@ describe("App mention autocomplete", () => {
     return { socket, plugin, open: await settings.findByRole("button", { name: "去房间打开" }) };
   }
 
+  it("另一台设备替换插件时设置同步刷新，审批提交卡片上的清单和授权时间", async () => {
+    const { socket, open } = await showPluginSettings("general", false);
+    const previousFetch = fetch;
+    const post = vi.fn();
+    const replacement = {
+      id: "kanban",
+      name: "替换后的看板",
+      version: "1.0.0",
+      revision: "new",
+      state: "needs-approval",
+      requested: ["room:read"],
+      guests: true,
+      mcpServers: [],
+      grant: { grantedAt: "previous", version: "1.0.0", permissions: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins"))
+          return jsonResponse({ dir: "/plugins", mcpProviders: [], plugins: [replacement] });
+        if (String(input).endsWith("/api/local/plugins/kanban/grant")) {
+          post(init?.method, JSON.parse(String(init?.body)));
+          return jsonResponse(
+            {
+              code: "PLUGIN_INVALID",
+              error: "插件或授权已更改",
+              text: { key: "error.plugin.approvalChanged" },
+            },
+            409,
+          );
+        }
+        return previousFetch(input, init);
+      }),
+    );
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    const settings = within(screen.getByRole("dialog", { name: "偏好设置" }));
+    expect(settings.getByText("替换后的看板")).toBeTruthy();
+    expect(open.isConnected).toBe(false);
+    await act(async () => {
+      fireEvent.click(settings.getByRole("button", { name: "重新批准" }));
+    });
+    expect(post).toHaveBeenCalledExactlyOnceWith("POST", { revision: "new", previous: "previous" });
+    expect(settings.getByRole("status").textContent).toContain("重新核对权限");
+  });
+
+  it("另一台设备卸载后旧列表即使迟到也不能恢复打开入口", async () => {
+    const { socket, open } = await showPluginSettings("general", true);
+    const previousFetch = fetch;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let requests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins")) {
+          if (++requests > 1) return jsonResponse({ dir: "/plugins", plugins: [] });
+          await pending;
+        }
+        return previousFetch(input, init);
+      }),
+    );
+    act(() => socket.serverEvent({ type: "plugins.changed" }));
+    expect(open.matches(":disabled")).toBe(true);
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    expect(open.isConnected).toBe(false);
+    await act(async () => release());
+    expect(screen.queryByRole("button", { name: "去房间打开" })).toBeNull();
+    expect(requests).toBe(2);
+  });
+
   it("插件直达跨房间后选中实际固定的面板", async () => {
     const { plugin, open } = await showPluginSettings("frontend", true);
     pluginsApi.plugins = [plugin];

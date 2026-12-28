@@ -3,6 +3,7 @@ import {
   pluginGroups,
   pluginOperations,
   type LocalPlugin,
+  type PluginApproval,
   type PluginGroup,
   type PluginOperation,
   type PluginRoom,
@@ -15,7 +16,6 @@ import { getLocale, t } from "./i18n";
 import { confirmAction } from "./confirm-dialog";
 
 export type PluginRoomOption = { id: string; name: string; createdAt: string };
-export type PluginApproval = { revision: string; previous: string | null; rooms: PluginRoom[] };
 
 export function pluginDisplayName(plugin: Pick<LocalPlugin, "nameEn" | "name" | "id">) {
   return (getLocale() === "en" ? plugin.nameEn : undefined) ?? plugin.name ?? plugin.id;
@@ -30,6 +30,7 @@ type AccessProps = {
   rooms: PluginRoomOption[];
   others: LocalPlugin[];
   busy: boolean;
+  saving?: boolean;
   openRoom?: ((room: PluginRoomOption) => void) | undefined;
   save: (approval: PluginApproval) => void;
 };
@@ -60,6 +61,7 @@ function RoomPermissions({
   others,
   openRoom,
   busy,
+  saving,
   save,
   previous,
   current,
@@ -230,7 +232,7 @@ function RoomPermissions({
             {t("在此房间停用")}
           </Button>
         )}
-        <Button size="sm" variant="primary" loading={busy} onClick={apply}>
+        <Button size="sm" variant="primary" loading={saving} disabled={busy} onClick={apply}>
           {plugin.state === "needs-approval"
             ? plugin.grant
               ? t("重新批准")

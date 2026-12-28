@@ -5003,6 +5003,7 @@ export function App({
           closeSettings={closeSettings}
           openRuntimeHub={openRuntimeHub}
           openMembers={openMembersFromSettings}
+          pluginsVersion={workspace.pluginsVersion}
           openPlugin={(pluginId, target) => {
             const room = target ? rooms.find((item) => item.id === target.id) : currentRoom;
             if (

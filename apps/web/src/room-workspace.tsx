@@ -1013,6 +1013,7 @@ export function useRoomWorkspace({
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
+    pluginsVersion,
     onPluginsChanged,
     openingPlugin: Boolean(pluginTarget),
     openRoomPlugin,

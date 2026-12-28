@@ -176,6 +176,16 @@ export const pluginMcpGrantSchema = z.object({
 });
 export type PluginMcpGrant = z.infer<typeof pluginMcpGrantSchema>;
 
+/** 房主提交的是卡片上看到的清单摘要和上次授权时间。仅 v2 按房间授权。 */
+export const pluginApprovalSchema = z
+  .object({
+    revision: z.string().min(1),
+    previous: z.string().nullable(),
+    rooms: pluginRoomsSchema.optional(),
+  })
+  .strict();
+export type PluginApproval = z.infer<typeof pluginApprovalSchema>;
+
 /** 房主批准过的状态：只放行批准时清单里申请的那些，清单后来多申请的不会自动生效 */
 export const pluginGrantSchema = z.object({
   revision: z.string().optional(),

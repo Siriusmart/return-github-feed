@@ -68,6 +68,7 @@ export function SettingsDialog({
   openRuntimeHub,
   openMembers,
   openPlugin,
+  pluginsVersion,
   currentRoomId,
   draft,
   ensureNotificationPermission,
@@ -128,6 +129,7 @@ export function SettingsDialog({
   /** 「查看全部 Agent」：关掉设置，打开成员面板 */
   openMembers?: () => void;
   openPlugin?: OpenRoomPlugin;
+  pluginsVersion?: number;
   currentRoomId: string;
   draft: string;
   ensureNotificationPermission: () => Promise<boolean>;
@@ -637,7 +639,7 @@ export function SettingsDialog({
               />
             )}
             {settingsTab === "plugins" && local.ownerAccess && (
-              <PluginsSettingsPanel api={local} openPlugin={openPlugin} />
+              <PluginsSettingsPanel api={local} openPlugin={openPlugin} version={pluginsVersion} />
             )}
             {settingsTab === "appearance" && (
               <section id="settings-panel-appearance" role="tabpanel" aria-label={t("外观")}>

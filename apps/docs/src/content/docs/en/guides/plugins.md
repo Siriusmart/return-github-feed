@@ -23,6 +23,8 @@ On the Server computer or a paired owner device, open **Settings → Plugins** a
 
 The **Installed** tab highlights the plugin. Only import plugins you trust. Installation, updates and reimports require approval. Replacing a plugin with the same ID revokes its old grants and removes the MCP entries it installed.
 
+Review permissions and guest access again after a reimport or a replacement on another device. If the list fails to load, approval stays disabled. Click **Installed → Refresh** and review the latest manifest before approving. If the manifest still can't be verified, update the Server and client and reload the page.
+
 1. Review the requested permissions. For v2, choose a room. Only the owner has access by default. Grant access to guests and agents as needed, then click **Approve and enable**. Clicking **Approve** for a v1 plugin enables it in all rooms.
 2. For a plugin with a panel, click **Open in room** to go to the selected room. A v1 plugin opens in the current room. Save any edits to permissions first.
 3. A pinned panel opens in its own sidebar tab. Other panels open under **Plugins**. If the only panel is pinned, **Plugins** still offers a button to open that tab.

@@ -21,11 +21,12 @@ import {
   PLUGIN_RESERVED_IDS,
   PLUGIN_SOURCE_FILE,
   PLUGIN_V2_MEDIA_TYPE,
+  pluginApprovalSchema,
   pluginGrantSchema,
   pluginIdSchema,
   pluginInstallRequestSchema,
   pluginInstallSourceSchema,
-  pluginRoomsSchema,
+  type PluginApproval,
   type PluginGroup,
   type PluginInstallResponse,
   type PluginInstallSource,
@@ -35,6 +36,9 @@ import {
   pluginManifestSchema,
   pluginMcpProviders,
   satisfiesEngine,
+  serverText,
+  zhText,
+  type ServerText,
   type LocalPlugin,
   type LocalPluginMcp,
   type PluginGrant,
@@ -65,14 +69,6 @@ function forClient<T extends Pick<LocalPlugin, "apiVersion">>(
 
 const GRANTS_FILE = ".grants.json";
 const grantsFileSchema = z.record(pluginGrantSchema);
-const approvalSchema = z
-  .object({
-    revision: z.string(),
-    previous: z.string().nullable(),
-    rooms: pluginRoomsSchema,
-  })
-  .strict();
-type Approval = z.infer<typeof approvalSchema>;
 type Room = Pick<RoomSummary, "id" | "name" | "createdAt">;
 // 绑定的是房主实际看到的清单，避免先看旧版、点批准时已换了资源或权限。
 function revision(manifest: PluginManifest): string {
@@ -140,6 +136,8 @@ export type PluginMcpWriter = {
 };
 
 export class PluginError extends Error {
+  readonly text: ServerText | undefined;
+
   constructor(
     readonly code:
       | "PLUGIN_NOT_FOUND"
@@ -155,9 +153,10 @@ export class PluginError extends Error {
       | "PLUGIN_MARKET_INTEGRITY_FAILED"
       | "PLUGIN_MARKET_INCOMPATIBLE"
       | "PLUGIN_MARKET_BUSY",
-    message: string,
+    message: string | ServerText,
   ) {
-    super(message);
+    super(typeof message === "string" ? message : zhText(message));
+    this.text = typeof message === "string" ? undefined : message;
   }
 }
 
@@ -465,19 +464,19 @@ export class PluginRegistry {
     }));
   }
 
-  /** 按清单当前申请的权限批准；返回批准后的状态 */
-  async grant(id: string, now = new Date(), approval?: Approval): Promise<LocalPlugin | undefined> {
+  /** 核对房主看到的清单和授权状态后同步写入，避免批准期间插件被替换。 */
+  async grant(id: string, now: Date, approval: PluginApproval): Promise<LocalPlugin | undefined> {
     const item = this.scan().find((candidate) => candidate.id === id);
     if (!item?.manifest) return item ? this.describe(item) : undefined;
     const previous = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
     const manifest = item.manifest;
-    if (manifest.apiVersion === 2) {
-      if (
-        !approval ||
-        approval.revision !== revision(manifest) ||
-        approval.previous !== (previous?.grantedAt ?? null)
-      )
-        throw new PluginError("PLUGIN_INVALID", "插件或授权已更改，请刷新后重试。");
+    if (
+      approval.revision !== revision(manifest) ||
+      approval.previous !== (previous?.grantedAt ?? null) ||
+      (manifest.apiVersion === 2) !== (approval.rooms !== undefined)
+    )
+      throw new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalChanged"));
+    if (approval.rooms) {
       const rooms = this.rooms();
       if (
         !approval.rooms.length ||
@@ -516,9 +515,9 @@ export class PluginRegistry {
         manifest,
         approval.rooms.map((r) => r.roomId),
       );
-    } else if (approval) throw new PluginError("PLUGIN_INVALID", "请刷新后重新批准。");
+    }
     const grant: PluginGrant = {
-      ...(approval ? { revision: approval.revision, rooms: approval.rooms } : {}),
+      ...(approval.rooms ? { revision: approval.revision, rooms: approval.rooms } : {}),
       guests: manifest.guests,
       permissions: [...item.manifest.permissions],
       version: item.manifest.version,
@@ -718,9 +717,13 @@ export function registerPluginLocalRoutes(
   const authorizeHere = options.authorizeHere ?? authorizeLocal;
   const fail = (reply: FastifyReply, error: unknown) => {
     if (error instanceof PluginError)
-      return reply
-        .code(PLUGIN_ERROR_STATUS[error.code])
-        .send({ code: error.code, message: error.message });
+      // 保留插件接口原有的 message，同时让网页按当前语言显示 HTTP 错误。
+      return reply.code(PLUGIN_ERROR_STATUS[error.code]).send({
+        code: error.code,
+        message: error.message,
+        error: error.message,
+        text: error.text,
+      });
     throw error;
   };
   app.get("/api/local/plugins", async (request, reply) => {
@@ -866,7 +869,12 @@ export function registerPluginLocalRoutes(
   });
   app.post<{ Params: { id: string } }>("/api/local/plugins/:id/grant", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
-    const body = approvalSchema.optional().safeParse(request.body);
+    if (request.body === undefined)
+      return fail(
+        reply,
+        new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalMissing")),
+      );
+    const body = pluginApprovalSchema.safeParse(request.body);
     if (!body.success) return reply.code(400).send({ code: "BAD_REQUEST" });
     let plugin;
     try {

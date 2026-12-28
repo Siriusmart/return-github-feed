@@ -309,6 +309,14 @@ afterEach(async () => {
   rmSync(builtinDir, { recursive: true, force: true });
 });
 
+function grantDice() {
+  const plugin = registry.list().find((item) => item.id === "dice")!;
+  return registry.grant("dice", new Date(), {
+    revision: plugin.revision!,
+    previous: plugin.grant?.grantedAt ?? null,
+  });
+}
+
 describe("插件市场（Phase 1）", () => {
   it("拉取并短时缓存市场索引，支持 ?refresh=1 强制刷新，非本机房主 403", async () => {
     expect((await app.inject({ url: "/api/local/plugins/market" })).statusCode).toBe(403);
@@ -431,7 +439,7 @@ describe("插件市场（Phase 1）", () => {
       headers: localHeaders,
       payload: { source: "registry", pluginId: "dice" },
     });
-    await registry.grant("dice");
+    await grantDice();
     await registry.setMcp("dice", "dice", ["claude"]);
     expect(writtenMcp.claude?.["plugin-dice-dice"]).toBeDefined();
 
@@ -1054,7 +1062,7 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
   it("安全复核回归：覆盖已启用插件（v1+MCP 与同清单 v2）及残留旧授权均强制撤权清 MCP", async () => {
     // 1. v1 + MCP：批准并写入 claude MCP，随后从本地文件夹以同 id 替换 mcp.mjs
     await market.install("dice");
-    await registry.grant("dice");
+    await grantDice();
     await registry.setMcp("dice", "dice", ["claude"]);
     expect(writtenMcp.claude?.["plugin-dice-dice"]).toBeDefined();
     expect(registry.list().find((p) => p.id === "dice")?.state).toBe("enabled");
@@ -1111,7 +1119,7 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
     expect(kanbanOverwritten.plugin.grant).toBeUndefined();
 
     // 3. 手动删掉插件目录留下 .grants.json 残留记录，重新安装时同样会清掉残留授权
-    await registry.grant("dice");
+    await grantDice();
     expect(registry.list().find((p) => p.id === "dice")?.state).toBe("enabled");
     rmSync(path.join(dir, "dice"), { recursive: true, force: true });
     const reinstalled = await market.install("dice");
