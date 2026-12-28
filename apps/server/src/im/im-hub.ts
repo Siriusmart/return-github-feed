@@ -1783,7 +1783,7 @@ export class ImHub {
       const card = this.cardsEnabled(connection) && !quiet;
       if (card) {
         // 自动分过去的：进度卡片上写明分到了哪、「…」里有「改投」，不另发提示
-        const rich = this.taskRich(connection, posted, tasks);
+        const rich = this.taskRich(connection, message.chatId, posted, tasks);
         this.deps.store.enqueue({
           connectionId: connection.id,
           eventKey: `task:${posted.id}`,
@@ -3909,10 +3909,30 @@ export class ImHub {
 
   private taskRich(
     connection: StoredConnection,
+    chatId: string,
     message: ChatMessage,
     tasks: Invocation[],
   ): ImRich {
     const steps = tasks.map((task) => {
+      // 调研正文或提问在重试时，房间已可查看，但这里还不能提示人作答。
+      if (
+        task.status === "waiting_human" &&
+        task.questionMessageId &&
+        task.replyMessageId &&
+        this.deps.getMessage(task.questionMessageId)?.replyToMessageId === task.replyMessageId
+      ) {
+        const delivery = this.deps.store.deliveryByKey(
+          connection.id,
+          `msg:${task.questionMessageId}`,
+        );
+        if (delivery?.chatId === chatId && delivery.status !== "sent") {
+          return {
+            label: task.agentName,
+            state: "running" as const,
+            detail: this.t(connection, "im.link.viewAll"),
+          };
+        }
+      }
       const state: NonNullable<ImRich["steps"]>[number]["state"] =
         task.status === "queued"
           ? "queued"
@@ -4016,8 +4036,7 @@ export class ImHub {
   }
 
   /** 进度变化时更新卡片（同一张卡片 2 秒内最多改一次，结束状态立即改）并收尾表情 */
-  private trackTask(connection: StoredConnection, invocation: Invocation): void {
-    const messageId = invocation.messageId;
+  private trackTask(connection: StoredConnection, messageId: string): void {
     if (!this.inboundExternalId(connection, messageId)) return;
     const message = this.deps.getMessage(messageId);
     if (!message) return;
@@ -4042,7 +4061,12 @@ export class ImHub {
       this.taskTimers.delete(key);
       const delivery = this.deps.store.deliveryByKey(connection.id, `task:${messageId}`);
       if (!delivery) return;
-      const rich = this.taskRich(connection, message, this.deps.invocationsFor(messageId));
+      const rich = this.taskRich(
+        connection,
+        delivery.chatId,
+        message,
+        this.deps.invocationsFor(messageId),
+      );
       if (delivery.status === "pending") {
         this.deps.store.setRich(delivery.id, rich, rich.summary);
         return;
@@ -7351,7 +7375,7 @@ export class ImHub {
     const { all, push } = this.connectionsFor(invocation.roomId);
     for (const connection of all) {
       // 飞书派的任务：进度卡片、处理中/完成表情；已发出的提醒卡片随状态改成已处理
-      this.trackTask(connection, invocation);
+      this.trackTask(connection, invocation.messageId);
       this.settleNotices(connection, invocation);
     }
     // 房主停止了等人回答的任务：推出去的提问卡片改成已停止，免得还能点（收回的由收回那边改）
@@ -8200,9 +8224,15 @@ export class ImHub {
     if (!live.length) return;
     // 调研正文可能发失败后在退避。只等同一会话实际入队的正文，不能越过它先发选项。
     // 档位过滤掉正文时保持原提问策略；正文最终失败时也不单发这张题。
-    if (first.check?.kind === "question" && !first.copyOf) {
-      const replyId = this.deps.getMessage(first.check.messageId)?.replyToMessageId;
-      const reply = replyId && this.deps.store.deliveryByKey(connection.id, `msg:${replyId}`);
+    const question =
+      first.check?.kind === "question" && !first.copyOf
+        ? this.deps.getMessage(first.check.messageId)
+        : undefined;
+    if (question?.replyToMessageId) {
+      const reply = this.deps.store.deliveryByKey(
+        connection.id,
+        `msg:${question.replyToMessageId}`,
+      );
       if (reply && reply.chatId === first.chatId && reply.status !== "sent") {
         if (reply.status !== "pending") this.deps.store.markSkipped(first.id);
         return;
@@ -8262,6 +8292,13 @@ export class ImHub {
         });
       }
       for (const item of live) this.moveOlderCopies(connection, transport, item, externalId);
+      // 重试成功不会再改变房间里的任务状态，主动刷新来源会话的进度卡。
+      if (
+        question?.replyToMessageId &&
+        question.parentMessageId &&
+        this.deps.isWaiting(question.id)
+      )
+        this.trackTask(connection, question.parentMessageId);
       // 附件真的发过去：单条推送发没放进卡片的文件、图片；图片没能放进卡片时也补发（合并推送只补图片）。
       // 副本不再发一遍文件（原卡片那时已经发过）
       const withFiles = ready.filter(

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import Database from "better-sqlite3";
@@ -2432,6 +2432,21 @@ describe("IM 推送档位", () => {
   const analysis = "检查发现有两处重复请求，建议合并。";
   const decision = "要合并这两处请求吗？";
 
+  async function researchTrigger(
+    { fake, assign, helper, api }: Awaited<ReturnType<typeof setup>>,
+    source: string,
+  ) {
+    if (source === "网页") return assign("@helper 分析请求", "research");
+    if (source === "群") await bindForPost(fake, api);
+    fake.emit({
+      text: "@helper 分析请求",
+      ...(source === "群" ? { chatType: "group", chatId: "oc_g" } : {}),
+    });
+    const mentioned = await helper.next((event) => event.type === "agent.mentioned");
+    if (mentioned.type !== "agent.mentioned") throw new Error("Expected task");
+    return mentioned.message;
+  }
+
   async function deliverResearch(
     { helper, rd, port }: Awaited<ReturnType<typeof setup>>,
     trigger: ChatMessage,
@@ -2472,21 +2487,9 @@ describe("IM 推送档位", () => {
     ["all", "群"],
   ])("%s 档从%s派活，调研正文在提问前送到原会话，保留档位过滤", async (level, source) => {
     const env = await setup({ richCards: true });
-    const { fake, assign, setLevel, helper, api } = env;
+    const { fake, setLevel, helper } = env;
     await setLevel(level);
-    let trigger: ChatMessage;
-    if (source === "网页") {
-      trigger = await assign("@helper 分析请求", "research");
-    } else {
-      if (source === "群") await bindForPost(fake, api);
-      fake.emit({
-        text: "@helper 分析请求",
-        ...(source === "群" ? { chatType: "group", chatId: "oc_g" } : {}),
-      });
-      const mentioned = await helper.next((event) => event.type === "agent.mentioned");
-      if (mentioned.type !== "agent.mentioned") throw new Error("Expected task");
-      trigger = mentioned.message;
-    }
+    const trigger = await researchTrigger(env, source);
     await deliverResearch(env, trigger);
     const question = await until(() => fake.sent.find((item) => item.rich?.body === decision));
     const pair = fake.sent.filter((item) => item.rich?.body === analysis || item === question);
@@ -2531,6 +2534,78 @@ describe("IM 推送档位", () => {
     helper.send({ type: "message.send", clientMessageId: "pump", content: "触发下一次推送" });
     await until(() => fake.sent.find((item) => item.rich?.body === decision));
     expect(attempts).toEqual([analysis, analysis, decision]);
+  });
+
+  it.each([
+    ["私聊", "正文", 1],
+    ["群", "正文", 1],
+    ["私聊", "提问", 1],
+    ["群", "正文", 8],
+  ] as const)(
+    "飞书%s调研%s发送失败 %i 次，进度卡等提问送达后再提醒",
+    async (source, failed, failures) => {
+      const env = await setup({ richCards: true });
+      const { fake, clock, helper } = env;
+      const trigger = await researchTrigger(env, source);
+      const task = await until(() => fake.sent.find((item) => item.rich?.steps));
+      const states = () =>
+        fake.updates
+          .filter((item) => item.externalId === fake.sentIds.get(task))
+          .map((item) => item.rich.steps?.[0]?.state);
+      let retries = 0;
+      fake.beforeRich = ({ body }) => {
+        if (retries < failures && body === (failed === "正文" ? analysis : decision)) {
+          retries++;
+          throw new Error("temporary failure");
+        }
+      };
+      const retry = () => {
+        clock.offset += 301_000;
+        helper.send({
+          type: "message.send",
+          clientMessageId: `pump-${retries}`,
+          content: "触发下一次推送",
+        });
+      };
+      // 加快进度卡的 2 秒刷新，推送的重试时间由 clock 单独控制。
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      try {
+        await deliverResearch(env, trigger);
+        await until(() => retries === 1);
+        for (let attempt = 2; attempt <= failures; attempt++) {
+          retry();
+          await until(() => retries === attempt);
+        }
+        await vi.advanceTimersByTimeAsync(2_001);
+        expect(states()).toEqual(["running"]);
+        expect(fake.sent.some((item) => item.rich?.body === decision)).toBe(false);
+        if (failures === 8) return; // 耗尽重试也不单发提问或等待提醒
+        retry();
+        await until(() => fake.sent.find((item) => item.rich?.body === decision));
+        await vi.advanceTimersByTimeAsync(2_001);
+        expect(states()).toEqual(["running", "waiting"]);
+        expect(
+          fake.sent
+            .map((item) => item.rich?.body)
+            .filter((body) => body === analysis || body === decision),
+        ).toEqual([analysis, decision]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("飞书即时提问不等待后续说明送达", async () => {
+    const env = await setup({ richCards: true });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      const { client } = await askFromFeishu(env, "请先登录");
+      await client.close();
+      await vi.advanceTimersByTimeAsync(2_001);
+      expect(env.fake.updates.some((item) => item.rich.steps?.[0]?.state === "waiting")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("手动选过的档位升级后照旧：选了「与我相关」的不会被新的默认档换掉", async () => {

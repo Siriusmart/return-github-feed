@@ -4602,14 +4602,11 @@ async function configureApp(
   ) {
     const answered = answeredQuestion(participant, input);
     const final = options.finalFor;
-    const draft =
+    const pending =
       final?.status === "running" && input.content.trim()
-        ? database.deferredQuestion(final)
+        ? pendingResearch(participant, final)
         : undefined;
-    const pair =
-      final && draft && !("withdrawn" in draft)
-        ? deliverResearch(participant, input, final, draft)
-        : undefined;
+    const pair = final && pending ? deliverResearch(participant, input, final, pending) : undefined;
     const result = pair?.reply ?? database.createMessage(participant, input);
     if (!result.created) return result;
     const message = result.message;
@@ -5182,6 +5179,31 @@ async function configureApp(
   }
 
   /**
+   * 引导并入本轮后，Bridge 可能把答复挂到更新的消息。只有明确上报的同批次、
+   * 同会话、同一道且各自轮次吻合的调用才可共用登记。旧接入仅认原调用。
+   */
+  function pendingResearch(agent: Participant, invocation: Invocation) {
+    const own = database.deferredQuestion(invocation);
+    if (own) return { source: invocation, draft: own };
+    const turn = onlineAgent(agent.roomId, agent.username)?.turn;
+    if (!turn || turn.size < 2 || turn.get(invocation.messageId) !== invocation.attempts) return;
+    const batch = executingBatch(agent, invocation.sessionId ?? "main");
+    if (!batch?.some((item) => item.id === invocation.id)) return;
+    for (const source of batch) {
+      if (
+        source.id === invocation.id ||
+        source.status !== "running" ||
+        source.laneKey !== invocation.laneKey
+      )
+        continue;
+      const draft = database.deferredQuestion(source);
+      if (!draft) continue;
+      const original = database.getMessage(source.messageId);
+      if (original && !original.deletedAt) return { source, draft };
+    }
+  }
+
+  /**
    * hive_ask_human：执行中受阻时立即提问。调研待决策时只登记，正式交付后才发卡。
    * 这一轮照常结束、不占进程；人回复提问后由服务端以回答重新唤醒它，等待期间不算卡住。
    */
@@ -5233,14 +5255,15 @@ async function configureApp(
       question: input.question,
       ...(spec ? { spec } : {}),
     };
+    const pending = pendingResearch(agent, invocation);
     if (input.afterReply) {
       if (
         invocation.status !== "running" ||
         database.findMessageByClientId(agent.id, input.clientMessageId)
       )
         throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
-      const previous = database.deferredQuestion(invocation);
-      if (previous && !("withdrawn" in previous)) {
+      const previous = pending?.draft;
+      if (previous) {
         if (
           previous.question !== input.question ||
           JSON.stringify(previous.spec) !== JSON.stringify(spec)
@@ -5248,7 +5271,8 @@ async function configureApp(
           throw new ToolInputError(
             "已登记调研提问。需要更换时，请先用 hive_question_withdraw 收回原问题。",
           );
-        return { invocation, deferredId: previous.id };
+        database.setDeferredQuestion(pending.source, previous, input.clientMessageId);
+        return { invocation: pending.source, deferredId: previous.id };
       }
       const draft = { ...request, id: randomUUID() };
       database.setDeferredQuestion(invocation, draft);
@@ -5266,6 +5290,8 @@ async function configureApp(
       }
       return { invocation, message };
     }
+    // 先确认即时提问已发出，再取消本轮待发卡，避免限流或无效请求误删登记。
+    if (pending) database.retireDeferredQuestion(pending.source, pending.draft.id);
     return {
       invocation: emitInvocation(waitForAnswer(invocation, message, input.question)),
       message,
@@ -5336,12 +5362,18 @@ async function configureApp(
   function deliverResearch(
     agent: Participant,
     input: CreateMessageInput,
-    invocation: Invocation,
-    draft: DeferredQuestion,
+    final: Invocation,
+    { source, draft }: { source: Invocation; draft: DeferredQuestion },
   ) {
+    // 同一个人的补充跟随 Bridge 选定的新父消息。其他人插入引导时不能把问题
+    // 和提醒转交给引导者，正文、卡片和等待状态仍一起挂到原发起人的调用。
+    const invocation = source.requesterId === final.requesterId ? final : source;
     // 两条消息、附件绑定和等待状态一起提交。只剩一个发言名额时整体回滚，由 Bridge 重试。
     return database.connection().transaction(() => {
-      const reply = database.createMessage(agent, input);
+      const reply = database.createMessage(agent, {
+        ...input,
+        parentMessageId: invocation.messageId,
+      });
       const card = database.createMessage(agent, {
         ...questionInput(invocation, draft),
         reservedQuestionId: draft.id,
@@ -5349,6 +5381,7 @@ async function configureApp(
       });
       if (!reply.created || !card.created)
         throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      if (source.id !== invocation.id) database.retireDeferredQuestion(source, draft.id);
       const waiting = waitForAnswer(invocation, card.message, draft.question, reply.message);
       return { reply, card, waiting };
     })();
@@ -5393,16 +5426,9 @@ async function configureApp(
     if (!question) {
       for (const active of database.listExecutingInvocations(agent.id)) {
         if (active.sessionId !== sessionId) continue;
-        const draft = database.deferredQuestion(active);
-        if (draft?.id !== input.questionMessageId) continue;
-        const already = "withdrawn" in draft;
-        if (!already)
-          database.setDeferredQuestion(active, {
-            id: draft.id,
-            clientMessageId: draft.clientMessageId,
-            withdrawn: true,
-          });
-        return { deferred: true as const, invocation: active, already };
+        const retired = database.retireDeferredQuestion(active, input.questionMessageId);
+        if (retired)
+          return { deferred: true as const, invocation: active, already: retired.already };
       }
     }
     if (

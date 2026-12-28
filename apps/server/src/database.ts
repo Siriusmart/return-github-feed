@@ -502,8 +502,19 @@ export type DeferredQuestion = {
   question: string;
   spec?: QuestionSpec;
 };
-// 收回后只保留两个 ID 到本轮结束，迟到的同键重试不能恢复问题。
+// 每轮至多一张待发卡。已收回的各张卡只保留 ID 和幂等键，直到这一轮结束。
 type WithdrawnDraft = Pick<DeferredQuestion, "id" | "clientMessageId"> & { withdrawn: true };
+type QuestionDraft = (DeferredQuestion | WithdrawnDraft) & { retryKeys?: string[] };
+
+function hasDraftKey(item: QuestionDraft, key: string) {
+  return item.clientMessageId === key || item.retryKeys?.includes(key);
+}
+
+function readDrafts(value: string): QuestionDraft[] {
+  const drafts = JSON.parse(value) as QuestionDraft | QuestionDraft[];
+  // 兼容升级前正在执行、只暂存了一张卡的调用。
+  return Array.isArray(drafts) ? drafts : [drafts];
+}
 
 /**
  * hive_room_post 替房主转到别的房间的派活：转发时那边的调用源头是 Agent，靠这条记录在那个房间也算房主本人发起。
@@ -3463,33 +3474,70 @@ export class HiveDatabase {
 
   /** 发言幂等键属于发送者，不能让另一个会话抢占，导致本轮最终答复也无法提交。 */
   private checkQuestionReservation(agentId: string, clientMessageId: string): void {
-    const reserved = this.db
+    const rows = this.db
       .prepare(
-        `SELECT 1 FROM invocations WHERE agent_id = ? AND status = 'running'
-        AND deferred_question IS NOT NULL AND json_extract(deferred_question, '$.clientMessageId') = ?`,
+        `SELECT deferred_question FROM invocations WHERE agent_id = ? AND deferred_question IS NOT NULL
+         AND (status = 'running' OR (status = 'waiting_human' AND finished_at IS NULL))`,
       )
-      .get(agentId, clientMessageId);
-    if (reserved)
-      throw new HiveError("CLIENT_MESSAGE_ID_IN_USE", serverText("error.request.invalid"));
+      .all(agentId) as { deferred_question: string }[];
+    for (const row of rows) {
+      if (readDrafts(row.deferred_question).some((item) => hasDraftKey(item, clientMessageId)))
+        throw new HiveError("CLIENT_MESSAGE_ID_IN_USE", serverText("error.request.invalid"));
+    }
   }
 
-  deferredQuestion(invocation: Invocation): DeferredQuestion | WithdrawnDraft | undefined {
+  private questionDrafts(invocation: Invocation): QuestionDraft[] {
     const row = this.db
       .prepare(
-        "SELECT deferred_question FROM invocations WHERE id = ? AND attempts = ? AND status = 'running'",
+        `SELECT deferred_question FROM invocations WHERE id = ? AND attempts = ?
+         AND (status = 'running' OR (status = 'waiting_human' AND finished_at IS NULL))`,
       )
       .get(invocation.id, invocation.attempts) as { deferred_question: string | null } | undefined;
-    return row?.deferred_question ? JSON.parse(row.deferred_question) : undefined;
+    return row?.deferred_question ? readDrafts(row.deferred_question) : [];
   }
 
-  setDeferredQuestion(invocation: Invocation, draft: DeferredQuestion | WithdrawnDraft): void {
-    if (!("withdrawn" in draft))
-      this.checkQuestionReservation(invocation.agentId, draft.clientMessageId);
+  deferredQuestion(invocation: Invocation): DeferredQuestion | undefined {
+    return this.questionDrafts(invocation).find(
+      (item): item is DeferredQuestion => "question" in item,
+    );
+  }
+
+  setDeferredQuestion(
+    invocation: Invocation,
+    draft: DeferredQuestion,
+    key = draft.clientMessageId,
+  ): void {
+    const drafts = this.questionDrafts(invocation);
+    const existing = drafts.find((item) => item.id === draft.id);
+    if (existing && hasDraftKey(existing, key)) return;
+    this.checkQuestionReservation(invocation.agentId, key);
+    // 不同客户端可能为同一道题生成不同的键。共用一张卡，收回时所有键同时失效。
+    if (existing) (existing.retryKeys ??= []).push(key);
+    else drafts.push(draft);
     this.db
       .prepare(
         "UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ? AND status = 'running'",
       )
-      .run(JSON.stringify(draft), invocation.id, invocation.attempts);
+      .run(JSON.stringify(drafts), invocation.id, invocation.attempts);
+  }
+
+  /** 收回、被即时提问替代或跟随引导移到新父消息时，旧调用均不再带出这张卡。 */
+  retireDeferredQuestion(invocation: Invocation, id: string): { already: boolean } | undefined {
+    const drafts = this.questionDrafts(invocation);
+    const index = drafts.findIndex((item) => item.id === id);
+    const item = drafts[index];
+    if (!item) return undefined;
+    if ("withdrawn" in item) return { already: true };
+    drafts[index] = {
+      id,
+      clientMessageId: item.clientMessageId,
+      ...(item.retryKeys ? { retryKeys: item.retryKeys } : {}),
+      withdrawn: true,
+    };
+    this.db
+      .prepare("UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ?")
+      .run(JSON.stringify(drafts), invocation.id, invocation.attempts);
+    return { already: false };
   }
 
   updateInvocation(id: string, patch: InvocationPatch): Invocation {
@@ -3511,8 +3559,12 @@ export class HiveDatabase {
     };
     const assignments: string[] = ["updated_at = ?"];
     const values: unknown[] = [new Date().toISOString()];
-    // 没有交付正文就结束、停止、改轮或紧急提问时，不能把暂存的问题带到下一轮。
-    if ((patch.status && patch.status !== "running") || patch.attempts !== undefined)
+    // 中途提问可以收回并回到 running，此时仍需保留本轮的收回记录。
+    if (
+      (patch.status && patch.status !== "running" && patch.status !== "waiting_human") ||
+      patch.finishedAt ||
+      patch.attempts !== undefined
+    )
       assignments.push("deferred_question = NULL");
     // 状态一变（重试、迟到的结果等），之前的「已忽略 / 已被取代」就不再成立
     if (patch.status !== undefined) {
