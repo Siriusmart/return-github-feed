@@ -1,6 +1,9 @@
-import { ActionsWatches, type ActionsAccess } from "./actions-watch.js";
+import { GithubConnections } from "./github-connections.js";
+import { ActionsWatches } from "./actions-watch.js";
 import {
   artifactsQuerySchema,
+  connectGithubSchema,
+  updateGithubConnectionSchema,
   serverText,
   type RoomClearOptions,
   type RoomDeletePreview,
@@ -500,11 +503,6 @@ export type BuildAppOptions = {
   modelCatalog?: ModelCatalog | false;
   /** GitHub Actions 只查询公开运行。测试注入响应，生产环境走底栏代理。 */
   actionsFetch?: FetchFn;
-  /** GitHub 连接器负责授权。没有授权源时不开放工具，也不恢复查询。 */
-  actionsAccess?: ActionsAccess & {
-    inRoom(roomId: string): boolean;
-    onRevoke?(stop: (grantIds: readonly string[]) => void): () => void;
-  };
   /**
    * 发布说明摘要（更新后「已更新到 x」卡片、网页版更新弹窗的「本版改动」），从 GitHub Release 拿、按底栏代理联网。
    * 测试里默认关闭（拿不到，notes 是 null），false 也关闭
@@ -7679,19 +7677,19 @@ async function configureApp(
     }
   }
 
-  const actionsWatches = sandbox
+  const githubFetch = options.actionsFetch ?? proxiedFetch(serverProxy);
+  const github = new GithubConnections(database, githubFetch, (ids) => actionsWatches?.revoke(ids));
+  const actionsWatches: ActionsWatches | undefined = sandbox
     ? undefined
     : new ActionsWatches(
         database,
-        options.actionsFetch ?? proxiedFetch(serverProxy),
+        github,
+        githubFetch,
         clock,
         (agent, input) => createAndDispatchMessage(agent, input, { receipt: true }),
         (iso) => scheduleTime(iso, serverTimeZone),
-        options.actionsAccess,
         (participant) => Boolean(guestSessionOf(participant)),
       );
-  const unsubscribeActions =
-    actionsWatches && options.actionsAccess?.onRevoke?.((ids) => actionsWatches.revoke(ids));
 
   let scheduleTimer: NodeJS.Timeout | undefined;
   /** 按最近一个待执行的时间定一个闹钟；最多一分钟复查一次，系统睡眠、改时间后也能很快对上 */
@@ -9008,6 +9006,46 @@ async function configureApp(
     }
     throw error;
   }
+
+  app.get("/api/github/connections", async (request, reply) => {
+    if (!adminOnly(request, reply)) return reply;
+    return { enabled: !sandbox, connections: sandbox ? [] : github.list() };
+  });
+
+  app.post("/api/github/connections", async (request, reply) => {
+    if (!adminOnly(request, reply)) return reply;
+    const body = connectGithubSchema.safeParse(request.body);
+    if (sandbox || !body.success)
+      return reply.code(400).send(errorText(serverText("error.request.invalid")));
+    try {
+      return reply.code(201).send(await github.connect(body.data.repository, body.data.rooms));
+    } catch (error) {
+      if (error instanceof HiveError)
+        return reply
+          .code(error.code === "GITHUB_UNAVAILABLE" ? 422 : 409)
+          .send(hiveErrorBody(error));
+      throw error;
+    }
+  });
+
+  app.route<{ Params: { id: string } }>({
+    method: ["PATCH", "DELETE"],
+    url: "/api/github/connections/:id",
+    handler: async (request, reply) => {
+      if (!adminOnly(request, reply)) return reply;
+      const body =
+        request.method === "DELETE" ? null : updateGithubConnectionSchema.safeParse(request.body);
+      if (sandbox || (body && !body.success))
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        github.update(request.params.id, body?.data.rooms ?? null);
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof HiveError) return reply.code(409).send(hiveErrorBody(error));
+        throw error;
+      }
+    },
+  });
 
   /** 房主的全部邮箱连接（不分房间：每个绑定一个房间） */
   app.get("/api/mail", async (request, reply) => {
@@ -11296,6 +11334,12 @@ async function configureApp(
       );
       return { requester, parent, agent: participant };
     };
+    const repositories =
+      actionsWatches &&
+      !guestSessionOf(participant) &&
+      request.headers["x-hive-tools"] !== "compact"
+        ? github.inRoom(participant.roomId).map((grant) => grant.repository)
+        : [];
     const mcpServer = createHiveMcpServer({
       compact: request.headers["x-hive-tools"] === "compact",
       roomId: participant.roomId,
@@ -11582,9 +11626,11 @@ async function configureApp(
       withdrawQuestion: (input) => withdrawQuestion(participant, input, sessionId),
       now: clock,
       timeZone: serverTimeZone,
-      ...(actionsWatches && options.actionsAccess?.inRoom(participant.roomId)
+      ...(actionsWatches && repositories.length
         ? {
             actions: {
+              repositories,
+              get: (url) => actionsWatches.get(actionsTask, url),
               create: (url, minutes) => actionsWatches.create(actionsTask, url, minutes),
               list: () => actionsWatches.list(actionsTask()),
               cancel: (id) => actionsWatches.cancel(actionsTask(), id),
@@ -14256,7 +14302,6 @@ async function configureApp(
   app.addHook("onClose", async () => {
     shuttingDown = true;
     actionsWatches?.close();
-    unsubscribeActions?.();
     clearTimeout(worktreeTimer);
     clearInterval(milestoneTimer);
     await worktrees.close();

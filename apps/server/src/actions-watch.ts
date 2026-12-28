@@ -8,16 +8,11 @@ import {
 } from "@superhive/protocol";
 import type { CreateMessageInput, HiveDatabase } from "./database.js";
 import { checkRun, parseRunUrl, POLL_MS } from "./github-actions.js";
+import type { GithubConnections } from "./github-connections.js";
 import type { FetchFn } from "./proxy-fetch.js";
 import { ToolInputError } from "./tool-input-error.js";
 
 type Task = { agent: Participant; requester: Participant; parent: ChatMessage };
-/** 由 GitHub 连接器提供。重新授权会换 ID，不能用同名仓库接续旧订阅。 */
-export type ActionsAccess = {
-  resolve(roomId: string, repository: string): { id: string; repositoryId: number } | undefined;
-  valid(grantId: string, roomId: string, repositoryId: number): boolean;
-};
-
 type Watch = {
   id: string;
   repository: string;
@@ -78,11 +73,11 @@ export class ActionsWatches {
 
   constructor(
     private readonly database: HiveDatabase,
+    private readonly github: GithubConnections,
     private readonly fetch: FetchFn,
     private readonly now: () => number,
     private readonly post: (agent: Participant, input: CreateMessageInput) => void,
     private readonly formatDeadline: (iso: string) => ServerText,
-    private readonly access: ActionsAccess | undefined,
     private readonly isGuest: (participant: Participant) => boolean = () => false,
   ) {
     this.db = database.connection();
@@ -98,7 +93,7 @@ export class ActionsWatches {
         origin_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
         request_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
         via_ids TEXT,
-        grant_id TEXT,
+        grant_id TEXT REFERENCES github_grants(id) ON DELETE CASCADE,
         run_key TEXT NOT NULL,
         data TEXT NOT NULL,
         observed_at INTEGER,
@@ -111,33 +106,45 @@ export class ActionsWatches {
     // 旧版本没有授权 ID。只补列，不按仓库名自动补授权。
     const columns = this.db.pragma("table_info(actions_watches)") as { name: string }[];
     if (!columns.some(({ name }) => name === "grant_id")) {
-      this.db.exec("ALTER TABLE actions_watches ADD COLUMN grant_id TEXT");
-    }
-    if (!columns.some(({ name }) => name === "request_id")) {
       this.db.exec(
-        "ALTER TABLE actions_watches ADD COLUMN request_id TEXT REFERENCES messages(id) ON DELETE CASCADE",
+        "ALTER TABLE actions_watches ADD COLUMN grant_id TEXT REFERENCES github_grants(id) ON DELETE CASCADE",
       );
     }
-    if (!columns.some(({ name }) => name === "observed_at")) {
-      this.db.exec("ALTER TABLE actions_watches ADD COLUMN observed_at INTEGER");
-    }
-    if (!columns.some(({ name }) => name === "via_ids")) {
-      this.db.transaction(() => {
-        this.db.exec("ALTER TABLE actions_watches ADD COLUMN via_ids TEXT");
-        // 旧订阅只记了首尾。仅在能从原调用链核实同一条房主请求时补齐。
-        const delegated = this.db
-          .prepare("SELECT * FROM actions_watches WHERE origin_id <> request_id")
-          .all() as Row[];
-        for (const row of delegated) {
-          const source = this.delegation(row.origin_id, row.agent_id, row.requester_id);
-          if (source && source.request_id === row.request_id) {
-            this.db
-              .prepare("UPDATE actions_watches SET via_ids=? WHERE id=?")
-              .run(source.via_ids, row.id);
-          }
+    const needsRequest = !columns.some(({ name }) => name === "request_id");
+    const needsVia = !columns.some(({ name }) => name === "via_ids");
+    this.db.transaction(() => {
+      if (needsRequest) {
+        this.db.exec(
+          "ALTER TABLE actions_watches ADD COLUMN request_id TEXT REFERENCES messages(id) ON DELETE CASCADE",
+        );
+      }
+      if (!columns.some(({ name }) => name === "observed_at")) {
+        this.db.exec("ALTER TABLE actions_watches ADD COLUMN observed_at INTEGER");
+      }
+      if (needsVia) this.db.exec("ALTER TABLE actions_watches ADD COLUMN via_ids TEXT");
+      if (!needsRequest && !needsVia) return;
+      // 连接器初版仅存触发消息，跟踪初版仅存首尾。只恢复有原授权、能核实请求人的订阅。
+      if (needsRequest) {
+        this.db.exec(`UPDATE actions_watches SET request_id=origin_id
+        WHERE grant_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM messages m WHERE m.id=origin_id AND m.sender_id=requester_id
+        )`);
+      }
+      const delegated = this.db
+        .prepare(
+          "SELECT * FROM actions_watches WHERE grant_id IS NOT NULL AND origin_id IS NOT request_id",
+        )
+        .all() as Row[];
+      const update = this.db.prepare(
+        "UPDATE actions_watches SET request_id=?, via_ids=? WHERE id=?",
+      );
+      for (const row of delegated) {
+        const source = this.delegation(row.origin_id, row.agent_id, row.requester_id);
+        if (source && (needsRequest || source.request_id === row.request_id)) {
+          update.run(source.request_id, source.via_ids, row.id);
         }
-      })();
-    }
+      }
+    })();
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS actions_request ON actions_watches(request_id);
       CREATE INDEX IF NOT EXISTS actions_active_via ON actions_watches(id)
@@ -179,9 +186,7 @@ export class ActionsWatches {
     for (const query of this.queries.values()) {
       if (grantIds.includes(query.grantId)) query.revoked = true;
     }
-    const remove = this.db.prepare(
-      "DELETE FROM actions_watches WHERE grant_id=? AND next_at IS NOT NULL",
-    );
+    const remove = this.db.prepare("DELETE FROM actions_watches WHERE grant_id=?");
     this.db.transaction(() => {
       for (const id of grantIds) remove.run(id);
     })();
@@ -269,7 +274,11 @@ export class ActionsWatches {
   }
 
   private authorized(row: Row) {
-    return row.grant_id && this.access?.valid(row.grant_id, row.room_id, read(row).repositoryId)
+    return row.grant_id &&
+      this.github.isActive(row.grant_id, {
+        roomId: row.room_id,
+        repositoryId: read(row).repositoryId,
+      })
       ? this.recipient(row)
       : undefined;
   }
@@ -312,20 +321,20 @@ export class ActionsWatches {
     return watch;
   }
 
-  async create(authorize: () => Task, runUrl: string, timeoutMinutes: number) {
+  private async query(authorize: () => Task, runUrl: string) {
     const initial = authorize();
     const { parent } = initial;
     const target = parseRunUrl(runUrl);
-    const grant = this.access?.resolve(initial.agent.roomId, target.repository);
+    const grant = this.github.grantFor(initial.agent.roomId, target.repository);
     if (!grant) {
-      throw new ToolInputError("本房间未授权此 GitHub 仓库，未创建跟踪。");
+      throw new ToolInputError("本房间未授权此 GitHub 仓库。");
     }
     const { id: grantId, repositoryId } = grant;
     const source =
       parent.senderId === initial.requester.id
         ? { request_id: parent.id, via_ids: null }
         : this.delegation(parent.id, initial.agent.id, initial.requester.id);
-    if (!source) throw new ToolInputError("原任务已失效，未创建跟踪。");
+    if (!source) throw new ToolInputError("原任务已失效。");
     const origin: Origin = {
       room_id: initial.agent.roomId,
       scope: parent.sessionId ?? "main",
@@ -341,39 +350,66 @@ export class ActionsWatches {
         task.agent.id !== origin.agent_id ||
         task.requester.id !== origin.requester_id ||
         !this.recipient(origin) ||
-        !this.access?.valid(grantId, origin.room_id, repositoryId)
+        !this.github.isActive(grantId, { roomId: origin.room_id, repositoryId })
       )
-        throw new ToolInputError("原任务或仓库授权已失效，未创建跟踪。");
+        throw new ToolInputError("原任务或仓库授权已失效。");
     };
     ensureCurrent(initial);
     if (this.now() < this.blockedUntil) {
       throw new ToolInputError(
-        "GitHub 限流，结果未知，未创建跟踪。请在 " +
-          new Date(this.blockedUntil).toISOString() +
-          " 后重试。",
+        "GitHub 限流，结果未知。请在 " + new Date(this.blockedUntil).toISOString() + " 后重试。",
       );
     }
     const query = this.check(target, grantId);
     const { result, observedAt } = await query.response;
-    if (query.revoked) throw new ToolInputError("仓库授权已失效，未创建跟踪。");
+    if (query.revoked) throw new ToolInputError("仓库授权已失效。");
     if (
       result.kind === "unavailable" ||
       (result.kind === "run" && result.run.repository.id !== repositoryId)
     ) {
       throw new ToolInputError(
-        "无法公开访问或核对这次 GitHub Actions 运行，结果未知，未创建跟踪。",
+        "无法公开访问或核对这次 GitHub Actions 运行，结果未知。若仓库已更名，请重新连接。",
       );
     }
     if (result.kind !== "run" || this.stop.signal.aborted) {
       throw new ToolInputError(
-        "GitHub 查询失败，结果未知，未创建跟踪。请核对运行链接、公开访问权限或稍后重试。",
+        "GitHub 查询失败，结果未知。请核对运行链接、公开访问权限或稍后重试。",
       );
     }
-    // 首次查询才能确定未带 /attempts/N 的链接指哪一次。在等待网络的过程中，任务可能已经结束或换人。
-    const task = authorize();
-    ensureCurrent(task);
-    const { agent } = task;
     const run = result.run;
+    const info = {
+      repository: target.repository,
+      repositoryId: run.repository.id,
+      runId: run.id,
+      runAttempt: run.run_attempt,
+      // 外部工作流名只作展示，不允许 @ 成员、嵌入链接或另起一行。
+      workflow:
+        run.name
+          ?.replace(/[^\p{L}\p{N} ._/-]/gu, " ")
+          .trim()
+          .slice(0, 100) || "GitHub Actions",
+      headSha: run.head_sha,
+      runUrl,
+    };
+    // 在最后一个 await 之后复核，保证复核和返回结果或写入订阅之间没有异步间隙。
+    const current = () => {
+      const task = authorize();
+      ensureCurrent(task);
+      return task;
+    };
+    return { current, origin, grantId, run, info, observedAt };
+  }
+
+  async get(authorize: () => Task, runUrl: string) {
+    const { current, run, info } = await this.query(authorize, runUrl);
+    current();
+    return { ...info, status: run.status, conclusion: run.conclusion };
+  }
+
+  async create(authorize: () => Task, runUrl: string, timeoutMinutes: number) {
+    const { current, origin, grantId, run, info, observedAt } = await this.query(authorize, runUrl);
+    const task = current();
+    const { agent, parent } = task;
     const key = [run.repository.id, run.id, run.run_attempt].join("/");
     const existing = this.db
       .prepare(
@@ -417,18 +453,7 @@ export class ActionsWatches {
     }
     const watch: Watch = {
       id: randomUUID(),
-      repository: target.repository,
-      repositoryId: run.repository.id,
-      runId: run.id,
-      runAttempt: run.run_attempt,
-      // 外部工作流名只作展示，不允许 @ 成员、嵌入链接或另起一行。
-      workflow:
-        run.name
-          ?.replace(/[^\p{L}\p{N} ._/-]/gu, " ")
-          .trim()
-          .slice(0, 100) || "GitHub Actions",
-      headSha: run.head_sha,
-      runUrl,
+      ...info,
       deadline: new Date(this.now() + timeoutMinutes * 60_000).toISOString(),
       ...(conclusion ? { status: "completed", conclusion } : { status: "watching" }),
     };
@@ -516,7 +541,7 @@ export class ActionsWatches {
 
   /** 等 Server 取得监听端口再恢复，避免重启交接时两边一起查询。 */
   start(onError: (error: unknown) => void) {
-    if (!this.access || this.onError || this.stop.signal.aborted) return;
+    if (this.onError || this.stop.signal.aborted) return;
     this.onError = onError;
     void this.sweep().catch(onError);
   }

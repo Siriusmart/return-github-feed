@@ -50,8 +50,8 @@ function renderDialog(onClose: () => void = () => undefined) {
       roomId="build"
       ownerName="rd"
       rooms={[
-        { id: "build", name: "build" },
-        { id: "ops", name: "ops" },
+        { id: "build", name: "build", createdAt: "2026-01-01" },
+        { id: "ops", name: "ops", createdAt: "2026-01-01" },
       ]}
       onClose={onClose}
     />,
@@ -62,6 +62,61 @@ describe("连接器", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("GitHub 默认不勾选房间，验证失败保留输入，可修改范围和断开", async () => {
+    let rooms: unknown[] = [];
+    let fail = true;
+    const path = "/api/github/connections";
+    const calls = mockServer((route) => {
+      if (route.url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
+      if (route.method === "GET")
+        return {
+          body: {
+            enabled: true,
+            connections: rooms.length
+              ? [{ id: "c", repository: "Org/Repo", repositoryId: 12, rooms }]
+              : [],
+          },
+        };
+      if (route.method === "POST" && fail) {
+        fail = false;
+        return { status: 422, body: { error: "无法验证公开仓库" } };
+      }
+      rooms = route.method === "DELETE" ? [] : (route.body as { rooms: unknown[] }).rooms;
+      return { body: { ok: true } };
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加公开仓库" }));
+    const input = screen.getByLabelText("公开仓库") as HTMLInputElement;
+    const submit = screen.getByRole("button", { name: "验证并连接" }) as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "Org/Repo" } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText("build"));
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(input.value).toBe("Org/Repo");
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
+    await screen.findByText("Org/Repo");
+    expect(rooms).toEqual([{ id: "build", createdAt: "2026-01-01" }]);
+    fireEvent.click(screen.getByRole("tab", { name: /已连接/ }));
+    fireEvent.click(screen.getByRole("button", { name: "修改房间" }));
+    fireEvent.click(screen.getByLabelText("build"));
+    fireEvent.click(screen.getByLabelText("ops"));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByText("# ops");
+    expect(calls.find((c) => c.method === "PATCH")).toMatchObject({
+      url: path + "/c",
+      body: { rooms: [{ id: "ops", createdAt: "2026-01-01" }] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "断开" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("跟踪将停止");
+    fireEvent.click(within(dialog).getByRole("button", { name: "断开" }));
+    await screen.findByText("还没有连接任何服务。");
+    expect(calls.find((c) => c.method === "DELETE")?.url).toBe(path + "/c");
   });
 
   it("目录里选一个邮箱进入详情页连接：填错家的地址当场提示，连上后列在详情和目录里；能搜索", async () => {
@@ -121,7 +176,7 @@ describe("连接器", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索连接器" }), {
       target: { value: "github" },
     });
-    expect(screen.getByText("没有找到「github」")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /GitHub/ })).toBeTruthy();
     expect(calls.find((call) => call.url === "/api/rooms/build/mail")?.body).toEqual({
       channel: "qqmail",
       ownerName: "rd",
@@ -889,7 +944,7 @@ describe("连接器", () => {
             adminToken="t"
             roomId="build"
             ownerName="rd"
-            rooms={[{ id: "build", name: "build" }]}
+            rooms={[{ id: "build", name: "build", createdAt: "2026-01-01" }]}
             onClose={() => undefined}
           />
         </TimeFormatContext.Provider>,

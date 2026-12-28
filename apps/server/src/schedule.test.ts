@@ -33,13 +33,6 @@ const shanghai = (minutes: number) =>
 
 let cleanup: Array<() => Promise<void> | void> = [];
 
-const actionsAccess: NonNullable<BuildAppOptions["actionsAccess"]> = {
-  inRoom: (id) => id === "general" || id === "side",
-  resolve: (roomId, repository) =>
-    repository === "org/repo" ? { id: roomId + "-grant", repositoryId: 12 } : undefined,
-  valid: (id, roomId, repositoryId) => id === roomId + "-grant" && repositoryId === 12,
-};
-
 afterEach(async () => {
   for (const step of cleanup.reverse()) await step();
   cleanup = [];
@@ -52,19 +45,13 @@ async function startRoom(
     now?: () => number;
     sandbox?: boolean;
     actionsFetch?: FetchFn;
-    actionsAccess?: NonNullable<BuildAppOptions["actionsAccess"]>;
   } = {},
 ) {
   let time = BASE;
   const app = await buildApp({
     databasePath: options.databasePath ?? ":memory:",
     ...(options.sandbox ? { sandbox: true } : {}),
-    ...(options.actionsFetch
-      ? {
-          actionsFetch: options.actionsFetch,
-          actionsAccess: options.actionsAccess ?? actionsAccess,
-        }
-      : {}),
+    ...(options.actionsFetch ? { actionsFetch: options.actionsFetch } : {}),
     token: "test-token",
     staticDir: "/definitely-not-present",
     now: options.now ?? (() => time),
@@ -133,7 +120,7 @@ const messageOf = (event: ServerEvent): ChatMessage =>
 
 /** Alice @ helper，helper 开工；返回 helper 的 MCP 客户端与创建定时任务的快捷方法 */
 async function executingRoom(
-  options: Pick<BuildAppOptions, "sandbox" | "actionsFetch" | "actionsAccess" | "now"> = {},
+  options: Pick<BuildAppOptions, "sandbox" | "actionsFetch" | "now"> = {},
 ) {
   const started = await startRoom(options);
   const { peer: alice } = await started.join("Alice", "human");
@@ -155,8 +142,40 @@ async function executingRoom(
   return { ...started, alice, helper, trigger, client, create };
 }
 
+const githubHeaders = { authorization: "Bearer test-token" };
+const githubPath = "/api/github/connections";
+const githubRepo = { id: 12, full_name: "org/repo", private: false };
+async function connectRepo(
+  app: Awaited<ReturnType<typeof buildApp>>,
+  actionsFetch: ReturnType<typeof vi.fn<FetchFn>>,
+  roomId = "general",
+) {
+  const { id, createdAt } = (await app.inject({ url: "/api/rooms", headers: githubHeaders }))
+    .json()
+    .rooms.find((room: { id: string }) => room.id === roomId);
+  actionsFetch.mockResolvedValueOnce(Response.json(githubRepo));
+  const res = await app.inject({
+    method: "POST",
+    url: githubPath,
+    headers: githubHeaders,
+    payload: { repository: "org/repo", rooms: [{ id, createdAt }] },
+  });
+  expect(res.statusCode).toBe(201);
+  expect(actionsFetch).toHaveBeenCalledWith(
+    "https://api.github.com/repos/org/repo",
+    expect.objectContaining({ redirect: "error" }),
+  );
+  actionsFetch.mockClear();
+  return res.json();
+}
+
+const watchCall = [
+  "hive_actions_watch_create",
+  { runUrl: "https://github.com/org/repo/actions/runs/123" },
+] as const;
 const watchCalls = [
-  ["hive_actions_watch_create", { runUrl: "https://github.com/org/repo/actions/runs/123" }],
+  ["hive_actions_run_get", { runUrl: "https://github.com/org/repo/actions/runs/123" }],
+  watchCall,
   ["hive_actions_watch_list", {}],
   ["hive_actions_watch_cancel", { watchId: "00000000-0000-4000-8000-000000000001" }],
 ] as const;
@@ -182,15 +201,17 @@ describe("hive_actions_watch", () => {
 
   it("does not query GitHub or expose watches outside an active task", async () => {
     const actionsFetch = vi.fn<FetchFn>();
-    const { join, mcp } = await startRoom({ actionsFetch });
+    const { app, join, mcp } = await startRoom({ actionsFetch });
+    await connectRepo(app, actionsFetch);
     await join("idle", "agent");
     await expectDenied(await mcp("idle"), "处理某条消息的过程中");
     expect(actionsFetch).not.toHaveBeenCalled();
   });
 
-  it("omits all three tools in compact mode and rejects direct calls during an owner task", async () => {
+  it("omits all Actions tools in compact mode and rejects direct calls during an owner task", async () => {
     const actionsFetch = vi.fn<FetchFn>();
-    const { mcp } = await executingRoom({ actionsFetch });
+    const { app, mcp } = await executingRoom({ actionsFetch });
+    await connectRepo(app, actionsFetch);
     const client = await mcp("helper", { compact: true });
     const names = (await client.listTools()).tools.map((tool) => tool.name);
     expect(names).toContain("hive_room_read");
@@ -201,10 +222,7 @@ describe("hive_actions_watch", () => {
 
   it("hides the tools outside connected rooms and rejects a direct call", async () => {
     const actionsFetch = vi.fn<FetchFn>();
-    const { client } = await executingRoom({
-      actionsFetch,
-      actionsAccess: { ...actionsAccess, inRoom: () => false },
-    });
+    const { client } = await executingRoom({ actionsFetch });
     const names = (await client.listTools()).tools.map((tool) => tool.name);
     for (const [name] of watchCalls) expect(names).not.toContain(name);
     await expectDenied(client);
@@ -212,8 +230,13 @@ describe("hive_actions_watch", () => {
   });
 
   it.each([false, true])("auto-polls at reset (rollback=%s)", async (rollback) => {
-    const actionsFetch = vi
-      .fn<FetchFn>()
+    const actionsFetch = vi.fn<FetchFn>();
+    const { client, app, helper, alice } = await executingRoom({
+      actionsFetch,
+      now: () => Date.now(),
+    });
+    await connectRepo(app, actionsFetch);
+    actionsFetch
       .mockResolvedValueOnce(
         Response.json(queuedRun, {
           headers: {
@@ -225,17 +248,13 @@ describe("hive_actions_watch", () => {
       .mockResolvedValueOnce(
         Response.json({ ...queuedRun, status: "completed", conclusion: "success" }),
       );
-    const { client, app, helper, alice } = await executingRoom({
-      actionsFetch,
-      now: () => Date.now(),
-    });
     const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     const names = (await client.listTools()).tools.map((tool) => tool.name);
     for (const [name] of watchCalls) expect(names).toContain(name);
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
       vi.setSystemTime(BASE);
-      const [name, args] = watchCalls[0];
+      const [name, args] = watchCall;
       const result = await client.callTool({ name, arguments: { ...args, timeoutMinutes: 3 } });
       expect(result.isError).toBeFalsy();
       expect(db.listSchedules("general")).toEqual([]);
@@ -279,37 +298,87 @@ describe("hive_actions_watch", () => {
       const actionsFetch = vi
         .fn<FetchFn>()
         .mockImplementation(async () => Response.json(queuedRun));
-      let stop!: (ids: readonly string[]) => void;
-      const detach = vi.fn();
-      const { client, alice, trigger, app, close } = await executingRoom({
-        actionsFetch,
-        actionsAccess: {
-          ...actionsAccess,
-          onRevoke: (callback) => {
-            stop = callback;
-            return detach;
-          },
-        },
-      });
+      const { client, alice, trigger, app } = await executingRoom({ actionsFetch });
+      const connection = await connectRepo(app, actionsFetch);
       const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
-      const [name, args] = watchCalls[0];
+      const [name, args] = watchCall;
       const result = await client.callTool({ name, arguments: args });
       expect(result.isError).toBeFalsy();
       const pending = db
         .connection()
         .prepare("SELECT grant_id FROM actions_watches WHERE next_at IS NOT NULL");
-      expect(pending.all()).toEqual([{ grant_id: "general-grant" }]);
+      const grant = db
+        .connection()
+        .prepare("SELECT id AS grant_id FROM github_grants WHERE room_id=?")
+        .get("general");
+      expect(grant).toBeDefined();
+      expect(pending.all()).toEqual([grant]);
       if (action === "recall") {
         alice.send({ type: "message.delete", messageId: trigger.id });
         await alice.next((event) => event.type === "message.deleted");
       } else {
-        stop(["general-grant"]);
+        const revoked = await app.inject({
+          method: "PATCH",
+          url: githubPath + "/" + connection.id,
+          headers: githubHeaders,
+          payload: { rooms: [] },
+        });
+        expect(revoked.statusCode).toBe(200);
       }
       expect(pending.all()).toEqual([]);
       expect(db.getMessages("general", 0, 100).filter((m) => m.kind === "receipt")).toHaveLength(1);
       expect(actionsFetch).toHaveBeenCalledTimes(1);
-      await close();
-      expect(detach).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["hive_actions_run_get", "hive_actions_watch_create"])(
+    "discards a late %s result when the room is removed and reauthorized over HTTP",
+    async (name) => {
+      const actionsFetch = vi.fn<FetchFn>();
+      const { app, client } = await executingRoom({ actionsFetch });
+      const connection = await connectRepo(app, actionsFetch);
+      const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+      const grant = db.connection().prepare("SELECT id FROM github_grants WHERE room_id='general'");
+      const oldGrant = grant.get();
+      let resolve!: (response: Response) => void;
+      const promise = new Promise<Response>((done) => {
+        resolve = done;
+      });
+      actionsFetch.mockReturnValueOnce(promise);
+      const request = { name, arguments: watchCall[1] };
+      const waiting = client.callTool(request);
+      await vi.waitFor(() => expect(actionsFetch).toHaveBeenCalledOnce());
+      for (const rooms of [[], connection.rooms]) {
+        const update = await app.inject({
+          method: "PATCH",
+          url: githubPath + "/" + connection.id,
+          headers: githubHeaders,
+          payload: { rooms },
+        });
+        expect(update.statusCode).toBe(200);
+        const visible = (await client.listTools()).tools.filter((t) =>
+          t.name.startsWith("hive_actions_"),
+        );
+        expect(visible).toHaveLength(rooms.length ? 4 : 0);
+      }
+      expect(grant.get()).toBeDefined();
+      expect(grant.get()).not.toEqual(oldGrant);
+      const finished = { ...queuedRun, status: "completed" };
+      actionsFetch.mockResolvedValueOnce(Response.json({ ...finished, conclusion: "success" }));
+      const fresh = await client.callTool(request);
+      expect(fresh.isError).toBeFalsy();
+      resolve(Response.json({ ...finished, conclusion: "failure" }));
+      expect((await waiting).isError).toBe(true);
+      expect(actionsFetch).toHaveBeenCalledTimes(2);
+      const receipts = db.getMessages("general", 0, 100).filter((m) => m.kind === "receipt");
+      if (name === "hive_actions_run_get") {
+        expect(fresh.structuredContent).toMatchObject({ conclusion: "success" });
+        expect(receipts).toEqual([]);
+        expect(db.connection().prepare("SELECT id FROM actions_watches").all()).toEqual([]);
+      } else {
+        expect(receipts.map((m) => m.text?.key)).toEqual(["actions.completed"]);
+        expect(receipts[0]!.content).toContain("success");
+      }
     },
   );
 
@@ -340,8 +409,9 @@ describe("hive_actions_watch", () => {
     const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(queuedRun));
     const room = await executingRoom({ actionsFetch });
     const { client, alice, trigger, app } = room;
+    await connectRepo(app, actionsFetch);
     const { worker: assignee } = await delegate(room, client, "worker");
-    const [name, args] = watchCalls[0];
+    const [name, args] = watchCall;
     expect((await assignee.callTool({ name, arguments: args })).isError).toBeFalsy();
     const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     const pending = db
@@ -363,6 +433,7 @@ describe("hive_actions_watch", () => {
         .mockImplementation(async () => Response.json(queuedRun));
       const room = await executingRoom({ actionsFetch, now: () => Date.now() });
       const { client, helper, alice, app } = room;
+      await connectRepo(app, actionsFetch);
       const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
       const middle = await delegate(room, client, "worker1");
       const last = await delegate(room, middle.worker, "worker2");
@@ -371,7 +442,7 @@ describe("hive_actions_watch", () => {
         await alice.next((e) => e.type === "message.deleted");
         expect(db.getMessage(middle.messageId)?.deletedAt).toBeTruthy();
       };
-      const [name, args] = watchCalls[0];
+      const [name, args] = watchCall;
       const register = (actor: Client) => actor.callTool({ name, arguments: args });
       const pending = db
         .connection()
@@ -431,6 +502,7 @@ describe("hive_actions_watch", () => {
     async (role) => {
       const actionsFetch = vi.fn<FetchFn>();
       const { app, join, mcp } = await startRoom({ actionsFetch });
+      await connectRepo(app, actionsFetch);
       const { token: invite } = (
         await app.inject({
           method: "POST",
@@ -467,17 +539,103 @@ describe("hive_actions_watch", () => {
       await human.next(
         (event) => event.type === "invocation.updated" && event.invocation.status === "running",
       );
-      await expectDenied(
-        await mcp("helper", { token: agentToken }),
-        role === "agent" ? "访客带入的 Agent" : "只有房主本人",
-      );
+      const client = await mcp("helper", { token: agentToken });
+      if (role === "agent")
+        expect(
+          (await client.listTools()).tools.some((t) => t.name.startsWith("hive_actions_")),
+        ).toBe(false);
+      await expectDenied(client, role === "agent" ? undefined : "只有房主本人");
+      expect(
+        (await app.inject({ url: githubPath, headers: { authorization: "Bearer " + guestToken } }))
+          .statusCode,
+      ).toBe(403);
       expect(actionsFetch).not.toHaveBeenCalled();
     },
   );
 
+  it("disables connections and external traffic in sandbox preview", async () => {
+    const actionsFetch = vi.fn<FetchFn>();
+    const { app, client } = await executingRoom({ sandbox: true, actionsFetch });
+    expect((await app.inject({ url: githubPath, headers: githubHeaders })).json()).toEqual({
+      enabled: false,
+      connections: [],
+    });
+    expect(
+      (
+        await app.inject({
+          url: githubPath,
+          method: "POST",
+          headers: githubHeaders,
+          payload: { repository: "org/repo", rooms: [{ id: "general", createdAt: "a" }] },
+        })
+      ).statusCode,
+    ).toBe(400);
+    await expectDenied(client);
+    expect(actionsFetch).not.toHaveBeenCalled();
+  });
+
+  it("loads tools only for connected rooms and rechecks cached calls without scheduling a one-off lookup", async () => {
+    const actionsFetch = vi.fn<FetchFn>();
+    const { app, client, advance } = await executingRoom({ actionsFetch });
+    const tools = async () =>
+      (await client.listTools()).tools.filter((t) => t.name.startsWith("hive_actions_"));
+    expect(await tools()).toEqual([]);
+    await expectDenied(client);
+    expect(actionsFetch).not.toHaveBeenCalled();
+    const connection = await connectRepo(app, actionsFetch);
+    expect(await tools()).toHaveLength(4);
+    const get = (repo: string) =>
+      client.callTool({
+        name: "hive_actions_run_get",
+        arguments: { runUrl: "https://github.com/" + repo + "/actions/runs/123/attempts/2" },
+      });
+    expect((await get("org/another")).isError).toBe(true);
+    expect(actionsFetch).not.toHaveBeenCalled();
+    actionsFetch.mockResolvedValueOnce(
+      Response.json({
+        id: 123,
+        run_attempt: 2,
+        repository: githubRepo,
+        head_sha: "b".repeat(40),
+        name: "Build",
+        status: "in_progress",
+        conclusion: null,
+      }),
+    );
+    expect((await get("Org/Repo")).structuredContent).toMatchObject({
+      workflow: "Build",
+      runAttempt: 2,
+      status: "in_progress",
+      conclusion: null,
+    });
+    expect(actionsFetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/Org/Repo/actions/runs/123/attempts/2",
+      expect.objectContaining({ redirect: "error" }),
+    );
+    expect(
+      (await client.callTool({ name: "hive_actions_watch_list", arguments: {} })).structuredContent,
+    ).toMatchObject({ watches: [] });
+    advance(180000);
+    const url = githubPath + "/" + connection.id;
+    expect(
+      (await app.inject({ method: "PATCH", url, headers: githubHeaders, payload: { rooms: [] } }))
+        .statusCode,
+    ).toBe(200);
+    expect(await tools()).toEqual([]);
+    await expectDenied(client);
+    expect(actionsFetch).toHaveBeenCalledTimes(1);
+    expect((await app.inject({ method: "DELETE", url, headers: githubHeaders })).statusCode).toBe(
+      200,
+    );
+    expect(
+      (await app.inject({ url: githubPath, headers: githubHeaders })).json().connections,
+    ).toEqual([]);
+  });
+
   it("uses room receipts without dispatching a task and cancels locally", async () => {
     const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(queuedRun));
-    const { client, alice, helper, advance } = await executingRoom({ actionsFetch });
+    const { app, client, alice, helper, advance } = await executingRoom({ actionsFetch });
+    await connectRepo(app, actionsFetch);
     const call = async (name: string, args: Record<string, unknown> = {}) =>
       (await client.callTool({ name: "hive_actions_watch_" + name, arguments: args })) as {
         isError?: boolean;
@@ -1597,9 +1755,8 @@ describe("hive_room_create", () => {
   });
 
   it("counts a task forwarded on the owner's behalf as the owner's own in the target room, for one hop only", async () => {
-    const { client, port, join, mcp, advance, app } = await executingRoom({
-      actionsFetch: vi.fn<FetchFn>(),
-    });
+    const actionsFetch = vi.fn<FetchFn>();
+    const { client, port, join, mcp, advance, app } = await executingRoom({ actionsFetch });
     const database = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     type Result = {
       isError?: boolean;
@@ -1663,6 +1820,7 @@ describe("hive_room_create", () => {
 
     // Alice 在 general 让 helper 建 side 并转过去；Alice 从没在网页里进过 side：建房间时已经是它的离线成员
     expect((await call(client, "hive_room_create", { id: "side" })).isError).toBeFalsy();
+    await connectRepo(app, actionsFetch, "side");
     const worker = await enter("worker");
     const helperSide = await enter("helper");
     // 转过去时用的就是那个房间里的房主；转来的记录写的是那个房间里的房主

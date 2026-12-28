@@ -1752,6 +1752,26 @@ export const roomIdSchema = z
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+export const githubRepositorySchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i);
+const githubRooms = z
+  .array(z.object({ id: roomIdSchema, createdAt: z.string().min(1).max(64) }).strict())
+  .max(500)
+  .refine((rooms) => new Set(rooms.map((room) => room.id)).size === rooms.length);
+export const updateGithubConnectionSchema = z.object({ rooms: githubRooms }).strict();
+export const connectGithubSchema = updateGithubConnectionSchema
+  .extend({ repository: githubRepositorySchema })
+  .refine((input) => input.rooms.length > 0);
+export type GithubRoom = z.infer<typeof githubRooms>[number];
+export type GithubConnection = {
+  id: string;
+  repositoryId: number;
+  repository: string;
+  rooms: GithubRoom[];
+};
+
 /** 主对话沿用原消息和房间已读键，子会话由房间内的 UUID 区分。 */
 export const roomSessionSchema = z.object({
   id: z.union([z.literal("main"), z.string().uuid()]),

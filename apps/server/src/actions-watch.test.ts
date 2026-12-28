@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serverText } from "@superhive/protocol";
 import { ActionsWatches } from "./actions-watch.js";
+import { GithubConnections } from "./github-connections.js";
 import { HiveDatabase } from "./database.js";
 import { parseRunUrl, POLL_MS } from "./github-actions.js";
 import type { FetchFn } from "./proxy-fetch.js";
@@ -28,35 +29,29 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function setup(automatic = false) {
+async function setup(automatic = false) {
   if (automatic) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const dir = mkdtempSync(path.join(tmpdir(), "hive-actions-"));
   let time = Date.now();
   const fetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(run));
-  const grants = new Map([["general", "grant-1"]]);
   const failed = vi.fn();
   const open = () => {
     const db = new HiveDatabase(path.join(dir, "hive.sqlite"));
+    const github = new GithubConnections(
+      db,
+      async () => Response.json(run.repository),
+      (ids) => watches.revoke(ids),
+    );
     const watches = new ActionsWatches(
       db,
+      github,
       fetch,
       automatic ? Date.now : () => time,
       (agent, input) => db.createMessage(agent, input),
       (time) => serverText("schedule.time", { time, timeZone: "UTC" }),
-      {
-        resolve(roomId: string, repository: string) {
-          const id = grants.get(roomId);
-          return id && repository.toLowerCase() === "org/repo"
-            ? { id, repositoryId: 456 }
-            : undefined;
-        },
-        valid(id: string, roomId: string, repositoryId: number) {
-          return grants.get(roomId) === id && repositoryId === 456;
-        },
-      },
     );
     if (automatic) watches.start(failed);
-    return { db, watches };
+    return { db, watches, github };
   };
   let state = open();
   const close = () => {
@@ -66,6 +61,9 @@ function setup(automatic = false) {
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }), close);
   const { db } = state;
   const roomId = "general";
+  const room = { id: roomId, createdAt: db.getRoom(roomId)!.createdAt };
+  const connection = await state.github.connect("org/repo", [room]);
+  const grantId = state.github.grantFor(roomId, "org/repo")!.id;
   const requester = db.upsertParticipant({ roomId, username: "Alice", type: "human" });
   const agent = db.upsertParticipant({ roomId, username: "bot", type: "agent" });
   const sessionId = db.createSession(roomId, "CI");
@@ -82,7 +80,16 @@ function setup(automatic = false) {
     main,
     sessionId,
     fetch,
-    grants,
+    room,
+    connection,
+    grantId,
+    get github() {
+      return state.github;
+    },
+    regrant() {
+      state.github.update(connection.id, []);
+      state.github.update(connection.id, [room]);
+    },
     failed,
     get db() {
       return state.db;
@@ -136,7 +143,7 @@ describe("GitHub Actions watches", () => {
   it.each(["success", "failure", "cancelled", "timed_out"])(
     "resumes the pinned attempt, delivering %s once in the original session",
     async (conclusion) => {
-      const s = setup();
+      const s = await setup();
       const { watch } = await s.create();
       expect(watch).toMatchObject({
         runId: 123,
@@ -170,8 +177,62 @@ describe("GitHub Actions watches", () => {
     },
   );
 
+  it("rejects substituted repository IDs and stale results after reauthorization", async () => {
+    const s = await setup();
+    s.fetch.mockResolvedValueOnce(
+      Response.json({ ...run, repository: { ...run.repository, id: 999 } }),
+    );
+    await expect(s.watches.get(() => s.task, runUrl)).rejects.toThrow("结果未知");
+    await s.create();
+    const grant = s.github.grantFor(s.room.id, "Org/Repo")!;
+    const pending = s.watches.get(() => s.task, runUrl);
+    const creating = s.watches.create(() => s.main, runUrl, 30);
+    s.github.update(s.connection.id, []);
+    s.github.update(s.connection.id, [s.room]);
+    expect(s.github.isActive(grant.id)).toBe(false);
+    await expect(pending).rejects.toThrow("授权已失效");
+    await expect(creating).rejects.toThrow("授权已失效");
+    await s.tick();
+    expect(s.watches.list(s.task)).toEqual([]);
+    expect(s.messages()).toHaveLength(1);
+    // 单查和同时发起的登记共用同一次 GitHub 查询。
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops a polling result after disconnect and never resumes the previous grant", async () => {
+    const s = await setup();
+    await s.create();
+    s.fetch.mockResolvedValueOnce(done("success"));
+    const sweep = s.tick();
+    s.github.update(s.connection.id, null);
+    await s.github.connect("org/repo", [s.room]);
+    await sweep;
+    s.restart();
+    await s.tick();
+    expect(s.messages()).toHaveLength(1);
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.watches.list(s.task)).toEqual([]);
+  });
+
+  it("shares a first lookup with a one-off query without subscribing its session", async () => {
+    const s = await setup();
+    const reply = s.holdQuery();
+    const progress = s.watches.get(() => s.main, runUrl);
+    const registration = s.create();
+    reply(Response.json(run));
+    expect(await progress).toMatchObject({ runId: 123, runAttempt: 1, status: "in_progress" });
+    expect(await registration).toMatchObject({ created: true, watch: { status: "watching" } });
+    expect(s.fetch).toHaveBeenCalledOnce();
+    s.fetch.mockResolvedValueOnce(done("success"));
+    await s.tick();
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.messages("main")).toEqual([]);
+    expect(s.watches.list(s.main)).toEqual([]);
+    expect(s.messages().map((m) => m.text?.key)).toEqual(["actions.created", "actions.completed"]);
+  });
+
   it("coalesces duplicate registrations and separates a rerun of the same run", async () => {
-    const s = setup();
+    const s = await setup();
     s.fetch
       .mockResolvedValueOnce(done("failure"))
       .mockResolvedValueOnce(done("failure"))
@@ -193,7 +254,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("shares simultaneous lookups without merging subscriptions or attempts", async () => {
-    const s = setup();
+    const s = await setup();
     const reply = s.holdQuery();
     const first = s.create(3);
     const duplicate = s.create();
@@ -212,7 +273,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("uses one pinned lookup for staggered subscriptions even if the first is cancelled mid-query", async () => {
-    const s = setup();
+    const s = await setup();
     const { watch } = await s.create(3);
     await s.tick(45_000);
     await s.watches.create(() => s.main, runUrl + "/attempts/1", 30);
@@ -229,7 +290,7 @@ describe("GitHub Actions watches", () => {
     expect(s.messages("main")).toHaveLength(2);
   });
 
-  function otherRoom(s: ReturnType<typeof setup>) {
+  function otherRoom(s: Awaited<ReturnType<typeof setup>>) {
     s.db.createRoom({ id: "other" });
     const requester = s.db.upsertParticipant({ roomId: "other", username: "Alice", type: "human" });
     const agent = s.db.upsertParticipant({ roomId: "other", username: "bot", type: "agent" });
@@ -241,7 +302,7 @@ describe("GitHub Actions watches", () => {
   }
 
   it("never issues a first query for an unconnected room or repository, and checks repository ID", async () => {
-    const s = setup();
+    const s = await setup();
     const other = otherRoom(s);
     await expect(s.watches.create(() => other, runUrl, 30)).rejects.toThrow();
     await expect(
@@ -256,16 +317,16 @@ describe("GitHub Actions watches", () => {
   });
 
   it("keeps a shared result for the other room if one grant is revoked in flight", async () => {
-    const s = setup();
+    const s = await setup();
     const other = otherRoom(s);
-    s.grants.set("other", "other-grant");
+    const second = { id: "other", createdAt: s.db.getRoom("other")!.createdAt };
+    s.github.update(s.connection.id, [s.room, second]);
     await s.create();
     await s.watches.create(() => other, runUrl, 30);
     const reply = s.holdQuery();
     const sweep = s.tick();
-    s.grants.delete("general");
-    s.watches.revoke(["grant-1"]);
-    s.grants.set("general", "grant-2");
+    s.github.update(s.connection.id, [second]);
+    s.github.update(s.connection.id, [second, s.room]);
     reply(done("success"));
     await sweep;
     s.restart();
@@ -283,7 +344,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("does not adopt watches from before the connector when the server restarts", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create();
     s.watches.close();
     // 还原旧版本的跟踪表，保留原消息、跟踪及待查时间。
@@ -303,73 +364,115 @@ describe("GitHub Actions watches", () => {
     expect(s.failed).not.toHaveBeenCalled();
   });
 
-  it.each(["intact", "broken", "recalled", "deleted", "retry"])(
-    "checks intermediate delegations across a schema upgrade and restart (%s)",
-    async (change) => {
-      const s = setup(true);
-      const { agent, parent } = s.task;
-      const participant = (username: string) =>
-        s.db.upsertParticipant({ roomId: "general", username, type: "agent" });
-      const helper = participant("helper");
-      const worker = participant("worker");
-      const root = s.db.createInvocation({ message: parent, agent: helper, status: "queued" });
-      const delegate = (sender: typeof agent, target: typeof agent, parentInvocationId: string) => {
-        const { message } = s.db.createMessage(sender, {
-          clientMessageId: target.id,
-          content: "delegate",
-          sessionId: s.sessionId,
-        });
-        return s.db.createInvocation({
-          message,
-          agent: target,
-          status: "queued",
-          parentInvocationId,
-        }).invocation;
-      };
-      const middle = delegate(helper, worker, root.invocation.id);
-      const last = delegate(worker, agent, middle.id);
-      const task = { ...s.task, parent: s.db.getMessage(last.messageId)! };
-      await s.watches.create(() => task, runUrl, 3);
-      s.watches.close();
-      // 模拟上一版只存首尾两条消息的跟踪表。
+  // 连接器只记录最后一条委派，早期跟踪补丁还记录了房主的原话。
+  function usePreviousSchema(s: Awaited<ReturnType<typeof setup>>, schema: string) {
+    s.watches.close();
+    s.db.connection().exec(`
+      DROP TRIGGER actions_via_recalled;
+      DROP TRIGGER actions_via_deleted;
+      DROP INDEX actions_active_via;
+      ALTER TABLE actions_watches DROP COLUMN via_ids;
+      ALTER TABLE actions_watches DROP COLUMN observed_at;
+    `);
+    if (schema === "connector")
       s.db.connection().exec(`
-        DROP TRIGGER actions_via_recalled;
-        DROP TRIGGER actions_via_deleted;
-        DROP INDEX actions_active_via;
-        ALTER TABLE actions_watches DROP COLUMN via_ids;
-        ALTER TABLE actions_watches DROP COLUMN observed_at;
-      `);
-      if (change === "broken")
-        s.db.connection().prepare("DELETE FROM invocations WHERE id=?").run(middle.id);
-      s.restart();
-      expect(s.watches.list(task)).toHaveLength(change === "broken" ? 0 : 1);
-      s.fetch.mockResolvedValueOnce(done("success"));
-      if (change === "retry") {
-        const restore = failSessionReceipt(s.db);
-        await vi.advanceTimersByTimeAsync(POLL_MS);
-        expect(s.failed).toHaveBeenCalledOnce();
-        restore();
-      }
-      if (change === "recalled" || change === "retry") s.db.deleteMessage(helper, middle.messageId);
-      if (change === "deleted")
-        s.db.connection().prepare("DELETE FROM messages WHERE id=?").run(middle.messageId);
-      expect(s.db.connection().prepare("SELECT id FROM actions_watches").all()).toHaveLength(
-        change === "intact" ? 1 : 0,
-      );
-      s.restart();
-      await vi.advanceTimersByTimeAsync(200_000);
-      expect(s.fetch).toHaveBeenCalledTimes(change === "intact" || change === "retry" ? 2 : 1);
-      expect(s.messages().map((m) => m.text?.key)).toEqual(
-        change === "intact" ? ["actions.created", "actions.completed"] : ["actions.created"],
-      );
-    },
-  );
+      DROP TRIGGER actions_recalled;
+      DROP INDEX actions_request;
+      ALTER TABLE actions_watches DROP COLUMN request_id;
+    `);
+  }
+
+  it("restores the owner's request from the connector schema, but not a mismatched grant", async () => {
+    const s = await setup(true);
+    const { watch } = await s.create();
+    const other = otherRoom(s);
+    const second = { id: "other", createdAt: s.db.getRoom("other")!.createdAt };
+    s.github.update(s.connection.id, [s.room, second]);
+    const misplaced = await s.watches.create(() => other, runUrl, 30);
+    s.db
+      .connection()
+      .prepare("UPDATE actions_watches SET grant_id=? WHERE id=?")
+      .run(s.grantId, misplaced.watch.id);
+    usePreviousSchema(s, "connector");
+    s.restart();
+    expect(s.watches.list(s.task)).toEqual([watch]);
+    expect(s.watches.list(other)).toEqual([]);
+    s.fetch.mockResolvedValueOnce(done("success"));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    s.restart();
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.messages().map((m) => m.text?.key)).toEqual(["actions.created", "actions.completed"]);
+    expect(s.db.getMessages("other", 0, 100).filter((m) => m.kind === "receipt")).toHaveLength(1);
+    expect(s.failed).not.toHaveBeenCalled();
+  });
+
+  describe.each(["connector", "watch"])("migrating the %s schema", (schema) => {
+    it.each(["intact", "broken", "recalled", "deleted", "retry"])(
+      "checks intermediate delegations across a schema upgrade and restart (%s)",
+      async (change) => {
+        const s = await setup(true);
+        const { agent, parent } = s.task;
+        const participant = (username: string) =>
+          s.db.upsertParticipant({ roomId: "general", username, type: "agent" });
+        const helper = participant("helper");
+        const worker = participant("worker");
+        const root = s.db.createInvocation({ message: parent, agent: helper, status: "queued" });
+        const delegate = (
+          sender: typeof agent,
+          target: typeof agent,
+          parentInvocationId: string,
+        ) => {
+          const { message } = s.db.createMessage(sender, {
+            clientMessageId: target.id,
+            content: "delegate",
+            sessionId: s.sessionId,
+          });
+          return s.db.createInvocation({
+            message,
+            agent: target,
+            status: "queued",
+            parentInvocationId,
+          }).invocation;
+        };
+        const middle = delegate(helper, worker, root.invocation.id);
+        const last = delegate(worker, agent, middle.id);
+        const task = { ...s.task, parent: s.db.getMessage(last.messageId)! };
+        await s.watches.create(() => task, runUrl, 3);
+        usePreviousSchema(s, schema);
+        if (change === "broken")
+          s.db.connection().prepare("DELETE FROM invocations WHERE id=?").run(middle.id);
+        s.restart();
+        expect(s.watches.list(task)).toHaveLength(change === "broken" ? 0 : 1);
+        s.fetch.mockResolvedValueOnce(done("success"));
+        if (change === "retry") {
+          const restore = failSessionReceipt(s.db);
+          await vi.advanceTimersByTimeAsync(POLL_MS);
+          expect(s.failed).toHaveBeenCalledOnce();
+          restore();
+        }
+        if (change === "recalled" || change === "retry")
+          s.db.deleteMessage(helper, middle.messageId);
+        if (change === "deleted")
+          s.db.connection().prepare("DELETE FROM messages WHERE id=?").run(middle.messageId);
+        expect(s.db.connection().prepare("SELECT id FROM actions_watches").all()).toHaveLength(
+          change === "intact" ? 1 : 0,
+        );
+        s.restart();
+        await vi.advanceTimersByTimeAsync(200_000);
+        expect(s.fetch).toHaveBeenCalledTimes(change === "intact" || change === "retry" ? 2 : 1);
+        expect(s.messages().map((m) => m.text?.key)).toEqual(
+          change === "intact" ? ["actions.created", "actions.completed"] : ["actions.created"],
+        );
+      },
+    );
+  });
 
   it("stops an in-flight registration immediately on the connector's revocation callback", async () => {
-    const s = setup();
+    const s = await setup();
     const reply = s.holdQuery();
     const registration = s.create();
-    s.watches.revoke(["grant-1"]);
+    s.watches.revoke([s.grantId]);
     reply(done("success"));
     await expect(registration).rejects.toThrow("已失效");
     expect(s.messages()).toEqual([]);
@@ -378,11 +481,11 @@ describe("GitHub Actions watches", () => {
   it.each(["recall", "regrant", "remove"] as const)(
     "rejects an in-flight registration after %s",
     async (change) => {
-      const s = setup();
+      const s = await setup();
       const reply = s.holdQuery();
       const registration = s.create();
       if (change === "recall") s.db.deleteMessage(s.task.requester, s.task.parent.id);
-      if (change === "regrant") s.grants.set("general", "grant-2");
+      if (change === "regrant") s.regrant();
       if (change === "remove") s.db.setRoomBlocked(s.task.agent, true);
       reply(done("success"));
       await expect(registration).rejects.toThrow();
@@ -394,12 +497,12 @@ describe("GitHub Actions watches", () => {
   it.each(["recall", "regrant", "remove", "hide"] as const)(
     "drops late checks after %s even across a restart",
     async (change) => {
-      const s = setup();
+      const s = await setup();
       await s.create();
       const reply = s.holdQuery();
       const sweep = s.tick();
       if (change === "recall") s.db.deleteMessage(s.task.requester, s.task.parent.id);
-      if (change === "regrant") s.grants.set("general", "grant-2");
+      if (change === "regrant") s.regrant();
       if (change === "remove") {
         s.db.setRoomBlocked(s.task.agent, true);
         s.db.setRoomBlocked(s.db.getParticipant(s.task.agent.id)!, false);
@@ -416,7 +519,7 @@ describe("GitHub Actions watches", () => {
   );
 
   it("removes only the recalled origin immediately, even when no poll is due", async () => {
-    const s = setup();
+    const s = await setup();
     await s.create();
     await s.watches.create(() => s.main, runUrl, 30);
     s.db.deleteMessage(s.task.requester, s.task.parent.id);
@@ -433,9 +536,9 @@ describe("GitHub Actions watches", () => {
   });
 
   it("revalidates a persisted grant before querying or accepting a cancellation", async () => {
-    const s = setup();
+    const s = await setup();
     const { watch } = await s.create();
-    s.grants.set("general", "grant-2");
+    s.regrant();
     s.restart();
     expect(() => s.watches.cancel(s.task, watch.id)).toThrow();
     await s.tick();
@@ -450,7 +553,7 @@ describe("GitHub Actions watches", () => {
   it.each(["reset", "retry-after"] as const)(
     "wakes at second 175 before a 180-second deadline with only the watch timer (%s)",
     async (limit) => {
-      const s = setup(true);
+      const s = await setup(true);
       vi.setSystemTime(Math.floor(Date.now() / 1000) * 1000);
       if (limit === "reset") {
         s.fetch.mockResolvedValueOnce(
@@ -487,7 +590,7 @@ describe("GitHub Actions watches", () => {
   );
 
   it("expires one subscription while the shared request is in flight without overlapping queries", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create(3);
     await s.watches.create(() => s.main, runUrl, 30);
     const reply = s.holdQuery();
@@ -505,7 +608,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("keeps independent deadlines while all requests are blocked", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create(3);
     await s.watches.create(() => s.main, runUrl, 30);
     s.fetch.mockResolvedValueOnce(
@@ -523,7 +626,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("polls the most urgent run first when several runs become eligible at the same reset", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create(30);
     s.fetch.mockResolvedValueOnce(
       Response.json({ ...run, run_attempt: 2 }, { headers: { "retry-after": "175" } }),
@@ -545,7 +648,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("does not let a failed timeout receipt push another subscription past its quota window", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create(3);
     await vi.advanceTimersByTimeAsync(3_000);
     s.fetch.mockResolvedValueOnce(Response.json(run, { headers: { "retry-after": "179" } }));
@@ -563,17 +666,16 @@ describe("GitHub Actions watches", () => {
   });
 
   it("stops the last timer on cancellation, grant revocation or close", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     const { watch } = await s.create();
     expect(vi.getTimerCount()).toBe(1);
     s.watches.cancel(s.task, watch.id);
     expect(vi.getTimerCount()).toBe(0);
     await s.watches.create(() => s.main, runUrl, 30);
-    s.grants.delete("general");
-    s.watches.revoke(["unrelated", "grant-1"]);
+    s.github.update(s.connection.id, []);
     expect(vi.getTimerCount()).toBe(0);
     expect(s.messages("main")).toHaveLength(1);
-    s.grants.set("general", "grant-2");
+    s.github.update(s.connection.id, [s.room]);
     await s.create();
     expect(vi.getTimerCount()).toBe(1);
     s.watches.close();
@@ -581,11 +683,10 @@ describe("GitHub Actions watches", () => {
   });
 
   it("does not reuse a revoked in-flight query under a new grant", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     const reply = s.holdQuery();
     const first = s.create();
-    s.grants.set("general", "grant-2");
-    s.watches.revoke(["grant-1"]);
+    s.regrant();
     s.fetch.mockResolvedValueOnce(done("success"));
     const fresh = s.create();
     reply(done("failure"));
@@ -597,7 +698,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("does not duplicate a terminal receipt when a registration races a poll", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     const { watch } = await s.create();
     const reply = s.holdQuery();
     await vi.advanceTimersByTimeAsync(POLL_MS);
@@ -625,7 +726,7 @@ describe("GitHub Actions watches", () => {
   ] as const)(
     "shares the observation time with a %s at %i ms (earlier watch %s)",
     async (mode, at, expected) => {
-      const s = setup(true);
+      const s = await setup(true);
       const start = Date.now();
       await s.create(3);
       vi.setSystemTime(start + 1_000);
@@ -674,7 +775,7 @@ describe("GitHub Actions watches", () => {
   );
 
   it("keeps the first confirmed result when a repeated registration races a slower poll and delivery fails twice", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create(3);
     const reply = s.holdQuery();
     await vi.advanceTimersByTimeAsync(POLL_MS);
@@ -702,7 +803,7 @@ describe("GitHub Actions watches", () => {
   ])(
     "replays the result observed at $at seconds (restart=$restart, limit=$limit)",
     async ({ at, restart, limit }) => {
-      const s = setup(true);
+      const s = await setup(true);
       s.fetch.mockResolvedValueOnce(Response.json(run, { headers: { "retry-after": String(at) } }));
       await s.create(3);
       const restore = failSessionReceipt(s.db);
@@ -738,7 +839,7 @@ describe("GitHub Actions watches", () => {
   it.each(["cancel", "recall", "regrant", "revoke", "remove"])(
     "discards an undelivered result on %s, including after a restart",
     async (action) => {
-      const s = setup(true);
+      const s = await setup(true);
       const { watch } = await s.create(3);
       const restore = failSessionReceipt(s.db);
       s.fetch.mockResolvedValueOnce(done("success"));
@@ -749,8 +850,8 @@ describe("GitHub Actions watches", () => {
         expect(s.watches.cancel(s.task, watch.id).conclusion).toBeUndefined();
       }
       if (action === "recall") s.db.deleteMessage(s.task.requester, s.task.parent.id);
-      if (action === "regrant") s.grants.set("general", "grant-2");
-      if (action === "revoke") s.watches.revoke(["grant-1"]);
+      if (action === "regrant") s.regrant();
+      if (action === "revoke") s.watches.revoke([s.grantId]);
       if (action === "remove") s.db.setRoomBlocked(s.task.agent, true);
       s.restart();
       await vi.advanceTimersByTimeAsync(200_000);
@@ -763,7 +864,7 @@ describe("GitHub Actions watches", () => {
   );
 
   it("retries a rolled-back receipt without spinning or delaying a second subscriber", async () => {
-    const s = setup(true);
+    const s = await setup(true);
     await s.create(3);
     await vi.advanceTimersByTimeAsync(1_000);
     s.fetch.mockResolvedValueOnce(Response.json(run, { headers: { "retry-after": "174" } }));
@@ -785,7 +886,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("commits a new completed watch and its only receipt together", async () => {
-    const s = setup();
+    const s = await setup();
     s.fetch.mockImplementation(async () => done("success"));
     s.db.connection().exec(`CREATE TRIGGER fail_watch BEFORE INSERT ON actions_watches
         BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
@@ -799,7 +900,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("reports a plain 403 as unavailable without delaying other watches or leaking the body", async () => {
-    const s = setup();
+    const s = await setup();
     await s.create();
     s.fetch.mockResolvedValueOnce(Response.json({ ...run, run_attempt: 2 }));
     await s.watches.create(() => s.main, runUrl + "/attempts/2", 30);
@@ -831,7 +932,7 @@ describe("GitHub Actions watches", () => {
   ])(
     "backs off a rate-limited 403 ($message) even with quota left",
     async ({ message, seconds }) => {
-      const s = setup();
+      const s = await setup();
       await s.create();
       s.fetch.mockResolvedValueOnce(
         Response.json(
@@ -858,7 +959,7 @@ describe("GitHub Actions watches", () => {
   );
 
   it("persists global backoff, handles transient errors, and reports deadline expiry as unknown", async () => {
-    const s = setup();
+    const s = await setup();
     await s.create(10);
     s.fetch.mockRejectedValueOnce(new Error("private details"));
     await s.tick();
@@ -877,7 +978,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("fails closed on a private response, access loss or a different attempt", async () => {
-    const s = setup();
+    const s = await setup();
     s.fetch.mockResolvedValueOnce(
       Response.json({ ...run, repository: { ...run.repository, private: true } }),
     );
@@ -895,7 +996,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("shares one lookup across sessions after a reset and keeps archived receipts in place", async () => {
-    const s = setup();
+    const s = await setup();
     await s.create();
     await s.watches.create(() => s.main, runUrl, 30);
     s.db.archiveSession("general", s.sessionId, true);
@@ -922,7 +1023,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("shuts down mid-query and leaves the unreported result to the next server", async () => {
-    const s = setup();
+    const s = await setup();
     await s.create();
     let reply!: (r: Response) => void;
     s.fetch.mockImplementationOnce(
@@ -942,7 +1043,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("rolls back a failed receipt without blocking another session, then retries once", async () => {
-    const s = setup();
+    const s = await setup();
     await s.create();
     await s.watches.create(() => s.main, runUrl, 30);
     const restore = failSessionReceipt(s.db);
@@ -957,7 +1058,7 @@ describe("GitHub Actions watches", () => {
   });
 
   it("does not let an in-flight response undo cancellation or resurrect a cleared room", async () => {
-    const s = setup();
+    const s = await setup();
     const { watch } = await s.create();
     const other = s.db.upsertParticipant({ roomId: "general", username: "Bob", type: "human" });
     expect(s.watches.list({ ...s.task, requester: other })).toEqual([]);

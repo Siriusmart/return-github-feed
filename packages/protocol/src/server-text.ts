@@ -632,6 +632,18 @@ export const serverTexts = {
   },
   "schedule.status.missed": { zh: "已错过", en: "Missed" },
   "schedule.status.failed": { zh: "没能发出", en: "Couldn't be sent" },
+  "error.github.unavailable": {
+    zh: "无法验证公开仓库。请检查仓库名和网络，若仓库已更名，请用新名称重新连接。",
+    en: "Could not verify the public repository. Check the name and network. If it was renamed, reconnect using the new name.",
+  },
+  "error.github.duplicate": {
+    zh: "该仓库已连接。请修改已有连接的房间，或断开后重新连接。",
+    en: "This repository is already connected. Edit its rooms or disconnect it first.",
+  },
+  "error.github.stale": {
+    zh: "房间或连接已变更，请刷新后重试。",
+    en: "The room or connection has changed. Refresh and try again.",
+  },
   "action.actionsWatch": { zh: "跟踪 GitHub Actions 运行", en: "watch a GitHub Actions run" },
   "actions.created": {
     zh: "已跟踪 GitHub Actions · {run} · 截止 {deadline}\n{url}",

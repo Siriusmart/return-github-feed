@@ -1,3 +1,4 @@
+import { GithubMark, GithubConnector, useGithubConnections } from "./github-connector";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   MAIL_CHANNELS,
@@ -159,14 +160,12 @@ export function mailboxHealth(mailbox: Mailbox): Health {
   return { tone: "ok", label: t("正常") };
 }
 
-type RoomOption = { id: string; name: string };
+type RoomOption = { id: string; name: string; createdAt: string };
 /** roomId：更新授权码时沿用原来绑定的房间 */
 type Form = { channel: MailChannel; address: string; password: string; roomId?: string };
 
 /** 连接器目录里的一项：选中后进入它的详情页（已连接的账号 + 连接新账号） */
-type CatalogItem = {
-  kind: "mail";
-  id: MailChannel;
+type CatalogItem = ({ kind: "mail"; id: MailChannel } | { kind: "github"; id: "github" }) & {
   category: string;
   label: string;
   description: string;
@@ -181,21 +180,31 @@ type Detail = {
   fromConnected?: boolean;
 };
 
-/** 连接器分类；以后加 GitHub、GitLab 这类就加一个分类、往目录里加几项 */
-const categories: Category[] = localized(() => [{ id: "mail", label: t("邮箱") }]);
+/** 连接器分类；以后加 GitLab 这类就加一个分类、往目录里加几项 */
+const categories: Category[] = localized(() => [
+  { id: "mail", label: t("邮箱") },
+  { id: "development", label: t("开发协作") },
+]);
 
-const catalog: CatalogItem[] = localized(() =>
-  MAIL_CHANNELS.map((channel) => ({
+const catalog: CatalogItem[] = localized(() => [
+  ...MAIL_CHANNELS.map((channel) => ({
     kind: "mail" as const,
     id: channel,
     category: "mail",
     label: MAIL_LABELS[channel],
     description: t("让 Agent 查邮件、读邮件、代发邮件，新邮件提醒你"),
   })),
-);
+  {
+    kind: "github" as const,
+    id: "github" as const,
+    category: "development",
+    label: "GitHub",
+    description: t("查询公开仓库的 Actions 运行，或跟踪到结束"),
+  },
+]);
 
 function CatalogMark({ item }: { item: CatalogItem }) {
-  return <MailMark channel={item.id} />;
+  return item.kind === "github" ? <GithubMark /> : <MailMark channel={item.id} />;
 }
 
 /** 左栏：全部、已连接，再按分类 */
@@ -204,7 +213,7 @@ type Section = "all" | "connected" | `category:${string}`;
 /**
  * 连接器：把外部服务接到房间，让房间里的 Agent 能用。
  * 和设置一样是大面板：左栏按分类，右边是连接器目录（可搜索），点一个进入它的详情页，
- * 在那里看已连接的账号、连接新账号。目前只有邮箱（QQ 邮箱、网易邮箱、Gmail）。
+ * 在那里看已连接的账号、连接新账号。
  */
 /** 要人处理的连接：授权码失效或解不开（断线会自己重连，不算） */
 export function connectorIssueCount(mailboxes: readonly Mailbox[] | undefined): number {
@@ -260,6 +269,7 @@ export function ConnectorsDialog({
   initialSection?: "all" | "connected";
   onClose: () => void;
 }) {
+  const github = useGithubConnections(base, adminToken);
   const [mailEnabled, setMailEnabled] = useState(true);
   const [mailboxes, setMailboxes] = useState<Mailbox[]>();
   const [section, setSection] = useState<Section>(initialSection);
@@ -314,7 +324,7 @@ export function ConnectorsDialog({
   const connected = mailboxes ?? [];
   const accountsOf = (item: CatalogItem) =>
     connected.filter((mailbox) => mailbox.channel === item.id);
-  const available = (item: CatalogItem) => item.kind !== "mail" || mailEnabled;
+  const available = (item: CatalogItem) => (item.kind === "github" ? github.enabled : mailEnabled);
   /** 详情页「连接另一个账号」：从表单回来时焦点回到这里 */
   const addRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -324,6 +334,7 @@ export function ConnectorsDialog({
   };
 
   function startForm(next: Detail & { form: "connect" | "update" }, mailbox?: Mailbox) {
+    if (next.item.kind !== "mail") return;
     toTop();
     setError(undefined);
     setForm({
@@ -338,7 +349,7 @@ export function ConnectorsDialog({
 
   /** 目录里点一个连接器：还没连过账号的直接给表单，连过的先看账号列表 */
   function openDetail(item: CatalogItem) {
-    if (accountsOf(item).length === 0) startForm({ item, form: "connect" });
+    if (item.kind === "mail" && accountsOf(item).length === 0) startForm({ item, form: "connect" });
     else {
       setError(undefined);
       setDetail({ item });
@@ -434,7 +445,7 @@ export function ConnectorsDialog({
 
   const tabs: Array<{ id: Section; label: string; count?: number }> = [
     { id: "all", label: t("全部连接器"), count: catalog.length },
-    { id: "connected", label: t("已连接"), count: connected.length },
+    { id: "connected", label: t("已连接"), count: connected.length + github.connections.length },
     ...categories.map((category) => ({
       id: `category:${category.id}` as Section,
       label: category.label,
@@ -519,6 +530,11 @@ export function ConnectorsDialog({
             role="tabpanel"
             aria-label={tabs.find((tab) => tab.id === section)?.label}
           >
+            {github.error && (
+              <p role="alert" className="room-dialog-error">
+                {github.error} <Button onClick={() => void github.reload()}>{t("重试")}</Button>
+              </p>
+            )}
             {error && (
               <p className="room-dialog-error" role="alert">
                 {error}
@@ -545,8 +561,16 @@ export function ConnectorsDialog({
                   <CatalogMark item={detail.item} />
                   <div>
                     <h3 id="connector-detail-title">{detail.item.label}</h3>
-                    <small>{domainHints[detail.item.id]}</small>
-                    {intro && (
+                    {detail.item.kind === "github" ? (
+                      <p>
+                        {t(
+                          "只读访问公开仓库，无需令牌。选定房间后，向 Agent 发送 Actions 运行链接即可查询。只有明确要求通知时才会跟踪。",
+                        )}
+                      </p>
+                    ) : (
+                      <small>{domainHints[detail.item.id]}</small>
+                    )}
+                    {intro && detail.item.kind === "mail" && (
                       <p>
                         {t(
                           "让 Agent 帮你查邮件、读邮件、代发邮件（发之前要你批准）；收到新邮件时在指定的房间里提醒你，并推到飞书、微信。",
@@ -555,7 +579,9 @@ export function ConnectorsDialog({
                     )}
                   </div>
                 </div>
-                {detail.form ? (
+                {detail.item.kind === "github" ? (
+                  <GithubConnector github={github} rooms={rooms} />
+                ) : detail.form ? (
                   <div>
                     {/* 第一次连接时整页就是这张表单，不用再起标题 */}
                     {!intro && (
@@ -602,11 +628,14 @@ export function ConnectorsDialog({
                 <h3 id="connectors-connected-title" className="connectors-title">
                   {t("已连接")}
                 </h3>
+                {github.connections.length > 0 && (
+                  <GithubConnector github={github} rooms={rooms} connectedOnly />
+                )}
                 {connected.length ? (
                   <ul className="im-cards" aria-label={t("已连接的连接器")}>
                     {connected.map(card)}
                   </ul>
-                ) : (
+                ) : github.connections.length ? null : (
                   <p className="connectors-empty">{t("还没有连接任何服务。")}</p>
                 )}
               </section>
@@ -622,7 +651,10 @@ export function ConnectorsDialog({
                       <h3 className="connectors-title">{category.label}</h3>
                       <ul className="connectors-grid" aria-label={category.label}>
                         {items.map((item) => {
-                          const count = accountsOf(item).length;
+                          const count =
+                            item.kind === "github"
+                              ? github.connections.length
+                              : accountsOf(item).length;
                           return (
                             <li key={item.id}>
                               <Pressable
@@ -643,7 +675,9 @@ export function ConnectorsDialog({
                                   <small>
                                     {available(item)
                                       ? item.description
-                                      : t("已被关闭（HIVE_MAIL=0）")}
+                                      : item.kind === "github"
+                                        ? t("沙箱中不可用")
+                                        : t("已被关闭（HIVE_MAIL=0）")}
                                   </small>
                                 </span>
                               </Pressable>
