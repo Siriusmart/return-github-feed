@@ -239,6 +239,46 @@ describe("Codex", () => {
     });
   });
 
+  it("resolves the same model as the Codex list in trusted projects, subdirectories and worktrees", () => {
+    const box = sandbox();
+    const sub = path.join(box.cwd, "apps", "web");
+    const tree = path.join(box.root, "task");
+    mkdirSync(path.join(box.cwd, ".git"));
+    box.write(
+      path.join(tree, ".git"),
+      `gitdir: ${path.join(box.cwd, ".git", "worktrees", "task")}\n`,
+    );
+    const config = (dir: string, model: string) =>
+      box.write(path.join(dir, ".codex", "config.toml"), `model = "${model}"\n`);
+    config(box.home, "astra");
+    config(box.cwd, "gpt-5.5");
+    config(sub, "web-model");
+    config(tree, "task-model");
+    const read = (cwd: string) =>
+      readCodexEffort({ home: box.home, cwd, env: {}, codexSystemDir: box.system }).defaultModel;
+    expect(read(box.cwd)).toBe("astra");
+    const trust = `[projects.${JSON.stringify(box.cwd)}]\ntrust_level = "trusted"\n`;
+    const user = path.join(box.home, ".codex", "config.toml");
+    box.write(user, 'model = "astra"\n' + trust);
+    expect(read(box.cwd)).toBe("gpt-5.5");
+    expect(read(sub)).toBe("web-model");
+    expect(read(tree)).toBe("task-model");
+    // 子目录单独标明不信任时，忽略这一层，仍然使用受信任的仓库配置。
+    box.write(user, trust + `[projects.${JSON.stringify(sub)}]\ntrust_level = "untrusted"\n`);
+    expect(read(sub)).toBe("gpt-5.5");
+    // 仅信任子目录不代表也信任上级的配置。
+    box.write(
+      user,
+      `model = "astra"\n[projects.${JSON.stringify(sub)}]\ntrust_level = "trusted"\n`,
+    );
+    box.write(path.join(sub, ".codex", "config.toml"), 'model_reasoning_effort = "high"\n');
+    expect(read(sub)).toBe("astra");
+    box.write(path.join(box.system, "managed_config.toml"), 'model = "managed"\n');
+    expect(read(sub)).toBe("managed");
+    box.write(user, 'profile = "custom"\n[profiles.custom]\nmodel = "custom-model"\n' + trust);
+    expect(read(sub)).toBe("custom-model");
+  });
+
   it("TOML 坏了：记进 problems", () => {
     const box = sandbox();
     box.write(path.join(box.home, ".codex", "config.toml"), "model_reasoning_effort = ");

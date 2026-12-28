@@ -323,6 +323,132 @@ describe("接入时选择思考强度", () => {
     ]);
   });
 
+  async function pendingCopy() {
+    const { open, local, create } = launch();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockResolvedValueOnce(models)
+      .mockImplementationOnce(async () => {
+        await pending;
+        return { ...models, models: [{ id: "small", efforts: ["low", "high"], isDefault: true }] };
+      });
+    const view = open();
+    await pick("模型", /^astra$/);
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    await pick("模型", /^运行时默认/);
+    const start = () => screen.getByRole("button", { name: /在本机启动/ });
+    return { open, view, local, create, start, finish };
+  }
+
+  it("waits for a copied row's model before submitting, including while comparing and after going back", async () => {
+    const { open, view, local, create, start, finish } = await pendingCopy();
+    create
+      .mockResolvedValueOnce({ id: "first", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(new Error("retry second"));
+    expect(start()).toHaveProperty("disabled", true);
+    fireEvent.submit(start().closest("form")!);
+    expect(create).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "对比" }));
+    expect(start()).toHaveProperty("disabled", true);
+    view.unmount();
+    open();
+    expect(start()).toHaveProperty("disabled", true);
+    await act(async () => finish());
+    expect(screen.getByRole("button", { name: /^alpha .*Ultra/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^alpha2 .*high/ })).toBeTruthy();
+    expect(local.launchModels).toHaveBeenCalledTimes(2);
+    fireEvent.click(start());
+    expect((await screen.findByRole("alert")).textContent).toBe("retry second");
+    expect(field("思考强度").textContent).toContain("high");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3));
+    const first = {
+      provider: "codex",
+      access: "read-only",
+      name: "alpha",
+      model: "astra",
+      effort: "ultra",
+    };
+    const second = { provider: "codex", access: "read-only", name: "alpha2", effort: "high" };
+    expect(create.mock.calls).toEqual([[first], [second], [second]]);
+  });
+
+  it("shares the pending check on undo and copy without blocking a batch after removal", async () => {
+    const { local, start, finish } = await pendingCopy();
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    click("移除 alpha2");
+    expect(start()).toHaveProperty("disabled", false);
+    click("撤销");
+    expect(start()).toHaveProperty("disabled", true);
+    click("添加同类 Agent");
+    click("移除 alpha2");
+    expect(start()).toHaveProperty("disabled", true);
+    await act(async () => finish());
+    expect(field("思考强度").textContent).toContain("high");
+    expect(start()).toHaveProperty("disabled", false);
+    expect(local.launchModels).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a new project launch without waiting for the old project's check", async () => {
+    const { local, create, start, finish } = await pendingCopy();
+    local.directories = vi.fn(async () => ({
+      defaults: { launch: "/work/beta" },
+    })) as unknown as LocalAgentsState["directories"];
+    vi.mocked(local.launchModels).mockResolvedValueOnce(models);
+    await pick("权限", /^工作区/);
+    await screen.findByText("/work/beta");
+    expect(start()).toHaveProperty("disabled", false);
+    await pick("思考强度", /持续推理/);
+    await act(async () => finish());
+    expect(field("思考强度").textContent).toContain("persistent");
+    create.mockResolvedValueOnce({ id: "first", name: "alpha" } as LocalAgent);
+    fireEvent.click(start());
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1]).toMatchObject([{ cwd: "/work/beta", effort: "persistent" }]);
+  });
+
+  it("does not wait for a model preview if the effort follows the CLI", async () => {
+    const { local, open, create } = launch();
+    local.launchModels = vi.fn(() => new Promise<typeof models>(() => {}));
+    open();
+    fireEvent.click(field("模型"));
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+    await act(async () => undefined);
+    expect(create.mock.calls[0]).toEqual([
+      { provider: "codex", name: "alpha", access: "read-only" },
+    ]);
+  });
+
+  it("preserves a failed launch message when a list retry refits the selected effort", async () => {
+    const { open, local, create } = launch();
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({
+        ...models,
+        models: [{ id: "small", isDefault: true, efforts: ["low", "high"] }],
+      });
+    create.mockRejectedValueOnce(new Error("first failed"));
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+    await screen.findByText("first failed");
+    fireEvent.click(field("模型"));
+    await screen.findByRole("option", { name: "small" });
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    expect(field("思考强度").textContent).toContain("high");
+    expect(screen.getByText("first failed")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1]).toMatchObject([{ effort: "high" }]);
+  });
+
   it("keeps the model optional and drops the override when switching back to Follow CLI", async () => {
     const { open, create } = launch();
     create.mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent);
@@ -623,6 +749,8 @@ describe("LocalLaunch 一次接入多个", () => {
     ["claude", "default", "read-only"],
     ["codex", "cli", "directory"],
     ["codex", "cli", "read-only"],
+    ["copilot", "cli", "directory"],
+    ["copilot", "cli", "read-only"],
     ["gemini", "official", "directory"],
     ["gemini", "official", "read-only"],
   ] as const)(
@@ -638,7 +766,7 @@ describe("LocalLaunch 一次接入多个", () => {
       local.launchModels = vi.fn(async (_provider, _profile, cwd) => ({
         source: "runtime" as const,
         models: [{ id: (cwd?.split("/").at(-1) ?? "terminal") + "-only" }],
-        efforts: [],
+        efforts: provider === "copilot" ? ["low", "high"] : [],
       }));
       create.mockResolvedValueOnce({ id: "a0", name: "first" } as LocalAgent);
       render(
@@ -664,6 +792,10 @@ describe("LocalLaunch 一次接入多个", () => {
       }
       fireEvent.click(field("模型"));
       fireEvent.click(await screen.findByRole("option", { name: "alpha-only" }));
+      if (provider === "copilot") {
+        fireEvent.click(field("思考强度"));
+        fireEvent.click(await screen.findByRole("option", { name: /high/ }));
+      }
       fireEvent.click(field("权限"));
       fireEvent.click(screen.getByRole("option", { name: /^完全访问/ }));
       if (change === "duplicate")
@@ -697,6 +829,7 @@ describe("LocalLaunch 一次接入多个", () => {
       }
       const [request] = create.mock.calls.at(-1)! as unknown as [Record<string, unknown>];
       expect(request).not.toHaveProperty("model");
+      expect(request).not.toHaveProperty("effort");
       if (change === "read-only") expect(request).not.toHaveProperty("cwd");
       else expect(request.cwd).toBe("/work/beta");
     },

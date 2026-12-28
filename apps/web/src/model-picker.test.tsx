@@ -170,6 +170,88 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("", effort);
   });
 
+  it("checks the inherited agent effort when retrying with only a different model", async () => {
+    const onRetry = vi.fn();
+    const load = async () => ({
+      source: "runtime" as const,
+      models: [
+        { id: "astra", efforts: ["ultra"] },
+        { id: "small", efforts: ["low", "high"] },
+        { id: "fixed", efforts: [] },
+      ],
+      efforts: ["low", "high", "ultra"],
+    });
+    render(
+      <RetryModelDialog
+        agentName="rd-codex"
+        currentModel="astra"
+        currentEffort="ultra"
+        load={load}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    const model = screen.getByRole("combobox", { name: "模型" });
+    await waitFor(() => expect(model).toHaveProperty("disabled", false));
+    const pick = (id: string) => {
+      fireEvent.click(model);
+      fireEvent.click(screen.getByRole("option", { name: id }));
+    };
+    const submit = () => fireEvent.submit(screen.getByRole("dialog"));
+    pick("fixed");
+    expect(screen.getByRole("button", { name: "用 fixed 重试" })).toHaveProperty("disabled", true);
+    expect(screen.getByText(/跟随 CLI/).textContent).toContain("Ultra");
+    submit();
+    pick("small");
+    expect(screen.getByRole("button", { name: "用 small 重试" })).toHaveProperty("disabled", true);
+    submit();
+    expect(onRetry).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("combobox", { name: "思考强度" }));
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    submit();
+    expect(onRetry).toHaveBeenCalledWith("small", "high");
+    pick("fixed");
+    submit();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    pick("astra");
+    submit();
+    expect(onRetry).toHaveBeenLastCalledWith("astra", "");
+  });
+
+  it("blocks stale retry effort while refreshing and after losing model support", async () => {
+    const onRetry = vi.fn();
+    const data = {
+      source: "runtime" as const,
+      models: [{ id: "test", efforts: ["ultra"] }],
+      efforts: ["ultra"],
+    };
+    let finish!: (result: typeof data) => void;
+    const load = async (refresh: boolean) =>
+      refresh
+        ? new Promise<typeof data>((resolve) => {
+            finish = resolve;
+          })
+        : data;
+    render(
+      <RetryModelDialog
+        agentName="rd-codex"
+        currentModel="test"
+        load={load}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("combobox", { name: "思考强度" }));
+    fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+    finish({ ...data, models: [{ id: "test", efforts: [] }] });
+    await screen.findByText(/当前模型不支持 ultra/);
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
   it("asks for a typed model name when the agent is not on this computer", () => {
     const onRetry = vi.fn();
     render(<RetryModelDialog agentName="remote" onRetry={onRetry} onClose={() => undefined} />);

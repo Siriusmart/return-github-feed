@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -61,6 +62,16 @@ import { Tooltip } from "./tooltip";
 
 const MAX_BATCH = 5;
 
+type ModelRequest = { scope: string } & (
+  | { result: Promise<LocalAgentModelsResponse>; data?: never }
+  | { data: LocalAgentModelsResponse; result?: never }
+);
+type UpdateModelRequest = (
+  id: number,
+  request: ModelRequest,
+  data?: LocalAgentModelsResponse,
+) => void;
+
 type Draft = {
   id: number;
   name: string;
@@ -71,6 +82,7 @@ type Draft = {
   identity: string;
   model: string;
   effort: string;
+  modelRequest?: ModelRequest | undefined;
   modelScope?: string;
   modelReset?: boolean;
   profileId: string;
@@ -88,7 +100,12 @@ export type LaunchMemory = {
   error: { id: number; message: string } | undefined;
 };
 
-// 与 Server 的 launchModels 一致：仅终端配置下的 Claude 和 Codex 按项目列模型。
+// 复制和返回上一步时只带走未完成的请求，已校验过的草稿下次展开下拉框再取新列表。
+function pendingOnly(row: Draft): Draft {
+  return row.modelRequest?.data ? { ...row, modelRequest: undefined } : row;
+}
+
+// 与 Server 的 launchModels 一致：模型或 CLI 思考强度按项目读取时，换目录要重选。
 function modelScope(
   provider: LocalAgentProvider,
   draft: Draft,
@@ -98,7 +115,8 @@ function modelScope(
   const source = draft.profileId === "default" ? (profiles?.hiveDefault ?? "cli") : draft.profileId;
   const project =
     draft.access !== "read-only" &&
-    ((source === "cli" && (provider === "claude" || provider === "codex")) ||
+    ((source === "cli" &&
+      (provider === "claude" || provider === "codex" || provider === "copilot")) ||
       (provider === "gemini" && source !== "cli"));
   const revision = profiles?.profiles.find((p) => p.id === source)?.revision;
   return JSON.stringify([provider, source, revision, project ? cwd.trim() : ""]);
@@ -118,6 +136,7 @@ function LaunchModels({
   cwd,
   disabled,
   onChange,
+  updateModelRequest,
 }: {
   scope: string;
   local: LocalAgentsState;
@@ -127,33 +146,35 @@ function LaunchModels({
   cwd: string | undefined;
   disabled: boolean;
   onChange: (model: string, effort: string) => void;
+  updateModelRequest: UpdateModelRequest;
 }) {
   const id = useId();
   const effortId = useId();
   const supportsEffort = supportsReasoningEffort(provider);
-  // 切换来源只清掉旧请求，不卸载整个字段。否则配置迟到时列表会短暂收缩，改变滚动位置。
-  const [request, setRequest] = useState<{ scope: string; data?: LocalAgentModelsResponse }>();
-  if (request && request.scope !== scope) setRequest(undefined);
-  const data = request?.scope === scope ? request.data : undefined;
-  const loading = !!request && !data;
-  // 复制、返回上一步或列表重试后，之前选的档位可能不再适用于当前模型。
-  useLayoutEffect(() => {
-    if (!data || !draft.effort) return;
-    const next = data.efforts.length ? fitEffort(data, draft.model, draft.effort) : "";
-    if (next !== draft.effort) onChange(draft.model, next);
-  }, [data, draft.model, draft.effort, onChange]);
+  const request = draft.modelRequest?.scope === scope ? draft.modelRequest : undefined;
+  const loading = !!request?.result;
+  const data = request?.data;
+  // 列表未返回时复制、撤销删除或返回上一步，草稿仍能接着等同一次请求。
+  useEffect(() => {
+    if (!request?.result) return;
+    let cancelled = false;
+    void request.result.then((data) => {
+      if (!cancelled) updateModelRequest(draft.id, request, data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [draft.id, request, updateModelRequest]);
   // 打开才列举，以免仅浏览向导就拉起 CLI 或访问网关。
-  const load = async () => {
+  const load = () => {
     if (!local.launchModels || loading || (data && !data.error)) return;
-    const pending = { scope };
-    setRequest(pending);
-    const result = await local.launchModels(provider, profileId, cwd).catch(() => ({
+    const result = local.launchModels(provider, profileId, cwd).catch(() => ({
       models: [],
       efforts: [...runtimeReasoningEfforts(provider)],
       source: "preset" as const,
       error: t("无法读取列表，可手动输入模型。"),
     }));
-    setRequest((current) => (current === pending ? { scope, data: result } : current));
+    updateModelRequest(draft.id, { scope, result });
   };
   return (
     <>
@@ -163,7 +184,7 @@ function LaunchModels({
           aria-labelledby={id}
           value={draft.model}
           disabled={disabled}
-          onChange={(model) => onChange(model, fitEffort(data, model, draft.effort))}
+          onChange={(model) => onChange(model, draft.effort)}
           onOpen={load}
           loading={loading}
           filter
@@ -312,6 +333,7 @@ function DraftFields({
   onStartClaudeLogin,
   onOpenTerminalLogin,
   edit,
+  updateModelRequest,
   showIdentity,
   rejoin,
   problem,
@@ -329,6 +351,7 @@ function DraftFields({
   onStartClaudeLogin: (profileId: string) => void;
   onOpenTerminalLogin: (profileId: string) => void;
   edit: (patch: Partial<Draft>) => void;
+  updateModelRequest: UpdateModelRequest;
   showIdentity: boolean;
   rejoin: boolean;
   problem: string | undefined;
@@ -420,7 +443,8 @@ function DraftFields({
         )}
         <LaunchModels
           scope={scope}
-          disabled={loading || !!error}
+          updateModelRequest={updateModelRequest}
+          disabled={busy || loading || !!error}
           cwd={workingDir}
           draft={draft}
           provider={provider}
@@ -810,12 +834,30 @@ function LaunchForm({
   const cwdOf = (d: Draft) => d.cwd ?? defaultDir;
   // 目录、权限和跟随的默认配置都可能换掉模型来源。折叠行和恢复的草稿也须在提交前同步检查。
   const checkModel = (d: Draft): Draft => {
-    if ((!d.model && !d.effort) || !d.modelScope || profileLoading || profileError) return d;
+    if (profileLoading || profileError) return d;
     if (d.access !== "read-only" && d.cwd === undefined && !defaultDir) return d;
-    return d.modelScope === modelScope(provider, d, profiles, cwdOf(d))
-      ? d
-      : { ...d, model: "", effort: "", modelReset: true };
+    const scope = modelScope(provider, d, profiles, cwdOf(d));
+    if (d.modelRequest && d.modelRequest.scope !== scope) d = { ...d, modelRequest: undefined };
+    if ((d.model || d.effort) && d.modelScope && d.modelScope !== scope)
+      return { ...d, model: "", effort: "", modelReset: true };
+    const data = d.modelRequest?.data;
+    if (data && d.effort) {
+      const effort = data.efforts.length ? fitEffort(data, d.model, d.effort) : "";
+      if (effort !== d.effort) return { ...d, effort };
+    }
+    return d;
   };
+  // 用最新草稿校验并同时解除提交限制。自动校正不算用户编辑，不能清掉接入失败的提示。
+  const updateModelRequest = useCallback<UpdateModelRequest>((id, request, data) => {
+    setRows((rows) =>
+      rows.map((row) => {
+        if (row.id !== id) return row;
+        if (!data) return { ...row, modelRequest: request };
+        if (row.modelRequest !== request) return row;
+        return { ...row, modelRequest: { scope: request.scope, data } };
+      }),
+    );
+  }, []);
   const claudeLogin = useClaudeOfficialLogin({
     api: local,
     onProfilesUpdate: setProfiles,
@@ -857,7 +899,13 @@ function LaunchForm({
   useLayoutEffect(() => {
     if (memory)
       memory.current = drafts.length
-        ? { drafts, lastActive: active ?? lastActive.current, launched, model: model ?? "", error }
+        ? {
+            drafts: drafts.map(pendingOnly),
+            lastActive: active ?? lastActive.current,
+            launched,
+            model: model ?? "",
+            error,
+          }
         : null;
     const id = focusRow.current;
     if (id === null) return;
@@ -934,7 +982,7 @@ function LaunchForm({
     ]);
     const name = agentBatchNames(first, 2, used)[1] ?? "";
     const added = {
-      ...previous,
+      ...pendingOnly(previous),
       id: nextId.current++,
       name,
       manualName: true,
@@ -955,7 +1003,7 @@ function LaunchForm({
     const next = remaining[Math.min(at, remaining.length - 1)]!;
     focusRow.current = next.id;
     if (!at) syncFirst(next);
-    setRemoved({ row, at });
+    setRemoved({ row: pendingOnly(row), at });
     if (error?.id === row.id) setError(undefined);
     setRows(remaining.map((d) => ({ ...d, open: d.id === next.id })));
   };
@@ -1006,6 +1054,9 @@ function LaunchForm({
     problems.find(Boolean) ??
     profileError ??
     (profileLoading ? t("加载中…") : undefined) ??
+    (drafts.some((row) => row.effort && row.modelRequest?.result)
+      ? t("正在读取模型列表…")
+      : undefined) ??
     (!canManage
       ? t("需要房主管理权限。")
       : info && (!info.installed || info.tooOld)
@@ -1271,6 +1322,7 @@ function LaunchForm({
               )}
               <DraftFields
                 draft={draft}
+                updateModelRequest={updateModelRequest}
                 local={local}
                 provider={provider}
                 profileState={profileState}

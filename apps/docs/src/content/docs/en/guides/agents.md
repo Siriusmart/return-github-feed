@@ -211,9 +211,9 @@ In the start form:
 
 Hive creates the agents in order. If one fails, select the agent marked **Failed**, check the error, and retry. Hive skips agents it already created.
 
-Choose **Reasoning effort** next to **Model** to apply it from the first reply. You can keep the default model and choose just the effort. Leave **Follow CLI config** selected to use the runtime settings. Opening either menu loads the model list. When the runtime lists levels for a model, the menu offers only those levels.
+Choose **Reasoning effort** next to **Model** to apply it from the first reply. You can keep the default model and choose just the effort. Leave **Follow CLI config** selected to use the runtime settings. Opening either menu loads the model list. When the runtime lists levels for a model, the menu offers only those levels. If Hive is still checking a selected level, wait for the list to load and review each agent’s level before starting the batch.
 
-Claude Code and Codex can use a different model list in each project. If you change the working directory or switch to or from Read-only while using terminal settings, both the model and reasoning effort reset to the runtime defaults. Make your selections again if needed. Independent Claude profiles keep their own model list and retain your choices when you change directories.
+Claude Code and Codex can use a different model list in each project. Copilot can also read its reasoning effort from project settings. If you change the working directory or switch to or from Read-only while using terminal settings, both the model and reasoning effort reset to the runtime defaults. Make your selections again if needed. Independent Claude profiles keep their own model list and retain your choices when you change directories.
 
 Starting locally is done by the computer running Hive Server, not by the browser installing a CLI on your current device. You can manage it when you open the page directly on the Server computer via `localhost` or a local IP, and equally from another device signed in with owner credentials, with no request or approval. Guests don't gain process management rights on the Server this way.
 
@@ -342,9 +342,11 @@ The model and reasoning effort are set per agent and apply from the next reply, 
 | Bee (built-in)    | The session's thinking level                     | off to max per model; models that don't reason only have off   |
 | pi (your own)     | The session's thinking level                     | Same as Bee; "Follow CLI" reads pi's `defaultThinkingLevel`    |
 
-OpenCode, Gemini CLI, Qoder CLI, Qwen Code, CodeBuddy, Kiro CLI and OpenClaw don't support it, so their settings don't show reasoning effort. When you switch models and the new one doesn't support the current level, it drops to the highest level the new model supports that isn't above the old one. If the chosen level isn't supported by the current model, the settings say so; omp runs that turn at its previous effort and the run status explains why. When retrying a failed task with "Retry with another model", you can change only the effort, or the model and the effort together, for that one retry. The effort each turn actually used appears under "Usage this turn" in the task details.
+OpenCode, Gemini CLI, Qoder CLI, Qwen Code, CodeBuddy, Kiro CLI and OpenClaw don't support it, so their settings don't show reasoning effort. When you switch models and the new one doesn't support the current level, it drops to the highest level the new model supports that isn't above the old one. If the chosen level isn't supported by the current model, the settings say so; omp runs that turn at its previous effort and the run status explains why. The effort each turn actually used appears under "Usage this turn" in the task details.
 
-Codex receives `ultra` and `persistent` unchanged on models that support them. You can select them in local or remote agent settings and when retrying a task. To change the default on this computer, go to **Settings → Agent runtimes → Codex → Config → Connection → Reasoning effort**. If you change the global model and the saved effort is incompatible, the panel prompts you to pick a new level or restore the CLI default.
+Codex receives `ultra` and `persistent` unchanged on models that support them. You can select them in local or remote agent settings. To change the default on this computer, go to **Settings → Agent runtimes → Codex → Config → Connection → Reasoning effort**. If you change the global model and the saved effort is incompatible, the panel prompts you to pick a new level or restore the CLI default.
+
+If a local agent’s task fails, choose **Retry with another model** to change the effort alone or both the model and effort for that retry. **Keep current** uses the agent’s saved effort. Pick another level if the new model doesn't support it. If the model has no adjustable levels, choose a different model or select **Follow CLI** in the agent’s settings first. For remote agents, the retry dialog only accepts a typed model name. Change the effort in the agent’s settings.
 
 ### Agents connected with hive join
 

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   LocalAgentModelsResponse,
   RuntimeConfig,
@@ -243,12 +251,14 @@ type RuntimeModels = {
   /** 还在读时 undefined */
   data: LocalAgentModelsResponse | undefined;
   refresh: () => void;
+  saving: boolean;
+  onSaving: (saving: boolean) => void;
 };
 
 /**
  * 决定模型列表从哪个网关拉的配置：地址、key、当前 provider（Codex 还有 model_provider）。这些变了就重新拉
  * （Server 那边这个运行时的缓存也已作废），切换供应商、改了 base URL 或 model_provider 后列表跟着新网关走；
- * 只改了模型、推理强度这类不影响列表的，不再起一次 CLI
+ * 切换显式模型或只改推理强度时不再起一次 CLI。Codex 清除模型后要重新读取实际的默认模型。
  */
 function modelsRevision(config: RuntimeConfig): string {
   const { credentials } = config;
@@ -270,7 +280,9 @@ function useRuntimeModels(
   const { runtimeModels } = api;
   const [loaded, setLoaded] = useState<{ key: string; data: LocalAgentModelsResponse }>();
   const latest = useRef(0);
-  const requested = useRef<string>(undefined);
+  const requested = useRef<{ key: string; cliDefault: boolean }>(undefined);
+  // 切换标签页会卸载字段；切回来时仍需等之前的模型保存完成才能选强度。
+  const [saving, setSaving] = useState(0);
   // 只有拉列表时没指定模型，Codex 的 isDefault 才能用来判断「CLI 默认」支持的强度。
   const cliDefault = provider === "codex" && !config?.fields.find((f) => f.id === "model")?.value;
   const key = config ? `${provider}\u0000${modelsRevision(config)}` : undefined;
@@ -288,18 +300,27 @@ function useRuntimeModels(
     },
     [runtimeModels, provider, cliDefault],
   );
-  useEffect(() => {
-    if (!key || requested.current === key) return;
-    requested.current = key;
+  useLayoutEffect(() => {
+    if (!key) return;
+    const previous = requested.current;
+    requested.current = { key, cliDefault };
+    if (previous?.key === key && (!cliDefault || previous.cliDefault)) return;
+    // 同一网关恢复 CLI 默认时，先撤掉原列表，以免仍按原模型选强度。
+    setLoaded(undefined);
     load(key, false);
-  }, [key, load]);
+  }, [key, cliDefault, load]);
   const refresh = useCallback(() => {
     if (!key) return;
     setLoaded(undefined);
     load(key, true);
   }, [key, load]);
   // 配置变了、新列表还没到：按还在读显示，不拿上一个网关的列表给人选
-  return { data: loaded && loaded.key === key ? loaded.data : undefined, refresh };
+  return {
+    data: loaded && loaded.key === key ? loaded.data : undefined,
+    refresh,
+    saving: saving > 0,
+    onSaving: (busy) => setSaving((count) => count + (busy ? 1 : -1)),
+  };
 }
 
 /**
@@ -437,6 +458,8 @@ function FieldsSection({
     field.id in draft ? draft[field.id]! : field.value;
   const modelField = fields.find((field) => field.id === "model");
   const model = modelField && valueOf(modelField);
+  const waitingForModel =
+    models.saving || model !== modelField?.value || (hasPicker && !models.data);
   const levels = effortChoices(models.data, typeof model === "string" ? model.trim() : "");
   const edit = (field: RuntimeConfigField, value: FieldValue) =>
     setDraft((current) => ({ ...current, [field.id]: value }));
@@ -456,9 +479,16 @@ function FieldsSection({
     save(async () => {
       const now = latest.current.fields.find((item) => item.id === field.id)?.value ?? null;
       if (now === value) return false;
-      const next = await api.updateRuntimeFields(provider, { [field.id]: value });
-      latest.current = next.config;
-      onSaved(next);
+      // 清除模型可能还排在本组其他字段后面，等整组保存完成再按新模型选强度。
+      const savingCodexAccess = provider === "codex" && group === "access";
+      if (savingCodexAccess) models.onSaving(true);
+      try {
+        const next = await api.updateRuntimeFields(provider, { [field.id]: value });
+        latest.current = next.config;
+        onSaved(next);
+      } finally {
+        if (savingCodexAccess) models.onSaving(false);
+      }
     });
   };
   const text = (value: string) => (value.trim() ? value : null);
@@ -492,10 +522,13 @@ function FieldsSection({
           const value = valueOf(field);
           const codexEffort = provider === "codex" && field.id === "model_reasoning_effort";
           // 只给出 Server 能保存、当前模型能用的档位。切模型不自动改写全局强度。
-          const choices =
-            codexEffort && levels.perModel
-              ? field.options?.filter((level) => levels.efforts.includes(level))
-              : field.options;
+          let choices = field.options;
+          if (codexEffort) {
+            if (levels.perModel)
+              choices = choices?.filter((level) => levels.efforts.includes(level));
+            // 默认模型读取失败时仍可以清除原值，重新读取成功后再选具体档位。
+            else if (!model && (models.data?.error || !models.data?.models.length)) choices = [];
+          }
           const unsupported =
             codexEffort &&
             levels.perModel &&
@@ -549,7 +582,7 @@ function FieldsSection({
               <Select
                 aria-labelledby={labelId}
                 value={typeof value === "string" ? value : ""}
-                disabled={!field.editable}
+                disabled={!field.editable || (codexEffort && waitingForModel)}
                 options={[
                   {
                     value: "",

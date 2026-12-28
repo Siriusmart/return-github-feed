@@ -12,6 +12,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { failureClass } from "@superhive/protocol";
 import { buildApp, type BuildAppOptions } from "./app.js";
+import { readCliEffort } from "./cli-effort.js";
 import { SecretBox } from "./im/secret-box.js";
 import { RuntimeCredentialStore } from "./runtime-credentials.js";
 import { RuntimeProfileStore } from "./runtime-profiles.js";
@@ -1669,6 +1670,96 @@ describe("local agent routes", () => {
     expect((await open()).cliEffort.layers[0].effort).toBe("high");
     expect(listModels).toHaveBeenCalledTimes(1);
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("previews the same Copilot project effort as the created agent without caching it with models", async () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-copilot-")));
+    try {
+      const cwd = path.join(home, "project");
+      const project = path.join(cwd, ".github", "copilot");
+      mkdirSync(path.join(home, ".copilot"));
+      mkdirSync(path.join(cwd, ".git"), { recursive: true });
+      mkdirSync(project, { recursive: true });
+      writeFileSync(path.join(home, ".copilot", "settings.json"), '{"effortLevel":"high"}');
+      writeFileSync(path.join(project, "settings.json"), '{"effortLevel":"low"}');
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [{ id: "model" }],
+        efforts: ["low", "high"],
+      }));
+      const { app, owner } = await setup({
+        listModels,
+        home: () => home,
+        settingsDir: path.join(home, "agents"),
+        readCliEffort: (provider, options) => readCliEffort(provider, { ...options, env: {} }),
+      });
+      const provider = "copilot";
+      const preview = async (dir?: string) =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/local/launch-models",
+            headers: owner,
+            payload: { provider, cwd: dir },
+          })
+        ).json().cliEffort;
+      expect((await preview()).layers[0].effort).toBe("high");
+      const launch = await preview(cwd);
+      expect(launch.layers[0]).toMatchObject({ effort: "low", condition: "trusted" });
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider, name: "fixture", access: "workspace", cwd },
+      });
+      expect(created.statusCode).toBe(201);
+      const saved = await app.inject({
+        method: "GET",
+        url: `/api/local/agents/${created.json().agent.id}/models`,
+        headers: owner,
+      });
+      expect(saved.json().cliEffort).toEqual(launch);
+      expect((await preview()).layers[0].effort).toBe("high");
+      expect(listModels).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("discards the cached Codex default when the trusted project stops overriding the model", async () => {
+    const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-default-")));
+    try {
+      let override: string | undefined = "astra";
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [{ id: override ?? "small", isDefault: true }],
+        efforts: ["high", "ultra"],
+      }));
+      const { app, owner } = await setup({
+        listModels,
+        readCliEffort: () => ({
+          fallback: "model",
+          layers: [],
+          ...(override ? { defaultModel: override } : {}),
+        }),
+      });
+      const preview = async () =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/local/launch-models",
+            headers: owner,
+            payload: { provider: "codex", cwd },
+          })
+        ).json();
+      expect((await preview()).models[0].id).toBe("astra");
+      override = undefined;
+      expect((await preview()).models[0].id).toBe("small");
+      expect((await preview()).models[0].id).toBe("small");
+      expect(listModels).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it("previews fresh CLI effort defaults in the launch form without a working directory", async () => {

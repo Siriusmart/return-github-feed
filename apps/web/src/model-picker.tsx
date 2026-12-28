@@ -657,7 +657,7 @@ export function RetryModelDialog({
     load ? undefined : { source: "preset", models: [], efforts: [] },
   );
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("");
+  const [selectedEffort, setEffort] = useState("");
 
   // 调用方常传内联函数（每次渲染都是新的）：effect 依赖它会每渲染一次就重拉一遍、让 Server 起一次 CLI 子进程
   // （issue #24）。用 ref 取最新的 load，只在打开时和点刷新时拉
@@ -696,7 +696,12 @@ export function RetryModelDialog({
   const picked = model.trim();
   // 能只换思考强度：模型不选时按它设置里的模型列档位
   const effortModel = picked || currentModel || "";
-  const ready = Boolean(picked || effort);
+  const effort = data?.efforts.length ? selectedEffort : "";
+  // 「不换」会让 Bridge 沿用成员的档位。只换模型、刷新后也要校验实际传递的值。
+  const levels = effortChoices(data, effortModel);
+  const effective = effort || currentEffort;
+  const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
+  const ready = !!data && !!(picked || effort) && !incompatible;
   const submitLabel =
     picked && effort
       ? t("用 {0}（{1}）重试", { 0: picked, 1: effortLabel(effort) })
@@ -759,6 +764,20 @@ export function RetryModelDialog({
                 defaultLabel={t("不换")}
                 current={currentEffort}
               />
+              {!effort && incompatible && (
+                <p className="agent-mcp-hint" role="status">
+                  {levels.efforts.length
+                    ? t("当前模型不支持成员设置中的 {0}，请为这次重试另选一档。", {
+                        0: effortLabel(effective),
+                      })
+                    : t(
+                        "当前模型不能使用成员设置中的 {0}。请换个模型，或先在成员设置里改为「跟随 CLI」。",
+                        {
+                          0: effortLabel(effective),
+                        },
+                      )}
+                </p>
+              )}
             </div>
           )}
           <div className="dialog-actions">

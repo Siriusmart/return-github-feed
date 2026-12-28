@@ -77,6 +77,22 @@ describe("resolveCodexConfig", () => {
     expect(resolveCodexConfig({ home, systemDir, env, cwd }).model).toBe("managed");
   });
 
+  it("checks trust for each project layer when the repository and a subdirectory disagree", () => {
+    const { home, systemDir, repo, cwd, env } = fixture();
+    const user = path.join(home, ".codex", "config.toml");
+    write(path.join(repo, ".codex", "config.toml"), 'model = "repo-model"\n');
+    write(path.join(cwd, ".codex", "config.toml"), 'model = "local-model"\n');
+    const trust = (dir: string, level: string) =>
+      `[projects.${JSON.stringify(dir)}]\ntrust_level = "${level}"\n`;
+    const read = () => resolveCodexConfig({ home, systemDir, env, cwd }).model;
+    write(user, GATEWAY + trust(repo, "trusted") + trust(cwd, "untrusted"));
+    expect(read()).toBe("repo-model");
+    write(user, GATEWAY + trust(cwd, "trusted"));
+    expect(read()).toBe("local-model");
+    write(path.join(cwd, ".codex", "config.toml"), 'model_reasoning_effort = "high"\n');
+    expect(read()).toBe("gpt-6.1-sol");
+  });
+
   it("ignores project config when the project is not trusted", () => {
     const { home, systemDir, repo, cwd, env } = fixture();
     write(path.join(home, ".codex", "config.toml"), GATEWAY);

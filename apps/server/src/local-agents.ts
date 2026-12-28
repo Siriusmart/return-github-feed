@@ -1580,23 +1580,17 @@ export class LocalAgentSupervisor {
     const id = this.resolvedProfile(profileId);
     const cwd =
       workspace &&
-      (provider === "claude" || provider === "codex" || (provider === "gemini" && id !== "cli"))
+      (provider === "claude" ||
+        provider === "codex" ||
+        provider === "copilot" ||
+        (provider === "gemini" && id !== "cli"))
         ? resolveWorkspace(workspace)
         : null;
     this.profileEnv(provider, profileId, cwd);
-    if (id === "cli") {
-      if (!cwd) {
-        const list = await this.runtimeModels(provider, refresh);
-        return this.withCliEffort(list, { provider, cwd: null });
-      }
-      const target = { provider, cwd };
-      const { key, cwd: resolved } = this.modelsKey(target);
-      const list = await this.cachedModels(provider, key, resolved, refresh);
-      return this.withCliEffort(this.withCatalog(list, provider), target);
-    }
+    if (id === "cli") return this.cliModels({ provider, cwd }, refresh);
     const target = this.modelsKey({ provider, profileId: id, cwd });
     return this.withCatalog(
-      await this.cachedModels(provider, target.key, target.cwd, refresh, id),
+      await this.cachedModels(provider, target.key, target.cwd, refresh, { profileId: id }),
       provider,
     );
   }
@@ -1617,10 +1611,7 @@ export class LocalAgentSupervisor {
           ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
           : undefined,
       );
-    const { key, cwd } = this.modelsKey(config);
-    // 补资料库信息和 CLI 配置的强度：缓存里存的是 CLI 原样返回的列表
-    const list = await this.cachedModels(provider, key, cwd, refresh);
-    return this.withCliEffort(this.withCatalog(list, provider), config);
+    return this.cliModels(config, refresh);
   }
 
   /**
@@ -1634,9 +1625,8 @@ export class LocalAgentSupervisor {
     const cwd =
       provider === "claude" || provider === "codex"
         ? (this.options.home?.() ?? homeDirectory())
-        : undefined;
-    const key = cwd ? `${provider}\u0000${cwd}` : provider;
-    return this.withCatalog(await this.cachedModels(provider, key, cwd, refresh), provider);
+        : null;
+    return this.cliModels({ provider, cwd }, refresh, false);
   }
 
   /**
@@ -1654,10 +1644,12 @@ export class LocalAgentSupervisor {
     key: string,
     cwd: string | undefined,
     refresh: boolean,
-    profileId?: string,
+    options: { profileId?: string; codexModel?: string | undefined },
   ): Promise<LocalAgentModelsResponse> {
+    const { profileId } = options;
+    // 模型列表会标记 Codex 当前的默认模型。清掉配置后也要重拉，不能沿用旧标记。
+    let project = options.codexModel ?? "";
     // Gemini 项目的认证策略也会使预览失效，包括设置文件的创建、替换和删除。
-    let project = "";
     if (provider === "gemini" && profileId && cwd) {
       try {
         const info = statSync(path.join(cwd, ".gemini", "settings.json"), { bigint: true });
@@ -1698,18 +1690,31 @@ export class LocalAgentSupervisor {
    * 补上「不指定强度时 CLI 自己会用哪一档」的依据：每次现读 CLI 配置（几个小文件），不跟列表一起缓存，
    * 改完配置重新打开就能看到。按 Agent 的工作目录读项目级配置，目录用不了就按主目录，和启动时一样
    */
-  private withCliEffort(
-    list: LocalAgentModelsResponse,
+  private async cliModels(
     config: Pick<LocalAgentConfig, "provider" | "cwd">,
-  ): LocalAgentModelsResponse {
-    if (list.efforts.length === 0) return list;
+    refresh: boolean,
+    includeEffort = true,
+  ): Promise<LocalAgentModelsResponse> {
+    const { provider } = config;
+    const target = this.modelsKey(config);
     const home = this.options.home?.();
-    const cwd = checkCwd(config.cwd, home)?.to ?? config.cwd ?? undefined;
-    const cliEffort = (this.options.readCliEffort ?? readCliEffort)(config.provider, {
-      ...(cwd ? { cwd } : {}),
-      ...(home ? { home } : {}),
-    });
-    return cliEffort ? { ...list, cliEffort } : list;
+    // Copilot 的模型目录共用，但默认思考强度可以由项目覆盖。
+    const cwd =
+      provider === "copilot" ? (checkCwd(config.cwd, home)?.to ?? config.cwd) : target.cwd;
+    const cliEffort =
+      provider === "codex" || (includeEffort && supportsReasoningEffort(provider))
+        ? (this.options.readCliEffort ?? readCliEffort)(provider, {
+            ...(cwd ? { cwd } : {}),
+            ...(home ? { home } : {}),
+          })
+        : undefined;
+    const list = this.withCatalog(
+      await this.cachedModels(provider, target.key, target.cwd, refresh, {
+        codexModel: provider === "codex" ? cliEffort?.defaultModel : undefined,
+      }),
+      provider,
+    );
+    return includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
   }
 
   /** 固定来源按配置版本区分，Gemini 还受项目认证策略约束。终端的 Claude、Codex 按工作目录。 */

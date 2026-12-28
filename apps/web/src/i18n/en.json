@@ -2194,6 +2194,8 @@
   "思考强度": "Reasoning effort",
   "当前模型不支持 {0}，可能跑不起来，请换一档。": "The current model doesn't support {0} and may fail to run. Pick another level.",
   "这个模型不能调思考强度。": "This model has no adjustable reasoning effort.",
+  "当前模型不支持成员设置中的 {0}，请为这次重试另选一档。": "This model doesn't support the agent's {0} setting. Pick a different level for this retry.",
+  "当前模型不能使用成员设置中的 {0}。请换个模型，或先在成员设置里改为「跟随 CLI」。": "This model can't use the agent's {0} setting. Choose another model or select Follow CLI in the agent's settings first.",
   "正在向 CLI 读取模型列表，通常要几秒…": "Reading the model list from the CLI, usually takes a few seconds…",
   "能用哪几档取决于模型，以 CLI 实际接受的为准。": "Available levels depend on the model; the CLI has the final say.",
   "用 {0}（{1}）重试": "Retry with {0} ({1})",

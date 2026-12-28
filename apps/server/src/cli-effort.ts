@@ -275,18 +275,18 @@ export function readCodexEffort(options: CliEffortOptions = {}): CliEffortConfig
     const dir = path.resolve(options.cwd);
     const root = projectRoot(dir);
     const table = record(user?.projects);
-    const trusted = [dir, root, root ? mainRepoRoot(root) : undefined].some(
-      (at) => at && record(table?.[at])?.trust_level === "trusted",
-    );
-    if (trusted) {
-      for (let at = dir; ; at = path.dirname(at)) {
+    const trust = (at: string | undefined) => at && record(table?.[at])?.trust_level;
+    // 与 Bridge 的 codex-models 一致，每层先看该目录的明确设置，再看仓库及所属主仓库。
+    const repoTrust = trust(root) ?? (root && trust(mainRepoRoot(root)));
+    for (let at = dir; ; at = path.dirname(at)) {
+      if ((trust(at) ?? repoTrust) === "trusted") {
         const file = path.join(at, ".codex", "config.toml");
         if (path.resolve(file) !== path.resolve(userFile)) {
           const config = reader.read(file, parse);
           if (config) projects.push({ file, config });
         }
-        if (!root || at === root || path.dirname(at) === at) break;
       }
+      if (!root || at === root || path.dirname(at) === at) break;
     }
   }
 
@@ -298,20 +298,22 @@ export function readCodexEffort(options: CliEffortOptions = {}): CliEffortConfig
     ...(system && systemDir ? [{ file: path.join(systemDir, "config.toml"), config: system }] : []),
   ];
   const layers: CliEffortLayer[] = [];
-  // 旧版 profile = "x"：项目配置里的 profile、profiles 不算
+  // 可信项目的 model 与 model_reasoning_effort 都按同一组配置层解析。
+  // 旧版 profile = "x" 覆盖顶层设置，项目配置里的 profile、profiles 不算。
   const nonProject = stack.filter((entry) => !projects.includes(entry));
   const profileName = nonProject.map(({ config }) => str(config.profile)).find(Boolean);
+  let profileModel: string | undefined;
   if (profileName) {
     for (const { file, config } of nonProject) {
       const profile = record(record(config.profiles)?.[profileName]);
+      profileModel ??= str(profile?.model);
       const effort = codexEffort(profile?.model_reasoning_effort);
-      if (effort) {
+      if (effort && !layers.length) {
         layers.push({
           source: `${reader.display(file)} [profiles.${profileName}]`,
           kind: "file",
           effort,
         });
-        break;
       }
     }
   }
@@ -319,7 +321,7 @@ export function readCodexEffort(options: CliEffortOptions = {}): CliEffortConfig
     const effort = codexEffort(config.model_reasoning_effort);
     if (effort) layers.push({ source: reader.display(file), kind: "file", effort });
   }
-  const model = nonProject.map(({ config }) => str(config.model)).find(Boolean);
+  const model = profileModel ?? stack.map(({ config }) => str(config.model)).find(Boolean);
   return {
     layers,
     ...(model ? { defaultModel: model.slice(0, 200) } : {}),

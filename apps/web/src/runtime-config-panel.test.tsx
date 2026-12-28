@@ -492,6 +492,181 @@ describe("RuntimeConfigPanel keeps focus in place", () => {
 });
 
 describe("RuntimeConfigPanel model pickers", () => {
+  const codexLevels = ["low", "high", "ultra", "persistent"];
+  const codexResult = (model: string | null, effort: string | null = "ultra") => {
+    const settings = codexConfig(model);
+    settings.fields.push({
+      ...modelField("model_reasoning_effort", effort),
+      kind: "select",
+      options: codexLevels,
+    });
+    return result("codex", settings);
+  };
+  const codexModels = (current: string): LocalAgentModelsResponse => ({
+    source: "runtime",
+    efforts: codexLevels,
+    models: [
+      { id: "astra", isDefault: current === "astra", efforts: codexLevels },
+      { id: "small", isDefault: current === "small", efforts: ["low", "high"] },
+    ],
+  });
+  const effortPicker = () => screen.getByRole<HTMLButtonElement>("combobox", { name: "推理强度" });
+  async function clearCodexModel(client: ReturnType<typeof api>) {
+    client.runtimeConfig.mockResolvedValue(codexResult("astra"));
+    render(<RuntimeConfigPanel api={client} provider="codex" />);
+    fireEvent.click(await screen.findByRole("combobox", { name: "模型" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^（CLI 默认）/ }));
+    expect(client.updateRuntimeFields).toHaveBeenCalledWith("codex", { model: null });
+  }
+
+  it("waits for the actual CLI default before allowing a new global Codex effort", async () => {
+    const client = api("codex");
+    let saved!: (value: RuntimeConfigResult) => void;
+    let refreshed!: (value: LocalAgentModelsResponse) => void;
+    client.updateRuntimeFields.mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    client.runtimeModels
+      .mockResolvedValueOnce(codexModels("astra"))
+      .mockImplementationOnce(() => new Promise((r) => (refreshed = r)));
+    await clearCodexModel(client);
+    expect(effortPicker().disabled).toBe(true);
+    expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+    tab("行为");
+    tab("接入");
+    expect(effortPicker().disabled).toBe(true);
+    await act(async () => saved(codexResult(null)));
+    expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+    expect(effortPicker().disabled).toBe(true);
+    await act(async () => refreshed(codexModels("small")));
+    expect(screen.getByText(/当前模型不支持 ultra/)).toBeTruthy();
+    fireEvent.click(effortPicker());
+    expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+    expect(screen.getByRole("option", { name: "Ultra" }).getAttribute("aria-disabled")).toBe(
+      "true",
+    );
+    expect(client.updateRuntimeFields).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    expect(client.updateRuntimeFields).toHaveBeenLastCalledWith("codex", {
+      model_reasoning_effort: "high",
+    });
+  });
+
+  it("keeps the saved model and its efforts if clearing the model fails", async () => {
+    const client = api("codex");
+    client.runtimeModels.mockResolvedValue(codexModels("astra"));
+    client.updateRuntimeFields.mockRejectedValueOnce(new Error("无法保存模型"));
+    await clearCodexModel(client);
+    await screen.findByText(/保存失败：无法保存模型/);
+    expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+    fireEvent.click(effortPicker());
+    expect(screen.getByRole("option", { name: /persistent/ })).toBeTruthy();
+  });
+
+  it("waits across tabs when clearing the model is queued behind a previous field save", async () => {
+    const client = api("codex");
+    let saved!: (value: RuntimeConfigResult) => void;
+    client.runtimeConfig.mockResolvedValue(codexResult("astra"));
+    client.runtimeModels
+      .mockResolvedValueOnce(codexModels("astra"))
+      .mockResolvedValueOnce(codexModels("small"));
+    client.updateRuntimeFields
+      .mockImplementationOnce(() => new Promise((r) => (saved = r)))
+      .mockResolvedValueOnce(codexResult(null, "high"));
+    render(<RuntimeConfigPanel api={client} provider="codex" />);
+    fireEvent.click(await screen.findByRole("combobox", { name: "推理强度" }));
+    fireEvent.click(await screen.findByRole("option", { name: /high/ }));
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /^（CLI 默认）/ }));
+    tab("行为");
+    tab("接入");
+    expect(effortPicker().disabled).toBe(true);
+    expect(client.updateRuntimeFields).toHaveBeenCalledTimes(1);
+    await act(async () => saved(codexResult("astra", "high")));
+    expect(client.updateRuntimeFields).toHaveBeenLastCalledWith("codex", { model: null });
+    fireEvent.click(effortPicker());
+    expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+  });
+
+  it.each(["error", "empty"])(
+    "only allows clearing an override after a missing CLI default (%s), then retries",
+    async (reason) => {
+      const client = api("codex");
+      client.updateRuntimeFields
+        .mockResolvedValueOnce(codexResult(null))
+        .mockResolvedValueOnce(codexResult(null, null));
+      client.runtimeModels
+        .mockResolvedValueOnce(codexModels("astra"))
+        .mockImplementationOnce(async () => {
+          if (reason === "error") throw new Error("读取失败");
+          return { source: "runtime", models: [], efforts: codexLevels };
+        })
+        .mockResolvedValueOnce(codexModels("small"));
+      await clearCodexModel(client);
+      await waitFor(() => expect(effortPicker().disabled).toBe(false));
+      fireEvent.click(effortPicker());
+      const selectable = screen
+        .getAllByRole("option")
+        .filter((item) => !item.hasAttribute("aria-disabled"));
+      expect(selectable.map((item) => item.textContent)).toEqual(["（CLI 默认）"]);
+      fireEvent.click(selectable[0]!);
+      expect(client.updateRuntimeFields).toHaveBeenLastCalledWith("codex", {
+        model_reasoning_effort: null,
+      });
+      await waitFor(() => expect(effortPicker().textContent).toContain("（CLI 默认）"));
+      fireEvent.click(screen.getByRole("button", { name: "刷新模型列表" }));
+      await waitFor(() => expect(effortPicker().disabled).toBe(false));
+      fireEvent.click(effortPicker());
+      expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+      expect(screen.getByRole("option", { name: /high/ })).toBeTruthy();
+      expect(client.updateRuntimeFields).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("reuses the model list when picking explicit models and refreshes on restoring the default", async () => {
+    const client = api("codex");
+    client.runtimeConfig.mockResolvedValue(codexResult(null));
+    client.runtimeModels
+      .mockResolvedValueOnce(codexModels("astra"))
+      .mockResolvedValueOnce(codexModels("small"));
+    client.updateRuntimeFields
+      .mockResolvedValueOnce(codexResult("small"))
+      .mockResolvedValueOnce(codexResult("astra"))
+      .mockResolvedValueOnce(codexResult(null));
+    render(<RuntimeConfigPanel api={client} provider="codex" />);
+    async function pick(name: RegExp) {
+      fireEvent.click(await screen.findByRole("combobox", { name: "模型" }));
+      fireEvent.click(await screen.findByRole("option", { name }));
+      await waitFor(() => expect(effortPicker().disabled).toBe(false));
+    }
+    await pick(/^small$/);
+    await pick(/^astra$/);
+    expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+    await pick(/^（CLI 默认）/);
+    expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/当前模型不支持 ultra/)).toBeTruthy();
+  });
+
+  it("rechecks a cleared model on returning to access and ignores a stale model request", async () => {
+    const client = api("codex");
+    let saved!: (value: RuntimeConfigResult) => void;
+    let stale!: (value: LocalAgentModelsResponse) => void;
+    client.updateRuntimeFields.mockImplementationOnce(() => new Promise((r) => (saved = r)));
+    client.runtimeModels
+      .mockResolvedValueOnce(codexModels("astra"))
+      .mockImplementationOnce(() => new Promise((r) => (stale = r)))
+      .mockResolvedValueOnce(codexModels("small"));
+    await clearCodexModel(client);
+    fireEvent.click(screen.getByRole("button", { name: "刷新模型列表" }));
+    tab("行为");
+    await act(async () => saved(codexResult(null)));
+    expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+    tab("接入");
+    await screen.findByText(/当前模型不支持 ultra/);
+    expect(client.runtimeModels).toHaveBeenCalledTimes(3);
+    await act(async () => stale(codexModels("astra")));
+    fireEvent.click(effortPicker());
+    expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+  });
+
   it.each(["gpt-6", null])(
     "filters Codex efforts for model %s, keeps the old global value visible and saves raw values",
     async (model) => {
