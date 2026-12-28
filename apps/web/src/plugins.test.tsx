@@ -126,6 +126,8 @@ function localPlugin(patch: Partial<LocalPlugin> = {}): LocalPlugin {
     id: "dice",
     name: "骰子",
     version: "0.2.0",
+    revision: "dice-r1",
+    approvalVersion: "s1",
     description: "掷骰子",
     dir: "/data/plugins/dice",
     requested: ["members:read", "composer:write"],
@@ -383,6 +385,7 @@ describe("设置 · 插件", () => {
       grantPlugin: async (_, approval) => {
         plugin = {
           ...plugin,
+          approvalVersion: `saved-${version}`,
           state: "enabled",
           grant: {
             rooms: approval!.rooms,
@@ -429,7 +432,11 @@ describe("设置 · 插件", () => {
     // 整组放在 disabled 的 fieldset 里
     expect(screen.getByRole("checkbox", { name: "Claude Code" }).matches(":disabled")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "批准" }));
-    await waitFor(() => expect(api.grantPlugin).toHaveBeenCalledWith("dice"));
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "dice-r1",
+      approvalVersion: "s1",
+      previous: null,
+    });
     await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(2));
   });
 
@@ -443,7 +450,13 @@ describe("设置 · 插件", () => {
     render(<PluginsSettingsPanel api={api} />);
     expect(await screen.findByText("新增")).toBeTruthy();
     expect(screen.getByText("新版本多申请了权限，重新批准前整个插件停用。")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "重新批准" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重新批准" }));
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "dice-r1",
+      approvalVersion: "s1",
+      previous: "x",
+    });
+    await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(2));
   });
 
   it("撤销要确认；逐个勾选运行时写入 MCP", async () => {
@@ -543,7 +556,7 @@ describe("设置 · 插件", () => {
     fireEvent.click(screen.getByRole("button", { name: "安装" }));
     await waitFor(() => expect(api.installPlugin).toHaveBeenCalledWith("kanban"));
     expect(
-      await screen.findByText("已下载到本机插件目录，请核对下方权限后批准启用。"),
+      (await screen.findByText(/按房间启用。默认只有房主/)).closest(".plugin-row.highlighted"),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "批准并启用" })).toBeTruthy();
   });
@@ -694,7 +707,12 @@ it("limits default access to the owner and drops write permissions when read acc
     guest: [],
     guestAgent: [],
   };
-  expect(save).toHaveBeenCalledWith({ revision: "r1", previous: null, rooms: [scope] });
+  expect(save).toHaveBeenCalledWith({
+    revision: "r1",
+    approvalVersion: "s1",
+    previous: null,
+    rooms: [scope],
+  });
   fireEvent.click(screen.getByLabelText("房主的 Agent · 新建"));
   apply();
   expect(save.mock.calls[1]![0].rooms).toEqual([{ ...scope, agent: ["read", "create"] }]);
@@ -737,6 +755,7 @@ it("requires a fresh decision per room on upgrade without carrying over guest gr
   fireEvent.click(screen.getByText("重新批准"));
   expect(save).toHaveBeenCalledWith({
     revision: "after",
+    approvalVersion: "s1",
     previous: grant.grantedAt,
     rooms: [{ ...grant.rooms[0], guest: [] }],
   });
@@ -760,4 +779,244 @@ it("discards unsaved access when a new room reuses the same id", () => {
   rerender(editor(createdAt));
   fireEvent.click(screen.getByText("批准并启用"));
   expect(save.mock.calls[0]![0].rooms).toMatchObject([{ roomId: "lab", createdAt, guest: [] }]);
+});
+
+describe("从插件管理页导入和打开", () => {
+  const rooms = ["general", "lab"].map((id) => ({
+    id,
+    name: id,
+    createdAt: "2026-12-01T00:00:00.000Z",
+  }));
+
+  it("同 ID 重导入期间不能审批，列表返回前已显示新权限，核对后只批准新清单", async () => {
+    const api = settingsApi([localPlugin({ requested: [] })]);
+    const plugin = localPlugin({
+      revision: "new",
+      approvalVersion: "s2",
+      guests: true,
+      requested: ["room:read"],
+    });
+    const refreshed = { dir: "/plugins", mcpProviders: [], plugins: [plugin] };
+    render(<PluginsSettingsPanel api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "导入插件" }));
+    fireEvent.click(screen.getByRole("tab", { name: "从本地导入" }));
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    api.plugins.mockImplementationOnce(async () => {
+      await pending;
+      return refreshed;
+    });
+    api.importPluginZip.mockResolvedValue({
+      plugin,
+      installedFrom: { version: plugin.version },
+      updated: true,
+    });
+    const approve = () => screen.getByRole("button", { name: "批准" });
+    fireEvent.change(screen.getByLabelText("上传 .zip 插件包"), {
+      target: { files: [new File(["zip"], "dice.zip")] },
+    });
+    expect(approve().matches(":disabled")).toBe(true);
+    await screen.findByText(/已重新导入 骰子/);
+    expect(screen.queryByText("不申请任何权限")).toBeNull();
+    expect(screen.getByText("读取当前房间的消息")).toBeTruthy();
+    expect(screen.getByText("你和凭邀请进来的访客")).toBeTruthy();
+    fireEvent.click(approve());
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+    await act(async () => finish());
+    fireEvent.click(approve());
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "new",
+      approvalVersion: "s2",
+      previous: null,
+    });
+    await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(3));
+  });
+
+  it("导入后刷新失败锁住审批，手动刷新成功前不能提交", async () => {
+    const api = settingsApi([localPlugin({ requested: [] })]);
+    const plugin = localPlugin({ revision: "new", guests: true, requested: ["room:read"] });
+    render(<PluginsSettingsPanel api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "导入插件" }));
+    api.plugins.mockRejectedValueOnce(new Error("列表刷新失败"));
+    api.installPluginFromGitHub.mockResolvedValue({
+      plugin,
+      installedFrom: { version: plugin.version },
+      updated: true,
+    });
+    fireEvent.change(screen.getByLabelText("GitHub 仓库地址"), { target: { value: "alice/dice" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await screen.findByText(/列表刷新失败/);
+    const approve = () => screen.getByRole("button", { name: "批准" });
+    fireEvent.click(approve());
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+    expect(screen.getByText("读取当前房间的消息")).toBeTruthy();
+    api.plugins.mockResolvedValue({ dir: "/plugins", mcpProviders: [], plugins: [plugin] });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(approve().matches(":disabled")).toBe(false));
+    expect(screen.queryByText(/列表刷新失败/)).toBeNull();
+  });
+
+  it.each([{ revision: undefined }, { approvalVersion: undefined }])(
+    "缺少审批依据时不回退到按 ID 批准 %o",
+    async (missing) => {
+      const api = settingsApi([
+        localPlugin(missing),
+        localPlugin({ ...missing, id: "board", apiVersion: 2 }),
+      ]);
+      render(<PluginsSettingsPanel api={api} />);
+      fireEvent.click(await screen.findByRole("button", { name: "批准" }));
+      expect(screen.getAllByText(/无法核对插件清单/)).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: "批准并启用" })).toBeNull();
+      expect(api.grantPlugin).not.toHaveBeenCalled();
+    },
+  );
+
+  it("另一台设备重装同清单插件后清空未保存的访客权限，批准时使用新审批版本", async () => {
+    const plugin = localPlugin({ apiVersion: 2, guests: true });
+    const api = settingsApi([plugin]);
+    const current = { dir: "/plugins", mcpProviders: [], plugins: [plugin], rooms };
+    api.plugins.mockResolvedValue(current);
+    const { rerender } = render(<PluginsSettingsPanel api={api} version={0} />);
+    const guest = () => screen.getByLabelText("访客 · 查看") as HTMLInputElement;
+    fireEvent.click(await screen.findByLabelText("访客 · 查看"));
+    expect(guest().checked).toBe(true);
+    api.plugins.mockResolvedValue({ ...current, plugins: [{ ...plugin, approvalVersion: "s2" }] });
+    rerender(<PluginsSettingsPanel api={api} version={1} />);
+    await waitFor(() => expect(guest().checked).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "批准并启用" }));
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "dice-r1",
+      approvalVersion: "s2",
+      previous: null,
+      rooms: [expect.objectContaining({ roomId: "general", guest: [] })],
+    });
+    await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(3));
+  });
+
+  it("跨设备刷新失败时也锁住 v2 审批，保留草稿，清单更新后重置草稿", async () => {
+    const plugin = localPlugin({ apiVersion: 2, guests: true });
+    const api = settingsApi([]);
+    const current = { dir: "/plugins", mcpProviders: [], plugins: [plugin], rooms };
+    api.plugins.mockResolvedValue(current);
+    const { rerender } = render(<PluginsSettingsPanel api={api} version={0} />);
+    const guest = () => screen.getByLabelText("访客 · 查看") as HTMLInputElement;
+    fireEvent.click(await screen.findByLabelText("访客 · 查看"));
+    api.plugins.mockRejectedValueOnce(new Error("离线"));
+    rerender(<PluginsSettingsPanel api={api} version={1} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("刷新");
+    expect(guest().checked).toBe(true);
+    const approve = () => screen.getByRole("button", { name: "批准并启用" });
+    expect(approve().matches(":disabled")).toBe(true);
+    fireEvent.click(approve());
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+    api.plugins.mockResolvedValue({ ...current, plugins: [{ ...plugin, revision: "different" }] });
+    rerender(<PluginsSettingsPanel api={api} version={2} />);
+    await waitFor(() => expect(approve().matches(":disabled")).toBe(false));
+    expect(guest().checked).toBe(false);
+    expect(api.pluginMarket).not.toHaveBeenCalled();
+  });
+
+  it("已打开市场时同步另一台设备上的安装状态", async () => {
+    const api = settingsApi([]);
+    const { rerender } = render(<PluginsSettingsPanel api={api} version={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: "浏览插件市场" }));
+    await screen.findByText("任务看板");
+    const market = sampleMarket();
+    market.plugins[0]!.status = "installed";
+    api.pluginMarket.mockResolvedValue(market);
+    rerender(<PluginsSettingsPanel api={api} version={1} />);
+    await screen.findByRole("button", { name: "去管理" });
+    expect(api.pluginMarket).toHaveBeenCalledTimes(2);
+  });
+
+  it("已有插件时可直接导入，配对设备只显示 GitHub 和 ZIP，无需请求市场", async () => {
+    const api = settingsApi([localPlugin()]);
+    api.mode = "device";
+    render(<PluginsSettingsPanel api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "导入插件" }));
+    expect(screen.getByRole("textbox", { name: "GitHub 仓库地址" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /已安装/ }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(screen.getByRole("tab", { name: "从本地导入" }));
+    expect(screen.queryByLabelText("本地插件文件夹路径")).toBeNull();
+    expect(screen.queryByText("打开插件目录")).toBeNull();
+    expect(screen.getByText(/1 MiB/).textContent).toContain("5 MiB");
+    const file = new File(["zip"], "demo.zip", { type: "application/zip" });
+    fireEvent.change(screen.getByLabelText("上传 .zip 插件包"), { target: { files: [file] } });
+    await screen.findByText(/已导入 压缩包插件/);
+    expect(api.importPluginZip).toHaveBeenCalledWith(file);
+    expect(api.pluginMarket).not.toHaveBeenCalled();
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("上传 .zip 插件包")).toBeNull();
+  });
+
+  it("只在批准成功后打开所选房间，未授权房间和同名重建的房间不显示入口", async () => {
+    let plugin = localPlugin({ apiVersion: 2, revision: "v2", guests: true });
+    let currentRooms = rooms;
+    const openPlugin = vi.fn(() => true);
+    const api: LocalPluginsApi = {
+      ...settingsApi([]),
+      plugins: async () => ({
+        dir: "/plugins",
+        mcpProviders: [],
+        plugins: [plugin],
+        rooms: currentRooms,
+      }),
+      grantPlugin: vi.fn(async (_, approval) => {
+        plugin = {
+          ...plugin,
+          approvalVersion: plugin.grant ? "s3" : "s2",
+          state: "enabled",
+          grant: {
+            revision: approval.revision,
+            rooms: approval.rooms,
+            version: "0.2.0",
+            grantedAt: plugin.grant ? "later" : "now",
+            permissions: plugin.requested,
+          },
+        };
+        return plugin;
+      }),
+    };
+    render(<PluginsSettingsPanel api={api} openPlugin={openPlugin} />);
+    const select = async (name: string) => {
+      fireEvent.click(await screen.findByRole("combobox", { name: "启用房间" }));
+      fireEvent.click(screen.getByRole("option", { name: new RegExp("#" + name) }));
+    };
+    await select("lab");
+    expect(screen.getByText(/默认只有房主/)).toBeTruthy();
+    expect(screen.queryByText("去房间打开")).toBeNull();
+    fireEvent.click(screen.getByText("批准并启用"));
+    const open = await screen.findByRole("button", { name: "去房间打开" });
+    expect(openPlugin).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    expect(openPlugin).toHaveBeenCalledWith("dice", rooms[1]);
+    expect(api.grantPlugin).toHaveBeenCalledOnce();
+    expect(screen.getByText("已在 #lab 启用，面板在右侧栏「插件」。")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("访客 · 查看"));
+    expect(screen.queryByText("去房间打开")).toBeNull();
+    fireEvent.click(screen.getByText("保存权限"));
+    await screen.findByText("去房间打开");
+    await select("general");
+    expect(screen.queryByText("去房间打开")).toBeNull();
+    await select("lab");
+    currentRooms = rooms.map((r) => ({ ...r, createdAt: "2026-12-02T00:00:00.000Z" }));
+    fireEvent.click(screen.getByText("刷新"));
+    await waitFor(() => expect(screen.queryByText("去房间打开")).toBeNull());
+  });
+
+  it("旧版面板批准后在当前房间打开，纯 MCP 插件不显示打开入口", async () => {
+    const openPlugin = vi.fn(() => true);
+    const api = settingsApi([
+      localPlugin({ state: "enabled" }),
+      localPlugin({ id: "mcp-only", name: "工具", state: "enabled", panels: [], commands: [] }),
+      localPlugin({ id: "pending", name: "待审批" }),
+    ]);
+    render(<PluginsSettingsPanel api={api} openPlugin={openPlugin} />);
+    fireEvent.click(await screen.findByRole("button", { name: "去房间打开" }));
+    expect(openPlugin).toHaveBeenCalledWith("dice");
+    expect(screen.getByText(/批准后在所有房间/)).toBeTruthy();
+    expect(api.grantPlugin).not.toHaveBeenCalled();
+  });
 });

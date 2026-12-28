@@ -842,6 +842,258 @@ describe("App mention autocomplete", () => {
     expect(document.querySelector(".connection")?.classList.contains("online")).toBe(true);
   });
 
+  async function showPluginSettings(roomId: string, pinned: boolean) {
+    const target = roomSummary(roomId);
+    const plugin: PluginSummary = {
+      id: "kanban",
+      name: "任务看板",
+      apiVersion: 2,
+      version: "1.0.0",
+      revision: "r1",
+      description: "",
+      permissions: [],
+      commands: [],
+      pinned,
+      panels: [
+        { id: "main", title: "任务", entry: "main.html" },
+        { id: "board", title: "看板", entry: "board.html", placement: "side-tab" },
+      ],
+    };
+    const previousFetch = fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins"))
+          return jsonResponse({
+            dir: "/plugins",
+            rooms: [target],
+            mcpProviders: [],
+            plugins: [
+              {
+                ...plugin,
+                approvalVersion: "s1",
+                requested: [],
+                guests: false,
+                state: "enabled",
+                mcpServers: [],
+                grant: {
+                  revision: "r1",
+                  grantedAt: "now",
+                  version: "1.0.0",
+                  permissions: [],
+                  rooms: [
+                    {
+                      roomId,
+                      createdAt: target.createdAt,
+                      pin: pinned,
+                      owner: ["read"],
+                      guest: [],
+                      agent: [],
+                      guestAgent: [],
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        return previousFetch(input, init);
+      }),
+    );
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.members-collapsed", "true");
+    localApi.enabled = true;
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    const settings = within(screen.getByRole("dialog", { name: "偏好设置" }));
+    fireEvent.click(await settings.findByRole("tab", { name: /^插件/ }));
+    return { socket, plugin, open: await settings.findByRole("button", { name: "去房间打开" }) };
+  }
+
+  it("另一台设备替换插件时设置同步刷新，审批提交卡片上的清单、审批版本和授权时间", async () => {
+    const { socket, open } = await showPluginSettings("general", false);
+    const previousFetch = fetch;
+    const post = vi.fn();
+    const replacement = {
+      id: "kanban",
+      name: "替换后的看板",
+      version: "1.0.0",
+      revision: "new",
+      approvalVersion: "s2",
+      state: "needs-approval",
+      requested: ["room:read"],
+      guests: true,
+      mcpServers: [],
+      grant: { grantedAt: "previous", version: "1.0.0", permissions: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins"))
+          return jsonResponse({ dir: "/plugins", mcpProviders: [], plugins: [replacement] });
+        if (String(input).endsWith("/api/local/plugins/kanban/grant")) {
+          post(init?.method, JSON.parse(String(init?.body)));
+          return jsonResponse(
+            {
+              code: "PLUGIN_INVALID",
+              error: "插件或授权已更改",
+              text: { key: "error.plugin.approvalChanged" },
+            },
+            409,
+          );
+        }
+        return previousFetch(input, init);
+      }),
+    );
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    const settings = within(screen.getByRole("dialog", { name: "偏好设置" }));
+    expect(settings.getByText("替换后的看板")).toBeTruthy();
+    expect(open.isConnected).toBe(false);
+    await act(async () => {
+      fireEvent.click(settings.getByRole("button", { name: "重新批准" }));
+    });
+    expect(post).toHaveBeenCalledExactlyOnceWith("POST", {
+      revision: "new",
+      approvalVersion: "s2",
+      previous: "previous",
+    });
+    expect(settings.getByRole("status").textContent).toContain("重新核对权限");
+  });
+
+  it("另一台设备卸载后旧列表即使迟到也不能恢复打开入口", async () => {
+    const { socket, open } = await showPluginSettings("general", true);
+    const previousFetch = fetch;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let requests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins")) {
+          if (++requests > 1) return jsonResponse({ dir: "/plugins", plugins: [] });
+          await pending;
+        }
+        return previousFetch(input, init);
+      }),
+    );
+    act(() => socket.serverEvent({ type: "plugins.changed" }));
+    expect(open.matches(":disabled")).toBe(true);
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    expect(open.isConnected).toBe(false);
+    await act(async () => release());
+    expect(screen.queryByRole("button", { name: "去房间打开" })).toBeNull();
+    expect(requests).toBe(2);
+  });
+
+  it("插件直达跨房间后选中实际固定的面板", async () => {
+    const { plugin, open } = await showPluginSettings("frontend", true);
+    pluginsApi.plugins = [plugin];
+    fireEvent.click(open);
+    await waitFor(() => expect(pluginsApi.frames).toHaveLength(1));
+    expect(pluginsApi.frames[0]).toContain("/api/rooms/frontend/plugins/kanban/panels/board/frame");
+    expect(screen.queryByRole("dialog", { name: "偏好设置" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "看板" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelector(".workspace.members-collapsed")).toBeNull();
+    // 临时展开不改动用户保存的折叠偏好。
+    expect(localStorage.getItem("superhive.members-collapsed")).toBe("true");
+  });
+
+  it("插件直达同一房间也刷新授权，打开指定插件并展开窄屏侧栏", async () => {
+    const { plugin, open } = await showPluginSettings("general", false);
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 1100px)",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    // 没有收到 plugins.changed，也不能从旧列表取默认面板。
+    pluginsApi.plugins = [{ ...plugin, id: "first" }, plugin];
+    fireEvent.click(open);
+    await waitFor(() => expect(pluginsApi.frames).toHaveLength(1));
+    expect(pluginsApi.frames[0]).toContain("/api/rooms/general/plugins/kanban/panels/main/frame");
+    expect(screen.getByRole("tab", { name: "插件" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelector(".members-panel.mobile-open")).not.toBeNull();
+  });
+
+  it("插件直达时若授权已撤销，不能误开另一个插件或在后续刷新中重试", async () => {
+    const { plugin, open, socket } = await showPluginSettings("general", true);
+    pluginsApi.plugins = [{ ...plugin, id: "other" }];
+    fireEvent.click(open);
+    await screen.findByText(/这个房间暂时无法打开该插件/);
+    pluginsApi.plugins = [plugin];
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    expect(pluginsApi.frames).toEqual([]);
+  });
+
+  it("插件直达前发现同名房间已重建时留在设置，不申请面板地址", async () => {
+    const { plugin, open, socket } = await showPluginSettings("frontend", true);
+    pluginsApi.plugins = [plugin];
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: roomSummary("frontend", { createdAt: "2026-12-01T01:00:00.000Z" }),
+      }),
+    );
+    fireEvent.click(open);
+    await screen.findByText("房间已变更，请刷新后重新选择。");
+    expect(screen.getByRole("dialog", { name: "偏好设置" })).toBeTruthy();
+    expect(pluginsApi.frames).toEqual([]);
+  });
+
+  it("插件直达等待刷新时改选其他页签，迟到的列表不能抢回焦点", async () => {
+    const { plugin, open } = await showPluginSettings("frontend", true);
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const previousFetch = fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/rooms/frontend/plugins")
+          ? pending
+          : previousFetch(input, init),
+      ),
+    );
+    fireEvent.click(open);
+    await screen.findByText("正在打开插件面板…");
+    const progress = screen.getByRole("tab", { name: /进展/ });
+    fireEvent.click(progress);
+    await act(async () => release(jsonResponse({ plugins: [plugin] })));
+    await screen.findByRole("tab", { name: "看板" });
+    expect(progress.getAttribute("aria-selected")).toBe("true");
+    expect(pluginsApi.frames).toEqual([]);
+  });
+
+  it("只有固定面板时「插件」页签也能找到它，不重复加载面板", async () => {
+    const { plugin, socket } = await showPluginSettings("general", true);
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "偏好设置" })).getByRole("button", {
+        name: "关闭设置",
+      }),
+    );
+    pluginsApi.plugins = [{ ...plugin, panels: [plugin.panels[1]!] }];
+    act(() => socket.serverEvent({ type: "plugins.changed" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "插件" }));
+    expect(pluginsApi.frames).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "打开「看板」" }));
+    await waitFor(() => expect(pluginsApi.frames).toHaveLength(1));
+    expect(pluginsApi.frames[0]).toContain("/api/rooms/general/plugins/kanban/panels/board/frame");
+  });
+
   it("已批准插件的面板出现在右侧栏，/ 命令交给面板不发消息，撤销后标签页消失", async () => {
     const user = userEvent.setup();
     pluginsApi.plugins = [

@@ -1,7 +1,7 @@
 import type { AgentRoomScope } from "@superhive/protocol";
 import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
 import { PLUGIN_ACCEPT, runtimeLoginRecoverySchema } from "@superhive/protocol";
-import type { PluginApproval, PluginRoomOption } from "./plugin-access";
+import type { PluginRoomOption } from "./plugin-access";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeServerPayload, serverError } from "./server-text";
 import type {
@@ -16,6 +16,7 @@ import type {
   IncidentSettings,
   IncidentsResponse,
   LocalPlugin,
+  PluginApproval,
   PluginInstallResponse,
   PluginMarketResponse,
   PluginMcpProvider,
@@ -379,7 +380,7 @@ export type LocalAgentsState = {
     mcpProviders: PluginMcpProvider[];
     plugins: LocalPlugin[];
   }>;
-  grantPlugin(id: string, approval?: PluginApproval): Promise<LocalPlugin>;
+  grantPlugin(id: string, approval: PluginApproval): Promise<LocalPlugin>;
   revokePlugin(id: string): Promise<void>;
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
   pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
@@ -1419,10 +1420,10 @@ export function useLocalAgents(
     return { ...result, mcpProviders: result.mcpProviders ?? [] };
   }, [plugins]);
   const grantPlugin = useCallback(
-    async (id: string, approval?: PluginApproval) => {
+    async (id: string, approval: PluginApproval) => {
       const response = await request(`/api/local/plugins/${encodeURIComponent(id)}/grant`, {
         method: "POST",
-        ...(approval ? { body: JSON.stringify(approval) } : {}),
+        body: JSON.stringify(approval),
       });
       return ((await response.json()) as { plugin: LocalPlugin }).plugin;
     },

@@ -1,14 +1,26 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import multipart from "@fastify/multipart";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PLUGIN_V2_MEDIA_TYPE } from "@superhive/protocol";
+import { PLUGIN_V2_MEDIA_TYPE, type LocalPlugin, type PluginApproval } from "@superhive/protocol";
 import { PluginMarket, type PluginMarketFetch } from "./plugin-market.js";
-import { PluginRegistry, registerPluginLocalRoutes } from "./plugins.js";
+import { PluginRegistry, registerPluginLocalRoutes, registerPluginRoomRoutes } from "./plugins.js";
 import { extractPluginZip } from "./plugin-zip.js";
 
 const REGISTRY_URL =
@@ -207,6 +219,7 @@ let remoteState: {
 };
 
 const localHeaders = { "x-local": "1", accept: PLUGIN_V2_MEDIA_TYPE };
+const checkSchema = vi.fn<() => void>();
 
 function loadFixtures(
   fixtures: Array<ReturnType<typeof buildKanbanFixture> | ReturnType<typeof buildDiceFixture>>,
@@ -221,6 +234,7 @@ function loadFixtures(
 }
 
 beforeEach(async () => {
+  checkSchema.mockReset();
   dir = mkdtempSync(path.join(tmpdir(), "hive-plugin-market-"));
   builtinDir = mkdtempSync(path.join(tmpdir(), "hive-plugin-builtin-"));
   mkdirSync(path.join(builtinDir, "testing"), { recursive: true });
@@ -258,6 +272,7 @@ beforeEach(async () => {
   registry = new PluginRegistry({
     dir,
     builtinDir,
+    checkSchema,
     hostVersion: "0.9.12",
     rooms: () => [{ id: "general", name: "general", createdAt: "2026-01-01T00:00:00.000Z" }],
     onChange: () => {
@@ -300,6 +315,11 @@ beforeEach(async () => {
       return false;
     },
   });
+  registerPluginRoomRoutes(app, {
+    registry,
+    authorizeRoom: () => "owner",
+    frameAncestorOf: () => undefined,
+  });
   await app.ready();
 });
 
@@ -309,7 +329,241 @@ afterEach(async () => {
   rmSync(builtinDir, { recursive: true, force: true });
 });
 
+function approvalFor(plugin: LocalPlugin): PluginApproval {
+  const approval: PluginApproval = {
+    revision: plugin.revision!,
+    approvalVersion: plugin.approvalVersion!,
+    previous: plugin.grant?.grantedAt ?? null,
+  };
+  if (plugin.apiVersion === 2)
+    approval.rooms = [
+      {
+        roomId: "general",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        owner: ["read"],
+        guest: [],
+        agent: [],
+        guestAgent: [],
+        pin: false,
+      },
+    ];
+  return approval;
+}
+
+function grantDice() {
+  const plugin = registry.list().find((item) => item.id === "dice")!;
+  return registry.grant("dice", new Date(), approvalFor(plugin));
+}
+
+function postApproval(plugin: LocalPlugin) {
+  return app.inject({
+    method: "POST",
+    url: `/api/local/plugins/${plugin.id}/grant`,
+    headers: localHeaders,
+    payload: approvalFor(plugin),
+  });
+}
+
 describe("插件市场（Phase 1）", () => {
+  for (const id of ["dice", "kanban"]) {
+    it.each(["消失后放回原目录", "消失后重建", "未刷新直接替换", "清单损坏后恢复"])(
+      id + " 手工换目录时拒绝旧审批，%s",
+      async (operation) => {
+        const { plugin } = await market.install(id);
+        const target = path.join(dir, id);
+        const backup = path.join(dir, ".backup");
+        const get = () => registry.list().find((p) => p.id === id);
+        if (operation === "清单损坏后恢复") {
+          const file = path.join(target, "superhive-plugin.json");
+          const manifest = readFileSync(file);
+          writeFileSync(file, "{");
+          expect(get()?.state).toBe("invalid");
+          writeFileSync(file, manifest);
+        } else {
+          const original = statSync(target);
+          renameSync(target, backup);
+          if (operation !== "未刷新直接替换") expect(get()).toBeUndefined();
+          if (operation === "消失后放回原目录") {
+            renameSync(backup, target);
+          } else {
+            cpSync(backup, target, { recursive: true });
+            writeFileSync(path.join(target, "panel.html"), "<p>replacement</p>");
+            utimesSync(target, original.atime, original.mtime);
+          }
+        }
+
+        // 直接提交在途请求，不能依赖另一台设备先刷新列表。
+        const before = changes;
+        const stale = await postApproval(plugin);
+        expect(stale.statusCode).toBe(409);
+        expect(stale.json().text.key).toBe("error.plugin.approvalChanged");
+        expect(changes).toBe(before);
+        expect(existsSync(path.join(dir, ".grants.json"))).toBe(false);
+        const current = get()!;
+        expect(current.revision).toBe(plugin.revision);
+        expect(current.approvalVersion).not.toBe(plugin.approvalVersion);
+        expect(current.state).toBe("needs-approval");
+        expect((await postApproval(current)).json().plugin.state).toBe("enabled");
+      },
+    );
+
+    it.each(["批准后撤销", "同清单重新导入", "卸载后重装"])(
+      id + " 在%s后迟到的首次审批不能启用插件",
+      async (operation) => {
+        const { plugin } = await market.install(id);
+        if (operation === "批准后撤销") {
+          const first = await postApproval(plugin);
+          expect(first.statusCode).toBe(200);
+          const url = `/api/local/plugins/${id}/grant`;
+          expect(
+            (await app.inject({ method: "DELETE", url, headers: localHeaders })).json(),
+          ).toEqual({ revoked: true });
+        } else if (operation === "同清单重新导入") {
+          const { files } = id === "dice" ? buildDiceFixture() : buildKanbanFixture();
+          const zip = buildZip(
+            files.map(({ path: name, data }) => ({
+              name,
+              data: name === "panel.html" ? Buffer.from("<p>new content</p>") : data,
+            })),
+          );
+          await market.installFromZip(zip, id + ".zip");
+        } else {
+          await registry.uninstall(id);
+          await market.install(id);
+        }
+        const current = registry.list().find((item) => item.id === id)!;
+        expect(current.revision).toBe(plugin.revision);
+        expect(current.grant).toBeUndefined();
+        const before = changes;
+        expect((await postApproval(plugin)).statusCode).toBe(409);
+        expect(changes).toBe(before);
+        expect(registry.enabled("owner", "general")).toEqual([]);
+        expect(current.approvalVersion).not.toBe(plugin.approvalVersion);
+        expect((await postApproval(current)).json().plugin.state).toBe("enabled");
+      },
+    );
+  }
+
+  it("读取列表和变更其它插件不使当前审批过期", async () => {
+    const { plugin } = await market.install("dice");
+    await market.install("kanban");
+    expect(registry.list().find((p) => p.id === "dice")!.approvalVersion).toBe(
+      plugin.approvalVersion,
+    );
+    await registry.uninstall("kanban");
+    const granted = await registry.grant("dice", new Date(), {
+      revision: plugin.revision!,
+      approvalVersion: plugin.approvalVersion!,
+      previous: null,
+    });
+    expect(granted?.state).toBe("enabled");
+    expect(granted?.approvalVersion).not.toBe(plugin.approvalVersion);
+  });
+
+  it("手工换目录只作废该插件的在途审批，保留已保存的授权和其它卡片", async () => {
+    await market.install("dice");
+    await grantDice();
+    const { plugin: other } = await market.install("kanban");
+    const get = (id: string) => registry.list().find((p) => p.id === id)!;
+    const before = get("dice");
+    const grantsFile = path.join(dir, ".grants.json");
+    const saved = readFileSync(grantsFile, "utf8");
+    const target = path.join(dir, "dice");
+    const backup = path.join(dir, ".backup");
+    renameSync(target, backup);
+    cpSync(backup, target, { recursive: true });
+    await expect(registry.grant("dice", new Date(), approvalFor(before))).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
+    expect(readFileSync(grantsFile, "utf8")).toBe(saved);
+    expect(get("dice").grant).toEqual(before.grant);
+    expect(get("kanban").approvalVersion).toBe(other.approvalVersion);
+  });
+
+  it("手工换目录期间插件消失，原目录连同上级放回也不能重用旧审批", async () => {
+    const { plugin } = await market.install("dice");
+    // 移走上级，保留子目录的路径、inode 和时间，只有中途的扫描能发现它消失了。
+    const moved = path.join(builtinDir, ".offline");
+    renameSync(dir, moved);
+    try {
+      expect((await postApproval(plugin)).statusCode).toBe(404);
+    } finally {
+      renameSync(moved, dir);
+    }
+    expect((await postApproval(plugin)).statusCode).toBe(409);
+    expect(registry.enabled("owner", "general")).toEqual([]);
+  });
+
+  it("手工换目录发生在房间校验期间也不能写入旧审批", async () => {
+    const { plugin } = await market.install("kanban");
+    const target = path.join(dir, "kanban");
+    const replacement = path.join(dir, ".replacement");
+    cpSync(target, replacement, { recursive: true });
+    checkSchema.mockImplementationOnce(() => {
+      renameSync(target, path.join(dir, ".old"));
+      renameSync(replacement, target);
+    });
+    expect((await postApproval(plugin)).statusCode).toBe(409);
+    expect(registry.list().find((p) => p.id === "kanban")!.grant).toBeUndefined();
+  });
+
+  it.each(["同清单的本地插件接替内置插件", "本地接替后另一设备已刷新", "原目录内清单变更"])(
+    "校验内置 testing 期间%s，旧审批不能启用面板",
+    async (operation) => {
+      const builtin = path.join(builtinDir, "testing");
+      const local = path.join(dir, "testing");
+      cpSync(path.resolve(import.meta.dirname, "../../../examples/plugins/testing"), builtin, {
+        recursive: true,
+      });
+      const get = () => registry.list().find((p) => p.id === "testing")!;
+      const frame = () =>
+        app.inject({
+          method: "POST",
+          url: "/api/rooms/general/plugins/testing/panels/issues/frame",
+        });
+      const card = get();
+      expect(card).toMatchObject({ builtin: true, apiVersion: 2, state: "needs-approval" });
+      const edit = operation === "原目录内清单变更";
+      const replacement = "<p>local testing</p>";
+      let refreshed: LocalPlugin | undefined;
+      checkSchema.mockImplementationOnce(() => {
+        if (edit) {
+          const file = path.join(builtin, "superhive-plugin.json");
+          writeFileSync(
+            file,
+            JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), guests: false }),
+          );
+        } else {
+          // 原内置目录始终存在且未改动。同名本地目录会优先被选中。
+          cpSync(builtin, local, { recursive: true });
+          writeFileSync(path.join(local, "panel.html"), replacement);
+          if (operation === "本地接替后另一设备已刷新") refreshed = get();
+        }
+      });
+
+      const stale = await postApproval(card);
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().text.key).toBe("error.plugin.approvalChanged");
+      expect(changes).toBe(0);
+      expect(existsSync(path.join(dir, ".grants.json"))).toBe(false);
+      expect((await frame()).statusCode).toBe(404);
+      const current = refreshed ?? get();
+      expect(current.dir).toBe(edit ? builtin : local);
+      expect(current.revision === card.revision).toBe(!edit);
+      expect(current.approvalVersion).not.toBe(card.approvalVersion);
+      const accepted = await postApproval(current);
+      expect(accepted.statusCode).toBe(200);
+      expect(accepted.json().plugin.dir).toBe(current.dir);
+      const opened = await frame();
+      expect(opened.statusCode).toBe(200);
+      const panel = await app.inject({ url: opened.json().url });
+      expect(panel.statusCode).toBe(200);
+      expect(panel.body).toBe(
+        edit ? readFileSync(path.join(builtin, "panel.html"), "utf8") : replacement,
+      );
+    },
+  );
+
   it("拉取并短时缓存市场索引，支持 ?refresh=1 强制刷新，非本机房主 403", async () => {
     expect((await app.inject({ url: "/api/local/plugins/market" })).statusCode).toBe(403);
 
@@ -367,6 +621,7 @@ describe("插件市场（Phase 1）", () => {
       headers: localHeaders,
       payload: {
         revision: localPlugin.revision,
+        approvalVersion: localPlugin.approvalVersion,
         previous: null,
         rooms: [
           {
@@ -431,7 +686,7 @@ describe("插件市场（Phase 1）", () => {
       headers: localHeaders,
       payload: { source: "registry", pluginId: "dice" },
     });
-    await registry.grant("dice");
+    await grantDice();
     await registry.setMcp("dice", "dice", ["claude"]);
     expect(writtenMcp.claude?.["plugin-dice-dice"]).toBeDefined();
 
@@ -843,6 +1098,62 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
     });
   });
 
+  it("ZIP 包和解压后的文件分别按 5 MiB 校验，包含清单最多 64 个文件、每个最多 1 MiB", async () => {
+    const MiB = 1024 * 1024;
+    const manifest = Buffer.from(JSON.stringify(customManifest));
+    const files = [
+      { name: "superhive-plugin.json", data: manifest },
+      { name: "panel.html", data: Buffer.alloc(MiB - manifest.length), deflate: true },
+      ...Array.from({ length: 62 }, (_, i) => ({
+        name: `${i}.txt`,
+        data: Buffer.alloc(i < 4 ? MiB : 0),
+        deflate: true,
+      })),
+    ];
+    const zip = buildZip(files);
+    expect((await market.installFromZip(zip)).plugin.state).toBe("needs-approval");
+    const extra = { name: "extra.txt", data: Buffer.alloc(1) };
+    expect(() => extractPluginZip(buildZip([...files, extra]))).toThrow(/64 个/);
+    expect(() => extractPluginZip(buildZip([...files.slice(0, -1), extra]))).toThrow(
+      /解压后.*5 MiB/,
+    );
+    expect(() =>
+      extractPluginZip(buildZip([{ ...extra, data: Buffer.alloc(MiB + 1), deflate: true }])),
+    ).toThrow(/单个文件 1 MiB/);
+
+    const server = Fastify();
+    await server.register(multipart);
+    registerPluginLocalRoutes(server, {
+      registry,
+      market,
+      authorizeLocal: () => true,
+      authorizeHere: () => true,
+    });
+    try {
+      const upload = (bytes: Buffer) => {
+        const mp = buildMultipart("notes.zip", bytes);
+        return server.inject({
+          method: "POST",
+          url: "/api/local/plugins/import-zip",
+          headers: { "content-type": mp.contentType },
+          payload: mp.payload,
+        });
+      };
+      // 不压缩，减去 ZIP 头和目录，构造恰好 5 MiB 的合法压缩包。
+      const stored = files.slice(0, 6).map(({ name, data }) => ({ name, data }));
+      const overhead = buildZip(stored.map(({ name }) => ({ name, data: Buffer.alloc(0) }))).length;
+      stored[1]!.data = stored[1]!.data.subarray(overhead);
+      const exact = buildZip(stored);
+      expect(exact.length).toBe(5 * MiB);
+      expect((await upload(exact)).statusCode).toBe(200);
+      const tooLarge = await upload(Buffer.concat([exact, Buffer.alloc(1)]));
+      expect(tooLarge.statusCode).toBe(422);
+      expect(tooLarge.json().message).toContain("5 MiB");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("支持本机文件夹导入、ZIP 上传导入与打开插件目录，并拦截 Zip Slip / 软链 / 炸弹 / 远端越权", async () => {
     const openDirSpy = vi.fn(async () => undefined);
     const phase2App = Fastify();
@@ -998,7 +1309,7 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
   it("安全复核回归：覆盖已启用插件（v1+MCP 与同清单 v2）及残留旧授权均强制撤权清 MCP", async () => {
     // 1. v1 + MCP：批准并写入 claude MCP，随后从本地文件夹以同 id 替换 mcp.mjs
     await market.install("dice");
-    await registry.grant("dice");
+    await grantDice();
     await registry.setMcp("dice", "dice", ["claude"]);
     expect(writtenMcp.claude?.["plugin-dice-dice"]).toBeDefined();
     expect(registry.list().find((p) => p.id === "dice")?.state).toBe("enabled");
@@ -1025,6 +1336,7 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
     const kanbanInstalled = await market.install("kanban");
     await registry.grant("kanban", new Date(), {
       revision: kanbanInstalled.plugin.revision!,
+      approvalVersion: kanbanInstalled.plugin.approvalVersion!,
       previous: null,
       rooms: [
         {
@@ -1055,7 +1367,7 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
     expect(kanbanOverwritten.plugin.grant).toBeUndefined();
 
     // 3. 手动删掉插件目录留下 .grants.json 残留记录，重新安装时同样会清掉残留授权
-    await registry.grant("dice");
+    await grantDice();
     expect(registry.list().find((p) => p.id === "dice")?.state).toBe("enabled");
     rmSync(path.join(dir, "dice"), { recursive: true, force: true });
     const reinstalled = await market.install("dice");

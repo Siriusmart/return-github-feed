@@ -60,6 +60,14 @@ export const serverTexts = {
     zh: "这个房间里没有所选白板事项。",
     en: "The selected whiteboard item was not found in this room.",
   },
+  "error.plugin.approvalChanged": {
+    zh: "插件或授权已更改，请刷新后重新核对权限。",
+    en: "The plugin or its access changed. Refresh and review the permissions again.",
+  },
+  "error.plugin.approvalMissing": {
+    zh: "请刷新网页或更新客户端，重新核对插件权限后再批准。",
+    en: "Reload the page or update the client, then review the plugin permissions before approving.",
+  },
   "error.workspaceFiles.notConfigured": {
     zh: "这个房间还没有设工作区。",
     en: "This room has no workspace yet.",

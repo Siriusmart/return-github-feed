@@ -3,6 +3,7 @@ import { PLUGIN_ACCEPT } from "@superhive/protocol";
 import { confirmAction } from "./confirm-dialog";
 import type {
   LocalPlugin,
+  PluginApproval,
   PluginContext,
   PluginInstallResponse,
   PluginMarketItem,
@@ -26,11 +27,12 @@ import { Tooltip } from "./tooltip";
 import type { PluginChannel } from "./plugin-channel";
 import {
   PluginAccessEditor,
+  panelTitle,
   pluginDisplayName,
-  type PluginApproval,
+  reviewedApproval,
   type PluginRoomOption,
 } from "./plugin-access";
-import { PluginMarketBrowser, marketItemName } from "./plugin-market";
+import { PluginImport, PluginMarketBrowser, marketItemName } from "./plugin-market";
 
 /**
  * 插件在网页上的三处：
@@ -67,9 +69,6 @@ export const pluginPanelKey = (pluginId: string, panelId: string): PluginPanelKe
   `${pluginId}/${panelId}`;
 
 /** 最多一个固定页签，其余面板仍可从插件页选择。 */
-function panelTitle(panel: PluginSummary["panels"][number]) {
-  return getLocale() === "en" ? (panel.titleEn ?? panel.title) : panel.title;
-}
 export function pluginLayout(plugins: PluginSummary[]) {
   const pinned = plugins.find(
     (p) => p.pinned && p.panels.some((panel) => panel.placement === "side-tab"),
@@ -105,11 +104,12 @@ export function useRoomPlugins({
   roomId: string;
   /** 收到 plugins.changed 时加一，重新取 */
   version: number;
-}): PluginSummary[] {
+}) {
   const [loaded, setLoaded] = useState<{
     base: string;
     roomId: string;
     authToken: string;
+    version: number;
     plugins: PluginSummary[];
   }>();
   useEffect(() => {
@@ -127,18 +127,18 @@ export function useRoomPlugins({
       })
       .catch(() => [] as PluginSummary[])
       .then((next) => {
-        if (!cancelled) setLoaded({ base, roomId, authToken, plugins: next });
+        if (!cancelled) setLoaded({ base, roomId, authToken, version, plugins: next });
       });
     return () => {
       cancelled = true;
     };
   }, [base, authToken, roomId, version]);
-  return loaded &&
-    loaded.base === base &&
-    loaded.authToken === authToken &&
-    loaded.roomId === roomId
-    ? loaded.plugins
-    : [];
+  const current =
+    loaded && loaded.base === base && loaded.authToken === authToken && loaded.roomId === roomId
+      ? loaded
+      : undefined;
+  // 通常刷新时保留正在使用的面板。设置里的「去房间打开」必须等这次重新取到的授权。
+  return { plugins: current?.plugins ?? [], ready: current?.version === version };
 }
 
 /** 斜杠命令交给面板：nonce 让同一条命令连着输两次也会再送一次 */
@@ -377,7 +377,7 @@ export type LocalPluginsApi = {
     mcpProviders: PluginMcpProvider[];
     plugins: LocalPlugin[];
   }>;
-  grantPlugin(id: string, approval?: PluginApproval): Promise<LocalPlugin>;
+  grantPlugin(id: string, approval: PluginApproval): Promise<LocalPlugin>;
   revokePlugin(id: string): Promise<void>;
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
   pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
@@ -398,11 +398,24 @@ const stateText: Record<LocalPlugin["state"], string> = localized(() => ({
   invalid: t("不能加载"),
 }));
 
-/** 设置 · 插件：只给页面开在 Server 所在电脑上的本机房主（接口也只认本机） */
-export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
+/** 旧版插件使用当前房间。目标房间已不存在或被重建时，留在设置并刷新列表。 */
+export type OpenRoomPlugin = (pluginId: string, room?: PluginRoomOption) => boolean;
+
+/** 设置 · 插件：本机房主和已配对的房主设备，只有本机可以读取文件夹。 */
+export function PluginsSettingsPanel({
+  api,
+  openPlugin,
+  version = 0,
+}: {
+  api: LocalPluginsApi;
+  openPlugin?: OpenRoomPlugin | undefined;
+  /** 与房间面板共用 plugins.changed 的版本号，配对设备也能及时看到变更。 */
+  version?: number;
+}) {
   const [tab, setTab] = useState<"installed" | "market">("installed");
   const [data, setData] = useState<Awaited<ReturnType<LocalPluginsApi["plugins"]>>>();
   const [loadError, setLoadError] = useState<string>();
+  const [refreshing, setRefreshing] = useState(false);
   const [acting, setActing] = useState<string>();
   const [message, setMessage] = useState<{ error: boolean; text: string }>();
   const [market, setMarket] = useState<PluginMarketResponse>();
@@ -410,31 +423,35 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
   const [marketError, setMarketError] = useState<string>();
   const [highlightId, setHighlightId] = useState<string>();
   const [importOpen, setImportOpen] = useState(false);
+  const refreshSeq = useRef(0);
   const marketSeq = useRef(0);
   const isHostLocal = api.mode !== "device";
 
-  const refresh = useCallback(
-    () =>
-      api.plugins().then(
-        (next) => {
-          setData(next);
-          setLoadError(undefined);
-        },
-        (reason: unknown) =>
-          setLoadError(
-            (reason as { status?: number }).status === 404
-              ? t("这台 Server 没有开放插件（旧版本，或设置了 HIVE_PLUGINS=0）。")
-              : reason instanceof Error
-                ? reason.message
-                : String(reason),
-          ),
-      ),
-    [api],
-  );
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
+  const listPlugins = api.plugins;
+  const refresh = useCallback(() => {
+    const seq = ++refreshSeq.current;
+    setRefreshing(true);
+    return listPlugins().then(
+      (next) => {
+        if (seq !== refreshSeq.current) return;
+        setData(next);
+        setLoadError(undefined);
+        setRefreshing(false);
+      },
+      (reason: unknown) => {
+        if (seq !== refreshSeq.current) return;
+        setRefreshing(false);
+        setLoadError(
+          (reason as { status?: number } | null)?.status === 404
+            ? t("这台 Server 没有开放插件（旧版本，或设置了 HIVE_PLUGINS=0）。")
+            : reason instanceof Error
+              ? reason.message
+              : String(reason),
+        );
+      },
+    );
+  }, [listPlugins]);
+  const listMarket = api.pluginMarket;
   const loadMarket = useCallback(
     (
       forceRefresh = false,
@@ -444,7 +461,7 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
       const seq = ++marketSeq.current;
       setMarketLoading(true);
       setMarketError(undefined);
-      return api.pluginMarket(forceRefresh).then(
+      return listMarket(forceRefresh).then(
         (next) => {
           if (seq !== marketSeq.current) return undefined;
           setMarket(next);
@@ -466,18 +483,25 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
         },
       );
     },
-    [api],
+    [listMarket],
   );
 
-  const openMarket = useCallback(
-    (expandImport = false) => {
-      setTab("market");
-      if (expandImport) setImportOpen(true);
-      setMessage(undefined);
-      if (!market && !marketLoading) void loadMarket(false);
-    },
-    [loadMarket, market, marketLoading],
-  );
+  useLayoutEffect(() => {
+    void refresh();
+    // 仅在用户已浏览过市场或检查过更新时同步安装状态。
+    if (marketSeq.current) void loadMarket();
+  }, [refresh, loadMarket, version]);
+
+  const openMarket = useCallback(() => {
+    setTab("market");
+    setMessage(undefined);
+    if (!market && !marketLoading) void loadMarket(false);
+  }, [loadMarket, market, marketLoading]);
+
+  const toggleImport = () => {
+    setMessage(undefined);
+    setImportOpen((value) => !value);
+  };
 
   const marketById = useMemo(
     () => new Map((market?.plugins ?? []).map((item) => [item.id, item])),
@@ -518,14 +542,28 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
       });
   };
 
+  const showInstalled = (plugin: LocalPlugin) => {
+    // 不等列表刷新就展示安装响应。此前发出的请求不能把旧权限写回来。
+    ++refreshSeq.current;
+    setData((current) => {
+      if (!current) return current;
+      const plugins = current.plugins.some((item) => item.id === plugin.id)
+        ? current.plugins.map((item) => (item.id === plugin.id ? plugin : item))
+        : [...current.plugins, plugin];
+      return { ...current, plugins };
+    });
+    setHighlightId(plugin.id);
+    setImportOpen(false);
+    setTab("installed");
+  };
+
   const handleInstall = (item: PluginMarketItem) => {
     const displayName = marketItemName(item);
     run(
       item.id,
       async () => {
         const result = await api.installPlugin(item.id);
-        setHighlightId(result.plugin.id);
-        setTab("installed");
+        showInstalled(result.plugin);
         if (result.updated) {
           return result.plugin.state === "needs-approval"
             ? t("已更新 {0} 到 v{1}，请核对权限后批准启用。", {
@@ -545,9 +583,7 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
 
   const finishCustomImport = (result: PluginInstallResponse) => {
     const name = pluginDisplayName(result.plugin);
-    setHighlightId(result.plugin.id);
-    setImportOpen(false);
-    setTab("installed");
+    showInstalled(result.plugin);
     return result.updated
       ? t("已重新导入 {0}（v{1}），请核对权限后批准启用。", {
           0: name,
@@ -615,7 +651,18 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
           <DocsLink to="plugins">{t("插件开发")}</DocsLink>
         </p>
       </div>
-      {loadError && <p className="settings-note error">{loadError}</p>}
+      {loadError !== undefined && (
+        <p className="settings-note error" role="alert">
+          {loadError}{" "}
+          {data ? (
+            t("暂时无法核对插件权限，请在「已安装」中点「刷新」后重试。")
+          ) : (
+            <Button size="sm" variant="link" loading={refreshing} onClick={() => void refresh()}>
+              {t("刷新")}
+            </Button>
+          )}
+        </p>
+      )}
       {data && (
         <>
           <div className="plugin-tabs-bar">
@@ -632,7 +679,7 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                 role="tab"
                 aria-selected={tab === "market"}
                 className={tab === "market" ? "active" : ""}
-                onClick={() => openMarket(false)}
+                onClick={openMarket}
               >
                 {t("插件市场")}
                 {updateCount > 0 && (
@@ -648,6 +695,15 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
             <div className="plugin-tabs-tools">
               {tab === "installed" ? (
                 <>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    aria-expanded={importOpen}
+                    disabled={Boolean(acting)}
+                    onClick={toggleImport}
+                  >
+                    {t("导入插件")}
+                  </Button>
                   <Button
                     size="sm"
                     variant="ghost"
@@ -680,6 +736,22 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
             </div>
           </div>
 
+          {(tab === "market" || importOpen) && (
+            <PluginImport
+              actingId={acting}
+              canImportFolder={isHostLocal}
+              importOpen={importOpen}
+              onToggleImport={toggleImport}
+              onImportGitHub={handleImportGitHub}
+              onImportFolder={handleImportFolder}
+              onImportZip={handleImportZip}
+            />
+          )}
+          {message && (message.error || loadError === undefined) && (
+            <p className={`settings-note${message.error ? " error" : ""}`} role="status">
+              {message.text}
+            </p>
+          )}
           {tab === "installed" ? (
             <>
               <p className="settings-note">
@@ -695,7 +767,7 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                   </Button>
                 )}
               </p>
-              {data.plugins.length === 0 && (
+              {data.plugins.length === 0 && !importOpen && (
                 <div className="plugin-empty-box">
                   <p className="settings-note plugin-empty">
                     {t(
@@ -703,10 +775,10 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                     )}
                   </p>
                   <div className="plugin-row-actions">
-                    <Button size="sm" variant="primary" onClick={() => openMarket(false)}>
+                    <Button size="sm" variant="primary" onClick={openMarket}>
                       {t("浏览插件市场")}
                     </Button>
-                    <Button size="sm" variant="secondary" onClick={() => openMarket(true)}>
+                    <Button size="sm" variant="secondary" onClick={toggleImport}>
                       {t("从 GitHub 或本地导入")}
                     </Button>
                   </div>
@@ -718,7 +790,7 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                     const marketItem = marketById.get(plugin.id);
                     return (
                       <PluginRow
-                        key={plugin.id}
+                        key={`${plugin.id}:${plugin.revision ?? ""}`}
                         plugin={plugin}
                         marketItem={marketItem}
                         highlighted={highlightId === plugin.id}
@@ -727,11 +799,27 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                           (item) => item.id !== plugin.id && item.state === "enabled",
                         )}
                         providers={data.mcpProviders}
-                        busy={acting === plugin.id}
+                        busy={Boolean(acting) || refreshing || loadError !== undefined}
+                        saving={acting === plugin.id}
+                        openPlugin={
+                          openPlugin && plugin.state === "enabled" && plugin.panels?.length
+                            ? (room) => {
+                                const opened = room
+                                  ? openPlugin(plugin.id, room)
+                                  : openPlugin(plugin.id);
+                                if (!opened) {
+                                  setMessage({
+                                    error: true,
+                                    text: t("房间已变更，请刷新后重新选择。"),
+                                  });
+                                  void refresh();
+                                }
+                              }
+                            : undefined
+                        }
                         onGrant={(approval) =>
                           run(plugin.id, async () => {
-                            if (approval) await api.grantPlugin(plugin.id, approval);
-                            else await api.grantPlugin(plugin.id);
+                            await api.grantPlugin(plugin.id, approval);
                             setHighlightId((current) =>
                               current === plugin.id ? undefined : current,
                             );
@@ -803,27 +891,17 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
               loading={marketLoading}
               error={marketError}
               actingId={acting}
-              canImportFolder={isHostLocal}
-              importOpen={importOpen}
-              onToggleImport={() => setImportOpen((value) => !value)}
               permissionLabels={pluginPermissionText}
               onRetry={() => void loadMarket(true)}
               onInstall={handleInstall}
-              onImportGitHub={handleImportGitHub}
-              onImportFolder={handleImportFolder}
-              onImportZip={handleImportZip}
               onManage={(id) => {
+                setImportOpen(false);
                 setHighlightId(id);
                 setTab("installed");
               }}
             />
           )}
         </>
-      )}
-      {message && (
-        <p className={`settings-note${message.error ? " error" : ""}`} role="status">
-          {message.text}
-        </p>
       )}
     </section>
   );
@@ -835,6 +913,8 @@ function PluginRow({
   highlighted,
   providers,
   busy,
+  saving,
+  openPlugin,
   onGrant,
   rooms,
   others,
@@ -848,7 +928,9 @@ function PluginRow({
   highlighted: boolean;
   providers: PluginMcpProvider[];
   busy: boolean;
-  onGrant: (approval?: PluginApproval) => void;
+  saving: boolean;
+  openPlugin: ((room?: PluginRoomOption) => void) | undefined;
+  onGrant: (approval: PluginApproval) => void;
   rooms: PluginRoomOption[];
   others: LocalPlugin[];
   onRevoke: () => void;
@@ -862,6 +944,7 @@ function PluginRow({
     ? plugin.requested.filter((permission) => !plugin.grant!.permissions.includes(permission))
     : [];
   const headingId = `plugin-${plugin.id}`;
+  const approval = reviewedApproval(plugin);
   return (
     <li
       id={`plugin-row-${plugin.id}`}
@@ -890,11 +973,6 @@ function PluginRow({
         </span>
         <span className={`plugin-state ${plugin.state}`}>{stateText[plugin.state]}</span>
       </div>
-      {highlighted && plugin.state === "needs-approval" && (
-        <p className="plugin-row-callout">
-          {t("已下载到本机插件目录，请核对下方权限后批准启用。")}
-        </p>
-      )}
       {marketItem?.status === "update-available" && (
         <div className="plugin-update-banner">
           <span>
@@ -909,8 +987,8 @@ function PluginRow({
             <Button
               size="sm"
               variant="primary"
-              loading={busy}
-              disabled={!marketItem.compatible}
+              loading={saving}
+              disabled={busy || !marketItem.compatible}
               onClick={onUpdate}
             >
               {t("更新到 v{0}", { 0: marketItem.version })}
@@ -982,19 +1060,40 @@ function PluginRow({
               {t("新版本多申请了权限，重新批准前整个插件停用。")}
             </p>
           )}
-          {plugin.apiVersion === 2 && (
+          {plugin.state === "needs-approval" && (
+            <p className={highlighted ? "plugin-row-callout" : "settings-note"}>
+              {plugin.apiVersion === 2
+                ? plugin.guests
+                  ? t("按房间启用。默认只有房主可用，访客和 Agent 需要单独授权。")
+                  : t("按房间启用。默认只有房主可用，可另行授权给房主的 Agent。访客不可用。")
+                : t("旧版插件批准后在所有房间生效。请先核对权限和访客可见范围。")}
+            </p>
+          )}
+          {plugin.apiVersion === 2 && approval && (
             <PluginAccessEditor
-              key={plugin.revision}
               plugin={plugin}
               rooms={rooms}
               busy={busy}
+              saving={saving}
               others={others}
               save={onGrant}
+              openRoom={openPlugin}
             />
           )}
           <div className="plugin-row-actions">
+            {plugin.apiVersion !== 2 && openPlugin && (
+              <Button size="sm" variant="primary" disabled={busy} onClick={() => openPlugin()}>
+                {t("去房间打开")}
+              </Button>
+            )}
             {plugin.apiVersion !== 2 && plugin.state === "needs-approval" && (
-              <Button size="sm" variant="primary" disabled={busy} onClick={() => onGrant()}>
+              <Button
+                key={approval?.approvalVersion}
+                size="sm"
+                variant="primary"
+                disabled={busy || !approval}
+                onClick={() => approval && onGrant(approval)}
+              >
                 {plugin.grant ? t("重新批准") : t("批准")}
               </Button>
             )}
@@ -1009,6 +1108,11 @@ function PluginRow({
               </Button>
             )}
           </div>
+          {(plugin.state === "needs-approval" || plugin.apiVersion === 2) && !approval && (
+            <p className="settings-note error">
+              {t("无法核对插件清单。请更新 Server 和客户端后再批准。")}
+            </p>
+          )}
           {plugin.mcpServers.length > 0 && (
             <div className="plugin-mcp">
               <h5>{t("给本机 Agent 的 MCP 工具")}</h5>

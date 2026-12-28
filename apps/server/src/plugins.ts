@@ -21,11 +21,12 @@ import {
   PLUGIN_RESERVED_IDS,
   PLUGIN_SOURCE_FILE,
   PLUGIN_V2_MEDIA_TYPE,
+  pluginApprovalSchema,
   pluginGrantSchema,
   pluginIdSchema,
   pluginInstallRequestSchema,
   pluginInstallSourceSchema,
-  pluginRoomsSchema,
+  type PluginApproval,
   type PluginGroup,
   type PluginInstallResponse,
   type PluginInstallSource,
@@ -35,6 +36,9 @@ import {
   pluginManifestSchema,
   pluginMcpProviders,
   satisfiesEngine,
+  serverText,
+  zhText,
+  type ServerText,
   type LocalPlugin,
   type LocalPluginMcp,
   type PluginGrant,
@@ -65,18 +69,23 @@ function forClient<T extends Pick<LocalPlugin, "apiVersion">>(
 
 const GRANTS_FILE = ".grants.json";
 const grantsFileSchema = z.record(pluginGrantSchema);
-const approvalSchema = z
-  .object({
-    revision: z.string(),
-    previous: z.string().nullable(),
-    rooms: pluginRoomsSchema,
-  })
-  .strict();
-type Approval = z.infer<typeof approvalSchema>;
 type Room = Pick<RoomSummary, "id" | "name" | "createdAt">;
 // 绑定的是房主实际看到的清单，避免先看旧版、点批准时已换了资源或权限。
 function revision(manifest: PluginManifest): string {
   return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+}
+
+// 手工替换不会触发 notifyChanged。即使沿用清单和修改时间，也要区分不同的目录。
+// 文件系统可能复用 inode，额外比对创建和状态变更时间。读取目录引起的 atime 变化不算。
+function directoryStamp(dir: string): string | undefined {
+  try {
+    const stat = lstatSync(dir, { bigint: true });
+    if (stat.isDirectory())
+      return [dir, stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs].join(":");
+  } catch {
+    // 枚举后目录可能已被移走或无法访问，不能继续使用旧审批。
+  }
+  return undefined;
 }
 
 /** 面板里允许的静态文件；其它扩展名一律 404，不按内容猜类型 */
@@ -101,6 +110,7 @@ type Loaded =
       builtin?: boolean;
       source?: PluginInstallSource;
       manifest: PluginManifest;
+      directoryStamp: string;
       problem?: undefined;
     }
   | {
@@ -140,6 +150,8 @@ export type PluginMcpWriter = {
 };
 
 export class PluginError extends Error {
+  readonly text: ServerText | undefined;
+
   constructor(
     readonly code:
       | "PLUGIN_NOT_FOUND"
@@ -155,9 +167,10 @@ export class PluginError extends Error {
       | "PLUGIN_MARKET_INTEGRITY_FAILED"
       | "PLUGIN_MARKET_INCOMPATIBLE"
       | "PLUGIN_MARKET_BUSY",
-    message: string,
+    message: string | ServerText,
   ) {
-    super(message);
+    super(typeof message === "string" ? message : zhText(message));
+    this.text = typeof message === "string" ? undefined : message;
   }
 }
 
@@ -193,6 +206,9 @@ export function resolvePluginMcpCommand(
 export class PluginRegistry {
   readonly dir: string;
   readonly hostVersion: string;
+  // 同清单重装和批准后撤销都会回到「没有授权」。审批版本还要绑定本次扫描到的目录。
+  // 版本仅供在途请求比对，重启后重新生成，不改变已落盘的授权和清单摘要。
+  private readonly approvalVersions = new Map<string, { stamp: string; version: string }>();
   /** 批准记录的缓存：文件的修改时间和大小没变就不重读；房主手动删改 .grants.json 也随即生效 */
   private grantsCache: { stamp: string; value: Record<string, PluginGrant> } | undefined;
   private readonly onChange: (() => void) | undefined;
@@ -229,8 +245,18 @@ export class PluginRegistry {
     return !!this.mcpWriter && this.mcpWriter.canInstall !== false;
   }
 
-  /** 插件目录内容变化（安装/更新/卸载）后触发，通知网页刷新 */
-  notifyChanged(): void {
+  private approvalVersion(id: string, stamp: string): string {
+    let approval = this.approvalVersions.get(id);
+    if (approval?.stamp !== stamp) {
+      approval = { stamp, version: randomBytes(16).toString("hex") };
+      this.approvalVersions.set(id, approval);
+    }
+    return approval.version;
+  }
+
+  /** 先作废旧审批，再通知网页获取新版本。 */
+  notifyChanged(id: string): void {
+    this.approvalVersions.delete(id);
     this.onChange?.();
   }
 
@@ -262,6 +288,8 @@ export class PluginRegistry {
   private get grants(): Record<string, PluginGrant> {
     const stamp = this.grantsStamp();
     if (this.grantsCache?.stamp === stamp) return this.grantsCache.value;
+    // 授权文件被外部改写或删除，无法确认哪些插件经历过撤销。
+    if (this.grantsCache) this.approvalVersions.clear();
     let value: Record<string, PluginGrant> = {};
     try {
       const parsed = grantsFileSchema.safeParse(
@@ -286,8 +314,10 @@ export class PluginRegistry {
   }
 
   /** 每次现扫目录：插件不多，装上、删掉、改清单都不用重启 */
-  private scan(): Loaded[] {
+  private scan(onlyId?: string): Loaded[] {
     const result: Loaded[] = [];
+    // 审批时只复查目标插件，不作废未参与本次扫描的其它卡片。
+    const expired = new Set(onlyId === undefined ? this.approvalVersions.keys() : [onlyId]);
     const entries: Array<{ name: string; dir: string; builtin?: boolean }> = existsSync(this.dir)
       ? readdirSync(this.dir, { withFileTypes: true })
           .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
@@ -299,7 +329,10 @@ export class PluginRegistry {
         entries.push({ name: "testing", dir, builtin: true });
     }
     for (const entry of entries) {
+      if (onlyId !== undefined && entry.name !== onlyId) continue;
       const { dir, builtin } = entry;
+      const stamp = directoryStamp(dir);
+      if (!stamp) continue;
       const source = builtin ? undefined : this.readSource(dir);
       let raw: unknown;
       try {
@@ -346,14 +379,18 @@ export class PluginRegistry {
         });
         continue;
       }
+      if (this.approvalVersions.get(entry.name)?.stamp === stamp) expired.delete(entry.name);
       result.push({
         id: entry.name,
         dir,
+        directoryStamp: stamp,
         ...(builtin ? { builtin } : {}),
         ...(source ? { source } : {}),
         manifest: parsed.data,
       });
     }
+    // 任何一次扫描看到目录消失、替换或清单失效，就不能再接受之前发出的请求。
+    for (const id of expired) this.approvalVersions.delete(id);
     return result.sort((a, b) => a.id.localeCompare(b.id));
   }
 
@@ -408,6 +445,7 @@ export class PluginRegistry {
       requested: manifest.permissions,
       apiVersion: manifest.apiVersion,
       revision: revision(manifest),
+      approvalVersion: this.approvalVersion(item.id, item.directoryStamp),
       resources: manifest.contributes.resources,
       guests: manifest.guests,
       panels: manifest.contributes.panels,
@@ -465,19 +503,22 @@ export class PluginRegistry {
     }));
   }
 
-  /** 按清单当前申请的权限批准；返回批准后的状态 */
-  async grant(id: string, now = new Date(), approval?: Approval): Promise<LocalPlugin | undefined> {
-    const item = this.scan().find((candidate) => candidate.id === id);
+  /** 核对房主看到的清单和授权状态后同步写入，避免批准期间插件被替换。 */
+  async grant(id: string, now: Date, approval: PluginApproval): Promise<LocalPlugin | undefined> {
+    const [item] = this.scan(id);
     if (!item?.manifest) return item ? this.describe(item) : undefined;
     const previous = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
     const manifest = item.manifest;
-    if (manifest.apiVersion === 2) {
-      if (
-        !approval ||
-        approval.revision !== revision(manifest) ||
-        approval.previous !== (previous?.grantedAt ?? null)
-      )
-        throw new PluginError("PLUGIN_INVALID", "插件或授权已更改，请刷新后重试。");
+    const reviewed = this.approvalVersions.get(id);
+    if (
+      !reviewed ||
+      approval.revision !== revision(manifest) ||
+      approval.approvalVersion !== reviewed.version ||
+      approval.previous !== (previous?.grantedAt ?? null) ||
+      (manifest.apiVersion === 2) !== (approval.rooms !== undefined)
+    )
+      throw new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalChanged"));
+    if (approval.rooms) {
       const rooms = this.rooms();
       if (
         !approval.rooms.length ||
@@ -516,9 +557,9 @@ export class PluginRegistry {
         manifest,
         approval.rooms.map((r) => r.roomId),
       );
-    } else if (approval) throw new PluginError("PLUGIN_INVALID", "请刷新后重新批准。");
+    }
     const grant: PluginGrant = {
-      ...(approval ? { revision: approval.revision, rooms: approval.rooms } : {}),
+      ...(approval.rooms ? { revision: approval.revision, rooms: approval.rooms } : {}),
       guests: manifest.guests,
       permissions: [...item.manifest.permissions],
       version: item.manifest.version,
@@ -528,21 +569,39 @@ export class PluginRegistry {
           : now.toISOString(),
       ...(previous?.mcp ? { mcp: previous.mcp } : {}),
     };
-    this.writeGrants({ ...this.grants, [id]: grant });
-    this.onChange?.();
-    return this.describe(item);
+    // 房间校验期间可能新增同名本地插件，原内置目录仍然存在。按列表的优先级重新选择来源。
+    const [selected] = this.scan(id);
+    const grants = this.grants;
+    const latest = this.approvalVersions.get(id);
+    if (
+      latest !== reviewed ||
+      !selected?.manifest ||
+      selected.builtin !== item.builtin ||
+      selected.directoryStamp !== reviewed.stamp ||
+      revision(selected.manifest) !== approval.revision ||
+      directoryStamp(selected.dir) !== reviewed.stamp
+    ) {
+      if (latest === reviewed) this.approvalVersions.delete(id);
+      throw new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalChanged"));
+    }
+    this.writeGrants({ ...grants, [id]: grant });
+    this.notifyChanged(id);
+    return this.describe(selected);
   }
 
   /** 撤销：面板、命令立即失效，写进运行时的 MCP 一并删掉 */
-  async revoke(id: string): Promise<boolean> {
+  revoke(id: string): boolean {
     const grant = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
-    if (!grant) return false;
+    if (!grant) {
+      this.approvalVersions.delete(id);
+      return false;
+    }
     for (const approved of Object.values(grant.mcp ?? {}))
       for (const provider of approved.providers) this.removeEntry(provider, approved.entry);
     const next = { ...this.grants };
     delete next[id];
     this.writeGrants(next);
-    this.onChange?.();
+    this.notifyChanged(id);
     return true;
   }
 
@@ -563,10 +622,10 @@ export class PluginRegistry {
         throw new PluginError("PLUGIN_BUILTIN", "内置插件不能卸载");
       throw new PluginError("PLUGIN_NOT_FOUND", `找不到插件 ${id}`);
     }
-    const revoked = await this.revoke(id);
+    const revoked = this.revoke(id);
     if (stat.isSymbolicLink()) unlinkSync(target);
     else rmSync(target, { recursive: true, force: true });
-    if (!revoked) this.onChange?.();
+    if (!revoked) this.notifyChanged(id);
     return true;
   }
 
@@ -718,9 +777,13 @@ export function registerPluginLocalRoutes(
   const authorizeHere = options.authorizeHere ?? authorizeLocal;
   const fail = (reply: FastifyReply, error: unknown) => {
     if (error instanceof PluginError)
-      return reply
-        .code(PLUGIN_ERROR_STATUS[error.code])
-        .send({ code: error.code, message: error.message });
+      // 保留插件接口原有的 message，同时让网页按当前语言显示 HTTP 错误。
+      return reply.code(PLUGIN_ERROR_STATUS[error.code]).send({
+        code: error.code,
+        message: error.message,
+        error: error.message,
+        text: error.text,
+      });
     throw error;
   };
   app.get("/api/local/plugins", async (request, reply) => {
@@ -818,7 +881,7 @@ export function registerPluginLocalRoutes(
           file.file.resume();
           return reply.code(422).send({
             code: "PLUGIN_MARKET_INTEGRITY_FAILED",
-            message: "ZIP 压缩包超过 5 MB 大小限制。",
+            message: "ZIP 压缩包超过 5 MiB 大小限制。",
           });
         }
         chunks.push(buf);
@@ -826,7 +889,7 @@ export function registerPluginLocalRoutes(
       if (file.file.truncated) {
         return reply.code(422).send({
           code: "PLUGIN_MARKET_INTEGRITY_FAILED",
-          message: "ZIP 压缩包超过 5 MB 大小限制。",
+          message: "ZIP 压缩包超过 5 MiB 大小限制。",
         });
       }
     } catch {
@@ -866,7 +929,17 @@ export function registerPluginLocalRoutes(
   });
   app.post<{ Params: { id: string } }>("/api/local/plugins/:id/grant", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
-    const body = approvalSchema.optional().safeParse(request.body);
+    if (
+      request.body === undefined ||
+      (request.body &&
+        typeof request.body === "object" &&
+        !Object.hasOwn(request.body, "approvalVersion"))
+    )
+      return fail(
+        reply,
+        new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalMissing")),
+      );
+    const body = pluginApprovalSchema.safeParse(request.body);
     if (!body.success) return reply.code(400).send({ code: "BAD_REQUEST" });
     let plugin;
     try {
@@ -885,7 +958,7 @@ export function registerPluginLocalRoutes(
   });
   app.delete<{ Params: { id: string } }>("/api/local/plugins/:id/grant", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
-    const revoked = await registry.revoke(request.params.id);
+    const revoked = registry.revoke(request.params.id);
     if (revoked) options.audit?.("revoke", request.params.id, []);
     return { revoked };
   });

@@ -3,9 +3,11 @@ import {
   pluginGroups,
   pluginOperations,
   type LocalPlugin,
+  type PluginApproval,
   type PluginGroup,
   type PluginOperation,
   type PluginRoom,
+  type PluginSummary,
 } from "@superhive/protocol";
 import { Button } from "./button";
 import { Select } from "./select";
@@ -14,10 +16,19 @@ import { getLocale, t } from "./i18n";
 import { confirmAction } from "./confirm-dialog";
 
 export type PluginRoomOption = { id: string; name: string; createdAt: string };
-export type PluginApproval = { revision: string; previous: string | null; rooms: PluginRoom[] };
 
 export function pluginDisplayName(plugin: Pick<LocalPlugin, "nameEn" | "name" | "id">) {
   return (getLocale() === "en" ? plugin.nameEn : undefined) ?? plugin.name ?? plugin.id;
+}
+
+export function panelTitle(panel: PluginSummary["panels"][number]) {
+  return getLocale() === "en" ? (panel.titleEn ?? panel.title) : panel.title;
+}
+
+export function reviewedApproval(plugin: LocalPlugin): PluginApproval | undefined {
+  const { revision, approvalVersion } = plugin;
+  if (!revision || !approvalVersion) return;
+  return { revision, approvalVersion, previous: plugin.grant?.grantedAt ?? null };
 }
 
 type AccessProps = {
@@ -25,6 +36,8 @@ type AccessProps = {
   rooms: PluginRoomOption[];
   others: LocalPlugin[];
   busy: boolean;
+  saving?: boolean;
+  openRoom?: ((room: PluginRoomOption) => void) | undefined;
   save: (approval: PluginApproval) => void;
 };
 
@@ -35,12 +48,15 @@ export function PluginAccessEditor(props: AccessProps) {
   );
   const [selected, setSelected] = useState(previous[0]?.roomId ?? rooms[0]?.id);
   const current = rooms.find((room) => room.id === selected) ?? rooms[0];
-  if (!current || !plugin.revision) return <p className="settings-note">{t("请先创建房间。")}</p>;
-  // 保存会改变授权的顺序和时间。只重置权限草稿，保留正在编辑的房间。
+  if (!current) return <p className="settings-note">{t("请先创建房间。")}</p>;
+  const approval = reviewedApproval(plugin);
+  if (!approval) return null;
+  // 同清单重装也要清空旧权限草稿，保留正在编辑的房间。
   return (
     <RoomPermissions
-      key={plugin.grant?.grantedAt}
+      key={approval.approvalVersion}
       {...props}
+      approval={approval}
       previous={previous}
       current={current}
       onSelect={setSelected}
@@ -50,14 +66,18 @@ export function PluginAccessEditor(props: AccessProps) {
 
 function RoomPermissions({
   plugin,
+  approval,
   rooms,
   others,
+  openRoom,
   busy,
+  saving,
   save,
   previous,
   current,
   onSelect,
 }: AccessProps & {
+  approval: PluginApproval;
   previous: PluginRoom[];
   current: PluginRoomOption;
   onSelect: (id: string) => void;
@@ -104,8 +124,7 @@ function RoomPermissions({
       : [...new Set<PluginOperation>(["read", ...previous, op])];
     update({ ...active, [group]: next });
   };
-  const commit = (next: PluginRoom[]) =>
-    save({ revision: plugin.revision!, previous: plugin.grant?.grantedAt ?? null, rooms: next });
+  const commit = (next: PluginRoom[]) => save({ ...approval, rooms: next });
   const remaining = approved.filter((r) => r.roomId !== current.id);
   const apply = () => {
     const next = [...remaining, active].map((r) => {
@@ -188,6 +207,20 @@ function RoomPermissions({
       {plugin.state === "needs-approval" && previous.length > 1 && (
         <p className="settings-note">{t("清单已变更，请逐个房间重新批准。")}</p>
       )}
+      {/* 只有保存过的配置可以直接打开，编辑草稿时先保留「保存权限」。 */}
+      {openRoom && existing?.owner.includes("read") && active === existing && (
+        <div className="plugin-open-banner">
+          <span>
+            {t("已在 #{0} 启用，面板在右侧栏「{1}」。", {
+              0: current.id,
+              1: existing.pin && sideTab ? panelTitle(sideTab) : t("插件"),
+            })}
+          </span>
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => openRoom(current)}>
+            {t("去房间打开")}
+          </Button>
+        </div>
+      )}
       <div className="plugin-row-actions">
         {existing && remaining.length > 0 && (
           <Button
@@ -209,7 +242,7 @@ function RoomPermissions({
             {t("在此房间停用")}
           </Button>
         )}
-        <Button size="sm" variant="primary" loading={busy} onClick={apply}>
+        <Button size="sm" variant="primary" loading={saving} disabled={busy} onClick={apply}>
           {plugin.state === "needs-approval"
             ? plugin.grant
               ? t("重新批准")

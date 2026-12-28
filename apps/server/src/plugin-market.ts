@@ -426,7 +426,7 @@ export class PluginMarket implements PluginMarketService {
       }
       totalBytes += file.data.length;
       if (totalBytes > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
-        throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过 5 MB 安全上限。");
+        throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过 5 MiB 安全上限。");
       }
       fileMap.set(file.path, file.data);
     }
@@ -539,7 +539,8 @@ export class PluginMarket implements PluginMarketService {
         }
         // 写入/覆盖前强制撤销同 id 旧授权与已写入本机运行时的 MCP 配置（覆盖或残留旧授权均适用），
         // 确保新代码或新 MCP 绝不会静默沿用旧授权
-        await this.registry.revoke(manifest.id);
+        // 从撤销到目录替换之间不让出执行权，避免在这段间隙批准旧目录。
+        this.registry.revoke(manifest.id);
         if (backup) {
           renameSync(target, backup);
         }
@@ -558,7 +559,7 @@ export class PluginMarket implements PluginMarketService {
         if (existsSync(staging)) rmSync(staging, { recursive: true, force: true });
       }
 
-      this.registry.notifyChanged();
+      this.registry.notifyChanged(manifest.id);
       const installedPlugin = this.registry.list().find((item) => item.id === manifest.id);
       if (!installedPlugin) {
         throw new PluginError("PLUGIN_INVALID", "插件已写入目录，但重新扫描失败。");
@@ -847,7 +848,7 @@ export class PluginMarket implements PluginMarketService {
       if ((entry.size ?? 0) > PLUGIN_MARKET_MAX_FILE_BYTES) {
         throw new PluginError(
           "PLUGIN_MARKET_INTEGRITY_FAILED",
-          `文件 ${relative} 超过单个文件 1 MB 上限。`,
+          `文件 ${relative} 超过单个文件 1 MiB 上限。`,
         );
       }
       declaredTotal += entry.size ?? 0;
@@ -861,7 +862,7 @@ export class PluginMarket implements PluginMarketService {
       throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件文件数量超出 64 个上限。");
     }
     if (declaredTotal > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
-      throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过 5 MB 上限。");
+      throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过 5 MiB 上限。");
     }
 
     const downloaded = await mapLimit(wanted, DOWNLOAD_CONCURRENCY, async ({ relative, entry }) => {
@@ -959,12 +960,12 @@ export class PluginMarket implements PluginMarketService {
         if (st.size > PLUGIN_MARKET_MAX_FILE_BYTES) {
           throw new PluginError(
             "PLUGIN_MARKET_INTEGRITY_FAILED",
-            `文件 ${rel} 超过单个文件 1 MB 上限。`,
+            `文件 ${rel} 超过单个文件 1 MiB 上限。`,
           );
         }
         totalBytes += st.size;
         if (totalBytes > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
-          throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过 5 MB 上限。");
+          throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过 5 MiB 上限。");
         }
         collected.push({ path: rel, data: readFileSync(full) });
       }
