@@ -121,6 +121,68 @@ describe("进出分享模式", () => {
   });
 
   it.each([
+    { name: "分享栏让原本可见的末尾移出视口", height: 1930, extra: 1234, wrapBelow: 50 },
+    { name: "进出分享时屏幕中央是不同段落", height: 619, extra: 370, otherParagraph: true },
+    { name: "浏览器无法定位文字时按原末尾定位", height: 1930, extra: 1234, noCaret: true },
+    { name: "分享时在同一条消息内主动上翻", height: 1930, extra: 1234, move: 48 },
+  ])("$name，退出时保留阅读位置", (sample) => {
+    const { height, extra, move = 0, wrapBelow = 0, otherParagraph, noCaret } = sample;
+    const { result, list, content, box, share } = setupShare();
+    const row = document.createElement("article");
+    row.dataset.messageId = "m8";
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.textContent = "正在读的这句话";
+    row.append(body);
+    content.append(row);
+    list.attachShadow({ mode: "open" }).append(content);
+    document.body.append(list);
+    result.current.messageScrollContentRef.current = content;
+    // 末尾在 401px，正在读的行在 194px。换行可发生在这行的前后两侧。
+    Object.assign(box, { scrollTop: 800 + height - 401, scrollHeight: 4000, clientHeight: 407 });
+    let shared = false;
+    row.getBoundingClientRect = () =>
+      new DOMRect(0, 800 - box.scrollTop, 320, shared ? height + extra : height);
+    const line = (fromBottom = 207 + (shared ? wrapBelow : 0)) =>
+      new DOMRect(0, row.getBoundingClientRect().bottom - fromBottom, 1, 22);
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => {
+        if (noCaret) return null;
+        // 23 行会议记录的分享视口中央落在另一段，退出时那段到末尾少了一行。
+        const shifted = shared && otherParagraph;
+        return {
+          offsetNode: body.firstChild,
+          getClientRect: () => (shifted ? line(shared ? 272 : 247) : line()),
+        };
+      },
+    });
+    try {
+      act(() => result.current.handleMessageListScroll());
+      const initial = line().top;
+      act(() => {
+        share.current.setShareMode(true);
+        shared = true;
+        box.scrollHeight += extra;
+        box.clientHeight = 278;
+      });
+      expect(line().top).toBe(initial);
+      box.scrollTop -= move;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.exitShareMode();
+        box.scrollHeight -= extra;
+        shared = false;
+        box.clientHeight = 407;
+      });
+      expect(line().top).toBe(initial + move);
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+      list.remove();
+    }
+  });
+
+  it.each([
     { name: "保留正在读的末行", top: -446, height: 541, next: 297, bottom: 95 },
     { name: "保留可见的末段", top: -380, height: 541, next: 297, bottom: 161 },
     { name: "避免只剩消息头", top: -281, height: 541, next: 297, bottom: 260 },

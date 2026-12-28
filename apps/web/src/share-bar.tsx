@@ -30,7 +30,7 @@ export function useShareSelection({
   messages: ChatMessage[];
   currentRoomId: string;
   currentRoomName: string;
-  captureShareScroll: () => (() => void) | undefined;
+  captureShareScroll: (entering: boolean) => (() => void) | undefined;
 }) {
   const [shareMode, setSharing] = useState(false);
   const restoreScroll = useRef<(() => void) | undefined>(undefined);
@@ -45,7 +45,7 @@ export function useShareSelection({
 
   function setShareMode(next: boolean) {
     if (next === shareMode) return;
-    restoreScroll.current = captureShareScroll();
+    restoreScroll.current = captureShareScroll(next);
     setSharing(next);
   }
 

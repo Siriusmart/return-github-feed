@@ -55,12 +55,20 @@ export function useMessageScroll({
   /** 上次看到的最后一条：只有末尾来了新消息才贴底、计新消息；往上插入更早的不算 */
   const lastSeqRef = useRef<number | undefined>(undefined);
   const roomScrollRestoreRef = useRef<RoomScrollPosition | undefined>(undefined);
+  const shareOriginRef = useRef<{
+    id: string;
+    offset: number;
+    height: number;
+    sharedOffset: number;
+    sharedHeight: number;
+  } | null>(null);
   const restoreRoomScroll = useCallback(
     (position: RoomScrollPosition | undefined) => {
       cancelAnimationFrame(bottomAnimationRef.current);
       bottomAnimationRef.current = 0;
       detachAnimationCancelRef.current?.();
       roomScrollRestoreRef.current = position;
+      shareOriginRef.current = null;
       messageCountRef.current = 0;
       nearBottomRef.current = position?.nearBottom ?? true;
       pinReleasedRef.current = false;
@@ -224,7 +232,9 @@ export function useMessageScroll({
 
   // 进出分享会同时改变列表高度和消息换行。浏览器的滚动锚定可能先于
   // ResizeObserver 触发 scroll，所以在切换前判断是否贴底，布局完成后再恢复。
-  function captureShareScroll() {
+  function captureShareScroll(entering: boolean) {
+    const origin = shareOriginRef.current;
+    shareOriginRef.current = null;
     const list = messageListRef.current;
     if (!list) return;
     if (!loadNewer && list.scrollHeight - list.clientHeight - list.scrollTop <= 1) {
@@ -240,27 +250,39 @@ export function useMessageScroll({
       (child) => child.getBoundingClientRect().bottom > top,
     );
     if (!row) return;
+    const id = row.getAttribute("data-message-id");
     const before = row.getBoundingClientRect();
     const offset = before.top - top;
     const bottom = before.bottom - top;
     const viewportHeight = list.clientHeight;
-    const reading =
-      offset < 0 && bottom > viewportHeight
-        ? captureReadingLine(row, top, viewportHeight)
-        : undefined;
+    // 分享栏会缩短视口，现在看得到的末尾可能放不下。先记住屏中文字，
+    // 等布局完成后再判断能否保留下沿。
+    const reading = offset < 0 ? captureReadingLine(row, top, viewportHeight) : undefined;
     return () => {
       if (list !== messageListRef.current || !row.isConnected) return;
       const after = row.getBoundingClientRect();
+      const reflowed = offset < 0 && before.height !== after.height;
       let target = offset;
-      if (offset < 0 && before.height !== after.height) {
+      // 两次视口中央可能是不同的句子。分享期间位置和布局都没变时，
+      // 直接回到原偏移，避免每进出一次就多移动一行。
+      if (
+        !entering &&
+        origin?.id === id &&
+        origin.sharedHeight === before.height &&
+        origin.height === after.height &&
+        Math.abs(origin.sharedOffset - offset) <= 1
+      ) {
+        target = origin.offset;
+      } else if (reflowed) {
         // 一行以内的小变化沿用原位置。多行重排或整条将移出视口时，
-        // 保住可见的末段或正在读的那一行。量不到文字时按消息内的阅读比例定位。
+        // 优先保住两边都可见的末段，否则跟随正在读的那一行。
         const body = row.querySelector(".message-body") ?? row;
         const lineHeight = parseFloat(getComputedStyle(body).lineHeight) || 0;
         if (Math.abs(after.height - before.height) > lineHeight || offset + after.height <= 0) {
           const line =
             reading && body.contains(reading.caret.offsetNode) && reading.caret.getClientRect();
-          if (bottom <= Math.min(viewportHeight, list.clientHeight)) {
+          // 浏览器量不到文字时，原本可见的下沿比整条消息的阅读比例更可靠。
+          if (bottom <= viewportHeight && (bottom <= list.clientHeight || !line)) {
             target = Math.min(0, bottom - after.height);
           } else if (reading && line && line.top >= after.top && line.bottom <= after.bottom) {
             target = reading.offset - (line.top - after.top);
@@ -268,6 +290,15 @@ export function useMessageScroll({
             target = (offset / before.height) * after.height;
           }
         }
+      }
+      if (entering && id && reflowed) {
+        shareOriginRef.current = {
+          id,
+          offset,
+          height: before.height,
+          sharedOffset: target,
+          sharedHeight: after.height,
+        };
       }
       const delta = after.top - list.getBoundingClientRect().top - target;
       if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
