@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
+  GITHUB_ROOM_LIMIT,
   githubRepositorySchema,
   type GithubRoom,
   type GithubRoomChanges,
@@ -13,9 +14,13 @@ import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import { t } from "./i18n";
 import { Input } from "./input";
 import { serverError } from "./server-text";
+import { Tooltip } from "./tooltip";
 
 type Room = GithubRoom & { name: string };
 type State = { enabled: boolean; connections: GithubConnection[] };
+type PanelIssue =
+  | { kind: "refresh" | "changed"; message: string }
+  | { kind: "verify"; id: string; message: string };
 type Disconnect = { connection: GithubConnection; index: number; button: HTMLButtonElement };
 type Change =
   | { method: "POST"; body: { repository: string; rooms: GithubRoom[] } }
@@ -23,12 +28,14 @@ type Change =
   | { method: "DELETE"; id: string };
 
 function message(reason: unknown) {
+  if (reason instanceof TypeError || reason instanceof SyntaxError) return t("网络错误");
   return reason instanceof Error ? reason.message : String(reason);
 }
 
 export function useGithubConnections(base: string, token: string) {
   const [state, setState] = useState<State>();
-  const [error, setError] = useState<string>();
+  const [issue, setIssue] = useState<PanelIssue>();
+  const issueAction = useRef<HTMLButtonElement>(null);
   // 详情和「已连接」共用同一份写入状态。切换页签会卸载原卡片。
   const [pending, setPending] = useState<Change>();
   const [disconnectError, setDisconnectError] = useState<{ id: string; message: string }>();
@@ -59,16 +66,33 @@ export function useGithubConnections(base: string, token: string) {
   // 首次加载可能比保存后的刷新更晚返回，旧列表和旧错误都不能覆盖新结果。
   const latestLoad = useRef(0);
   const reload = useCallback(
-    async (saved = false) => {
+    async (saved = false, checkId?: string) => {
       const load = ++latestLoad.current;
       try {
-        const next = await request("GET");
+        const next: State = await request("GET");
+        if (!Array.isArray(next?.connections)) throw new Error(t("网络错误"));
         if (load !== latestLoad.current) return;
         setState(next);
-        setError(undefined);
+        // 旧连接消失后表单会卸载，提示必须留在面板上。重连同名仓库也不能沿用旧表单。
+        setIssue(
+          checkId && !next.connections.some((c) => c.id === checkId)
+            ? { kind: "changed", message: t("GitHub 连接已变更，本次修改未保存。") }
+            : undefined,
+        );
       } catch (reason) {
         if (load === latestLoad.current)
-          setError(saved ? t("更改已保存，GitHub 仓库列表刷新失败。") : message(reason));
+          setIssue(
+            checkId
+              ? {
+                  kind: "verify",
+                  id: checkId,
+                  message: t("无法确认房间授权，请重试刷新后再修改。"),
+                }
+              : {
+                  kind: "refresh",
+                  message: saved ? t("更改已保存，GitHub 仓库列表刷新失败。") : message(reason),
+                },
+          );
       }
     },
     [request],
@@ -76,9 +100,16 @@ export function useGithubConnections(base: string, token: string) {
   useEffect(() => {
     void reload();
   }, [reload]);
+  useEffect(() => {
+    // Firefox 可能到下一帧才把焦点从已禁用的保存按钮移回 body。
+    const active = document.activeElement;
+    if (issue?.kind === "verify" && (active === document.body || active?.matches(":disabled")))
+      returnFocus(issueAction.current);
+  }, [issue]);
 
   const change = async (update: Change) => {
     setPending(update);
+    if (issue?.kind === "changed") setIssue(undefined);
     if (update.method === "DELETE") setDisconnectError(undefined);
     try {
       const result = await request(
@@ -86,6 +117,8 @@ export function useGithubConnections(base: string, token: string) {
         update.method === "POST" ? undefined : update.id,
         update.method === "DELETE" ? undefined : update.body,
       );
+      if (update.method === "PATCH" && !Array.isArray(result?.rooms))
+        throw new Error(t("网络错误"));
       // 已确认的写入不依赖后续 GET。刷新失败也不能再用撤销前的授权打开表单。
       setState((current) => {
         const connections = current?.connections ?? [];
@@ -108,13 +141,15 @@ export function useGithubConnections(base: string, token: string) {
       });
       void reload(true);
     } catch (reason) {
-      if (
-        update.method === "PATCH" &&
-        reason instanceof Error &&
-        "status" in reason &&
-        reason.status === 409
-      )
-        void reload();
+      if (update.method === "PATCH") {
+        const status = reason instanceof Error && "status" in reason ? reason.status : undefined;
+        // 写入可能已经生效。先读回真实授权再允许下一次增删，不能用提交前的授权 ID。
+        // 保持 pending 到读取结束，也防止切页或重新打开表单绕过校验。
+        setIssue(undefined);
+        await reload(false, update.id);
+        if (typeof status !== "number" || status >= 500 || status === 408)
+          throw new Error(t("未收到保存确认，请核对房间授权后再保存。"));
+      }
       if (update.method !== "DELETE") throw reason;
       setDisconnectError({ id: update.id, message: message(reason) });
     } finally {
@@ -124,11 +159,15 @@ export function useGithubConnections(base: string, token: string) {
   return {
     connections: state?.connections ?? [],
     enabled: state?.enabled !== false,
-    error,
+    issue,
+    issueAction,
     pending,
     disconnectError,
     change,
-    reload,
+    resolveIssue: () => {
+      if (issue?.kind === "changed") setIssue(undefined);
+      else void reload(false, issue?.kind === "verify" ? issue.id : undefined);
+    },
   };
 }
 
@@ -160,16 +199,18 @@ export function GithubConnector({
   const remove = granted.filter((g) => changes.remove.some((r) => r.grantId === g.grantId));
   const selected = [...granted.filter((g) => !remove.includes(g)), ...add];
   const [roomQuery, setRoomQuery] = useState("");
+  const verifying = github.issue?.kind === "verify";
   const openers = useRef(new Map<string, HTMLButtonElement>());
-  const openedFrom = useReturnFocusOnClose(
-    !!editing,
-    (key) => openers.current.get(key) ?? openers.current.get("new") ?? connectedTab?.current,
+  const openedFrom = useReturnFocusOnClose(!!editing, (key) =>
+    verifying
+      ? github.issueAction.current
+      : (openers.current.get(key) ?? openers.current.get("new") ?? connectedTab?.current),
   );
   const opener = (key: string) => (button: HTMLButtonElement | null) => {
     if (button) openers.current.set(key, button);
     else openers.current.delete(key);
   };
-  const busy = !!github.pending;
+  const busy = !!github.pending || verifying;
   const disconnectingId = github.pending?.method === "DELETE" ? github.pending.id : undefined;
   const [error, setError] = useState<string>();
   const submitRef = useRef<HTMLButtonElement>(null);
@@ -203,6 +244,14 @@ export function GithubConnector({
   if (connectedTab && github.connections.length === 0) return null;
   const adding = editing === "new";
   const valid = githubRepositorySchema.safeParse(repository).success;
+  const legacy = granted.some((g) => !g.grantId);
+  const limitExceeded = selected.length > GITHUB_ROOM_LIMIT;
+  const blocked = legacy
+    ? t("请更新 SuperHive 服务端后再修改房间授权。")
+    : limitExceeded
+      ? t("每个仓库最多可授权 {0} 个房间。", { 0: GITHUB_ROOM_LIMIT })
+      : undefined;
+  const problem = verifying ? undefined : (blocked ?? error);
   const start = (connection?: GithubConnection) => {
     openedFrom(connection?.id ?? "new");
     setEditingId(connection?.id ?? "new");
@@ -212,7 +261,7 @@ export function GithubConnector({
     setError(undefined);
   };
   const save = async (disconnect?: Disconnect) => {
-    if (busy) return;
+    if (busy || (!disconnect && blocked)) return;
     if (
       disconnect &&
       !(await confirmAction({
@@ -330,7 +379,7 @@ export function GithubConnector({
                 <label key={room.id + ":" + room.createdAt}>
                   <Checkbox
                     checked={selected.some((r) => match(r, room))}
-                    disabled={busy}
+                    disabled={busy || legacy}
                     onChange={(event) => {
                       const { id, createdAt } = room;
                       const grant = granted.find((g) => match(g, room));
@@ -341,6 +390,7 @@ export function GithubConnector({
                       if (event.target.checked && !grant) next.add.push({ id, createdAt });
                       if (!event.target.checked && grant) next.remove.push(grant);
                       setChanges(next);
+                      setError(undefined);
                     }}
                   />
                   {room.name}
@@ -348,9 +398,9 @@ export function GithubConnector({
               ))}
             </div>
           </div>
-          {error ? (
+          {problem ? (
             <p role="alert" className="room-dialog-error">
-              {error}
+              {problem}
             </p>
           ) : (
             <p className="connectors-empty">
@@ -363,7 +413,7 @@ export function GithubConnector({
           )}
           <div className="dialog-actions">
             <Button
-              disabled={busy}
+              disabled={!!github.pending}
               onClick={() => {
                 setEditingId(undefined);
                 setError(undefined);
@@ -371,15 +421,18 @@ export function GithubConnector({
             >
               {t("取消")}
             </Button>
-            <Button
-              ref={submitRef}
-              type="submit"
-              variant="primary"
-              loading={busy}
-              disabled={!valid || (adding && !selected.length) || busy}
-            >
-              {adding ? t("验证并连接") : t("保存")}
-            </Button>
+            <Tooltip content={verifying ? github.issue?.message : blocked}>
+              <Button
+                ref={submitRef}
+                type="submit"
+                variant="primary"
+                aria-label={adding ? t("验证并连接") : t("保存")}
+                loading={!!github.pending}
+                disabled={!valid || (adding && !selected.length) || busy || !!blocked}
+              >
+                {adding ? t("验证并连接") : t("保存")}
+              </Button>
+            </Tooltip>
           </div>
         </form>
       ) : (

@@ -651,6 +651,166 @@ describe("连接器", () => {
     expect(document.activeElement).toBe(tab);
   });
 
+  describe("GitHub 保存确认", () => {
+    const build = grant({ id: "build", createdAt: "2026-01-01" });
+    const ops = { id: "ops", createdAt: "2026-01-01" };
+    const list = (rooms: GithubRoom[], id = "c") => ({
+      body: { enabled: true, connections: [{ id, repository: "Org/Repo", rooms }] },
+    });
+    const open = async (handler: (route: Route) => Reply | Promise<Reply>) => {
+      const calls = mockServer((route) =>
+        route.url === "/api/mail" ? { body: { enabled: true, mailboxes: [] } } : handler(route),
+      );
+      renderDialog();
+      fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "修改房间" }));
+      return () => calls.filter((r) => r.method === "PATCH").map((r) => r.body);
+    };
+    const box = (name: string) => screen.getByLabelText(name) as HTMLInputElement;
+    const save = () => screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+
+    it.each(["断网", "网关错误", "取消再打开", "响应缺少授权"])(
+      "新增已落库但%s，再次取消时撤销实际授权",
+      async (mode) => {
+        let added = false;
+        const writes = await open(({ method }) => {
+          if (method === "GET") return list(added ? [build, grant(ops)] : [build]);
+          if (added) return { body: { ok: true, rooms: [build] } };
+          added = true;
+          if (mode === "网关错误") return { status: 503, body: {} };
+          if (mode === "响应缺少授权") return { body: { ok: true } };
+          throw new TypeError("NetworkError");
+        });
+        fireEvent.click(box("ops"));
+        fireEvent.click(save());
+        const notice = (await screen.findByRole("alert")).textContent;
+        if (mode === "取消再打开") {
+          fireEvent.click(screen.getByRole("button", { name: "取消" }));
+          fireEvent.click(screen.getByRole("button", { name: "修改房间" }));
+        }
+        expect(box("ops").checked).toBe(true);
+        fireEvent.click(box("ops"));
+        fireEvent.click(save());
+        await screen.findByRole("button", { name: "修改房间" });
+        expect(writes()).toEqual([
+          { add: [ops], remove: [] },
+          { add: [], remove: [grant(ops)] },
+        ]);
+        expect(notice).toContain("未收到保存确认");
+      },
+    );
+
+    it("撤销后丢响应，核对期间禁用编辑，再勾选时明确新增", async () => {
+      let release!: (reply: Reply) => void;
+      const verifying = new Promise<Reply>((resolve) => {
+        release = resolve;
+      });
+      let removed = false;
+      const writes = await open(({ method }) => {
+        if (method === "GET") return removed ? verifying : list([build, grant(ops)]);
+        if (removed) return { body: { ok: true, rooms: [build, grant(ops)] } };
+        removed = true;
+        throw new TypeError("NetworkError");
+      });
+      fireEvent.click(box("ops"));
+      await act(async () => fireEvent.click(save()));
+      expect(box("ops").disabled).toBe(true);
+      expect(save().disabled).toBe(true);
+      await act(async () => release(list([build])));
+      expect(box("ops").checked).toBe(false);
+      fireEvent.click(box("ops"));
+      fireEvent.click(save());
+      await screen.findByRole("button", { name: "修改房间" });
+      expect(writes()).toEqual([
+        { add: [], remove: [grant(ops)] },
+        { add: [ops], remove: [] },
+      ]);
+    });
+
+    it.each(["原页", "切页", "取消表单"])("连续读取失败，%s不能用旧授权保存", async (mode) => {
+      let reads = 0;
+      const writes = await open(({ method }) => {
+        if (method === "PATCH") throw new TypeError("NetworkError");
+        if (++reads === 1) return list([build]);
+        if (reads < 4) return { status: 503, body: {} };
+        return list([build, grant(ops)]);
+      });
+      fireEvent.click(box("ops"));
+      save().focus();
+      fireEvent.click(save());
+      const retry = await screen.findByRole("button", { name: "重试" });
+      expect(document.activeElement).toBe(retry);
+      expect(box("ops").checked).toBe(true);
+      expect(box("ops").disabled).toBe(true);
+      expect(save().disabled).toBe(true);
+      if (mode === "切页") fireEvent.click(screen.getByRole("tab", { name: /已连接/ }));
+      if (mode === "取消表单") {
+        const cancel = screen.getByRole("button", { name: "取消" });
+        cancel.focus();
+        fireEvent.click(cancel);
+        expect(document.activeElement).toBe(retry);
+      }
+      await act(async () => fireEvent.click(retry));
+      expect(screen.getByRole("alert").textContent).toContain("无法确认房间授权");
+      if (mode !== "原页")
+        expect(
+          (screen.getByRole("button", { name: "修改房间" }) as HTMLButtonElement).disabled,
+        ).toBe(true);
+      await act(async () => fireEvent.click(retry));
+      if (mode !== "原页") fireEvent.click(screen.getByRole("button", { name: "修改房间" }));
+      expect(box("ops").checked).toBe(true);
+      expect(save().disabled).toBe(false);
+      expect(writes()).toHaveLength(1);
+    });
+
+    it.each(["断开", "同名重连", "刷新重试"])(
+      "另一窗口%s，表单卸载后仍能看到未保存提示",
+      async (mode) => {
+        let reads = 0;
+        const writes = await open(({ method }) => {
+          if (method === "PATCH") return { status: 409, body: { error: "授权已变更" } };
+          if (++reads === 1) return list([build]);
+          if (reads === 2 && mode === "刷新重试") return { status: 503, body: {} };
+          if (mode === "断开") return { body: { enabled: true, connections: [] } };
+          return list([build], "replacement");
+        });
+        fireEvent.click(box("ops"));
+        fireEvent.click(save());
+        if (mode === "刷新重试")
+          fireEvent.click(await screen.findByRole("button", { name: "重试" }));
+        const dismiss = await screen.findByRole("button", { name: "关闭提示" });
+        expect(screen.queryByLabelText("公开仓库")).toBeNull();
+        expect(screen.getByRole("alert").textContent).toContain("本次修改未保存");
+        expect(writes()).toHaveLength(1);
+        fireEvent.click(dismiss);
+        expect(screen.queryByRole("alert")).toBeNull();
+      },
+    );
+
+    it("旧服务缺少授权 ID 时保留选择并提示更新", async () => {
+      const writes = await open(() => list([{ id: build.id, createdAt: build.createdAt }, ops]));
+      expect(box("build").disabled).toBe(true);
+      expect(box("build").checked && box("ops").checked).toBe(true);
+      expect(screen.getByRole("alert").textContent).toContain("更新 SuperHive 服务端");
+      expect(save().disabled).toBe(true);
+      fireEvent.submit(save().form!);
+      expect(writes()).toEqual([]);
+    });
+
+    it("第 501 个房间显示上限，移除一个后可以保存", async () => {
+      const grants = Array.from({ length: 499 }, (_, i) => grant({ ...ops, id: "extra-" + i }));
+      const writes = await open(() => list([build, ...grants]));
+      fireEvent.click(box("ops"));
+      expect(screen.getByRole("alert").textContent).toContain("500 个房间");
+      expect(save().disabled).toBe(true);
+      fireEvent.submit(save().form!);
+      expect(writes()).toEqual([]);
+      fireEvent.click(box("build"));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(save().disabled).toBe(false);
+    });
+  });
+
   it("GitHub 修改失败后键盘可直接重试", async () => {
     let release!: (reply: Reply) => void;
     const pending = new Promise<Reply>((resolve) => {
@@ -676,7 +836,7 @@ describe("连接器", () => {
     // jsdom 不会像浏览器那样在按钮禁用时主动失焦。
     save.blur();
     await act(async () => release({ status: 503, body: { error: "保存失败" } }));
-    expect(screen.getByRole("alert").textContent).toBe("保存失败");
+    expect(screen.getByRole("alert").textContent).toBe("未收到保存确认，请核对房间授权后再保存。");
     expect(document.activeElement).toBe(save);
   });
 

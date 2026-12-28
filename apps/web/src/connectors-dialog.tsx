@@ -310,7 +310,7 @@ export function ConnectorsDialog({
   const searchRef = useRef<HTMLInputElement>(null);
   const activeTab = useRef<HTMLButtonElement>(null);
   const githubTile = useRef<HTMLButtonElement>(null);
-  const retryFocus = useReturnFocusOnClose(!!github.error, () => activeTab.current);
+  const retryFocus = useReturnFocusOnClose(!!github.issue, () => activeTab.current);
   const backToTile = useReturnFocusOnClose(
     detail?.item.kind === "github",
     () => githubTile.current,
@@ -551,10 +551,11 @@ export function ConnectorsDialog({
           <ConnectorsPanel
             ref={panelRef}
             label={tabs.find((tab) => tab.id === section)?.label}
-            error={github.error}
-            retry={() => {
+            issue={github.issue}
+            issueAction={github.issueAction}
+            resolveIssue={() => {
               retryFocus("github");
-              void github.reload();
+              github.resolveIssue();
             }}
           >
             {error && (
@@ -728,22 +729,26 @@ export function ConnectorsDialog({
 function ConnectorsPanel({
   ref,
   label,
-  error,
-  retry,
+  issue,
+  issueAction,
+  resolveIssue,
   children,
 }: {
   ref: Ref<HTMLDivElement>;
   label?: string;
-  error?: string;
-  retry: () => void;
+  issue: ReturnType<typeof useGithubConnections>["issue"];
+  issueAction: Ref<HTMLButtonElement>;
+  resolveIssue: () => void;
   children: ReactNode;
 }) {
   return (
     <div id="connectors-panel" className="connectors-panel" role="tabpanel" aria-label={label}>
-      {error && (
+      {issue && (
         <div role="alert" className="room-dialog-error github-load-error">
-          <span>{error}</span>
-          <Button onClick={retry}>{t("重试")}</Button>
+          <span>{issue.message}</span>
+          <Button ref={issueAction} onClick={resolveIssue}>
+            {issue.kind === "changed" ? t("关闭提示") : t("重试")}
+          </Button>
         </div>
       )}
       <div ref={ref} className="settings-dialog-content connectors-content">
