@@ -2867,6 +2867,7 @@ async function configureApp(
           try {
             const result = await worktrees.remove(workspace, {
               path: record.path,
+              expected: record,
               expectedCommit: selection.headCommit,
               deleteBranch: input.deleteBranch,
             });
@@ -2900,6 +2901,7 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         const result = await worktrees.discard(workspace, {
           path: record.path,
+          expected: record,
           expectedCommit: headCommit,
           by,
         });

@@ -68,8 +68,10 @@ export function WorktreePanel({
   const [batch, setBatch] = useState<{ id: string; count: number } | null>();
   const heads = useRef(new Map<string, string | undefined>());
   const refreshVersion = useRef(0);
+  const configuring = useRef(false);
   const refresh = useCallback(
     async (fresh = false) => {
+      if (configuring.current) return;
       const version = ++refreshVersion.current;
       try {
         const inventory = fresh
@@ -202,14 +204,24 @@ export function WorktreePanel({
     }
   };
   const configure = async (enabled: boolean) => {
+    // 保存前发出的查询不能覆盖新开关，保存期间的轮询也等下一次再读。
+    refreshVersion.current++;
+    configuring.current = true;
     setBusy(true);
+    setError(undefined);
     try {
       await api.configureWorktreeCleanup(roomId, enabled);
       setAutomatic(enabled);
-      setConfirmAuto(false);
+      if (enabled) setBatch(null);
     } catch (reason) {
+      // 回执丢失时服务端可能已经保存。回读失败时保持禁用，避免继续按旧值操作。
+      setAutomatic(undefined);
+      configuring.current = false;
+      await refresh();
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      setConfirmAuto(false);
+      configuring.current = false;
       setBusy(false);
     }
   };

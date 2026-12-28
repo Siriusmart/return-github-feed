@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -582,12 +583,21 @@ describe("managed worktrees", () => {
     const { worktree } = await manager.create(repo, agent, "Alice", [initial], {
       slug: "interrupted",
     });
+    await change(worktree);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    const headCommit = await git(worktree.path, "rev-parse", "HEAD");
+    const pendingRemoval = {
+      roomId: worktree.roomId,
+      branch: worktree.branch,
+      headCommit,
+      deleteBranch: true,
+    };
     // #4274：清理时 git 被中途杀掉，已跟踪的文件删了一半，记录停在 error
     rmSync(path.join(worktree.path, "first.txt"));
     database
       .connection()
       .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
-      .run(JSON.stringify({ ...worktree, phase: "error" }), worktree.id);
+      .run(JSON.stringify({ ...worktree, phase: "error", pendingRemoval }), worktree.id);
 
     // 绑定在它上面的任务照旧失败；只是沿用上次目录的新任务跳过它，并带回原因
     await expect(manager.runtimeWorkspace(repo, agent, "Alice", initial)).rejects.toMatchObject({
@@ -622,6 +632,15 @@ describe("managed worktrees", () => {
     await manager.scan();
     expect(existsSync(worktree.path)).toBe(true);
     active = [];
+
+    await git(worktree.path, "add", "-u");
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    await git(worktree.path, "restore", "--staged", "first.txt");
+    manager.setAutoCleanup("general", false);
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    manager.setAutoCleanup("general", true);
 
     // 下一次扫描直接接着删完，不再等房主确认（没有新的清理提醒）
     await manager.scan();
@@ -674,7 +693,7 @@ describe("managed worktrees", () => {
       .connection()
       .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
       .run(JSON.stringify({ ...worktree, phase: "error" }), worktree.id);
-    expect((await manager.list(repo))[0]).toMatchObject({ dirty: false, removable: false });
+    expect((await manager.list(repo))[0]).toMatchObject({ dirty: true, removable: false });
     await manager.scan();
     expect(existsSync(worktree.path)).toBe(true);
     await expect(manager.remove(repo, { path: worktree.path })).rejects.toMatchObject({
@@ -922,6 +941,244 @@ describe("managed worktrees", () => {
     database.updateRoom("second", { workspace: null });
     await manager.scan();
     expect(existsSync(worktree.path)).toBe(false);
+  });
+
+  describe("cleanup rechecks", () => {
+    const merged = async () => {
+      const { worktree } = await create();
+      await change(worktree);
+      await git(repo, "merge", "--ff-only", worktree.branch);
+      return worktree;
+    };
+
+    // 扫描、写锁内检查之后，在最后一次目录身份复核时插入变化。
+    function duringIdentityCheck(changeState: () => void | Promise<void>, call = 2) {
+      const internals = manager as unknown as {
+        identity: (record: ManagedWorktree, listed?: unknown[]) => Promise<unknown>;
+      };
+      const original = internals.identity.bind(manager);
+      let checks = 0;
+      vi.spyOn(internals, "identity").mockImplementation(async (...args) => {
+        const result = await original(...args);
+        if (!args[1] && ++checks === call) await changeState();
+        return result;
+      });
+    }
+
+    it("checks actual room workspace paths on case-sensitive and insensitive volumes", async () => {
+      const w = await merged();
+      const alias = w.path.replace("example repo-wt", "EXAMPLE REPO-WT");
+      if (!existsSync(alias)) mkdirSync(alias, { recursive: true });
+      const sameDirectory = statSync(w.path).ino === statSync(alias).ino;
+      const nested = path.join(alias, "nested");
+      mkdirSync(nested);
+      database.createRoom({ id: "other", workspace: nested });
+      database.updateRoom("other", { archived: true });
+      await manager.scan();
+      expect(existsSync(nested)).toBe(true);
+      expect(existsSync(w.path)).toBe(sameDirectory);
+      if (!sameDirectory) return;
+      database.updateRoom("other", { workspace: repo });
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(false);
+    });
+
+    it.each([true, false])(
+      "rejects an old batch after room deletion and recreation (transfer %s)",
+      async (transfer) => {
+        database.createRoom({ id: "source", workspace: repo });
+        const owner = database.upsertParticipant({
+          roomId: "source",
+          username: "worker",
+          type: "agent",
+        });
+        const { worktree } = await manager.create(repo, owner, "Alice", [], { slug: "moved" });
+        await change(worktree);
+        await git(repo, "merge", "--ff-only", worktree.branch);
+        manager.setAutoCleanup("general", false);
+        manager.setAutoCleanup("source", false);
+        await manager.scan();
+        const [batch] = manager.roomBatches("source");
+        manager.setAutoCleanup("source", true);
+        duringIdentityCheck(() => {
+          manager.releaseRoom("source", new Map([[worktree.id, transfer ? "general" : undefined]]));
+          database.deleteRoomRecords("source");
+          database.createRoom({ id: "source", workspace: repo });
+        });
+        await manager.scan();
+        expect(existsSync(worktree.path)).toBe(true);
+        expect(manager.cleanupBatch(batch!.id)).toBeUndefined();
+        expect(manager.allRecords().map((w) => w.roomId)).toEqual(transfer ? ["general"] : []);
+        await manager.scan();
+        expect(existsSync(worktree.path)).toBe(true);
+        expect(manager.roomBatches("general")).toHaveLength(transfer ? 1 : 0);
+      },
+    );
+
+    it.each(["focus", "reuse"])(
+      "does not restore the old room when %s finishes after a transfer",
+      async (action) => {
+        const w = await merged();
+        database.createRoom({ id: "other", workspace: repo });
+        manager.setAutoCleanup("other", false);
+        duringIdentityCheck(() => {
+          manager.releaseRoom("general", new Map([[w.id, "other"]]));
+        }, 1);
+        await expect(
+          action === "focus"
+            ? manager.runtimeWorkspace(repo, agent, "Alice", randomUUID())
+            : create(),
+        ).rejects.toMatchObject({ code: "WORKTREE_IDENTITY" });
+        expect(manager.allRecords()[0]?.roomId).toBe("other");
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(true);
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "keeps the branch and transferred registration if removal is already in flight",
+      async () => {
+        const w = await merged();
+        database.createRoom({ id: "other", workspace: repo });
+        manager.setAutoCleanup("other", false);
+        const slowGit = installSlowGit(1);
+        slowGit.slow("worktree remove");
+        const scanning = manager.scan();
+        try {
+          await vi.waitFor(() => expect(slowGit.started()).toBe(true), { timeout: 5000 });
+          manager.releaseRoom("general", new Map([[w.id, "other"]]));
+        } finally {
+          await scanning;
+        }
+        expect(existsSync(w.path)).toBe(false);
+        expect(await git(repo, "branch", "--list", w.branch)).toContain(w.branch);
+        expect(manager.allRecords()[0]?.roomId).toBe("other");
+      },
+      10000,
+    );
+
+    it("rechecks the merge when the target branch moves during identity verification", async () => {
+      const w = await merged();
+      duringIdentityCheck(async () => {
+        await git(repo, "update-ref", "refs/heads/main", w.baseCommit);
+      });
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect((await manager.status(w)).merged).toBe(false);
+    });
+
+    it("keeps a newly ignored file that appears during the last identity check", async () => {
+      const w = await merged();
+      writeFileSync(path.join(w.commonDir, "info", "exclude"), ".env\n");
+      const file = path.join(w.path, ".env");
+      duringIdentityCheck(() => writeFileSync(file, "local data"));
+      await manager.scan();
+      await manager.scan();
+      expect(readFileSync(file, "utf8")).toBe("local data");
+      expect(manager.allRecords()[0]?.phase).toBe("ready");
+      rmSync(file);
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(false);
+    });
+
+    it("does not resume a failed creation as if it were an interrupted deletion", async () => {
+      const internals = manager as unknown as { identity: () => Promise<unknown> };
+      vi.spyOn(internals, "identity").mockRejectedValueOnce(new Error("interrupted creation"));
+      await expect(create()).rejects.toThrow("interrupted creation");
+      const [failed] = manager.allRecords();
+      expect(failed?.phase).toBe("error");
+      await manager.scan();
+      expect(existsSync(failed!.path)).toBe(true);
+      await change(failed!);
+      await git(repo, "merge", "--ff-only", failed!.branch);
+      await manager.scan();
+      expect(existsSync(failed!.path)).toBe(true);
+      expect((await create()).worktree.phase).toBe("ready");
+    });
+
+    it.each(["error", "removing"])(
+      "retains legacy %s records without a verified deletion",
+      async (phase) => {
+        const w = await merged();
+        database
+          .connection()
+          .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
+          .run(JSON.stringify({ ...w, phase }), w.id);
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(true);
+        rmSync(path.join(w.path, "second.txt"));
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(true);
+        expect(await manager.status(manager.allRecords()[0]!)).toMatchObject({
+          dirty: true,
+          removable: false,
+        });
+      },
+    );
+
+    it("never resumes an earlier commit once the branch has moved, even when merged again", async () => {
+      const w = await merged();
+      const pendingRemoval = {
+        roomId: w.roomId,
+        branch: w.branch,
+        headCommit: await git(w.path, "rev-parse", "HEAD"),
+        deleteBranch: true,
+      };
+      database
+        .connection()
+        .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
+        .run(JSON.stringify({ ...w, phase: "removing", pendingRemoval }), w.id);
+      await change(w, "second.txt");
+      await git(repo, "merge", "--ff-only", w.branch);
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect((await create()).worktree.pendingRemoval).toBeUndefined();
+    });
+
+    it("honors a disabled switch, room workspace and keep-branch choice after git removal fails", async () => {
+      const w = await merged();
+      const file = path.join(w.path, "just-created");
+      const internals = manager as unknown as { save: (record: ManagedWorktree) => void };
+      const save = internals.save.bind(manager);
+      const spy = vi.spyOn(internals, "save").mockImplementation((record) => {
+        save(record);
+        if (record.phase === "removing") writeFileSync(file, "untracked");
+      });
+      await expect(manager.remove(repo, { path: w.path, deleteBranch: false })).rejects.toThrow();
+      spy.mockRestore();
+      rmSync(file);
+      manager = new WorktreeManager({ database, activeInvocations: () => [] });
+      manager.setAutoCleanup("general", false);
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      database.createRoom({ id: "other", workspace: w.path });
+      manager.setAutoCleanup("general", true);
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      database.updateRoom("other", { workspace: repo });
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(false);
+      expect(await git(repo, "branch", "--list", w.branch)).toContain(w.branch);
+    });
+
+    it("uses the latest switch for the whole group when enabled during a scan", async () => {
+      const first = await merged();
+      const { worktree: second } = await manager.create(repo, agent, "Alice", [], {
+        slug: "second",
+      });
+      await change(second, "second.txt");
+      await git(repo, "merge", "--ff-only", second.branch);
+      manager.setAutoCleanup("general", false);
+      const status = manager.status.bind(manager);
+      vi.spyOn(manager, "status").mockImplementation(async (...args) => {
+        if (args[0].id === second.id && args[2]) manager.setAutoCleanup("general", true);
+        return status(...args);
+      });
+      await manager.scan();
+      expect(manager.roomBatches("general")).toEqual([]);
+      expect(existsSync(first.path)).toBe(false);
+      expect(existsSync(second.path)).toBe(false);
+    });
   });
 
   it("expires an available cleanup notice after its checkout is removed manually", async () => {

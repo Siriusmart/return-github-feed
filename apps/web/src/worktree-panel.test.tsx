@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorktreeStatus } from "@superhive/protocol";
 import { WorktreePanel } from "./worktree-panel";
@@ -295,6 +295,75 @@ describe("WorktreePanel", () => {
     );
     await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
     expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+  });
+
+  it.each([false, true])(
+    "ignores a late refresh after switching cleanup from %s",
+    async (initial) => {
+      const client = api();
+      const snapshot = {
+        worktrees: [row("clean", true)],
+        autoCleanup: initial,
+        cleanupBatch: null,
+      };
+      client.worktrees.mockResolvedValue(snapshot);
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      await screen.findByText("feat/clean");
+      let release!: () => void;
+      const delayed = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      client.worktrees.mockImplementationOnce(async () => {
+        await delayed;
+        return snapshot;
+      });
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      fireEvent.click(checkbox);
+      if (!initial) fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      await waitFor(() => expect(checkbox).toHaveProperty("checked", !initial));
+      await act(async () => {
+        release();
+        await delayed;
+      });
+      expect(checkbox).toHaveProperty("checked", !initial);
+      // 之后主动刷新的结果仍生效，例如另一台设备刚改过。
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await waitFor(() => expect(checkbox).toHaveProperty("checked", initial));
+    },
+  );
+
+  it("pauses polling during a save and re-reads the setting after a lost reply", async () => {
+    const client = api();
+    let fail!: (reason: Error) => void;
+    client.configureWorktreeCleanup.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await act(async () => {
+        render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      });
+      const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      fireEvent.click(checkbox);
+      fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(client.worktrees).toHaveBeenCalledTimes(1);
+      client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });
+      await act(async () => fail(new Error("lost reply")));
+      expect(client.worktrees).toHaveBeenCalledTimes(2);
+      expect(checkbox).toHaveProperty("checked", true);
+      expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+      expect(screen.getByText("lost reply")).toBeTruthy();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("invalidates a selection when a branch tip changes during review", async () => {

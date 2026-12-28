@@ -229,8 +229,8 @@ export const serverTexts = {
     en: "it was cleaned up; this is a newly assigned task, not a continuation of that one",
   },
   "error.worktree.unfinished": {
-    zh: "任务目录 {path} 上次建立或清理没有完成：不能在里面开工。已合入且只缺了被删的文件时，后台扫描会自动接着清理；否则请房主在任务目录面板（顶栏分支下拉 →「管理任务目录」）里核对。",
-    en: 'Task workspace {path} was left half-created or half-removed, so no work can start in it. If it is merged and only deleted files are missing, the background scan finishes the removal; otherwise the owner needs to check it in the task directories panel (branch dropdown in the top bar → "Manage task directories").',
+    zh: "任务目录 {path} 上次建立或清理没有完成，暂时无法在里面开工。只有开启自动清理、能核实上次清理记录并再次通过检查时，后台才会继续清理。房主可在顶栏分支下拉 →「管理任务目录」里核对。",
+    en: 'Task workspace {path} was left half-created or half-removed, so work cannot start in it. Background cleanup resumes only when automatic cleanup is on, the previous removal is verified and all checks pass again. The owner can review it in the branch dropdown → "Manage task directories".',
   },
   "worktree.removalResumed": {
     zh: "上次没清理完的任务目录 {path} 已接着清理掉。",
