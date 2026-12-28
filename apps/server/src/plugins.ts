@@ -314,9 +314,10 @@ export class PluginRegistry {
   }
 
   /** 每次现扫目录：插件不多，装上、删掉、改清单都不用重启 */
-  private scan(): Loaded[] {
+  private scan(onlyId?: string): Loaded[] {
     const result: Loaded[] = [];
-    const expired = new Set(this.approvalVersions.keys());
+    // 审批时只复查目标插件，不作废未参与本次扫描的其它卡片。
+    const expired = new Set(onlyId === undefined ? this.approvalVersions.keys() : [onlyId]);
     const entries: Array<{ name: string; dir: string; builtin?: boolean }> = existsSync(this.dir)
       ? readdirSync(this.dir, { withFileTypes: true })
           .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
@@ -328,6 +329,7 @@ export class PluginRegistry {
         entries.push({ name: "testing", dir, builtin: true });
     }
     for (const entry of entries) {
+      if (onlyId !== undefined && entry.name !== onlyId) continue;
       const { dir, builtin } = entry;
       const stamp = directoryStamp(dir);
       if (!stamp) continue;
@@ -503,7 +505,7 @@ export class PluginRegistry {
 
   /** 核对房主看到的清单和授权状态后同步写入，避免批准期间插件被替换。 */
   async grant(id: string, now: Date, approval: PluginApproval): Promise<LocalPlugin | undefined> {
-    const item = this.scan().find((candidate) => candidate.id === id);
+    const [item] = this.scan(id);
     if (!item?.manifest) return item ? this.describe(item) : undefined;
     const previous = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
     const manifest = item.manifest;
@@ -567,16 +569,24 @@ export class PluginRegistry {
           : now.toISOString(),
       ...(previous?.mcp ? { mcp: previous.mcp } : {}),
     };
-    // 校验房间和数据结构期间，磁盘上的目录仍可能被其它进程替换。
+    // 房间校验期间可能新增同名本地插件，原内置目录仍然存在。按列表的优先级重新选择来源。
+    const [selected] = this.scan(id);
     const grants = this.grants;
     const latest = this.approvalVersions.get(id);
-    if (latest !== reviewed || directoryStamp(item.dir) !== reviewed.stamp) {
+    if (
+      latest !== reviewed ||
+      !selected?.manifest ||
+      selected.builtin !== item.builtin ||
+      selected.directoryStamp !== reviewed.stamp ||
+      revision(selected.manifest) !== approval.revision ||
+      directoryStamp(selected.dir) !== reviewed.stamp
+    ) {
       if (latest === reviewed) this.approvalVersions.delete(id);
       throw new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalChanged"));
     }
     this.writeGrants({ ...grants, [id]: grant });
     this.notifyChanged(id);
-    return this.describe(item);
+    return this.describe(selected);
   }
 
   /** 撤销：面板、命令立即失效，写进运行时的 MCP 一并删掉 */

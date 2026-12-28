@@ -20,7 +20,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PLUGIN_V2_MEDIA_TYPE, type LocalPlugin, type PluginApproval } from "@superhive/protocol";
 import { PluginMarket, type PluginMarketFetch } from "./plugin-market.js";
-import { PluginRegistry, registerPluginLocalRoutes } from "./plugins.js";
+import { PluginRegistry, registerPluginLocalRoutes, registerPluginRoomRoutes } from "./plugins.js";
 import { extractPluginZip } from "./plugin-zip.js";
 
 const REGISTRY_URL =
@@ -219,6 +219,7 @@ let remoteState: {
 };
 
 const localHeaders = { "x-local": "1", accept: PLUGIN_V2_MEDIA_TYPE };
+const checkSchema = vi.fn<() => void>();
 
 function loadFixtures(
   fixtures: Array<ReturnType<typeof buildKanbanFixture> | ReturnType<typeof buildDiceFixture>>,
@@ -233,6 +234,7 @@ function loadFixtures(
 }
 
 beforeEach(async () => {
+  checkSchema.mockReset();
   dir = mkdtempSync(path.join(tmpdir(), "hive-plugin-market-"));
   builtinDir = mkdtempSync(path.join(tmpdir(), "hive-plugin-builtin-"));
   mkdirSync(path.join(builtinDir, "testing"), { recursive: true });
@@ -270,6 +272,7 @@ beforeEach(async () => {
   registry = new PluginRegistry({
     dir,
     builtinDir,
+    checkSchema,
     hostVersion: "0.9.12",
     rooms: () => [{ id: "general", name: "general", createdAt: "2026-01-01T00:00:00.000Z" }],
     onChange: () => {
@@ -311,6 +314,11 @@ beforeEach(async () => {
       void reply.code(403).send({ code: "LOCAL_ONLY" });
       return false;
     },
+  });
+  registerPluginRoomRoutes(app, {
+    registry,
+    authorizeRoom: () => "owner",
+    frameAncestorOf: () => undefined,
   });
   await app.ready();
 });
@@ -487,25 +495,74 @@ describe("插件市场（Phase 1）", () => {
   });
 
   it("手工换目录发生在房间校验期间也不能写入旧审批", async () => {
-    await market.install("kanban");
+    const { plugin } = await market.install("kanban");
     const target = path.join(dir, "kanban");
     const replacement = path.join(dir, ".replacement");
     cpSync(target, replacement, { recursive: true });
-    const checking = new PluginRegistry({
-      dir,
-      hostVersion: registry.hostVersion,
-      rooms: registry.rooms,
-      checkSchema: () => {
-        renameSync(target, path.join(dir, ".old"));
-        renameSync(replacement, target);
-      },
+    checkSchema.mockImplementationOnce(() => {
+      renameSync(target, path.join(dir, ".old"));
+      renameSync(replacement, target);
     });
-    const plugin = checking.list()[0]!;
-    await expect(checking.grant("kanban", new Date(), approvalFor(plugin))).rejects.toMatchObject({
-      code: "PLUGIN_INVALID",
-    });
-    expect(checking.list()[0]!.grant).toBeUndefined();
+    expect((await postApproval(plugin)).statusCode).toBe(409);
+    expect(registry.list().find((p) => p.id === "kanban")!.grant).toBeUndefined();
   });
+
+  it.each(["同清单的本地插件接替内置插件", "本地接替后另一设备已刷新", "原目录内清单变更"])(
+    "校验内置 testing 期间%s，旧审批不能启用面板",
+    async (operation) => {
+      const builtin = path.join(builtinDir, "testing");
+      const local = path.join(dir, "testing");
+      cpSync(path.resolve(import.meta.dirname, "../../../examples/plugins/testing"), builtin, {
+        recursive: true,
+      });
+      const get = () => registry.list().find((p) => p.id === "testing")!;
+      const frame = () =>
+        app.inject({
+          method: "POST",
+          url: "/api/rooms/general/plugins/testing/panels/issues/frame",
+        });
+      const card = get();
+      expect(card).toMatchObject({ builtin: true, apiVersion: 2, state: "needs-approval" });
+      const edit = operation === "原目录内清单变更";
+      const replacement = "<p>local testing</p>";
+      let refreshed: LocalPlugin | undefined;
+      checkSchema.mockImplementationOnce(() => {
+        if (edit) {
+          const file = path.join(builtin, "superhive-plugin.json");
+          writeFileSync(
+            file,
+            JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), guests: false }),
+          );
+        } else {
+          // 原内置目录始终存在且未改动。同名本地目录会优先被选中。
+          cpSync(builtin, local, { recursive: true });
+          writeFileSync(path.join(local, "panel.html"), replacement);
+          if (operation === "本地接替后另一设备已刷新") refreshed = get();
+        }
+      });
+
+      const stale = await postApproval(card);
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().text.key).toBe("error.plugin.approvalChanged");
+      expect(changes).toBe(0);
+      expect(existsSync(path.join(dir, ".grants.json"))).toBe(false);
+      expect((await frame()).statusCode).toBe(404);
+      const current = refreshed ?? get();
+      expect(current.dir).toBe(edit ? builtin : local);
+      expect(current.revision === card.revision).toBe(!edit);
+      expect(current.approvalVersion).not.toBe(card.approvalVersion);
+      const accepted = await postApproval(current);
+      expect(accepted.statusCode).toBe(200);
+      expect(accepted.json().plugin.dir).toBe(current.dir);
+      const opened = await frame();
+      expect(opened.statusCode).toBe(200);
+      const panel = await app.inject({ url: opened.json().url });
+      expect(panel.statusCode).toBe(200);
+      expect(panel.body).toBe(
+        edit ? readFileSync(path.join(builtin, "panel.html"), "utf8") : replacement,
+      );
+    },
+  );
 
   it("拉取并短时缓存市场索引，支持 ?refresh=1 强制刷新，非本机房主 403", async () => {
     expect((await app.inject({ url: "/api/local/plugins/market" })).statusCode).toBe(403);
