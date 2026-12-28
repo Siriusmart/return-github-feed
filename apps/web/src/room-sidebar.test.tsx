@@ -73,7 +73,7 @@ function props(patch: Partial<Props> = {}): Props {
     resizePanel: vi.fn(),
     collapsePanel: vi.fn(),
     roomNameOf: (id) => id,
-    roomStatusOf: () => ({ running: 0, attention: 0, unseenDone: 0, unread: false }),
+    roomStatusOf: () => ({ running: 0, attention: 0, unread: false }),
     roomReorder: {
       dragging: false,
       scrollRef: createRef(),
@@ -772,7 +772,7 @@ const renderRoomItem = (item: RoomSummary) => (
   </div>
 );
 
-const idle: RoomRowStatus = { running: 0, attention: 0, unseenDone: 0, unread: false };
+const idle: RoomRowStatus = { running: 0, attention: 0, unread: false };
 
 function roomIds(container: ParentNode): string[] {
   return [...container.querySelectorAll<HTMLElement>("[data-room]")].map(
@@ -889,10 +889,10 @@ describe("sidebar 飞书房间分组", () => {
   it("折叠后组头汇总藏起来的房间：进行中、要处理的任务和有未读的房间数，读屏也念出来；展开时不汇总", () => {
     localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
     const statuses: Record<string, RoomRowStatus> = {
-      dafront: { running: 1, attention: 2, unseenDone: 0, unread: true },
-      ddd: { running: 0, attention: 1, unseenDone: 1, unread: true },
+      dafront: { running: 1, attention: 2, unread: true },
+      ddd: { running: 0, attention: 1, unread: true },
       // 当前房间露在外面，自己那一行有标记，不再算进组头
-      zbot: { running: 3, attention: 5, unseenDone: 0, unread: false },
+      zbot: { running: 3, attention: 5, unread: false },
     };
     render(
       <RoomSidebar
@@ -915,56 +915,6 @@ describe("sidebar 飞书房间分组", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-label")).toBe("飞书，3 个房间");
     expect(toggle.querySelector(".room-group-status")).toBeNull();
-  });
-
-  it("没有要处理的任务时，做完没看的显示 ✓，和房间行一样", () => {
-    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
-    render(
-      <RoomSidebar
-        {...props({
-          renderRoomItem,
-          roomStatusOf: (item) => (item.id === "ddd" ? { ...idle, unseenDone: 2 } : idle),
-          sidebarRooms: entries(others),
-        })}
-      />,
-    );
-    const toggle = screen.getByRole("button", { name: /^飞书，3 个房间/ });
-    // 绿底的勾后面跟条数，勾是图标不是字
-    const mark = toggle.querySelector(".room-task.done");
-    expect(mark?.querySelector("svg")).not.toBeNull();
-    expect(mark?.textContent).toBe("2");
-    expect(toggle.getAttribute("aria-label")).toBe("飞书，3 个房间，2 个任务做完了，你还没看结果");
-  });
-
-  it("折叠的组头上的 ✓ 写清是谁做完的；点 ✓ 跳到藏起来的房间里没看的，点别处照旧展开", () => {
-    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
-    const openUnseenDone = vi.fn();
-    render(
-      <RoomSidebar
-        {...props({
-          renderRoomItem,
-          openUnseenDone,
-          roomStatusOf: (item) =>
-            item.id === "ddd"
-              ? { ...idle, unseenDone: 2, unseenAgents: ["codex", "claude"] }
-              : item.id === "zbot"
-                ? { ...idle, unseenDone: 1, unseenAgents: ["codex"] }
-                : idle,
-          sidebarRooms: entries(others),
-        })}
-      />,
-    );
-    const toggle = screen.getByRole("button", { name: /^飞书，3 个房间/ });
-    expect(toggle.getAttribute("aria-label")).toBe(
-      "飞书，3 个房间，codex、claude 做完了 3 个任务，你还没看结果",
-    );
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle.querySelector(".room-task.done svg")!);
-    expect(openUnseenDone).toHaveBeenCalledWith(["zbot", "ddd"]);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle.querySelector(".room-group-name")!);
-    expect(openUnseenDone).toHaveBeenCalledTimes(1);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
 
   it("折叠的组头汇总藏起来房间的运行 Agent 图标，并在 aria-label 与悬停提示里列出名单", () => {

@@ -10543,7 +10543,7 @@ describe("App mention autocomplete", () => {
     );
     expect(document.title.startsWith("(2) ")).toBe(true);
 
-    // 回到前台、但看的是别的房间：做完了在页面内提示，房间上标「完成未看」
+    // 回到前台、但看的是别的房间：做完了在页面内提示，房间行只标要处理的
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
@@ -10552,7 +10552,8 @@ describe("App mention autocomplete", () => {
     expect(FakeNotification.instances).toHaveLength(2);
     const toasts = screen.getByRole("region", { name: "任务提醒" });
     expect(within(toasts).getByText("frontend-agent 做完了")).toBeTruthy();
-    expect(screen.getByRole("img", { name: "# frontend：1 个任务需要处理" })).toBeTruthy();
+    const pending = screen.getByRole("img", { name: "# frontend：1 个任务需要处理" });
+    const row = pending.closest(".room-item-row")!;
     act(() =>
       socket.serverEvent({
         type: "invocation.updated",
@@ -10562,9 +10563,8 @@ describe("App mention autocomplete", () => {
         }),
       }),
     );
-    expect(
-      await screen.findByRole("img", { name: "# frontend：1 个任务做完了，还没看" }),
-    ).toBeTruthy();
+    expect(within(group).getByText("完成未看")).toBeTruthy();
+    expect(row.querySelector(".room-item-status")).toBeNull();
     // 没有要处理、也没有在跑的了：只剩做完未看，绿点，标题去掉数字（图标在 effect 里改，和上面一样要等）
     await waitFor(() =>
       expect(document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.dataset.badge).toBe(
@@ -10573,14 +10573,11 @@ describe("App mention autocomplete", () => {
     );
     expect(document.title.startsWith("(")).toBe(false);
 
-    // 点「查看」跳到那个房间；看过之后「完成未看」消失
-    // 点整条提示就跳过去，没有单独的「查看」按钮
+    // 点整条提示就跳过去，「需要你处理」里也收起这一条
     expect(within(toasts).queryByRole("button", { name: "查看" })).toBeNull();
     await user.click(within(toasts).getByRole("button", { name: /frontend-agent 做完了/ }));
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    await waitFor(() =>
-      expect(screen.queryByRole("img", { name: "# frontend：1 个任务做完了，还没看" })).toBeNull(),
-    );
+    expect(screen.queryByText("完成未看")).toBeNull();
     expect(within(toasts).queryByText("frontend-agent 做完了")).toBeNull();
   });
 
@@ -10642,16 +10639,13 @@ describe("App mention autocomplete", () => {
         within(toasts).queryByText(`${name} 做完了`),
       );
     expect(shown()).toEqual(["agent-a", "agent-b", "agent-c"]);
-    expect(
-      await screen.findByRole("img", { name: "# frontend：3 个任务做完了，还没看" }),
-    ).toBeTruthy();
+    expect(screen.queryByRole("img", { name: /个任务做完了，还没看/ })).toBeNull();
 
     // 读位置推来（不管是这台自己写上去又回传的，还是别的设备只是打开过那个房间）：不收
     act(() => socket.serverEvent({ type: "read-state.changed", rooms: { frontend: 50 } }));
     expect(shown()).toEqual(["agent-a", "agent-b", "agent-c"]);
-    expect(screen.getByRole("img", { name: "# frontend：3 个任务做完了，还没看" })).toBeTruthy();
 
-    // 别的设备上看过 agent-b 那条：只收它，房间上的 ✓ 跟着少一个
+    // 别的设备上看过 agent-b 那条，只收它
     act(() =>
       socket.serverEvent({
         type: "read-state.changed",
@@ -10660,9 +10654,6 @@ describe("App mention autocomplete", () => {
       }),
     );
     expect(shown()).toEqual(["agent-a", "agent-c"]);
-    expect(
-      await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" }),
-    ).toBeTruthy();
 
     // 点 agent-a 那条跳过去：只收它，同一个房间的 agent-c 还在；看过的写进已读状态
     await user.click(within(toasts).getByRole("button", { name: /agent-a 做完了/ }));
@@ -10691,10 +10682,9 @@ describe("App mention autocomplete", () => {
       }),
     );
     expect(shown()).toEqual(["agent-c"]);
-    expect(screen.getByRole("img", { name: "# frontend：1 个任务做完了，还没看" })).toBeTruthy();
   });
 
-  it("侧栏 ✓：悬停写清谁做完了；点 ✓ 跳到最早那条回复、再点跳下一条，跳过去不算看过；右键「标为已看」一次清掉、同步到别的设备（rd-mini #1494）", async () => {
+  it("房间行隐藏完成计数，仍能从「跳转」定位未看结果、右键标为已看并同步到别的设备", async () => {
     const user = userEvent.setup();
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");
@@ -10711,7 +10701,7 @@ describe("App mention autocomplete", () => {
     const task = (
       key: keyof typeof ids,
       status: Invocation["status"],
-      finishedAgoMs = 0,
+      finishedAgoMs = 600_000,
     ): Invocation =>
       ({
         id: ids[key],
@@ -10756,22 +10746,12 @@ describe("App mention autocomplete", () => {
         invocation: task("a", "completed", 30_000),
       });
     });
-    const mark = await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" });
-    expect(mark.closest(".room-item-row")?.classList.contains("has-task-pair")).toBe(true);
-    // 绿底的勾后面跟条数，不再是贴在一起的「✓2」
-    expect(mark.querySelector("svg")).toBeTruthy();
-    expect(mark.textContent).toBe("2");
-    await user.hover(mark);
-    const tip = await screen.findByRole("tooltip");
-    expect(within(tip).getByText("agent-b、agent-a 做完了 2 个任务，你还没看结果")).toBeTruthy();
-    expect(
-      within(tip).getByText(
-        "点 ✓ 从最早那条看起，再点跳下一条。回复在屏幕上停一会儿就算看过，也可以右键「标为已看」",
-      ),
-    ).toBeTruthy();
-    await user.unhover(mark);
+    const running = await screen.findByRole("img", { name: "# frontend：1 个任务进行中" });
+    const row = running.closest(".room-item-row")!;
+    expect(row.querySelectorAll(".room-task")).toHaveLength(1);
+    expect(row.classList.contains("has-task-pair")).toBe(false);
 
-    // 有 ✓ 的房间右键才有「标为已看」
+    // 只有存在未看结果的房间才有「标为已看」
     const roomsPanel = screen.getByLabelText("房间列表");
     fireEvent.contextMenu(within(roomsPanel).getByText("# general"), { clientX: 40, clientY: 80 });
     expect(
@@ -10789,19 +10769,23 @@ describe("App mention autocomplete", () => {
         unseenClearedAt: { frontend: iso(now - 45_000) },
       }),
     );
-    expect(
-      await screen.findByRole("img", { name: "# frontend：1 个任务做完了，还没看" }),
-    ).toBeTruthy();
+    expect(screen.queryByText("agent-b 做完了")).toBeNull();
+    expect(screen.getByText("agent-a 做完了")).toBeTruthy();
+    crossRoom.invocations = [];
     act(() =>
       socket.serverEvent({
         type: "invocation.updated",
         invocation: task("c", "completed", 10_000),
       }),
     );
-    const marked = await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" });
+    expect(row.querySelector(".room-item-status")).toBeNull();
+    expect(crossRoom.readStateWrites).toHaveLength(0);
 
-    // 点 ✓：切到那个房间、跳到最早那条（a）的回复并闪一下；不算看过，不写已读状态
-    await user.click(marked);
+    await user.click(screen.getByRole("button", { name: "跳转到房间、Agent 或任务" }));
+    const goto = within(await screen.findByRole("dialog", { name: "跳转到" }));
+    await user.type(goto.getByRole("combobox"), "完成未看");
+    expect(goto.getAllByRole("option")).toHaveLength(2);
+    await user.click(goto.getByRole("option", { name: /@agent-a · 完成未看/ }));
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const roomSocket = FakeWebSocket.instances[1]!;
     act(() => roomSocket.open());
@@ -10838,29 +10822,25 @@ describe("App mention autocomplete", () => {
         ?.shadowRoot?.querySelector(`[data-message-id="${id}"]`)
         ?.classList.contains("highlighted");
     await waitFor(() => expect(highlighted(reply("a"))).toBe(true));
-    expect(await screen.findByText("做完了还没看的第 1/2 条：agent-a · # frontend")).toBeTruthy();
-    // 再点跳下一条
-    await user.click(screen.getByRole("img", { name: "# frontend：2 个任务做完了，还没看" }));
-    await waitFor(() => expect(highlighted(reply("c"))).toBe(true));
-    expect(await screen.findByText("做完了还没看的第 2/2 条：agent-c · # frontend")).toBeTruthy();
-    expect(screen.getByRole("img", { name: "# frontend：2 个任务做完了，还没看" })).toBeTruthy();
-    expect(
-      crossRoom.readStateWrites.some(
-        (write) => (write as { seenInvocations?: string[] }).seenInvocations,
+    expect(screen.queryByText("agent-a 做完了")).toBeNull();
+    expect(screen.getByText("agent-c 做完了")).toBeTruthy();
+    await waitFor(() =>
+      expect(crossRoom.readStateWrites).toContainEqual(
+        expect.objectContaining({ seenInvocations: [`${ids.a}:unseen:1`] }),
       ),
-    ).toBe(false);
+    );
 
-    // 右键「标为已看」：一次清掉，按条和时间一起写回 Server，别的设备跟着收起
+    // 只剩 c，右键「标为已看」把它和房间的时间一起写回
     fireEvent.contextMenu(within(roomsPanel).getByText("# frontend"), {
       clientX: 40,
       clientY: 80,
     });
     fireEvent.click(
       within(screen.getByRole("menu", { name: "# frontend" })).getByRole("menuitem", {
-        name: /^标为已看\s*2 个做完的任务$/,
+        name: /^标为已看\s*1 个做完的任务$/,
       }),
     );
-    expect(screen.queryByRole("img", { name: /个任务做完了，还没看/ })).toBeNull();
+    expect(screen.queryByText("agent-c 做完了")).toBeNull();
     await waitFor(() =>
       expect(
         crossRoom.readStateWrites.find(
@@ -10871,9 +10851,72 @@ describe("App mention autocomplete", () => {
     const write = crossRoom.readStateWrites.find(
       (item) => (item as { unseenClearedAt?: unknown }).unseenClearedAt,
     ) as { seenInvocations: string[]; unseenClearedAt: Record<string, string> };
-    expect([...write.seenInvocations].sort()).toEqual([`${ids.a}:unseen:1`, `${ids.c}:unseen:1`]);
+    expect(write.seenInvocations).toEqual([`${ids.c}:unseen:1`]);
     expect(Object.keys(write.unseenClearedAt)).toEqual(["frontend"]);
     expect(write.unseenClearedAt.frontend! >= iso(now - 10_000)).toBe(true);
+  });
+
+  it("刷新后折叠组不显示完成计数，仍能整组标为已看且不清消息未读", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    const at = new Date().toISOString();
+    const done = (roomId: string, index: number) => ({
+      id: `00000000-0000-4000-8000-000000000${300 + index}`,
+      roomId,
+      messageId: "00000000-0000-4000-8000-000000000201",
+      agentId: "00000000-0000-4000-8000-000000000105",
+      agentName: "helper",
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "completed",
+      attempts: 1,
+      createdAt: at,
+      updatedAt: at,
+      finishedAt: at,
+    });
+    const build = Array.from({ length: 14 }, (_, index) => done("build", index));
+    const grouped = [...build, done("frontend", 14)];
+    localStorage.setItem(
+      "superhive.attention-unseen.alice",
+      JSON.stringify([...grouped, done("general", 15)]),
+    );
+    const original = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/api\/rooms(\?|$)/.test(String(input)) && !init?.method)
+        return jsonResponse({
+          rooms: [
+            roomSummary("general"),
+            roomSummary("build", { imGroups: 1 }),
+            roomSummary("frontend", { imGroups: 1, latestSeq: 3 }),
+          ],
+        });
+      return original(input, init);
+    });
+    render(<App />);
+    const toggle = await screen.findByRole("button", { name: /^飞书，2 个房间/ });
+    expect(toggle.getAttribute("aria-label")).toBe("飞书，2 个房间，1 个房间有未读消息");
+    expect(toggle.querySelector(".room-task")).toBeNull();
+    fireEvent.click(toggle);
+    const row = screen.getByText("# build").closest(".room-item-row")!;
+    expect(row.querySelector(".room-item-status")).toBeNull();
+    expect(screen.getByLabelText("# frontend 有未读消息")).toBeTruthy();
+    fireEvent.click(toggle);
+
+    fireEvent.contextMenu(toggle);
+    fireEvent.click(screen.getByRole("menuitem", { name: /^全部标为已看\s*15 个做完的任务$/ }));
+    await waitFor(() =>
+      expect(crossRoom.readStateWrites).toContainEqual({
+        seenInvocations: grouped.map((task) => `${task.id}:unseen:1`),
+        unseenClearedAt: { build: expect.any(String), frontend: expect.any(String) },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "飞书，2 个房间，1 个房间有未读消息" })).toBe(toggle);
+    fireEvent.contextMenu(toggle);
+    expect(screen.queryByRole("menuitem", { name: /全部标为已看/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "全部标为已读" })).toBeTruthy();
+    fireEvent.contextMenu(screen.getByText("# general"));
+    expect(screen.getByRole("menuitem", { name: /^标为已看\s*1 个做完的任务$/ })).toBeTruthy();
   });
 
   it("walks a first-time owner through connecting an agent, notifications and IM", async () => {

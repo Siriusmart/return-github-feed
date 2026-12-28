@@ -169,13 +169,6 @@ import {
   runningTasksLabel,
   type RunningAgentItem,
 } from "./room-running";
-import {
-  UnseenDoneMark,
-  isUnseenDoneClick,
-  nextUnseenDone,
-  unseenDoneHint,
-  unseenDoneTitle,
-} from "./unseen-done";
 import { serverBase } from "./server-base";
 import {
   lanBlocksSharing,
@@ -1158,8 +1151,6 @@ export function App({
   }, []);
 
   const [gotoNotice, setGotoNotice] = useState<string>();
-  /** 上一次点侧栏 ✓ 跳到了哪一条：短时间内再点同一处跳下一条（见 openUnseenDone） */
-  const lastUnseenJumpRef = useRef<{ key: string; id: string; at: number } | undefined>(undefined);
   // 跨房间的提及、任务、定时、进展；放在房间工作区前面：成员名旁的计时要用在办调用
   const {
     mentionMessages,
@@ -2744,50 +2735,16 @@ export function App({
    * 当前房间不标未读，已归档的什么都不标。分组折叠后组头按它汇总
    */
   function roomStatusOf(room: RoomSummary): RoomRowStatus {
-    if (room.archivedAt) return { running: 0, attention: 0, unseenDone: 0, unread: false };
+    if (room.archivedAt) return { running: 0, attention: 0, unread: false };
     const counts = roomTaskCounts.get(room.id);
     const runningAgents = runningAgentsByRoom.get(room.id);
-    const unseen = attention.unseenItemsByRoom.get(room.id) ?? [];
     return {
       running: counts?.running ?? 0,
       ...(runningAgents?.length ? { runningAgents } : {}),
       attention: attention.byRoom.get(room.id)?.count ?? 0,
-      unseenDone: unseen.length,
-      unseenAgents: unseen.map((invocation) => invocation.agentName),
       unread:
         (room.id !== viewingRoomId || !!room.sessions?.length) && roomHasUnread(room, readSeqs),
     };
-  }
-
-  /**
-   * 点了侧栏的 ✓：跳到这些房间里最早做完、你还没看的那条回复并闪一下；短时间内再点同一处，跳下一条。
-   * 只是跳过去，不算看过：回复在屏幕上停够时间才算（见 seen-on-screen.ts），✓ 跟着减
-   */
-  function openUnseenDone(roomIds: readonly string[]) {
-    const key = [...roomIds].sort().join(" ");
-    const last = lastUnseenJumpRef.current;
-    const next = nextUnseenDone(
-      roomIds.flatMap((roomId) => attention.unseenItemsByRoom.get(roomId) ?? []),
-      last?.key === key && Date.now() - last.at < 30_000 ? last.id : undefined,
-    );
-    if (!next) {
-      if (roomIds.length === 1) switchRoom(roomIds[0]!);
-      return;
-    }
-    const { invocation, index, total } = next;
-    lastUnseenJumpRef.current = { key, id: invocation.id, at: Date.now() };
-    if (total > 1) {
-      setGotoNotice(
-        t("做完了还没看的第 {0}/{1} 条：{2} · # {3}", {
-          0: index + 1,
-          1: total,
-          2: invocation.agentName,
-          3: roomNameOf(invocation.roomId, invocation.sessionId),
-        }),
-      );
-    }
-    locateAttention(invocation, taskMessageSeq(invocation));
-    switchRoom(invocation.roomId);
   }
 
   const panelRoom = rooms.find((item) => item.id === sessionPanel?.roomId && !item.archivedAt);
@@ -2870,7 +2827,6 @@ export function App({
     };
   }
 
-  /** 房间右键：打开、复制链接 / ID、标为已读、调整顺序、管理 */
   /** 侧栏里的一个房间：置顶的放进「已置顶」区块并可拖动排序；其余的按活跃度排，不能拖 */
   function renderRoomItem(room: RoomSummary, index: number, pinned: boolean) {
     const placement = pinned ? roomReorder.itemStyle(room.id, index) : undefined;
@@ -2880,15 +2836,10 @@ export function App({
     const expanded = hasSessions && (expandedSessions[room.id] ?? room.id === viewingRoomId);
     const active = room.id === viewingRoomId && !expanded && !sessionId;
     const hasStatus = Boolean(
-      room.archivedAt ||
-      status.running > 0 ||
-      status.attention > 0 ||
-      status.unseenDone > 0 ||
-      status.unread,
+      room.archivedAt || status.running > 0 || status.attention > 0 || status.unread,
     );
     const hasActions = !room.archivedAt || isOwner;
-    const hasTaskPair =
-      !room.archivedAt && status.running > 0 && (status.attention > 0 || status.unseenDone > 0);
+    const hasTaskPair = status.running > 0 && status.attention > 0;
     return (
       <div
         key={room.id}
@@ -2947,12 +2898,7 @@ export function App({
               className="room-item-main"
               aria-current={active}
               {...(pinned ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" } : {})}
-              onClick={(event) => {
-                // 点的是 ✓：跳到这个房间最早那条没看的回复；点别处照旧只切房间
-                if (status.unseenDone > 0 && !status.attention && isUnseenDoneClick(event)) {
-                  openUnseenDone([room.id]);
-                  return;
-                }
+              onClick={() => {
                 // 再选当前房间时不会触发切房，抽屉也要关上并还回焦点。
                 if (mobilePanel === "rooms") closeMobilePanel();
                 selectSession(room.id, "main");
@@ -2978,7 +2924,7 @@ export function App({
                       })}
                     />
                   )}
-                  {!room.archivedAt && status.attention > 0 ? (
+                  {!room.archivedAt && status.attention > 0 && (
                     <Tooltip content={t("{0} 个任务需要处理", { 0: status.attention })}>
                       <span
                         className="room-task attention"
@@ -2991,22 +2937,6 @@ export function App({
                         {status.attention}
                       </span>
                     </Tooltip>
-                  ) : (
-                    !room.archivedAt &&
-                    status.unseenDone > 0 && (
-                      <Tooltip
-                        title={unseenDoneTitle(status.unseenAgents ?? [])}
-                        content={unseenDoneHint(status.unseenDone)}
-                      >
-                        <UnseenDoneMark
-                          count={status.unseenDone}
-                          label={t("# {0}：{1} 个任务做完了，还没看", {
-                            0: room.name,
-                            1: status.unseenDone,
-                          })}
-                        />
-                      </Tooltip>
-                    )
                   )}
                   {status.unread && (
                     <span
@@ -3078,6 +3008,26 @@ export function App({
     );
   }
 
+  /** 房间和分组共用「标为已看」，只清完成提醒，消息未读由「标为已读」处理。 */
+  function markSeenMenuItems(rooms: readonly RoomSummary[], label: string): ContextMenuItem[] {
+    const roomIds: string[] = [];
+    let total = 0;
+    for (const room of rooms) {
+      const count = attention.unseenByRoom.get(room.id);
+      if (room.archivedAt || !count) continue;
+      roomIds.push(room.id);
+      total += count;
+    }
+    if (!total) return [];
+    return [
+      {
+        label,
+        hint: t("{0} 个做完的任务", { 0: total }),
+        onSelect: () => attention.clearRooms(roomIds),
+      },
+    ];
+  }
+
   /** anchor：从触屏上的「⋯」按钮打开时传入，菜单贴着按钮弹出 */
   function openRoomMenu(
     event: ReactMouseEvent<HTMLElement>,
@@ -3147,17 +3097,7 @@ export function App({
             !roomHasUnread(room, readSeqs) || (room.id === viewingRoomId && !room.sessions?.length),
           onSelect: () => markRoomReadNow(room),
         },
-        // 侧栏这一行有 ✓（做完了你还没看）时才有：一次清掉这个房间的，你的其他设备上也一起收起
-        ...(roomStatusOf(room).unseenDone > 0
-          ? [
-              {
-                label: t("标为已看"),
-                // 和上面的「标为已读」分开：这一项清的是 ✓，不是未读消息
-                hint: t("{0} 个做完的任务", { 0: roomStatusOf(room).unseenDone }),
-                onSelect: () => attention.clearRooms([room.id]),
-              },
-            ]
-          : []),
+        ...markSeenMenuItems([room], t("标为已看")),
         "separator",
         {
           label: t("复制房间链接"),
@@ -3462,7 +3402,6 @@ export function App({
       (room) =>
         (room.id !== viewingRoomId || !!room.sessions?.length) && roomHasUnread(room, readSeqs),
     );
-    const unseenDone = group.rooms.filter((room) => roomStatusOf(room).unseenDone > 0);
     setContextMenu({
       ...(anchor ? anchoredMenuPoint(anchor) : contextMenuPoint(event)),
       title: group.label,
@@ -3473,18 +3412,7 @@ export function App({
           disabled: unread.length === 0,
           onSelect: () => markRoomReadNow(...unread),
         },
-        // 组里有房间挂着 ✓ 时才有：一次清掉这些房间做完没看的
-        ...(unseenDone.length > 0
-          ? [
-              {
-                label: t("全部标为已看"),
-                hint: t("{0} 个做完的任务", {
-                  0: unseenDone.reduce((sum, room) => sum + roomStatusOf(room).unseenDone, 0),
-                }),
-                onSelect: () => attention.clearRooms(unseenDone.map((room) => room.id)),
-              },
-            ]
-          : []),
+        ...markSeenMenuItems(group.rooms, t("全部标为已看")),
         ...(isOwner
           ? [
               "separator" as const,
@@ -4291,7 +4219,6 @@ export function App({
           roomNameOf={roomNameOf}
           roomReorder={roomReorder}
           roomStatusOf={roomStatusOf}
-          openUnseenDone={openUnseenDone}
           roomsCloseRef={roomsCloseRef}
           remote={{
             ...remote,

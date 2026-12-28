@@ -1,27 +1,4 @@
-/* 「需要你处理」：侧栏分组、房间上的「完成未看」标记、页面内提示、首次使用引导 */
-
-/* 做完了你还没看：绿底的勾，多条时勾后面跟条数。能点（跳到那条回复），鼠标移上去底色加深 */
-.room-task.done {
-  min-width: 18px;
-  height: 18px;
-  justify-content: center;
-  gap: 2px;
-  border-radius: var(--radius-pill);
-  padding: 0 5px;
-  background: var(--success-soft);
-  color: var(--success);
-  cursor: pointer;
-  transition: background var(--duration-fast);
-}
-
-.room-task.done svg {
-  flex: 0 0 auto;
-  stroke-width: 2.5;
-}
-
-.room-task.done:hover {
-  background: color-mix(in srgb, var(--success) 24%, transparent);
-}
+/* 「需要你处理」侧栏分组、页面内提示、首次使用引导 */
 
 .attention-group {
   margin: 4px 0 2px;
