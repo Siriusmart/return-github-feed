@@ -7,16 +7,6 @@
   container: hive / size;
 }
 
-/* 被遮住的过程卡和成员栏重复的呼吸灯也会唤醒合成器。工位可见时保持忙碌实心点。 */
-:host(.message-list[inert]) .message-shadow-inner *,
-.chat-views.in-room > .message-list .message-shadow-inner * {
-  animation-play-state: paused;
-}
-
-.chat-panel:has(.chat-views.in-room) ~ .members-panel .status-dot.busy {
-  animation: none;
-}
-
 .office-tools {
   display: flex;
   align-items: center;

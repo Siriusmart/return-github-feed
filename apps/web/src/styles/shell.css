@@ -1395,6 +1395,16 @@
   visibility: hidden;
 }
 
+/* 消息流在 shadow root 内，暂停规则要随外壳样式同步进去。 */
+:host(.message-list[inert]) .message-shadow-inner *,
+.chat-views.in-room > .message-list .message-shadow-inner * {
+  animation-play-state: paused;
+}
+
+.chat-panel:has(.chat-views.in-room) ~ .members-panel .status-dot.busy {
+  animation: none;
+}
+
 .chat-room-loading {
   place-self: center;
   color: var(--text-secondary);

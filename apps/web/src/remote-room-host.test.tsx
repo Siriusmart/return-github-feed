@@ -496,6 +496,80 @@ describe("用本机界面看别人的房间", () => {
     }
   });
 
+  it("远端收回执行过程查看权限时，工位隐藏步骤，Esc 仍可关闭并回焦", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const roomId = "general";
+      const start = message(roomId, 1, "开始执行");
+      const agent = { ...person(roomId, "Bee"), id: "bee", type: "agent" };
+      const { socket, container } = await open({}, [start]);
+      const trace = {
+        type: "invocation.trace",
+        roomId,
+        invocationId: "task",
+        steps: [
+          {
+            id: "step",
+            kind: "text",
+            text: "第一行\n第二行\n第三行\n第四行",
+            startedAt: start.createdAt,
+          },
+        ],
+      };
+      act(() => {
+        socket.receive({ type: "presence.changed", participant: agent });
+        socket.receive({
+          type: "invocation.updated",
+          invocation: {
+            id: trace.invocationId,
+            roomId,
+            agentId: agent.id,
+            agentName: agent.username,
+            messageId: start.id,
+            status: "running",
+            requesterName: "小明",
+            requesterType: "human",
+            attempts: 1,
+            createdAt: start.createdAt,
+            updatedAt: start.createdAt,
+          },
+        });
+        socket.receive(trace);
+      });
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      const station = await screen.findByRole("button", { name: /查看 Bee 的输出/ });
+      station.focus();
+      fireEvent.click(station);
+      const dialog = screen.getByRole("dialog");
+      const expand = within(dialog).getByRole("button", { name: "展开全文" });
+      expand.focus();
+      expect(document.activeElement).toBe(expand);
+      act(() =>
+        socket.receive({
+          type: "presence.changed",
+          participant: {
+            ...person(roomId, "rd"),
+            access: {
+              kind: "guest",
+              sessionId: "00000000-0000-4000-8000-0000000000aa",
+              expiresAt: null,
+              showTrace: false,
+            },
+          },
+        }),
+      );
+      expect(dialog.textContent).not.toContain("第一行");
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      act(() => socket.receive(trace));
+      expect(dialog.querySelector(".trace-log")).toBeNull();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(station);
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
   it("切到 3D 房间不把遮住的新消息记已读，返回对话流再更新", async () => {
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {

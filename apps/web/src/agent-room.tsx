@@ -22,7 +22,8 @@ import { Pressable } from "./pressable";
 import { SELECT_FILTER_THRESHOLD } from "./select";
 import { messageBodyContent } from "./server-text";
 import { Tooltip } from "./tooltip";
-import "./styles/agent-room.css";
+// 与按需加载的模块一起交付。单独预加载的样式失败后，Vite 重试可能跳过该请求。
+import roomStyles from "./styles/agent-room.css?inline";
 
 type RoomProps = RoomSceneData & {
   traces?: ReadonlyMap<string, TraceStep[]>;
@@ -271,10 +272,10 @@ function Output({
   const { agent, output, task, request, attention } = seat;
   const steps = task && !task.messageRecalled && traces?.get(task.id);
   const dialog = useRef<HTMLDivElement>(null);
-  // 消息撤回、任务结束会移除当前聚焦的按钮。别让下一次 Tab 落进背景输入框。
+  // 撤回消息、替换步骤或收回查看权限都可能移除焦点所在的控件。
   useLayoutEffect(() => {
     if (document.activeElement === document.body) dialog.current?.focus({ preventScroll: true });
-  }, [output, task, request, attention]);
+  }, [output, task, request, attention, steps]);
   return createPortal(
     <AppDialog
       dialogRef={dialog}
@@ -496,6 +497,7 @@ export default function AgentRoom(props: RoomProps) {
   };
   return (
     <section aria-label={t("3D 房间")} className="agent-room">
+      <style>{roomStyles}</style>
       {(seats.length > SELECT_FILTER_THRESHOLD ||
         query ||
         waiting.length > 0 ||

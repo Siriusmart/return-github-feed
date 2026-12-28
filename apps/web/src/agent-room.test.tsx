@@ -2,12 +2,15 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChatMessage, Invocation, Participant } from "@superhive/protocol";
+import type { ChatMessage, Invocation, Participant, TraceStep } from "@superhive/protocol";
 import AgentRoom from "./agent-room";
 import { drawSeat } from "./agent-room-art";
 import { roomScene, type RoomSceneData } from "./agent-room-state";
+import { mergeTraceSteps } from "./live-trace";
 
 vi.mock("./agent-room-art", () => ({ drawSeat: vi.fn(), drawWall: vi.fn(), drawTable: vi.fn() }));
+// Vitest 默认清空 CSS，用一条布局规则检查样式随模块一起挂载、卸载。
+vi.mock("./styles/agent-room.css?inline", () => ({ default: ".office-floor { overflow: auto }" }));
 
 const stamp = "2026-12-28T01:00:00Z";
 const now = Date.parse(stamp);
@@ -216,7 +219,8 @@ describe("3D 房间投影", () => {
   });
 });
 
-function renderRoom(input: RoomSceneData) {
+type RoomInput = RoomSceneData & { traces?: ReadonlyMap<string, TraceStep[]> };
+function renderRoom(input: RoomInput) {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     scale: vi.fn(),
   } as unknown as CanvasRenderingContext2D);
@@ -225,7 +229,7 @@ function renderRoom(input: RoomSceneData) {
   return {
     ...view,
     ...callbacks,
-    update: (next: RoomSceneData) => view.rerender(<AgentRoom {...next} {...callbacks} />),
+    update: (next: RoomInput) => view.rerender(<AgentRoom {...next} {...callbacks} />),
   };
 }
 afterEach(() => {
@@ -236,6 +240,76 @@ afterEach(() => {
 });
 
 describe("3D 房间操作与绘制", () => {
+  it("房间模块自带滚动样式，反复进入无需单独加载样式表", () => {
+    const count = document.styleSheets.length;
+    for (let i = 0; i < 2; i++) {
+      const view = renderRoom(data());
+      const floor = view.container.querySelector(".office-floor")!;
+      expect(getComputedStyle(floor).overflow).toBe("auto");
+      view.unmount();
+      expect(document.styleSheets.length).toBe(count);
+    }
+  });
+
+  it("从关闭和查看任务都能用 Tab 到达读取组标题", () => {
+    const task = job("Bot");
+    const steps: TraceStep[] = ["a", "b"].map((id) => ({
+      id,
+      kind: "tool",
+      tool: "read",
+      summary: id,
+      status: "ok",
+      startedAt: stamp,
+    }));
+    renderRoom({ ...data([task]), traces: new Map([[task.id, steps]]) });
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    const close = screen.getByRole("dialog").querySelector<HTMLElement>(".app-dialog-close")!;
+    const details = screen.getByText("读取 2 个文件").closest("summary");
+    const jump = screen.getByRole("button", { name: "查看任务" });
+    close.focus();
+    fireEvent.keyDown(close, { key: "Tab" });
+    expect(document.activeElement).toBe(details);
+    jump.focus();
+    fireEvent.keyDown(jump, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(details);
+  });
+
+  it.each(["内容缩短", "移出最近 300 步"])("%s后展开按钮消失，Esc 仍关闭并回到原工位", (reason) => {
+    const task = job("Bot");
+    const base = data([task]);
+    const trace = (steps: TraceStep[]) => ({ ...base, traces: new Map([[task.id, steps]]) });
+    const step: TraceStep = {
+      id: "first",
+      kind: "text",
+      text: "第一行\n第二行\n第三行\n第四行",
+      startedAt: stamp,
+    };
+    const view = renderRoom(trace([step]));
+    const station = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    station.focus();
+    fireEvent.click(station);
+    const expand = screen.getByRole("button", { name: "展开全文" });
+    expand.focus();
+    view.update(trace([{ ...step, text: step.text + "更新" }]));
+    expect(document.activeElement).toBe(expand);
+    const incoming: TraceStep[] =
+      reason === "内容缩短"
+        ? [{ ...step, text: "完成" }]
+        : Array.from({ length: 300 }, (_, i) => ({
+            id: String(i),
+            kind: "tool",
+            tool: "read",
+            status: "ok",
+            startedAt: stamp,
+          }));
+    view.update(trace(mergeTraceSteps([step], incoming)));
+    expect(expand.isConnected).toBe(false);
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(station);
+  });
+
   it("同一成员的最新输出可更新，撤回时立即移除，关闭后焦点回到屏幕", () => {
     const initial = data([job("Bot")], [msg(2, "Bot")]);
     const view = renderRoom(initial);
