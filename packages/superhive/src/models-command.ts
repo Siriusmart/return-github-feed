@@ -183,7 +183,7 @@ const PRESETS: Partial<Record<ModelProvider, ModelEntry[]>> = {
  */
 export const RUNTIME_EFFORTS: Partial<Record<ModelProvider, string[]>> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
-  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   copilot: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
   agy: ["none", "low", "medium", "high", "xhigh", "max"],
@@ -767,11 +767,15 @@ function entry(id: string, label?: string, isDefault?: boolean): ModelEntry {
   };
 }
 
-function withEfforts(model: ModelEntry, efforts: string[], defaultEffort?: string): ModelEntry {
-  const list = [...new Set(efforts)];
+function withEfforts(
+  model: ModelEntry,
+  efforts: string[] | undefined,
+  defaultEffort?: string,
+): ModelEntry {
   return {
     ...model,
-    ...(list.length ? { efforts: list } : {}),
+    // 显式空列表表示不能调，只有缺少信息时才回退到运行时的通用档位。
+    ...(efforts ? { efforts: [...new Set(efforts)] } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
   };
 }
@@ -788,12 +792,12 @@ function parseCodex(result: unknown): ModelEntry[] {
   return data.flatMap((item) => {
     const id = text(item?.model) ?? text(item?.id);
     if (!id || item.hidden === true) return [];
-    const efforts = (
-      Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : []
-    ).flatMap((option: { reasoningEffort?: unknown } | null) => {
-      const effort = text(option?.reasoningEffort);
-      return effort ? [effort] : [];
-    });
+    const efforts = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts.flatMap((option: { reasoningEffort?: unknown } | null) => {
+          const effort = text(option?.reasoningEffort);
+          return effort ? [effort] : [];
+        })
+      : undefined;
     return [
       withEfforts(
         entry(id, text(item.displayName), item.isDefault === true),
@@ -1247,7 +1251,7 @@ export function parseGrokInitialize(result: unknown): { models: ModelEntry[]; lo
     models.push({
       ...entry(id, text(item?.name), id === current),
       ...(text(item?.description) ? { description: text(item?.description)! } : {}),
-      ...(efforts.length ? { efforts } : {}),
+      ...(Array.isArray(item?._meta?.reasoningEfforts) ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
       ...(typeof context === "number" && context > 0 ? { contextWindow: context } : {}),
     });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createLocalAgentRequestSchema } from "./index.js";
 import {
   RUNTIME_REASONING_EFFORTS,
   runtimeReasoningEfforts,
@@ -7,6 +8,29 @@ import {
 } from "./reasoning-effort.js";
 
 describe("reasoning effort support", () => {
+  it("keeps an optional launch effort and validates it like a settings change", () => {
+    const request = { provider: "codex", name: "fixture", access: "read-only" };
+    expect(createLocalAgentRequestSchema.parse(request)).toEqual(request);
+    expect(createLocalAgentRequestSchema.parse({ ...request, effort: " ultra " })).toEqual({
+      ...request,
+      effort: "ultra",
+    });
+    for (const effort of ["", "a".repeat(33), "--high", "medium high", 1]) {
+      expect(createLocalAgentRequestSchema.safeParse({ ...request, effort }).success).toBe(false);
+    }
+  });
+
+  it("orders the new Codex choices after max without adding them to other runtimes", () => {
+    expect(runtimeReasoningEfforts("codex").slice(-3)).toEqual(["max", "ultra", "persistent"]);
+    expect(sortReasoningEfforts(["persistent", "ultra", "max", "ultra"])).toEqual([
+      "max",
+      "ultra",
+      "persistent",
+    ]);
+    expect(runtimeReasoningEfforts("copilot")).not.toContain("ultra");
+    expect(runtimeReasoningEfforts("hermes")).not.toContain("persistent");
+  });
+
   it("supports agy with its ordered effort levels", () => {
     expect(supportsReasoningEffort("agy")).toBe(true);
     expect(runtimeReasoningEfforts("agy")).toEqual([

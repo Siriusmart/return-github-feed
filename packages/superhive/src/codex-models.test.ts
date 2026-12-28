@@ -209,7 +209,17 @@ describe("listModels codex", () => {
     codexHome: "/nonexistent",
     provider: { base_url: "https://gw.example.com/v1", experimental_bearer_token: KEY },
   });
-  const efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const efforts = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+  ];
 
   it("lists the gateway's models sorted, with efforts from model/list and the configured default", async () => {
     const fetchImpl = vi.fn(async () =>

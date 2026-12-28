@@ -11,6 +11,8 @@ import { createPortal } from "react-dom";
 import {
   agentJoinsRoom,
   isGoogleAgent,
+  runtimeReasoningEfforts,
+  supportsReasoningEffort,
   type AgentRoomScope,
   type RoomSummary,
   supportsReadOnlyAccess,
@@ -32,6 +34,7 @@ import { AgentIdentityField } from "./agent-identity";
 import { agentAccessOptions, type AgentAccessMode } from "./agent-setup";
 import { workspaceLacksSandbox, noSandboxNote } from "./member-sandbox";
 import { McpChecklist } from "./agent-settings-dialog";
+import { EffortPicker, effortLabel, fitEffort } from "./model-picker";
 import { agentBatchNames, agentNameProblem } from "./agent-name";
 import {
   ClaudeOfficialLoginStatus,
@@ -67,6 +70,7 @@ type Draft = {
   access: AgentAccessMode | "";
   identity: string;
   model: string;
+  effort: string;
   modelScope?: string;
   modelReset?: boolean;
   profileId: string;
@@ -122,14 +126,22 @@ function LaunchModels({
   profileId?: string;
   cwd: string | undefined;
   disabled: boolean;
-  onChange: (value: string) => void;
+  onChange: (model: string, effort: string) => void;
 }) {
   const id = useId();
+  const effortId = useId();
+  const supportsEffort = supportsReasoningEffort(provider);
   // 切换来源只清掉旧请求，不卸载整个字段。否则配置迟到时列表会短暂收缩，改变滚动位置。
   const [request, setRequest] = useState<{ scope: string; data?: LocalAgentModelsResponse }>();
   if (request && request.scope !== scope) setRequest(undefined);
-  const data = request?.data;
+  const data = request?.scope === scope ? request.data : undefined;
   const loading = !!request && !data;
+  // 复制、返回上一步或列表重试后，之前选的档位可能不再适用于当前模型。
+  useLayoutEffect(() => {
+    if (!data || !draft.effort) return;
+    const next = data.efforts.length ? fitEffort(data, draft.model, draft.effort) : "";
+    if (next !== draft.effort) onChange(draft.model, next);
+  }, [data, draft.model, draft.effort, onChange]);
   // 打开才列举，以免仅浏览向导就拉起 CLI 或访问网关。
   const load = async () => {
     if (!local.launchModels || loading || (data && !data.error)) return;
@@ -137,54 +149,72 @@ function LaunchModels({
     setRequest(pending);
     const result = await local.launchModels(provider, profileId, cwd).catch(() => ({
       models: [],
-      efforts: [],
+      efforts: [...runtimeReasoningEfforts(provider)],
       source: "preset" as const,
       error: t("无法读取列表，可手动输入模型。"),
     }));
     setRequest((current) => (current === pending ? { scope, data: result } : current));
   };
   return (
-    <div className="launch-field" role="group" aria-labelledby={id}>
-      <span id={id}>{t("模型")}</span>
-      <Select
-        aria-labelledby={id}
-        value={draft.model}
-        disabled={disabled}
-        onChange={onChange}
-        onOpen={load}
-        loading={loading}
-        filter
-        allowCustom
-        filterLabel={t("过滤模型")}
-        filterPlaceholder={t("搜索或输入模型 ID")}
-        menuMinWidth={256}
-        options={[
-          { value: "", label: t("运行时默认") },
-          ...(draft.model && !data?.models.some((item) => item.id === draft.model)
-            ? [{ value: draft.model, label: launchModelLabel(draft.model) }]
-            : []),
-          ...(data?.models ?? []).map((item) => ({
-            value: item.id,
-            label: item.label ?? item.id,
-            ...(item.label ? { description: item.id } : {}),
-          })),
-        ]}
-      />
-      {draft.modelReset && (
-        <small className="launch-model-reset" role="status">
-          {t("模型已恢复为运行时默认。")}
-        </small>
+    <>
+      <div className="launch-field" role="group" aria-labelledby={id}>
+        <span id={id}>{t("模型")}</span>
+        <Select
+          aria-labelledby={id}
+          value={draft.model}
+          disabled={disabled}
+          onChange={(model) => onChange(model, fitEffort(data, model, draft.effort))}
+          onOpen={load}
+          loading={loading}
+          filter
+          allowCustom
+          filterLabel={t("过滤模型")}
+          filterPlaceholder={t("搜索或输入模型 ID")}
+          menuMinWidth={256}
+          options={[
+            { value: "", label: t("运行时默认") },
+            ...(draft.model && !data?.models.some((item) => item.id === draft.model)
+              ? [{ value: draft.model, label: launchModelLabel(draft.model) }]
+              : []),
+            ...(data?.models ?? []).map((item) => ({
+              value: item.id,
+              label: item.label ?? item.id,
+              ...(item.label ? { description: item.id } : {}),
+            })),
+          ]}
+        />
+        {draft.modelReset && (
+          <small className="launch-model-reset" role="status">
+            {supportsEffort
+              ? t("模型和思考强度已恢复为运行时默认。")
+              : t("模型已恢复为运行时默认。")}
+          </small>
+        )}
+        {data?.error && (
+          <small className="local-agent-error" role="status">
+            {isGoogleAgent(provider) && profileId && profileId !== "cli"
+              ? profileId === "official"
+                ? t("未能读取模型，请检查当前 Google 登录。")
+                : t("未能读取模型，请检查所选 API 配置。")
+              : t("无法读取列表，可手动输入模型。")}
+          </small>
+        )}
+      </div>
+      {supportsEffort && (!data || data.efforts.length > 0) && (
+        <div className="launch-field launch-effort" role="group" aria-labelledby={effortId}>
+          <span id={effortId}>{t("思考强度")}</span>
+          <EffortPicker
+            key={scope}
+            model={draft.model}
+            data={data}
+            value={draft.effort}
+            onOpen={load}
+            disabled={disabled}
+            onChange={(effort) => onChange(draft.model, effort)}
+          />
+        </div>
       )}
-      {data?.error && (
-        <small className="local-agent-error" role="status">
-          {isGoogleAgent(provider) && profileId && profileId !== "cli"
-            ? profileId === "official"
-              ? t("未能读取模型，请检查当前 Google 登录。")
-              : t("未能读取模型，请检查所选 API 配置。")
-            : t("无法读取列表，可手动输入模型。")}
-        </small>
-      )}
-    </div>
+    </>
   );
 }
 
@@ -377,7 +407,7 @@ function DraftFields({
                 return;
               }
               if (claudeLogin.active) claudeLogin.cancel();
-              edit({ profileId, model: "", modelReset: false });
+              edit({ profileId, model: "", effort: "", modelReset: false });
             }}
           />
         )}
@@ -396,7 +426,9 @@ function DraftFields({
           provider={provider}
           local={local}
           {...(profileId ? { profileId } : {})}
-          onChange={(model) => edit({ model, modelScope: scope, modelReset: false })}
+          onChange={(model, effort) =>
+            edit({ model, effort, modelScope: scope, modelReset: false })
+          }
         />
       </div>
       {loginActiveForDraft ? (
@@ -569,6 +601,7 @@ function LaunchResult({ agent, rooms }: { agent: LocalAgent; rooms: RoomSummary[
 
 function DraftSummary({
   draft,
+  supportsEffort,
   profiles,
   failed,
   invalid,
@@ -576,6 +609,7 @@ function DraftSummary({
   progress,
 }: {
   draft: Draft;
+  supportsEffort: boolean;
   profiles: RuntimeProfiles | undefined;
   failed: boolean;
   invalid: boolean;
@@ -585,6 +619,7 @@ function DraftSummary({
   const profile = profiles?.hiveDefault ? profileLabel(profiles, draft.profileId) : undefined;
   const name = draft.name.trim() || t("未命名");
   const model = launchModelLabel(draft.model);
+  const effort = draft.effort ? effortLabel(draft.effort) : t("跟随 CLI");
   const access =
     agentAccessOptions.find((item) => item.id === draft.access)?.label ?? t("请选择权限");
   const created = progress !== undefined && progress > 0;
@@ -610,9 +645,16 @@ function DraftSummary({
             <span>{profile}</span>
           </Tooltip>
         )}
-        <Tooltip content={model} overflowOnly>
-          <span>{model}</span>
-        </Tooltip>
+        <span className="launch-model-summary">
+          <Tooltip content={model} overflowOnly>
+            <span>{model}</span>
+          </Tooltip>
+          {supportsEffort && (
+            <Tooltip content={effort} overflowOnly>
+              <small>{effort}</small>
+            </Tooltip>
+          )}
+        </span>
         <span className={"launch-access-" + draft.access}>{access}</span>
       </span>
     </>
@@ -723,12 +765,7 @@ function LaunchForm({
     const saved = memory?.current;
     if (saved?.drafts.length)
       return saved.drafts.map((row, i) =>
-        i
-          ? row
-          : {
-              ...row,
-              model: saved.model === (model ?? "") ? row.model : (model ?? ""),
-            },
+        i || saved.model === (model ?? "") ? row : { ...row, model: model ?? "", effort: "" },
       );
     return [
       {
@@ -741,6 +778,7 @@ function LaunchForm({
         identity: identity?.value ?? "",
         profileId: isGoogleAgent(provider) ? "cli" : "default",
         model: model ?? "",
+        effort: "",
         mcpDisabled: [],
         open: true,
       },
@@ -772,11 +810,11 @@ function LaunchForm({
   const cwdOf = (d: Draft) => d.cwd ?? defaultDir;
   // 目录、权限和跟随的默认配置都可能换掉模型来源。折叠行和恢复的草稿也须在提交前同步检查。
   const checkModel = (d: Draft): Draft => {
-    if (!d.model || !d.modelScope || profileLoading || profileError) return d;
+    if ((!d.model && !d.effort) || !d.modelScope || profileLoading || profileError) return d;
     if (d.access !== "read-only" && d.cwd === undefined && !defaultDir) return d;
     return d.modelScope === modelScope(provider, d, profiles, cwdOf(d))
       ? d
-      : { ...d, model: "", modelReset: true };
+      : { ...d, model: "", effort: "", modelReset: true };
   };
   const claudeLogin = useClaudeOfficialLogin({
     api: local,
@@ -788,7 +826,9 @@ function LaunchForm({
       if (!pending || !profileId) return;
       setRows((current) =>
         current.map((d) =>
-          d.id === pending.draftId ? { ...d, profileId, model: "", modelReset: false } : d,
+          d.id === pending.draftId
+            ? { ...d, profileId, model: "", effort: "", modelReset: false }
+            : d,
         ),
       );
     },
@@ -1001,6 +1041,7 @@ function LaunchForm({
             : {}),
           ...(row.access === "read-only" ? {} : { cwd: cwdOf(row).trim() }),
           ...(row.model.trim() ? { model: row.model.trim() } : {}),
+          ...(row.effort ? { effort: row.effort } : {}),
           ...(profiles?.hiveDefault ? { profileId: row.profileId } : {}),
           ...(isGoogleAgent(provider) && profiles?.hiveDefault
             ? { hiveTools: row.hiveTools ?? "full" }
@@ -1140,7 +1181,7 @@ function LaunchForm({
                   {profiles?.hiveDefault && (
                     <span>{isGoogleAgent(provider) ? t("认证方式") : t("使用配置")}</span>
                   )}
-                  <span>{t("模型")}</span>
+                  <span>{supportsReasoningEffort(provider) ? t("模型与思考强度") : t("模型")}</span>
                   <span>{t("权限")}</span>
                 </span>
               </div>
@@ -1169,6 +1210,7 @@ function LaunchForm({
                     >
                       <DraftSummary
                         draft={draft}
+                        supportsEffort={supportsReasoningEffort(provider)}
                         profiles={profiles}
                         failed={failed}
                         invalid={invalid}

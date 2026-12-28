@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type {
   LocalAgentModelsResponse,
   RuntimeConfig,
@@ -26,7 +26,7 @@ import { Input, TextArea } from "./input";
 import { Select } from "./select";
 import { SkillsSection, type RuntimeSkillsApi } from "./runtime-skills-panel";
 import { ProfilesSection, type RuntimeProfilesApi } from "./runtime-profiles";
-import { ModelListHint, ModelPicker } from "./model-picker";
+import { effortChoices, effortLabel, ModelListHint, ModelPicker } from "./model-picker";
 import { optionLabel } from "./bee-providers";
 import { BeeSetup } from "./bee-setup";
 import { Pressable } from "./pressable";
@@ -271,19 +271,22 @@ function useRuntimeModels(
   const [loaded, setLoaded] = useState<{ key: string; data: LocalAgentModelsResponse }>();
   const latest = useRef(0);
   const requested = useRef<string>(undefined);
+  // 只有拉列表时没指定模型，Codex 的 isDefault 才能用来判断「CLI 默认」支持的强度。
+  const cliDefault = provider === "codex" && !config?.fields.find((f) => f.id === "model")?.value;
   const key = config ? `${provider}\u0000${modelsRevision(config)}` : undefined;
   const load = useCallback(
     (target: string, refresh: boolean) => {
       const id = ++latest.current;
       // 只认最后一次：连着保存几次时，先发的慢请求回来不会盖掉新的
       const done = (data: LocalAgentModelsResponse) => {
-        if (latest.current === id) setLoaded({ key: target, data });
+        if (latest.current === id)
+          setLoaded({ key: target, data: cliDefault ? data : withoutDefault(data) });
       };
       runtimeModels(provider, refresh).then(done, (reason: unknown) =>
         done({ source: "preset", models: [], efforts: [], error: errorMessage(reason) }),
       );
     },
-    [runtimeModels, provider],
+    [runtimeModels, provider, cliDefault],
   );
   useEffect(() => {
     if (!key || requested.current === key) return;
@@ -302,17 +305,15 @@ function useRuntimeModels(
 /**
  * 运行时报的 isDefault 就是配置里现在写的那个模型：「（CLI 默认）」是删掉这一项，后面不能再说「现在是」它
  */
-function withoutDefault(data: LocalAgentModelsResponse | undefined) {
-  return (
-    data && {
-      ...data,
-      models: data.models.map((model) => {
-        const copy = { ...model };
-        delete copy.isDefault;
-        return copy;
-      }),
-    }
-  );
+function withoutDefault(data: LocalAgentModelsResponse) {
+  return {
+    ...data,
+    models: data.models.map((model) => {
+      const copy = { ...model };
+      delete copy.isDefault;
+      return copy;
+    }),
+  };
 }
 
 function AccessSection(props: SectionProps) {
@@ -406,7 +407,6 @@ function FieldsSection({
   const fields = config.fields.filter((field) => field.group === group);
   const builtin = isBuiltinRuntime(provider);
   const idBase = useId();
-  const modelData = useMemo(() => withoutDefault(models.data), [models.data]);
   const hasPicker = fields.some((field) => field.kind === "model" && field.editable);
   /** 还没存进配置的改动：正在打字的文字、刚选了还在存的值 */
   const [draft, setDraft] = useState<Record<string, FieldValue>>({});
@@ -435,6 +435,9 @@ function FieldsSection({
 
   const valueOf = (field: RuntimeConfigField): FieldValue =>
     field.id in draft ? draft[field.id]! : field.value;
+  const modelField = fields.find((field) => field.id === "model");
+  const model = modelField && valueOf(modelField);
+  const levels = effortChoices(models.data, typeof model === "string" ? model.trim() : "");
   const edit = (field: RuntimeConfigField, value: FieldValue) =>
     setDraft((current) => ({ ...current, [field.id]: value }));
   const commit = (field: RuntimeConfigField, value: FieldValue) => {
@@ -487,11 +490,27 @@ function FieldsSection({
       <div className="runtime-fields">
         {fields.map((field) => {
           const value = valueOf(field);
+          const codexEffort = provider === "codex" && field.id === "model_reasoning_effort";
+          // 只给出 Server 能保存、当前模型能用的档位。切模型不自动改写全局强度。
+          const choices =
+            codexEffort && levels.perModel
+              ? field.options?.filter((level) => levels.efforts.includes(level))
+              : field.options;
+          const unsupported =
+            codexEffort &&
+            levels.perModel &&
+            typeof value === "string" &&
+            !levels.efforts.includes(value);
           const name = t(FIELD_LABELS[field.id] ?? field.id);
           const labelId = `${idBase}-${field.id}`;
           const notes = (
             <>
               {field.note && <small className="runtime-field-note">{field.note}</small>}
+              {unsupported && (
+                <small className="runtime-field-note warn" role="status">
+                  {t("当前模型不支持 {0}，可能跑不起来，请换一档。", { 0: value })}
+                </small>
+              )}
               {field.shadowedBy && (
                 <small className="runtime-field-note warn">
                   {t("被 {0} 覆盖，改这里不生效", { 0: field.shadowedBy })}
@@ -512,7 +531,7 @@ function FieldsSection({
             control = (
               <ModelPicker
                 aria-label={name}
-                data={modelData}
+                data={models.data}
                 value={typeof value === "string" ? value : ""}
                 allowDefault={!builtin}
                 defaultLabel={{
@@ -541,13 +560,16 @@ function FieldsSection({
                       : t("（CLI 默认）"),
                   },
                   ...[
-                    ...(field.options ?? []),
-                    ...(typeof field.value === "string" && !field.options?.includes(field.value)
+                    ...(choices ?? []),
+                    ...(typeof field.value === "string" && !choices?.includes(field.value)
                       ? [field.value]
                       : []),
                   ].map((option) => ({
                     value: option,
-                    label: optionLabel(provider, field.id, option),
+                    label: codexEffort
+                      ? effortLabel(option)
+                      : optionLabel(provider, field.id, option),
+                    disabled: codexEffort && !choices?.includes(option),
                   })),
                 ]}
                 onChange={(next) => commit(field, next || null)}

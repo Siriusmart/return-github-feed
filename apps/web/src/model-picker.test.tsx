@@ -144,6 +144,32 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("", "max");
   });
 
+  it.each([
+    ["Ultra", "ultra"],
+    ["持续推理", "persistent"],
+  ])("retries at %s without converting it to max", async (label, effort) => {
+    const onRetry = vi.fn();
+    const load = async () => ({
+      source: "runtime" as const,
+      models: [{ id: "astra", efforts: ["medium", "ultra", "persistent"] }],
+      efforts: ["medium", "max", "ultra", "persistent"],
+    });
+    render(
+      <RetryModelDialog
+        agentName="rd-codex"
+        currentModel="astra"
+        load={load}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("combobox", { name: "思考强度" }));
+    expect(screen.queryByRole("option", { name: /max/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: new RegExp(label) }));
+    fireEvent.click(screen.getByRole("button", { name: /思考强度重试/ }));
+    expect(onRetry).toHaveBeenCalledWith("", effort);
+  });
+
   it("asks for a typed model name when the agent is not on this computer", () => {
     const onRetry = vi.fn();
     render(<RetryModelDialog agentName="remote" onRetry={onRetry} onClose={() => undefined} />);

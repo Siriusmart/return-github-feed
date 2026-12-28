@@ -492,6 +492,41 @@ describe("RuntimeConfigPanel keeps focus in place", () => {
 });
 
 describe("RuntimeConfigPanel model pickers", () => {
+  it.each(["gpt-6", null])(
+    "filters Codex efforts for model %s, keeps the old global value visible and saves raw values",
+    async (model) => {
+      const client = api("codex");
+      const settings = codexConfig(model);
+      const efforts = ["low", "high", "max", "ultra", "persistent"];
+      settings.fields.push({
+        ...modelField("model_reasoning_effort", "max"),
+        kind: "select",
+        options: efforts,
+      });
+      client.runtimeConfig.mockResolvedValue(result("codex", settings));
+      client.runtimeModels.mockResolvedValue({
+        source: "runtime",
+        efforts,
+        models: [{ id: "gpt-6", isDefault: true, efforts: ["high", "ultra", "persistent"] }],
+      });
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await screen.findByText(/当前模型不支持 max/);
+      expect(client.updateRuntimeFields).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("combobox", { name: "推理强度" }));
+      expect(screen.queryByRole("option", { name: /low/ })).toBeNull();
+      expect(screen.getByRole("option", { name: /max/ }).getAttribute("aria-disabled")).toBe(
+        "true",
+      );
+      expect(screen.getByRole("option", { name: "Ultra" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("option", { name: /持续推理/ }));
+      await waitFor(() =>
+        expect(client.updateRuntimeFields).toHaveBeenCalledWith("codex", {
+          model_reasoning_effort: "persistent",
+        }),
+      );
+    },
+  );
+
   it("picks a model from the runtime's list, keeps one that isn't listed, and clears to CLI default", async () => {
     const client = api("codex");
     client.runtimeConfig.mockResolvedValue(result("codex", codexConfig("gpt-6.1-sol")));

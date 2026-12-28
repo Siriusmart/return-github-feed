@@ -2,7 +2,12 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { LocalAgent, RoomSummary } from "@superhive/protocol";
+import {
+  localAgentProviderSchema,
+  runtimeReasoningEfforts,
+  type LocalAgent,
+  type RoomSummary,
+} from "@superhive/protocol";
 import { LocalLaunch, type LocalAgentsState } from "./local-agents";
 import type { LaunchMemory } from "./local-launch";
 
@@ -163,6 +168,232 @@ describe("LocalLaunch 默认名建议", () => {
       </LocalLaunch>,
     );
     expect(nameField().value).toBe("rd-codex");
+  });
+});
+
+describe("接入时选择思考强度", () => {
+  afterEach(cleanup);
+
+  const field = (name: string) => screen.getByRole("combobox", { name });
+  async function pick(name: string, option: RegExp) {
+    fireEvent.click(field(name));
+    fireEvent.click(await screen.findByRole("option", { name: option }));
+  }
+  const models = {
+    source: "runtime" as const,
+    models: [
+      {
+        id: "astra",
+        isDefault: true,
+        efforts: ["persistent", "low", "ultra", "medium"],
+        defaultEffort: "medium",
+      },
+      { id: "small", efforts: ["low", "high"] },
+      { id: "fixed", efforts: [] },
+    ],
+    efforts: [...runtimeReasoningEfforts("codex")],
+    cliEffort: { layers: [], fallback: "model" as const },
+  };
+  function launch() {
+    const { local, create } = makeLocal();
+    local.launchModels = vi.fn(async () => models);
+    const memory = { current: null as LaunchMemory | null };
+    const open = () =>
+      render(
+        <LocalLaunch
+          local={local}
+          memory={memory}
+          provider="codex"
+          access="read-only"
+          defaultName="alpha"
+          providerLabel="Codex"
+        >
+          {null}
+        </LocalLaunch>,
+      );
+    return { local, create, open };
+  }
+
+  it("only offers the control on supporting runtimes and never probes just to display the form", () => {
+    const { local } = makeLocal();
+    local.launchModels = vi.fn();
+    for (const provider of localAgentProviderSchema.options) {
+      const view = render(
+        <LocalLaunch
+          local={local}
+          provider={provider}
+          access="read-only"
+          defaultName="alpha"
+          providerLabel={provider}
+        >
+          {null}
+        </LocalLaunch>,
+      );
+      expect(!!screen.queryByRole("combobox", { name: "思考强度" }), provider).toBe(
+        runtimeReasoningEfforts(provider).length > 0,
+      );
+      view.unmount();
+    }
+    expect(local.launchModels).not.toHaveBeenCalled();
+  });
+
+  it("loads on opening effort first, uses the default model and refits or clears on a model change", async () => {
+    const { open, local, create } = launch();
+    open();
+    expect(field("思考强度").textContent).toContain("跟随");
+    fireEvent.click(field("思考强度"));
+    const ultra = await screen.findByRole("option", { name: /Ultra/ });
+    expect(screen.getByRole("option", { name: /跟随 CLI/ }).textContent).toContain("medium");
+    expect(screen.queryByRole("option", { name: /max/ })).toBeNull();
+    fireEvent.click(ultra);
+    await pick("模型", /^small$/);
+    expect(field("思考强度").textContent).toContain("high");
+    await pick("模型", /^fixed$/);
+    expect(screen.getByText("这个模型不能调思考强度。")).toBeTruthy();
+    expect(local.launchModels).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+    await act(async () => undefined);
+    expect(create.mock.calls[0]).toEqual([
+      { provider: "codex", name: "alpha", access: "read-only", model: "fixed" },
+    ]);
+  });
+
+  it("follows the configured model over a stale default in the model list", async () => {
+    const { open, local } = launch();
+    local.launchModels = vi.fn(async () => ({
+      ...models,
+      cliEffort: { ...models.cliEffort, defaultModel: "small" },
+    }));
+    open();
+    fireEvent.click(field("思考强度"));
+    expect(await screen.findByRole("option", { name: /high/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /Ultra/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    await pick("模型", /^astra$/);
+    await pick("思考强度", /Ultra/);
+    expect(field("思考强度").textContent).toContain("Ultra");
+  });
+
+  it("keeps distinct levels through copy, compare, back, and a partial failure with retry", async () => {
+    const { open, create } = launch();
+    create
+      .mockResolvedValueOnce({ id: "first", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(new Error("retry second"));
+    const view = open();
+    await pick("模型", /^astra$/);
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    expect(field("思考强度").textContent).toContain("Ultra");
+    await pick("思考强度", /持续推理/);
+    fireEvent.click(screen.getByRole("button", { name: "对比" }));
+    expect(screen.getByRole("button", { name: /^alpha .*Ultra/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^alpha2 .*持续推理/ })).toBeTruthy();
+    view.unmount();
+    open();
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
+    await screen.findByText("retry second");
+    expect(field("思考强度").textContent).toContain("persistent");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3));
+    const first = {
+      provider: "codex",
+      access: "read-only",
+      name: "alpha",
+      model: "astra",
+      effort: "ultra",
+    };
+    const second = { ...first, name: "alpha2", effort: "persistent" };
+    expect(create.mock.calls).toEqual([[first], [second], [second]]);
+  });
+
+  it("clears an effort selected without a model when the project changes", async () => {
+    const { open, local, create } = launch();
+    local.directories = vi.fn(async () => ({
+      defaults: { launch: "/work/alpha" },
+    })) as unknown as LocalAgentsState["directories"];
+    open();
+    await pick("思考强度", /持续推理/);
+    await pick("权限", /^工作区/);
+    await screen.findByText("/work/alpha");
+    expect(field("思考强度").textContent).toContain("跟随");
+    fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+    await act(async () => undefined);
+    expect(create.mock.calls[0]).toEqual([
+      { provider: "codex", name: "alpha", access: "workspace", cwd: "/work/alpha" },
+    ]);
+  });
+
+  it("keeps the model optional and drops the override when switching back to Follow CLI", async () => {
+    const { open, create } = launch();
+    create.mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent);
+    open();
+    await pick("思考强度", /持续推理/);
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    await pick("思考强度", /跟随 CLI/);
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls).toEqual([
+      [{ provider: "codex", name: "alpha", access: "read-only", effort: "persistent" }],
+      [{ provider: "codex", name: "alpha2", access: "read-only" }],
+    ]);
+  });
+
+  it("refits a fallback choice when the model list recovers", async () => {
+    const { open, local, create } = launch();
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({
+        ...models,
+        models: [{ id: "small", isDefault: true, efforts: ["low", "high"] }],
+      });
+    open();
+    await pick("思考强度", /Ultra/);
+    expect(screen.getByText("无法读取列表，可手动输入模型。")).toBeTruthy();
+    fireEvent.click(field("模型"));
+    await screen.findByRole("option", { name: "small" });
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    expect(field("思考强度").textContent).toContain("high");
+    fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+    await act(async () => undefined);
+    expect(create.mock.calls[0]).toMatchObject([{ effort: "high" }]);
+  });
+
+  it("clears the first Bee's effort when its model changes in the previous step", async () => {
+    const { local, create } = makeLocal();
+    const memory = { current: null as LaunchMemory | null };
+    local.launchModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      efforts: ["off", "low", "high"],
+      models: [
+        { id: "bee-a", efforts: ["low", "high"] },
+        { id: "bee-b", efforts: ["off"] },
+      ],
+    }));
+    const open = (model: string) =>
+      render(
+        <LocalLaunch
+          local={local}
+          memory={memory}
+          provider="bee"
+          access="read-only"
+          defaultName="alpha"
+          providerLabel="Bee"
+          model={model}
+        >
+          {null}
+        </LocalLaunch>,
+      );
+    const view = open("bee-a");
+    await pick("思考强度", /high/);
+    view.unmount();
+    open("bee-b");
+    expect(field("思考强度").textContent).toContain("跟随");
+    fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+    await act(async () => undefined);
+    expect(create.mock.calls[0]).toEqual([
+      { provider: "bee", access: "read-only", name: "alpha", model: "bee-b" },
+    ]);
   });
 });
 
@@ -484,7 +715,7 @@ describe("LocalLaunch 一次接入多个", () => {
     local.launchModels = vi.fn(async () => ({
       source: "runtime" as const,
       models: [{ id: "alpha-only" }, { id: "sonnet" }],
-      efforts: [],
+      efforts: ["low", "high"],
     }));
     const open = () =>
       render(
@@ -504,11 +735,16 @@ describe("LocalLaunch 一次接入多个", () => {
     await screen.findByText("/work/alpha");
     fireEvent.click(field("模型"));
     fireEvent.click(await screen.findByRole("option", { name: "alpha-only" }));
+    fireEvent.click(field("思考强度"));
+    fireEvent.click(await screen.findByRole("option", { name: /low/ }));
     fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
     fireEvent.click(field("使用配置"));
     fireEvent.click(screen.getByRole("option", { name: "官方订阅" }));
+    expect(field("思考强度").textContent).toContain("跟随");
     fireEvent.click(field("模型"));
     fireEvent.click(await screen.findByRole("option", { name: "sonnet" }));
+    fireEvent.click(field("思考强度"));
+    fireEvent.click(await screen.findByRole("option", { name: /high/ }));
     fireEvent.click(screen.getAllByRole("button", { name: "手动输入路径" }).at(-1)!);
     fireEvent.change(screen.getByRole("textbox", { name: "工作目录" }), {
       target: { value: "/work/beta" },
@@ -532,7 +768,7 @@ describe("LocalLaunch 一次接入多个", () => {
       },
     ]);
     expect(create.mock.calls[1]).toMatchObject([
-      { profileId: "official", model: "sonnet", cwd: "/work/beta" },
+      { profileId: "official", model: "sonnet", effort: "high", cwd: "/work/beta" },
     ]);
   });
 

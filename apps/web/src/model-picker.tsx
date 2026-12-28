@@ -8,7 +8,12 @@ import {
   type LocalAgentModelsResponse,
 } from "@superhive/protocol";
 import { t } from "./i18n";
-import { SELECT_FILTER_THRESHOLD, Select, type SelectOption } from "./select";
+import {
+  FILTER_PANEL_MAX_HEIGHT,
+  SELECT_FILTER_THRESHOLD,
+  Select,
+  type SelectOption,
+} from "./select";
 import { Button, IconButton } from "./button";
 import { ControlRow } from "./control-row";
 import { Input } from "./input";
@@ -267,6 +272,7 @@ export function formatContext(tokens: number): string {
 
 /** 档位的显示名；运行时报出不认识的档位就原样显示 */
 export function effortLabel(effort: string): string {
+  if (effort === "ultra") return "Ultra";
   const names: Record<string, string> = {
     off: t("关闭思考"),
     none: t("不思考"),
@@ -276,10 +282,18 @@ export function effortLabel(effort: string): string {
     high: t("高"),
     xhigh: t("很高"),
     max: t("最高"),
+    persistent: t("持续推理"),
     auto: t("自动"),
   };
   const name = names[effort];
   return name ? `${name} · ${effort}` : effort;
+}
+
+/** 没选模型时优先用这次读到的 CLI 配置，缓存列表的默认标记可能已经过时。 */
+function effortModelId(data: LocalAgentModelsResponse | undefined, model: string): string {
+  return (
+    model.trim() || data?.cliEffort?.defaultModel || data?.models.find((m) => m.isDefault)?.id || ""
+  );
 }
 
 /**
@@ -291,9 +305,8 @@ export function effortChoices(
   model: string,
 ): { efforts: string[]; defaultEffort?: string; perModel: boolean } {
   if (!data || data.efforts.length === 0) return { efforts: [], perModel: false };
-  const entry = model
-    ? data.models.find((item) => item.id === model)
-    : data.models.find((item) => item.isDefault);
+  const id = effortModelId(data, model);
+  const entry = data.models.find((item) => item.id === id);
   // 运行时按模型列出了（空数组表示这个模型不能调，例如 Copilot 的 auto）就照它的来
   if (entry?.efforts)
     return {
@@ -313,9 +326,8 @@ export function referenceEfforts(
   model: string,
 ): string[] | undefined {
   if (!data || data.efforts.length === 0) return undefined;
-  const entry = model
-    ? data.models.find((item) => item.id === model)
-    : data.models.find((item) => item.isDefault);
+  const id = effortModelId(data, model);
+  const entry = data.models.find((item) => item.id === id);
   if (!entry || entry.efforts || !entry.catalog?.efforts) return undefined;
   const listed = data.efforts.filter((effort) => entry.catalog!.efforts!.includes(effort));
   return listed.length ? listed : undefined;
@@ -351,9 +363,7 @@ export function followEffort(
   if (current) return { from: "agent", effort: current };
   const { defaultEffort } = effortChoices(data, model.trim());
   const config = data?.cliEffort;
-  // 没选模型：CLI 配置里读到的默认模型，其次模型列表标的默认模型
-  const effective =
-    model.trim() || config?.defaultModel || data?.models.find((entry) => entry.isDefault)?.id || "";
+  const effective = effortModelId(data, model);
   const resolved = resolveCliEffort(config, effective, { modelDefault: defaultEffort });
   return config?.problems?.length ? { ...resolved, problems: config.problems } : resolved;
 }
@@ -485,6 +495,7 @@ export function EffortPicker({
   reported,
   elsewhere = false,
   disabled = false,
+  onOpen,
   id,
 }: {
   data: LocalAgentModelsResponse | undefined;
@@ -501,6 +512,8 @@ export function EffortPicker({
   /** 跑在别的电脑上（hive join 接进来的）：CLI 配置在那边，这里本来就看不到，不说成「读不到」 */
   elsewhere?: boolean;
   disabled?: boolean;
+  /** 接入时只在展开模型或强度下拉后才启动 CLI 列举模型。 */
+  onOpen?: () => void;
   id?: string;
 }) {
   const { efforts, defaultEffort, perModel } = effortChoices(data, model.trim());
@@ -515,7 +528,10 @@ export function EffortPicker({
           aria-label={t("思考强度")}
           value=""
           options={[]}
-          disabled
+          disabled={disabled || !onOpen}
+          onOpen={onOpen}
+          loading
+          panelMaxHeight={FILTER_PANEL_MAX_HEIGHT}
           placeholder={value ? effortLabel(value) : (defaultLabel ?? t("跟随 CLI 配置"))}
           onChange={onChange}
         />
@@ -572,6 +588,8 @@ export function EffortPicker({
         value={value}
         options={options}
         disabled={disabled}
+        onOpen={onOpen}
+        panelMaxHeight={FILTER_PANEL_MAX_HEIGHT}
         onChange={onChange}
       />
       {value === "" && (

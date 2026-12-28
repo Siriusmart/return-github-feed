@@ -3,6 +3,7 @@ import path from "node:path";
 import { readFileSync } from "node:fs";
 import { stringify as stringifyToml } from "smol-toml";
 import {
+  runtimeReasoningEfforts,
   serverText,
   zhText,
   type RuntimeConfig,
@@ -122,7 +123,7 @@ function beeMcpCheck(
   return undefined;
 }
 
-export const CODEX_REASONING = ["minimal", "low", "medium", "high", "xhigh"];
+export const CODEX_REASONING = [...runtimeReasoningEfforts("codex")];
 /** codex 0.162 起 approval_policy="untrusted" 不再被接受，不提供 */
 export const CODEX_APPROVAL = ["on-request", "on-failure", "never"];
 export const CODEX_SANDBOX = ["read-only", "workspace-write", "danger-full-access"];

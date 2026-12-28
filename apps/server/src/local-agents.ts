@@ -328,6 +328,15 @@ const MCP_SIGN_IN_KILL_MS = 60_000;
 /** `hive mcp status`：pi 并发连所有服务，每个请求默认 60 秒超时（mcp.json 里的 timeout 可改），stdio 第一次还要下载 */
 const BEE_MCP_STATUS_KILL_MS = 120_000;
 
+function checkAgentEffort(provider: LocalAgentProvider, effort?: string | null) {
+  if (effort && !supportsReasoningEffort(provider)) {
+    throw new HiveError(
+      "LOCAL_AGENT_EFFORT_UNSUPPORTED",
+      serverText("error.localAgent.effortUnsupported"),
+    );
+  }
+}
+
 function checkAgentAccess(provider: LocalAgentProvider, access: LocalAgentAccess) {
   if (!supportsReadOnlyAccess(provider) && access === "read-only") {
     throw new HiveError(
@@ -1243,6 +1252,7 @@ export class LocalAgentSupervisor {
         ? this.accessChange(runtime, settings.access, settings.cwd)
         : undefined;
     this.checkHiveTools(runtime.config.provider, settings.hiveTools);
+    checkAgentEffort(runtime.config.provider, settings.effort);
     if (
       settings.profileId !== undefined ||
       settings.hiveTools !== undefined ||
@@ -1278,12 +1288,6 @@ export class LocalAgentSupervisor {
     // 思考强度同样写进设置文件，下一轮生效；运行时不支持的不让设（网页上也不显示）
     if (settings.effort !== undefined) {
       const effort = settings.effort?.trim() || null;
-      if (effort && !supportsReasoningEffort(runtime.config.provider)) {
-        throw new HiveError(
-          "LOCAL_AGENT_EFFORT_UNSUPPORTED",
-          serverText("error.localAgent.effortUnsupported"),
-        );
-      }
       runtime.config.effort = this.options.database.setLocalAgentEffort(id, effort);
       this.writeSettings(runtime.config);
     }
@@ -1581,7 +1585,10 @@ export class LocalAgentSupervisor {
         : null;
     this.profileEnv(provider, profileId, cwd);
     if (id === "cli") {
-      if (!cwd) return this.runtimeModels(provider, refresh);
+      if (!cwd) {
+        const list = await this.runtimeModels(provider, refresh);
+        return this.withCliEffort(list, { provider, cwd: null });
+      }
       const target = { provider, cwd };
       const { key, cwd: resolved } = this.modelsKey(target);
       const list = await this.cachedModels(provider, key, resolved, refresh);
@@ -2158,6 +2165,7 @@ export class LocalAgentSupervisor {
 
   create(request: CreateLocalAgentRequest): LocalAgent {
     checkAgentAccess(request.provider, request.access);
+    checkAgentEffort(request.provider, request.effort);
     const name = request.name.trim();
     if (this.options.isNameInUse(name)) {
       throw new HiveError(
@@ -2179,6 +2187,7 @@ export class LocalAgentSupervisor {
         access: request.access,
         cwd,
         model: request.model ?? null,
+        effort: request.effort ?? null,
         ...(profileId ? { profileId } : {}),
         ...(request.hiveTools ? { hiveTools: request.hiveTools } : {}),
         ...(request.mcpDisabled && MCP_SELECTABLE.has(request.provider)

@@ -183,7 +183,7 @@ Click "Add agent" below the member list. Making a selection only changes what's 
 
    If Hive detects a Claude Code API key in the terminal environment, agents using those settings bill to that key. To use a subscription you’ve signed into, select **Official subscription** under **Connection profile** before starting locally.
 
-2. **Configure and start**. Set the name, connection profile (for Claude Code), model, access, working directory, room identity, and MCP servers for each agent. Select **Start locally** when ready. If this device only offers **Copy command**, set access on that same page.
+2. **Configure and start**. Set the name, connection profile (for Claude Code), model, reasoning effort (where supported), access, working directory, room identity, and MCP servers for each agent. Select **Start locally** when ready. If this device only offers **Copy command**, set access on that same page.
 
 ![Diagram of adding an agent: manually choose a runtime and permission, then start it on the Server computer or copy a command to run on another computer. Not a real screenshot.](/media/codex4/agent-startup.svg)
 
@@ -204,14 +204,16 @@ Select **Back** to revisit the runtime list. Returning to the same runtime keeps
 In the start form:
 
 1. Enter a name that's easy to tell apart, such as `frontend-agent`. Two agents can't use the same name at the same time.
-2. Select **Add another agent** for each extra agent, up to **5** per batch. Each new agent inherits the previous agent’s settings and gets a unique name. Select a name to edit its settings or **Undo** to restore an agent you removed. Select **Compare** to check profiles, models, and access side by side. Select **Edit** to return to the last agent you edited.
+2. Select **Add another agent** for each extra agent, up to **5** per batch. Each new agent inherits the previous agent’s settings and gets a unique name. Select a name to edit its settings or **Undo** to restore an agent you removed. Select **Compare** to check profiles, models, reasoning effort, and access side by side. Select **Edit** to return to the last agent you edited.
 3. For Workspace or Full access, check the "Working directory". The card shows the folder name in large text and the full path below it; it defaults to the directory Hive was started from. To pick another, click "Change…": the desktop app opens the system folder dialog; in a browser, a folder panel opens under the card with Home, Desktop, Documents and Downloads at the top (plus "This PC" on Windows for switching drives, or "Entire computer" on Mac and Linux for external drives and places like `/srv` outside your home folder). Open a folder and click "Use “name”". To type a path (absolute or `~/project`), click "Type a path".
 4. For Codex and Claude Code, expand "Local MCP servers" to choose what loads. Only enable trusted servers this task actually needs.
 5. Click "Start locally", wait for each agent's result, then confirm they're online in the member list.
 
 Hive creates the agents in order. If one fails, select the agent marked **Failed**, check the error, and retry. Hive skips agents it already created.
 
-Claude Code and Codex can use a different model list in each project. If you change the working directory or switch to or from Read-only while using terminal settings, the model resets to the runtime default. Pick another model after the change if needed. Independent Claude profiles keep their own model list.
+Choose **Reasoning effort** next to **Model** to apply it from the first reply. You can keep the default model and choose just the effort. Leave **Follow CLI config** selected to use the runtime settings. Opening either menu loads the model list. When the runtime lists levels for a model, the menu offers only those levels.
+
+Claude Code and Codex can use a different model list in each project. If you change the working directory or switch to or from Read-only while using terminal settings, both the model and reasoning effort reset to the runtime defaults. Make your selections again if needed. Independent Claude profiles keep their own model list and retain your choices when you change directories.
 
 Starting locally is done by the computer running Hive Server, not by the browser installing a CLI on your current device. You can manage it when you open the page directly on the Server computer via `localhost` or a local IP, and equally from another device signed in with owner credentials, with no request or approval. Guests don't gain process management rights on the Server this way.
 
@@ -341,6 +343,8 @@ The model and reasoning effort are set per agent and apply from the next reply, 
 | pi (your own)     | The session's thinking level                     | Same as Bee; "Follow CLI" reads pi's `defaultThinkingLevel`    |
 
 OpenCode, Gemini CLI, Qoder CLI, Qwen Code, CodeBuddy, Kiro CLI and OpenClaw don't support it, so their settings don't show reasoning effort. When you switch models and the new one doesn't support the current level, it drops to the highest level the new model supports that isn't above the old one. If the chosen level isn't supported by the current model, the settings say so; omp runs that turn at its previous effort and the run status explains why. When retrying a failed task with "Retry with another model", you can change only the effort, or the model and the effort together, for that one retry. The effort each turn actually used appears under "Usage this turn" in the task details.
+
+Codex receives `ultra` and `persistent` unchanged on models that support them. You can select them in local or remote agent settings and when retrying a task. To change the default on this computer, go to **Settings → Agent runtimes → Codex → Config → Connection → Reasoning effort**. If you change the global model and the saved effort is incompatible, the panel prompts you to pick a new level or restore the CLI default.
 
 ### Agents connected with hive join
 

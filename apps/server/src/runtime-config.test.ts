@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runtimeReasoningEfforts } from "@superhive/protocol";
 import { buildApp } from "./app.js";
 import type { SpawnAgent } from "./local-agents.js";
 import { contentHash, RuntimeConfigStore } from "./runtime-config.js";
@@ -35,6 +36,23 @@ function setup(env: NodeJS.ProcessEnv = {}) {
 const read = (file: string) => readFileSync(file, "utf8");
 
 describe("RuntimeConfigStore fields", () => {
+  it("offers and round-trips the Codex effort options in the global config", () => {
+    const { codexHome, store } = setup();
+    const file = path.join(codexHome, "config.toml");
+    const field = () =>
+      store.get("codex").fields.find((item) => item.id === "model_reasoning_effort");
+    expect(field()?.options).toEqual(runtimeReasoningEfforts("codex"));
+    for (const effort of ["none", "max", "ultra", "persistent"]) {
+      store.updateFields("codex", { model_reasoning_effort: effort });
+      expect(field()?.value).toBe(effort);
+      expect(read(file)).toContain(`model_reasoning_effort = "${effort}"`);
+    }
+    expect(() => store.updateFields("codex", { model_reasoning_effort: "turbo" })).toThrow();
+    expect(field()?.value).toBe("persistent");
+    store.updateFields("codex", { model_reasoning_effort: null });
+    expect(field()?.value).toBeNull();
+  });
+
   it("edits Codex model settings in config.toml, keeping comments, and removes a value on null", () => {
     const { codexHome, store } = setup();
     const file = path.join(codexHome, "config.toml");

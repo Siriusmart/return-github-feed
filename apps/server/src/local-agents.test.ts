@@ -1671,6 +1671,70 @@ describe("local agent routes", () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
+  it("previews fresh CLI effort defaults in the launch form without a working directory", async () => {
+    const listModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      models: [{ id: "astra", isDefault: true }],
+      efforts: ["medium", "ultra", "persistent"],
+    }));
+    let effort = "persistent";
+    const { app, owner } = await setup({
+      listModels,
+      readCliEffort: () => ({
+        fallback: "model",
+        layers: [{ kind: "file", source: "~/.codex/config.toml", effort }],
+      }),
+    });
+    const preview = async () =>
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex" },
+        })
+      ).json();
+    expect((await preview()).cliEffort.layers[0].effort).toBe("persistent");
+    effort = "ultra";
+    expect((await preview()).cliEffort.layers[0].effort).toBe("ultra");
+    expect(listModels).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes the selected effort before the first launch and omits it when following the CLI", async () => {
+    const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-launch-effort-"));
+    try {
+      const { app, owner, spawner } = await setup({ settingsDir });
+      const create = (name: string, fields: object) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/agents",
+          headers: owner,
+          payload: { provider: "codex", name, access: "read-only", ...fields },
+        });
+      expect((await create("bad", { effort: "not valid" })).statusCode).toBe(400);
+      const rejected = await create("test", { provider: "opencode", effort: "high" });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().code).toBe("LOCAL_AGENT_EFFORT_UNSUPPORTED");
+      expect(spawner.children).toHaveLength(0);
+
+      const explicit = { model: "gpt-test", effort: "ultra", mcpDisabled: ["docs"] };
+      const first = await create("test", explicit);
+      expect(first.statusCode).toBe(201);
+      expect(first.json().agent).toMatchObject(explicit);
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(1));
+      const second = await create("default", {});
+      expect(second.json().agent.effort).toBeNull();
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(2));
+      const settings = spawner.children.map(({ args }) => {
+        const file = args.find((arg) => arg.startsWith("--agent-settings="))!;
+        return JSON.parse(readFileSync(file.slice("--agent-settings=".length), "utf8"));
+      });
+      expect(settings).toEqual([explicit, { mcpDisabled: [] }]);
+    } finally {
+      rmSync(settingsDir, { recursive: true, force: true });
+    }
+  });
+
   it("saves and clears reasoning effort for local agy agents in the settings file without restarting", async () => {
     const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-agy-effort-"));
     const listModels = vi.fn(async () => ({
@@ -2201,7 +2265,7 @@ describe("local agent routes", () => {
     expect(models.json()).toEqual({
       source: "preset",
       models: [],
-      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
       error: "spawn hive ENOENT",
     });
   });
@@ -2892,6 +2956,19 @@ describe("LocalAgentSupervisor", () => {
       database.close();
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it("persists the launch effort without a separate settings update", () => {
+    const database = new HiveDatabase(":memory:");
+    const { supervisor } = supervisorWith(database);
+    supervisor.create({
+      provider: "codex",
+      name: "fixture",
+      access: "read-only",
+      effort: "persistent",
+    });
+    expect(database.listLocalAgents()[0]).toMatchObject({ effort: "persistent" });
+    database.close();
   });
 
   it("stores Claude's context settings so they survive a server restart", () => {
