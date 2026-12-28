@@ -6,6 +6,7 @@ import {
   localAgentProviderSchema,
   runtimeReasoningEfforts,
   type LocalAgent,
+  type LocalAgentModelsResponse,
   type RoomSummary,
 } from "@superhive/protocol";
 import { LocalLaunch, type LocalAgentsState } from "./local-agents";
@@ -441,6 +442,175 @@ describe("接入时选择思考强度", () => {
   };
   const batchButton = (name: RegExp | string) => screen.getByRole("button", { name });
 
+  const preset = { ...projectModels, source: "preset" as const, error: "gateway offline" };
+  const namesOnly = {
+    ...projectModels,
+    models: [{ id: "gpt-5.5" }],
+    error: "model/list timed out",
+  };
+  type PreviewResult = LocalAgentModelsResponse | "offline";
+  function delayedPreview(value: PreviewResult) {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => (finish = resolve));
+    return {
+      load: async () => {
+        await pending;
+        if (value === "offline") throw new Error("offline");
+        return value;
+      },
+      release: () => act(async () => finish()),
+    };
+  }
+
+  function refreshModels() {
+    fireEvent.click(field("模型"));
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+  }
+
+  // 首行断网时只看到通用档位。复制后两行各读一次同一来源，分别控制返回时机。
+  async function overlappingPreviews(
+    earlier: PreviewResult,
+    later: PreviewResult,
+    copyFirst = true,
+  ) {
+    const { open, local, create } = launch();
+    const older = delayedPreview(earlier);
+    const newer = delayedPreview(later);
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(older.load)
+      .mockImplementationOnce(newer.load);
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    if (!copyFirst) fireEvent.click(batchButton(/^alpha /));
+    refreshModels();
+    fireEvent.click(batchButton(copyFirst ? /^alpha / : /^alpha2 /));
+    refreshModels();
+    expect(local.launchModels).toHaveBeenCalledTimes(3);
+    const start = () => batchButton("在本机启动 ×2");
+    const expectPending = () => {
+      expect(start()).toHaveProperty("disabled", true);
+      fireEvent.submit(start().closest("form")!);
+      expect(create).not.toHaveBeenCalled();
+    };
+    const submit = async (effort?: string) => {
+      fireEvent.click(start());
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      if (effort) expect(create.mock.calls).toMatchObject([[{ effort }], [{ effort }]]);
+      else for (const call of create.mock.calls) expect(call.at(0)).not.toHaveProperty("effort");
+    };
+    return { older: older.release, newer: newer.release, start, submit, expectPending };
+  }
+
+  it.each([
+    ["gpt-5.5", "xhigh", "older"],
+    ["gpt-5.5", "xhigh", "newer"],
+    ["small", "high", "older"],
+    ["small", "high", "newer"],
+  ] as const)(
+    "combines names and per-model levels for the latest default %s at %s (%s first)",
+    async (defaultModel, effort, first) => {
+      // 新列表也可能只标了 isDefault，补档位时不能把旧配置的默认模型一起带回来。
+      const batch = await overlappingPreviews(preset, {
+        ...namesOnly,
+        models: [{ id: "gpt-5.5" }, { id: "small", isDefault: defaultModel === "small" }],
+        cliEffort: defaultModel === "small" ? models.cliEffort : projectModels.cliEffort,
+      });
+      await batch[first]();
+      batch.expectPending();
+      await batch[first === "older" ? "newer" : "older"]();
+      await batch.submit(effort);
+    },
+  );
+
+  it.each(["older", "newer"] as const)(
+    "clears both invalidated efforts even when a newer response only has names (%s first)",
+    async (first) => {
+      const batch = await overlappingPreviews(changedModels, namesOnly);
+      await batch[first]();
+      if (first === "newer") batch.expectPending();
+      await batch[first === "older" ? "newer" : "older"]();
+      await batch.submit();
+    },
+  );
+
+  it.each([
+    ["names", "astra", "levels"],
+    ["names", "levels", "astra"],
+    ["astra", "names", "levels"],
+    ["astra", "levels", "names"],
+    ["levels", "names", "astra"],
+    ["levels", "astra", "names"],
+  ] as const)(
+    "combines three previews by model ID in response order %s, %s, %s",
+    async (first, second, third) => {
+      const { open, local, create } = launch();
+      // 最早发出的请求才有 GPT-5.5 的档位，中间只列 Astra，最新列表只有 GPT-5.5 的名称。
+      const previews = {
+        levels: delayedPreview(preset),
+        astra: delayedPreview({
+          ...models,
+          source: "preset",
+          models: models.models.filter((item) => item.id === "astra"),
+          error: "gateway offline",
+        }),
+        names: delayedPreview(namesOnly),
+      };
+      local.launchModels = vi
+        .fn<LocalAgentsState["launchModels"]>()
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockImplementationOnce(previews.levels.load)
+        .mockImplementationOnce(previews.astra.load)
+        .mockImplementationOnce(previews.names.load);
+      open();
+      await pick("思考强度", /Ultra/);
+      fireEvent.click(batchButton("添加同类 Agent"));
+      fireEvent.click(batchButton("添加同类 Agent"));
+      refreshModels();
+      fireEvent.click(batchButton(/^alpha2 /));
+      refreshModels();
+      fireEvent.click(batchButton(/^alpha /));
+      refreshModels();
+      expect(local.launchModels).toHaveBeenCalledTimes(4);
+      await previews[first].release();
+      await previews[second].release();
+      const start = batchButton("在本机启动 ×3");
+      if (third === "levels") expect(start).toHaveProperty("disabled", true);
+      await previews[third].release();
+      fireEvent.click(start);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3));
+      for (const call of create.mock.calls) expect(call).toMatchObject([{ effort: "xhigh" }]);
+    },
+  );
+
+  it.each(
+    (["preset", "changed"] as const).flatMap((reply) =>
+      (["older", "newer"] as const).flatMap((first) =>
+        ["before", "after"].map((undo) => ({ reply, first, undo })),
+      ),
+    ),
+  )(
+    "restores a pending $reply on undo $undo both responses ($first first)",
+    async ({ reply, first, undo }) => {
+      const batch = await overlappingPreviews(
+        reply === "preset" ? preset : changedModels,
+        "offline",
+      );
+      fireEvent.click(batchButton("移除 alpha2"));
+      if (undo === "before") fireEvent.click(batchButton("撤销"));
+      await batch[first]();
+      if (undo === "before" && first === "newer") batch.expectPending();
+      await batch[first === "older" ? "newer" : "older"]();
+      if (undo === "after") {
+        fireEvent.click(batchButton("撤销"));
+        await act(async () => undefined);
+      }
+      await batch.submit(reply === "preset" ? "xhigh" : undefined);
+    },
+  );
+
   it("rechecks the original offline row when a copy loads the same source", async () => {
     const { open, local, create } = launch();
     local.launchModels = vi
@@ -485,85 +655,30 @@ describe("接入时选择思考强度", () => {
     expect(create.mock.calls).toMatchObject([[{ effort: "low" }], [{ effort: "xhigh" }]]);
   });
 
-  it.each(["offline", "changed", "preset", "two presets"])(
+  it.each([
+    ["offline", projectModels, "offline"],
+    ["changed", projectModels, changedModels],
+    ["preset", models, preset],
+    ["two presets", { ...models, error: "fallback", source: "preset" }, preset],
+  ] as const)(
     "handles an earlier response after a later error (%s)",
-    async (scenario) => {
-      const { open, local, create } = launch();
-      let release!: () => void;
-      const pending = new Promise<void>((resolve) => (release = resolve));
-      local.launchModels = vi
-        .fn<LocalAgentsState["launchModels"]>()
-        .mockRejectedValueOnce(new Error("offline"))
-        .mockImplementationOnce(async () => {
-          await pending;
-          if (scenario === "preset") return models;
-          if (scenario === "two presets") return { ...models, error: "fallback", source: "preset" };
-          return projectModels;
-        })
-        .mockImplementationOnce(async () => {
-          if (scenario === "changed") return changedModels;
-          if (scenario !== "offline")
-            return { ...projectModels, error: "fallback", source: "preset" };
-          throw new Error("offline");
-        });
-      open();
-      await pick("思考强度", /Ultra/);
-      fireEvent.click(batchButton("添加同类 Agent"));
-      const refresh = () => {
-        fireEvent.click(field("模型"));
-        fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
-      };
-      refresh();
-      fireEvent.click(batchButton(/^alpha /));
-      refresh();
-      await act(async () => undefined);
-      expect(local.launchModels).toHaveBeenCalledTimes(3);
-      const start = batchButton("在本机启动 ×2");
-      expect(start).toHaveProperty("disabled", scenario === "offline");
-      await act(async () => release());
-      fireEvent.click(start);
-      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
-      if (scenario === "changed") {
-        for (const call of create.mock.calls) expect(call.at(0)).not.toHaveProperty("effort");
-      } else {
-        expect(create.mock.calls).toMatchObject([[{ effort: "xhigh" }], [{ effort: "xhigh" }]]);
-      }
+    async (scenario, earlier, later) => {
+      const batch = await overlappingPreviews(earlier, later);
+      await batch.newer();
+      expect(batch.start()).toHaveProperty("disabled", scenario === "offline");
+      await batch.older();
+      await batch.submit(scenario === "changed" ? undefined : "xhigh");
     },
   );
 
   it("keeps the latest known levels when restoring a copy whose pending request fails", async () => {
-    const { open, local, create } = launch();
-    let first!: () => void;
-    let second!: () => void;
-    const pending = new Promise<void>((resolve) => (first = resolve));
-    const offline = new Promise<void>((resolve) => (second = resolve));
-    local.launchModels = vi
-      .fn<LocalAgentsState["launchModels"]>()
-      .mockRejectedValueOnce(new Error("offline"))
-      .mockImplementationOnce(async () => {
-        await pending;
-        return projectModels;
-      })
-      .mockImplementationOnce(async () => {
-        await offline;
-        throw new Error("offline");
-      });
-    open();
-    await pick("思考强度", /Ultra/);
-    fireEvent.click(batchButton("添加同类 Agent"));
-    for (const name of [/^alpha /, /^alpha2 /]) {
-      fireEvent.click(batchButton(name));
-      fireEvent.click(field("模型"));
-      fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
-    }
+    const batch = await overlappingPreviews(projectModels, "offline", false);
     fireEvent.click(batchButton("移除 alpha2"));
-    await act(async () => first());
+    await batch.older();
     expect(field("思考强度").textContent).toContain("xhigh");
     fireEvent.click(batchButton("撤销"));
-    await act(async () => second());
-    fireEvent.click(batchButton("在本机启动 ×2"));
-    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
-    expect(create.mock.calls).toMatchObject([[{ effort: "xhigh" }], [{ effort: "xhigh" }]]);
+    await batch.newer();
+    await batch.submit("xhigh");
   });
 
   it("shows a partial model-list warning when the gateway responded without effort metadata", async () => {

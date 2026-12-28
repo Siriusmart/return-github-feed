@@ -960,6 +960,94 @@ describe("AgentSettingsDialog", () => {
     expect(screen.getByRole("combobox", { name: "思考强度" }).textContent).toContain("xhigh");
   });
 
+  it.each([null, "astra"])(
+    "guards an unknown default in local settings while allowing a reset or an explicit model (%s)",
+    async (model) => {
+      let current: LocalAgent = { ...agent, provider: "codex", model, effort: "ultra" };
+      const updateSettings = vi.fn(
+        async (_id: string, settings: { model?: string | null; effort?: string | null }) => {
+          current = { ...current, ...settings };
+          return current;
+        },
+      );
+      const models = vi
+        .fn<() => Promise<LocalAgentModelsResponse>>()
+        .mockResolvedValueOnce({
+          source: "runtime",
+          defaultModelUnknown: true,
+          error: "model/list timeout",
+          models: [
+            { id: "astra", efforts: ["ultra"] },
+            { id: "small", efforts: ["high"] },
+          ],
+          efforts: ["high", "ultra"],
+        })
+        .mockRejectedValueOnce(new Error("offline"));
+      render(
+        <AgentSettingsDialog
+          agent={current}
+          local={{
+            mcpServers: async () => listed,
+            updateSettings,
+            rename: async (_id, name) => ({ ...current, name }),
+            act: async () => undefined,
+            canManage: true,
+            logs: async () => [],
+            remove: async () => undefined,
+            models,
+          }}
+          onClose={vi.fn()}
+        />,
+      );
+      const section = within(
+        screen.getByRole("heading", { name: "模型与思考强度" }).closest("section")!,
+      );
+      const picker = () => section.getByRole("combobox", { name: "模型" });
+      const effort = () => section.getByRole("combobox", { name: "思考强度" });
+      const resetModel = () => {
+        fireEvent.click(picker());
+        fireEvent.click(screen.getByRole("option", { name: /运行时默认/ }));
+      };
+      await waitFor(() => expect(picker()).toHaveProperty("disabled", false));
+      if (model) {
+        resetModel();
+        expect(updateSettings).not.toHaveBeenCalled();
+        await section.findByText(/暂时无法确认默认模型.*跟随 CLI/);
+        expect(picker().textContent).toContain("astra");
+        fireEvent.click(effort());
+        fireEvent.click(screen.getByRole("option", { name: /跟随 CLI/ }));
+      } else {
+        expect(effort()).toHaveProperty("disabled", true);
+        fireEvent.click(section.getByRole("button", { name: "刷新" }));
+        await section.findByText(/offline/);
+        expect(effort()).toHaveProperty("disabled", true);
+        expect(updateSettings).not.toHaveBeenCalled();
+        fireEvent.click(section.getByRole("button", { name: "跟随 CLI" }));
+      }
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { effort: null }),
+      );
+      if (model) {
+        resetModel();
+        await waitFor(() =>
+          expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { model: null }),
+        );
+      }
+      expect(effort()).toHaveProperty("disabled", true);
+      fireEvent.click(picker());
+      fireEvent.click(screen.getByRole("option", { name: "small" }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { model: "small" }),
+      );
+      fireEvent.click(effort());
+      expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /high/ }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { effort: "high" }),
+      );
+    },
+  );
+
   it("supports agy per-model reasoning efforts, lowers xhigh to high, and clears effort on Orchestrator", async () => {
     const agyModels: LocalAgentModelsResponse = {
       source: "runtime",

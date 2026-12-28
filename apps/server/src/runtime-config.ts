@@ -529,10 +529,18 @@ export class RuntimeConfigStore {
     };
   }
 
+  /** 只读全局模型字段。profile 或受信任目录可能另有默认模型。 */
+  configuredCodexModel(): string | null {
+    const field = this.spec("codex").fields.find((item) => item.id === "model")!;
+    const value = this.readField("codex", field).value;
+    return typeof value === "string" ? value : null;
+  }
+
   /** 改附加项与行为设置：同一文件的多项一起写一次；null 表示删掉回到默认 */
   updateFields(
     provider: RuntimeCredentialProvider,
     values: Record<string, string | boolean | null>,
+    expectedModel?: string | null,
   ): string[] {
     const spec = this.spec(provider);
     const pending = new Map<string, string>();
@@ -576,6 +584,26 @@ export class RuntimeConfigStore {
         }
       }
       const current = pending.get(field.file) ?? readText(field.file) ?? "";
+      // 另一个窗口可能在选档与保存之间换了模型。在即将修改的同一份配置上核对，
+      // 拒绝过期选择时还没有写入这批字段中的任何一项。
+      if (
+        provider === "codex" &&
+        id === "model_reasoning_effort" &&
+        value !== null &&
+        expectedModel !== undefined
+      ) {
+        const config = parseFormat(field.format, current);
+        if (
+          !config ||
+          (config.model ?? null) !== expectedModel ||
+          ("model" in values && values.model !== expectedModel)
+        ) {
+          throw new HiveError(
+            "RUNTIME_CONFIG_CHANGED",
+            serverText("error.runtimeConfig.changed", { file: this.display(field.file) }),
+          );
+        }
+      }
       pending.set(field.file, this.setValue(field, current, value));
       changed.push(id);
     }

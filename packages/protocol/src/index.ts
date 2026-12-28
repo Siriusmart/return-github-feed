@@ -3039,6 +3039,10 @@ export const localAgentModelsResponseSchema = z.object({
   error: z.string().optional(),
   /** 读取期间模型配置持续变化，旧列表及其档位已失效，不能按普通网络错误回退。 */
   configurationChanged: z.boolean().optional(),
+  /** 当前配置没有指定模型，目录读取不完整，不能沿用上一次的默认模型。 */
+  defaultModelUnknown: z.boolean().optional(),
+  /** 全局 Codex 列表读完时的 model 字段。null 表示沿用 CLI 默认，和列表中 isDefault 的模型名不同。 */
+  configuredModel: z.string().nullable().optional(),
   /**
    * 为什么只给常用选项（不算失败）：oauth=Claude 用账号登录、没有 API key；cloud=走 Bedrock / Vertex 等云平台；
    * login=Copilot 没登录 GitHub
@@ -3609,6 +3613,8 @@ export const putRuntimeMcpServerRequestSchema = z.object({
   server: runtimeMcpServerInputSchema,
 });
 export const updateRuntimeConfigFieldsRequestSchema = z.object({
+  /** 修改 Codex 思考强度时核对的全局模型。null 表示已确认未指定模型，旧客户端省略。 */
+  expectedModel: z.string().max(4096).nullable().optional(),
   /** null 表示删掉这一项、回到 CLI 默认 */
   values: z.record(z.string(), z.union([z.string().max(4096), z.boolean()]).nullable()),
 });

@@ -437,6 +437,7 @@ export type LocalAgentsState = {
   updateRuntimeFields(
     provider: RuntimeCredentialProvider,
     values: Record<string, string | boolean | null>,
+    expectedModel?: string | null,
   ): Promise<RuntimeConfigResult>;
   putRuntimeMcp(
     provider: RuntimeCredentialProvider,
@@ -1790,8 +1791,15 @@ export function useLocalAgents(
     [request],
   );
   const updateRuntimeFields = useCallback(
-    (provider: RuntimeCredentialProvider, values: Record<string, string | boolean | null>) =>
-      configRequest(`${provider}/fields`, { method: "PUT", body: JSON.stringify({ values }) }),
+    (
+      provider: RuntimeCredentialProvider,
+      values: Record<string, string | boolean | null>,
+      expectedModel?: string | null,
+    ) =>
+      configRequest(`${provider}/fields`, {
+        method: "PUT",
+        body: JSON.stringify({ values, expectedModel }),
+      }),
     [configRequest],
   );
   const putRuntimeMcp = useCallback(

@@ -293,7 +293,7 @@ export function effortLabel(effort: string): string {
 }
 
 /** 没选模型时优先用这次读到的 CLI 配置，缓存列表的默认标记可能已经过时。 */
-function effortModelId(data: LocalAgentModelsResponse | undefined, model: string): string {
+export function effortModelId(data: LocalAgentModelsResponse | undefined, model: string): string {
   return (
     model.trim() || data?.cliEffort?.defaultModel || data?.models.find((m) => m.isDefault)?.id || ""
   );
@@ -304,10 +304,21 @@ export function preserveModelEfforts(
   previous: LocalAgentModelsResponse | undefined,
   next: LocalAgentModelsResponse,
 ): LocalAgentModelsResponse {
-  if (!previous || next.error === undefined || next.configurationChanged) return next;
+  if (next.error === undefined || next.configurationChanged) return next;
+  // 网关只返回模型名或 CLI 明确清空了默认模型时，旧档位只能按模型 ID 复用。
+  // 普通断网没有新的配置信息，保留上次的校验状态。
+  const currentDefault = effortModelId(next, "");
+  const unknown =
+    !currentDefault &&
+    (next.defaultModelUnknown ||
+      previous?.defaultModelUnknown ||
+      (next.models.length > 0 &&
+        (next.source === "runtime" || next.cliEffort?.fallback === "model")));
+  if (unknown) next = { ...next, defaultModelUnknown: true };
+  if (!previous) return next;
   // 服务端已确认配置变动。后续断网也不能重新启用失效的默认模型和通用档位。
   if (previous.configurationChanged) return effortChoices(next, "").perModel ? next : previous;
-  const defaultModel = effortModelId(next, "") || effortModelId(previous, "");
+  const defaultModel = unknown ? "" : currentDefault || effortModelId(previous, "");
   const cliEffort = next.cliEffort ?? previous.cliEffort;
   // 带错误的列表也可能有新数据。明确返回的空数组表示不能调档，不能拿旧值盖掉。
   const models = new Map(next.models.map((item) => [item.id, item]));
@@ -317,7 +328,11 @@ export function preserveModelEfforts(
       if (!next.models.length || known.efforts || known.id === defaultModel)
         models.set(known.id, known);
     } else if (!item.efforts && known.efforts) {
-      models.set(item.id, { ...item, efforts: known.efforts });
+      models.set(item.id, {
+        ...item,
+        efforts: known.efforts,
+        ...(known.defaultEffort && !item.defaultEffort && { defaultEffort: known.defaultEffort }),
+      });
     }
   }
   return {
@@ -754,10 +769,17 @@ export function RetryModelDialog({
   const levels = effortChoices(data, effortModel);
   const effective = effort || currentEffort;
   const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
+  // 只换档位时，CLI 默认模型可能已经改变，刷新失败后不能按上一次的默认模型提交。
+  const unknownDefault = !!data?.defaultModelUnknown && !effortModel.trim();
   // 部分列表只包含网关模型名。没有上次校验过的档位时，不能默默沿用成员的设置。
   const unverified = !!data?.error && !levels.perModel && !!currentEffort && !effort;
   const ready =
-    !!data && !data.configurationChanged && !!(picked || effort) && !incompatible && !unverified;
+    !!data &&
+    !data.configurationChanged &&
+    !unknownDefault &&
+    !!(picked || effort) &&
+    !incompatible &&
+    !unverified;
   const submitLabel =
     picked && effort
       ? t("用 {0}（{1}）重试", { 0: picked, 1: effortLabel(effort) })
@@ -809,7 +831,12 @@ export function RetryModelDialog({
               {t("这个 Agent 不在这台电脑上，拿不到它的模型列表，请手动输入模型名。")}
             </p>
           )}
-          {unverified && data && !data.configurationChanged && (
+          {unknownDefault && (
+            <p className="agent-mcp-hint" role="status">
+              {t("暂时无法确认默认模型，请刷新模型列表或为这次重试选择模型。")}
+            </p>
+          )}
+          {!unknownDefault && unverified && data && !data.configurationChanged && (
             <p className="agent-mcp-hint" role="status">
               {data.efforts.length
                 ? t("无法确认当前模型是否支持成员的思考强度，请刷新列表或明确选择这次重试的档位。")
@@ -826,6 +853,7 @@ export function RetryModelDialog({
                 onChange={setEffort}
                 defaultLabel={t("不换")}
                 current={currentEffort}
+                disabled={unknownDefault}
               />
               {!effort && incompatible && (
                 <p className="agent-mcp-hint" role="status">

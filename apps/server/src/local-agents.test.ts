@@ -1960,6 +1960,38 @@ describe("local agent routes", () => {
     expect(result.models).toEqual([{ id: "small", isDefault: true, efforts: ["high"] }]);
   });
 
+  it("marks an unresolved Codex default after clearing the configured model on a partial lookup", async () => {
+    let model: string | undefined = "astra";
+    let partial = true;
+    const { app, owner } = await setup({
+      listModels: async () => ({
+        source: "runtime",
+        models: [{ id: "astra" }, { id: "small", isDefault: !partial }],
+        efforts: ["high", "ultra"],
+        ...(partial && { error: "model/list timeout" }),
+      }),
+      readCliEffort: () => ({
+        fallback: "model",
+        layers: [],
+        ...(model && { defaultModel: model }),
+      }),
+    });
+    const preview = async () =>
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex" },
+        })
+      ).json();
+    expect((await preview()).defaultModelUnknown).toBeUndefined();
+    model = undefined;
+    expect((await preview()).defaultModelUnknown).toBe(true);
+    partial = false;
+    expect((await preview()).defaultModelUnknown).toBeUndefined();
+  });
+
   it("previews fresh CLI effort defaults in the launch form without a working directory", async () => {
     const listModels = vi.fn(async () => ({
       source: "runtime" as const,

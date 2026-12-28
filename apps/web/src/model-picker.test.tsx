@@ -254,7 +254,7 @@ describe("换个模型重试", () => {
     expect(onRetry).not.toHaveBeenCalled();
   });
 
-  it.each(["offline", "empty", "preset"])(
+  it.each(["offline", "empty", "preset", "gateway"])(
     "keeps a retry effort and the inherited-effort guard on a failed refresh (%s)",
     async (failure) => {
       const onRetry = vi.fn();
@@ -267,7 +267,7 @@ describe("换个模型重试", () => {
           };
         if (failure === "offline") throw new Error("offline");
         return {
-          source: "preset",
+          source: failure === "gateway" ? "runtime" : "preset",
           models: failure === "empty" ? [] : [{ id: "small" }],
           efforts: failure === "empty" ? [] : ["low", "high", "ultra"],
           error: "offline",
@@ -290,7 +290,8 @@ describe("换个模型重试", () => {
       fireEvent.click(effort());
       fireEvent.click(screen.getByRole("option", { name: /high/ }));
       fireEvent.click(screen.getByRole("button", { name: "刷新" }));
-      await screen.findByText(/offline/);
+      await screen.findByRole("combobox", { name: "思考强度" });
+      if (failure !== "gateway") expect(screen.getByText(/offline/)).toBeTruthy();
       fireEvent.submit(screen.getByRole("dialog"));
       expect(onRetry).toHaveBeenCalledWith("small", "high");
       expect(effort().textContent).toContain("high");
@@ -393,6 +394,98 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("small", "high");
   });
 
+  it.each(["runtime", "preset"] as const)(
+    "blocks effort-only retries after losing the default model on a %s error",
+    async (source) => {
+      const onRetry = vi.fn();
+      const astra = { id: "astra", efforts: ["high", "ultra"] };
+      const small = { id: "gpt-5.5", efforts: ["high"] };
+      const stable: LocalAgentModelsResponse = {
+        source: "runtime",
+        models: [{ ...astra, isDefault: true }, small],
+        efforts: ["high", "ultra"],
+        cliEffort: { layers: [], fallback: "model", defaultModel: "astra" },
+      };
+      const load = vi
+        .fn<() => Promise<LocalAgentModelsResponse>>()
+        .mockResolvedValueOnce(stable)
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValueOnce({
+          source,
+          error: "model/list timeout",
+          models: [{ id: astra.id }, { id: small.id }],
+          efforts: stable.efforts,
+          ...(source === "preset" && { cliEffort: { layers: [], fallback: "model" as const } }),
+        })
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue({
+          ...stable,
+          cliEffort: { layers: [], fallback: "model" },
+          models: [astra, { ...small, isDefault: true }],
+        });
+      render(
+        <RetryModelDialog agentName="rd-codex" load={load} onRetry={onRetry} onClose={vi.fn()} />,
+      );
+      fireEvent.click(await screen.findByRole("combobox", { name: "思考强度" }));
+      fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+      const retry = () => screen.getByRole("button", { name: /思考强度重试/ });
+      // 纯网络故障没有提供任何配置变化信息，仍可按已确认的默认模型重试。
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await screen.findByRole("combobox", { name: "思考强度" });
+      expect(retry()).toHaveProperty("disabled", false);
+      for (let i = 0; i < 2; i++) {
+        fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+        await screen.findByRole("combobox", { name: "思考强度" });
+        fireEvent.submit(screen.getByRole("dialog"));
+        expect(onRetry).not.toHaveBeenCalled();
+        expect(retry()).toHaveProperty("disabled", true);
+        expect(screen.getByText(/暂时无法确认默认模型/)).toBeTruthy();
+      }
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      fireEvent.click(await screen.findByRole("combobox", { name: "思考强度" }));
+      expect(screen.queryByText(/暂时无法确认默认模型/)).toBeNull();
+      expect(retry()).toHaveProperty("disabled", true);
+      fireEvent.click(screen.getByRole("option", { name: /high/ }));
+      fireEvent.click(retry());
+      expect(onRetry).toHaveBeenCalledWith("", "high");
+    },
+  );
+
+  it.each([undefined, "small"])(
+    "accepts an explicit retry or agent model despite an unknown default (agent %s)",
+    async (currentModel) => {
+      const onRetry = vi.fn();
+      const load = async (): Promise<LocalAgentModelsResponse> => ({
+        source: "runtime",
+        models: [{ id: "small", efforts: ["high"] }],
+        efforts: ["high", "ultra"],
+        error: "model/list timeout",
+        defaultModelUnknown: true,
+      });
+      render(
+        <RetryModelDialog
+          agentName="rd-codex"
+          currentModel={currentModel}
+          load={load}
+          onRetry={onRetry}
+          onClose={vi.fn()}
+        />,
+      );
+      const picker = await screen.findByRole("combobox", { name: "思考强度" });
+      if (!currentModel) {
+        expect(picker).toHaveProperty("disabled", true);
+        fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+        fireEvent.click(screen.getByRole("option", { name: "small" }));
+      }
+      expect(screen.queryByText(/暂时无法确认默认模型/)).toBeNull();
+      fireEvent.click(picker);
+      expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /high/ }));
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).toHaveBeenCalledWith(currentModel ? "" : "small", "high");
+    },
+  );
+
   it("does not silently inherit an unverified effort when only the gateway list loads", async () => {
     const onRetry = vi.fn();
     const load = async (refresh: boolean): Promise<LocalAgentModelsResponse> => ({
@@ -475,8 +568,11 @@ describe("换个模型重试", () => {
       models: [{ id: "astra" }],
       cliEffort: { layers: [], fallback: "model" },
     });
-    expect(effortChoices(partial, "").efforts).toEqual([]);
-    expect(partial.models.find((item) => item.isDefault)?.id).toBe("small");
+    expect(partial.defaultModelUnknown).toBe(true);
+    expect(partial.cliEffort?.defaultModel).toBeUndefined();
+    expect(partial.models.some((item) => item.isDefault)).toBe(false);
+    expect(effortChoices(partial, "small").efforts).toEqual([]);
+    expect(effortChoices(partial, "astra").efforts).toEqual(["ultra"]);
   });
 
   it("asks for a typed model name when the agent is not on this computer", () => {

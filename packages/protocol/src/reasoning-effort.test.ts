@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createLocalAgentRequestSchema, localAgentModelsResponseSchema } from "./index.js";
+import {
+  createLocalAgentRequestSchema,
+  localAgentModelsResponseSchema,
+  updateRuntimeConfigFieldsRequestSchema,
+} from "./index.js";
 import {
   RUNTIME_REASONING_EFFORTS,
   runtimeReasoningEfforts,
@@ -13,6 +17,22 @@ describe("reasoning effort support", () => {
     expect(localAgentModelsResponseSchema.parse(failed)).toEqual(failed);
     const invalidated = { ...failed, configurationChanged: true };
     expect(localAgentModelsResponseSchema.parse(invalidated)).toEqual(invalidated);
+    const partial = { ...failed, defaultModelUnknown: true };
+    expect(localAgentModelsResponseSchema.parse(partial)).toEqual(partial);
+    for (const configuredModel of ["astra", null]) {
+      const list = { ...failed, configuredModel };
+      expect(localAgentModelsResponseSchema.parse(list)).toEqual(list);
+    }
+  });
+
+  it("distinguishes an unset Codex model from an omitted effort precondition", () => {
+    const values = { model_reasoning_effort: "high" };
+    for (const request of [
+      { values },
+      { values, expectedModel: null },
+      { values, expectedModel: "astra" },
+    ])
+      expect(updateRuntimeConfigFieldsRequestSchema.parse(request)).toEqual(request);
   });
 
   it("keeps an optional launch effort and validates it like a settings change", () => {

@@ -7171,7 +7171,7 @@ describe("App mention autocomplete", () => {
     }
   });
 
-  it("loads and refreshes retry efforts for the failed invocation's room in a child session", async () => {
+  async function openRoomRetry() {
     localApi.enabled = true;
     const agent = localAgent({ provider: "codex", name: "rd-codex", status: "running" });
     localApi.agents = [agent];
@@ -7217,6 +7217,49 @@ describe("App mention autocomplete", () => {
     const dialog = () => within(screen.getByRole("dialog", { name: "换个模型重试 @rd-codex" }));
     const effort = () => dialog().findByRole("combobox", { name: "思考强度" });
     await effort();
+    return { socket, requests, trigger, sessions, dialog, effort, invocation };
+  }
+
+  it("closes a retry on a room deep link and never retries on the new connection", async () => {
+    const { effort } = await openRoomRetry();
+    fireEvent.click(await effort());
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    const dialog = () => screen.queryByRole("dialog", { name: "换个模型重试 @rd-codex" });
+    const switchRoom = (hash: string) =>
+      act(() => {
+        window.history.replaceState(null, "", hash);
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+    switchRoom("#design");
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const next = FakeWebSocket.instances[1]!;
+    act(() => next.open());
+    const self = {
+      ...participant("00000000-0000-4000-8000-000000000001", "Alice", "human"),
+      roomId: "design",
+    };
+    act(() =>
+      next.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+    const stale = dialog();
+    if (stale) fireEvent.submit(stale);
+    expect(next.sent.map((event) => JSON.parse(event))).not.toContainEqual(
+      expect.objectContaining({ type: "invocation.retry" }),
+    );
+    expect(stale).toBeNull();
+    switchRoom("#general");
+    expect(dialog()).toBeNull();
+  });
+
+  it("loads and refreshes retry efforts for the failed invocation's room in a child session", async () => {
+    const { socket, requests, trigger, sessions, dialog, effort, invocation } =
+      await openRoomRetry();
     expect(requests.at(-1)?.get("roomId")).toBe(trigger.roomId);
     // 别的窗口切换了房间工作区，再次确认前不能沿用旧列表。
     const count = requests.length;

@@ -1749,7 +1749,19 @@ export class LocalAgentSupervisor {
         }
       }
       const list = this.withCatalog(response, provider);
-      return includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
+      const result =
+        includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
+      // 网关名称列表可能可用，但 CLI 没有返回实际默认模型。不能从上一次读取中借用它。
+      if (
+        provider === "codex" &&
+        list.error &&
+        (cliEffort || list.models.length) &&
+        !cliEffort?.defaultModel &&
+        !list.models.some((item) => item.isDefault)
+      ) {
+        return { ...result, defaultModelUnknown: true };
+      }
+      return result;
     }
     return {
       source: "preset",

@@ -35,7 +35,14 @@ import { AgentIdentityField } from "./agent-identity";
 import { agentAccessOptions, type AgentAccessMode } from "./agent-setup";
 import { workspaceLacksSandbox, noSandboxNote } from "./member-sandbox";
 import { McpChecklist } from "./agent-settings-dialog";
-import { EffortPicker, effortLabel, fitEffort, preserveModelEfforts } from "./model-picker";
+import {
+  EffortPicker,
+  effortChoices,
+  effortLabel,
+  effortModelId,
+  fitEffort,
+  preserveModelEfforts,
+} from "./model-picker";
 import { agentBatchNames, agentNameProblem } from "./agent-name";
 import {
   ClaudeOfficialLoginStatus,
@@ -62,11 +69,19 @@ import { Tooltip } from "./tooltip";
 
 const MAX_BATCH = 5;
 
+// 同一来源共享已读到的结果，正在读取的请求仍归各自的草稿所有。
+type ModelSnapshot = {
+  sequence: number;
+  data: LocalAgentModelsResponse;
+  // 部分成功的列表可能只有模型名，档位和默认模型要分别按请求顺序判断。
+  levels: Map<string, number>;
+};
+
 type ModelRequest = {
   scope: string;
   sequence: number;
   result?: Promise<LocalAgentModelsResponse>;
-  data?: LocalAgentModelsResponse | undefined;
+  snapshot?: ModelSnapshot | undefined;
   refreshOnOpen?: boolean;
 };
 type UpdateModelRequest = (
@@ -106,25 +121,87 @@ export type LaunchMemory = {
 // 复制和返回上一步时共用未完成的请求；旧列表只在同一来源重新读取失败时兜底。
 function refreshOnOpen(row: Draft): Draft {
   const request = row.modelRequest;
-  return request?.data && !request.result && !request.data.configurationChanged
+  return request?.snapshot?.data && !request.result && !request.snapshot.data.configurationChanged
     ? { ...row, modelRequest: { ...request, refreshOnOpen: true } }
     : row;
 }
 
+function missingDefaultLevels(data: LocalAgentModelsResponse | undefined, model: string) {
+  if (!data || model.trim()) return false;
+  return (
+    data.defaultModelUnknown ||
+    (data.error !== undefined &&
+      data.source === "runtime" &&
+      data.cliEffort?.fallback === "model" &&
+      data.models.length > 0 &&
+      !effortChoices(data, "").perModel)
+  );
+}
+
 function refitDraft(row: Draft): Draft {
-  const data = row.modelRequest?.data;
+  const data = row.modelRequest?.snapshot?.data;
   if (!data || !row.effort || row.modelRequest?.result) return row;
-  const effort = data.efforts.length ? fitEffort(data, row.model, row.effort) : "";
+  const effort =
+    data.efforts.length && !missingDefaultLevels(data, row.model)
+      ? fitEffort(data, row.model, row.effort)
+      : "";
   return effort === row.effort ? row : { ...row, effort };
 }
 
-function latestRequest(rows: Draft[], scope: string) {
-  let latest: ModelRequest | undefined;
+function latestSnapshot(rows: Draft[], scope: string) {
+  let latest: ModelSnapshot | undefined;
   for (const { modelRequest } of rows) {
-    if (modelRequest?.scope === scope && (!latest || modelRequest.sequence > latest.sequence))
-      latest = modelRequest;
+    if (modelRequest?.scope !== scope) continue;
+    const { snapshot } = modelRequest;
+    if (snapshot && (!latest || snapshot.sequence > latest.sequence)) latest = snapshot;
   }
   return latest;
+}
+
+function mergePreview(
+  previous: ModelSnapshot | undefined,
+  sequence: number,
+  data: LocalAgentModelsResponse,
+): ModelSnapshot {
+  if (previous && sequence < previous.sequence) {
+    // 迟到的结果只能补同一模型缺少的档位，不能换掉较新列表的默认标记和 CLI 配置。
+    if (!previous.data.error || previous.data.configurationChanged) return previous;
+    const model = effortModelId(previous.data, "");
+    if (data.configurationChanged) {
+      // 失效后只读到名字，尚未重新确认默认模型的档位。
+      if ((previous.levels.get(model) ?? 0) > sequence) return previous;
+      return { sequence: previous.sequence, data, levels: new Map() };
+    }
+    const levels = new Map(previous.levels);
+    const models = new Map(previous.data.models.map((item) => [item.id, item]));
+    for (const known of data.models) {
+      if (!known.efforts || (levels.get(known.id) ?? 0) >= sequence) continue;
+      levels.set(known.id, sequence);
+      const item = models.get(known.id);
+      models.set(
+        known.id,
+        item
+          ? { ...item, efforts: known.efforts, defaultEffort: known.defaultEffort }
+          : { ...known, isDefault: known.id === model },
+      );
+    }
+    return { ...previous, data: { ...previous.data, models: [...models.values()] }, levels };
+  }
+  // 彻底断网时没有读到新配置，不应使仍在等待的有效请求失效。
+  const offline =
+    data.error &&
+    !data.configurationChanged &&
+    !data.defaultModelUnknown &&
+    !data.cliEffort &&
+    !data.models.length;
+  const merged = preserveModelEfforts(previous?.data, data);
+  const levels = new Map<string, number>();
+  const supplied = new Set(data.models.filter((item) => item.efforts).map((item) => item.id));
+  for (const item of merged.models) {
+    if (item.efforts)
+      levels.set(item.id, supplied.has(item.id) ? sequence : (previous?.levels.get(item.id) ?? 0));
+  }
+  return { sequence: offline ? (previous?.sequence ?? 0) : sequence, data: merged, levels };
 }
 
 // 与 Server 的 launchModels 一致：模型或 CLI 思考强度按项目读取时，换目录要重选。
@@ -213,7 +290,7 @@ function LaunchModels({
   const supportsEffort = supportsReasoningEffort(provider);
   const request = draft.modelRequest?.scope === scope ? draft.modelRequest : undefined;
   const loading = !!request?.result;
-  const data = loading || request?.refreshOnOpen ? undefined : request?.data;
+  const data = loading || request?.refreshOnOpen ? undefined : request?.snapshot?.data;
   // 列表未返回时复制、撤销删除或返回上一步，草稿仍能接着等同一次请求。
   useEffect(() => {
     if (!request?.result) return;
@@ -234,7 +311,7 @@ function LaunchModels({
         : local.launchModels(provider, profileId, cwd)
     ).catch(() => ({
       models: [],
-      efforts: request?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
+      efforts: request?.snapshot?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
       source: "preset" as const,
       error: t("无法读取列表，可手动输入模型。"),
     }));
@@ -278,6 +355,8 @@ function LaunchModels({
         {data?.error && (
           <small className="local-agent-error" role="status">
             {launchModelError(data, provider, profileId)}
+            {missingDefaultLevels(data, draft.model) &&
+              t("默认模型的档位尚未确认，思考强度将跟随 CLI。请重新打开模型列表或选择具体模型。")}
           </small>
         )}
       </div>
@@ -290,7 +369,7 @@ function LaunchModels({
             data={data}
             value={draft.effort}
             onOpen={load}
-            disabled={disabled}
+            disabled={disabled || missingDefaultLevels(request?.snapshot?.data, draft.model)}
             onChange={(effort) => onChange(draft.model, effort)}
           />
         </div>
@@ -910,7 +989,9 @@ function LaunchForm({
     if (d.modelRequest && d.modelRequest.scope !== scope) d = { ...d, modelRequest: undefined };
     if ((d.model || d.effort) && d.modelScope && d.modelScope !== scope)
       return { ...d, model: "", effort: "", modelReset: true };
-    return refitDraft(d);
+    return rows.some((other) => other.modelRequest?.scope === scope && other.modelRequest.result)
+      ? d
+      : refitDraft(d);
   };
   // 同一项目和配置的列表适用于整批，按各自选的模型校验。用请求顺序挡住迟到的旧结果。
   const sequence = useRef(Math.max(0, ...rows.map((row) => row.modelRequest?.sequence ?? 0)));
@@ -919,53 +1000,51 @@ function LaunchForm({
     if (!data) {
       const order = ++sequence.current;
       setRows((rows) => {
-        const previous = latestRequest(rows, scope)?.data;
+        const snapshot = latestSnapshot(rows, scope);
         return rows.map((row) =>
-          row.id === id
-            ? { ...row, modelRequest: { ...request, sequence: order, data: previous } }
-            : row,
+          row.id === id ? { ...row, modelRequest: { ...request, sequence: order, snapshot } } : row,
         );
       });
       return;
     }
     setRows((rows) => {
       const source = rows.find((row) => row.id === id)?.modelRequest;
-      if (!source || source !== request) return rows;
-      // 仅在完全没读到新信息时，继续等同来源的另一个请求。带错误的预设可能已给出
-      // 新的默认模型或档位，这时仍按返回的列表校验，不能等旧请求来覆盖它。
-      if (
-        data.error &&
-        !data.configurationChanged &&
-        !data.models.length &&
-        !data.cliEffort?.defaultModel
-      ) {
-        const pending = latestRequest(
-          rows.filter(
-            (row) => row.modelRequest?.result && row.modelRequest.result !== source.result,
-          ),
-          scope,
-        );
-        if (pending)
-          return rows.map((row) =>
-            row.modelRequest === source ? { ...row, modelRequest: pending } : row,
-          );
-      }
-      const list = preserveModelEfforts(source.data, data);
-      const resolved = { scope, sequence: source.sequence, data: list };
-      return rows.map((row) => {
+      if (!source || source.result !== request.result) return rows;
+      const snapshot = mergePreview(latestSnapshot(rows, scope), source.sequence, data);
+      // 只收到模型名时，较早的请求仍可能给出需要的限制。完整响应或明确失效的
+      // 配置才可以立即取代旧请求，避免等待一个与所选模型无关的慢请求。
+      const newerPending = rows.some(
+        ({ modelRequest }) =>
+          modelRequest?.scope === scope &&
+          modelRequest.result &&
+          modelRequest.sequence > source.sequence,
+      );
+      const definitive =
+        !newerPending &&
+        source.sequence === snapshot.sequence &&
+        (data.configurationChanged ||
+          !data.error ||
+          rows.every(
+            (row) => row.modelRequest?.scope !== scope || effortChoices(data, row.model).perModel,
+          ));
+      const next = rows.map((row) => {
         const current = row.modelRequest;
-        if (!current || current.scope !== scope) return row;
-        // 新请求仍在读时只补充后备列表，已明确失效的强度立即清除。
-        if (current.sequence > source.sequence) {
-          if (!current.result) return row;
-          return {
-            ...row,
-            effort: list.configurationChanged ? "" : row.effort,
-            modelRequest: { ...current, data: list },
-          };
-        }
-        return refitDraft({ ...row, modelRequest: resolved });
+        if (current?.scope !== scope) return row;
+        const pending =
+          current.result &&
+          current.result !== source.result &&
+          (current.sequence > source.sequence || !definitive);
+        return {
+          ...row,
+          effort: snapshot.data.configurationChanged ? "" : row.effort,
+          modelRequest: pending
+            ? { ...current, snapshot }
+            : { scope, sequence: snapshot.sequence, snapshot },
+        };
       });
+      if (next.some((row) => row.modelRequest?.scope === scope && row.modelRequest.result))
+        return next;
+      return next.map((row) => (row.modelRequest?.scope === scope ? refitDraft(row) : row));
     });
   }, []);
   const claudeLogin = useClaudeOfficialLogin({
@@ -1121,24 +1200,18 @@ function LaunchForm({
     if (!removed) return;
     const rows = drafts.map((d) => ({ ...d, open: false }));
     const old = removed.row.modelRequest;
-    const latest = old && latestRequest(rows, old.scope);
-    // 移除期间同来源的其他行可能已读到新档位。即使恢复的是更晚发出的请求，
-    // 它在失败时也应以当前列表为准。
-    let modelRequest = old;
-    if (old && latest) {
-      if (latest.sequence >= old.sequence) modelRequest = latest;
-      else if (old.result && latest.data) modelRequest = { ...old, data: latest.data };
-    }
-    rows.splice(
-      removed.at,
-      0,
-      refitDraft({
-        ...removed.row,
-        modelRequest,
-        open: true,
-        effort: modelRequest?.data?.configurationChanged ? "" : removed.row.effort,
-      }),
-    );
+    const latest = old && latestSnapshot(rows, old.scope);
+    // 即使移除期间已经返回，恢复后也要接收原请求。其他行的请求可能仍在等待或只读到了模型名。
+    const modelRequest =
+      old && latest && latest.sequence >= (old.snapshot?.sequence ?? 0)
+        ? { ...old, snapshot: latest, refreshOnOpen: false }
+        : old;
+    rows.splice(removed.at, 0, {
+      ...removed.row,
+      modelRequest,
+      open: true,
+      effort: modelRequest?.snapshot?.data.configurationChanged ? "" : removed.row.effort,
+    });
     if (!removed.at) syncFirst(removed.row);
     focusRow.current = removed.row.id;
     setRemoved(undefined);

@@ -19,7 +19,13 @@ import { Icon } from "./app-icons";
 import { SELECT_FILTER_THRESHOLD } from "./select";
 import { Tooltip } from "./tooltip";
 import { AgentProfileSettings, independentSession } from "./agent-profile";
-import { EffortPicker, ModelPicker, effortLabel, fitEffort } from "./model-picker";
+import {
+  EffortPicker,
+  ModelPicker,
+  effortLabel,
+  fitEffort,
+  preserveModelEfforts,
+} from "./model-picker";
 import { modelDisplayName } from "./agent-models";
 import { SaveStatus, useAutoSave } from "./auto-save";
 import { AgentAccessSettings } from "./agent-access-settings";
@@ -405,22 +411,29 @@ export function AgentSettingsDialog({
   const canManage = local.canManage;
 
   const modelRequest = useRef(0);
+  const latestModels = useRef<LocalAgentModelsResponse | undefined>(undefined);
   const loadModels = useCallback(
     async (refresh: boolean) => {
       const request = ++modelRequest.current;
       setModels(undefined);
+      let result: LocalAgentModelsResponse;
       try {
-        const result = await localRef.current.models(agent.id, refresh);
-        if (request === modelRequest.current) setModels(result);
+        result = await localRef.current.models(agent.id, refresh);
       } catch (cause) {
-        if (request !== modelRequest.current) return;
-        setModels({
+        result = {
           source: "preset",
           models: [],
           efforts: [],
           error: cause instanceof Error ? cause.message : String(cause),
-        });
+        };
       }
+      if (request !== modelRequest.current) return;
+      // 只在同一配置下刷新时沿用已知档位，后续断网也不能解除默认模型未确认的限制。
+      const previous = latestModels.current;
+      if (refresh && (previous?.defaultModelUnknown || result.defaultModelUnknown))
+        result = preserveModelEfforts(previous, result);
+      latestModels.current = result;
+      setModels(result);
     },
     [agent.id],
   );
@@ -442,6 +455,7 @@ export function AgentSettingsDialog({
   const effortSupported = models
     ? models.efforts.length > 0
     : runtimeReasoningEfforts(agent.provider).length > 0;
+  const unknownDefault = !!models?.defaultModelUnknown && !model.trim();
 
   /** 模型和思考强度写进设置文件，下一次回复就按新的跑，不用重启 */
   const modelSave = useAutoSave((ok) => {
@@ -468,6 +482,10 @@ export function AgentSettingsDialog({
       }
       if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
       if (Object.keys(patch).length === 0) return false;
+      // 切回运行时默认也可能保留上一个模型的档位。按真正发出请求时的列表和已确认设置核对。
+      const savedEffort = patch.effort === undefined ? current.effort : patch.effort;
+      if (latestModels.current?.defaultModelUnknown && !modelValue && savedEffort)
+        throw new Error(t("暂时无法确认默认模型，请刷新模型列表或先将思考强度设为「跟随 CLI」"));
       const updated = await local.updateSettings(agent.id, patch);
       if (modelProfile.current !== profileSource) return false;
       confirmed.current = {
@@ -476,6 +494,10 @@ export function AgentSettingsDialog({
         effort: updated.effort ?? null,
       };
     });
+  }
+  function changeEffort(next: string) {
+    setEffort(next);
+    saveModel(model, next);
   }
 
   /** 自动引导：服务端在派发时判断，改了立即生效，不用重启 */
@@ -761,12 +783,19 @@ export function AgentSettingsDialog({
                     model={model}
                     value={effort}
                     reported={lastModel}
-                    disabled={!local.canManage}
-                    onChange={(next) => {
-                      setEffort(next);
-                      saveModel(model, next);
-                    }}
+                    disabled={!local.canManage || unknownDefault}
+                    onChange={changeEffort}
                   />
+                  {unknownDefault && (
+                    <>
+                      <p className="agent-mcp-hint" role="status">
+                        {t("暂时无法确认默认模型，请刷新模型列表或选择具体模型后再设置思考强度。")}
+                      </p>
+                      {effort && local.canManage && (
+                        <Button onClick={() => changeEffort("")}>{t("跟随 CLI")}</Button>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
             </div>

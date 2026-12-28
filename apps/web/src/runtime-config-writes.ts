@@ -1,7 +1,10 @@
 import type { RuntimeCredentialProvider } from "@superhive/protocol";
 import type { LocalAgentsState, RuntimeConfigResult } from "./local-agents";
 
-type Saved = (result: RuntimeConfigResult | undefined, resetModels: boolean) => void;
+type Updated = (
+  result: RuntimeConfigResult | undefined,
+  change: "saved" | "reset" | "reread",
+) => void;
 
 /**
  * 每个运行时只有一份全局配置。返回列表会卸载详情页，但已经提交的请求仍要按顺序执行。
@@ -10,7 +13,7 @@ type Saved = (result: RuntimeConfigResult | undefined, resetModels: boolean) => 
 class RuntimeWrites {
   private tail: Promise<void> | undefined;
   private readonly listeners = new Set<() => void>();
-  private readonly saved = new Set<Saved>();
+  private readonly updates = new Set<Updated>();
 
   busy = () => !!this.tail;
 
@@ -19,10 +22,10 @@ class RuntimeWrites {
     return () => this.listeners.delete(listener);
   };
 
-  onSaved(listener: Saved) {
-    this.saved.add(listener);
+  onUpdate(listener: Updated) {
+    this.updates.add(listener);
     return () => {
-      this.saved.delete(listener);
+      this.updates.delete(listener);
     };
   }
 
@@ -42,7 +45,12 @@ class RuntimeWrites {
   }
 
   publish(next: RuntimeConfigResult | undefined, resetModels = false) {
-    for (const listener of this.saved) listener(next, resetModels);
+    for (const listener of this.updates) listener(next, resetModels ? "reset" : "saved");
+  }
+
+  /** 写入失败时也可能已经改了配置。回读只对齐状态，不显示「已保存」。 */
+  reconcile(next: RuntimeConfigResult | undefined) {
+    for (const listener of this.updates) listener(next, "reread");
   }
 }
 
