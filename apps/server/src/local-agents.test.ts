@@ -718,6 +718,18 @@ describe("local agent routes", () => {
       ).json().code,
     ).toBe("LOCAL_ONLY");
 
+    // 房主设备也不能触发、读取或取消本机登录。
+    for (const [method, path] of [
+      ["GET", "claude/login-session"],
+      ["POST", "claude/login-session"],
+      ["DELETE", "claude/login-session"],
+      ["POST", "codex/login"],
+      ["GET", "codex/login-recovery/any"],
+    ] as const) {
+      const response = await call(method, `/api/local/runtime-config/${path}`);
+      expect(response.json().code).toBe("LOCAL_ONLY");
+    }
+
     // 直接能启动 Agent、清空房间，完全权限也不用逐次批准
     const directory = mkdtempSync(path.join(tmpdir(), "hive-device-"));
     const workspace = { provider: "omp", name: "rd-omp", access: "workspace", cwd: directory };

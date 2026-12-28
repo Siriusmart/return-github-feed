@@ -61,6 +61,53 @@ const CLAUDE_SETTINGS = {
   enabledPlugins: { "figma@claude-plugins-official": true },
 };
 
+describe("runtime login recovery", () => {
+  it("respects the resolved Hive profile and checks CLI overrides only in the affected workspace", async () => {
+    const { home, db, store, settings, credentials, config } = fixture();
+    try {
+      writeFileSync(settings, JSON.stringify(CLAUDE_SETTINGS));
+      const official = { cwd: home, resolvedProfileId: "official" };
+      expect(await store.loginRecovery("claude", official)).toEqual({
+        mode: "official",
+        login: "no",
+      });
+      expect(
+        await store.loginRecovery("claude", { ...official, profilePendingRestart: true }),
+      ).toEqual({ mode: "configuration" });
+      writeFileSync(settings, "{}");
+      const api = { mode: "configuration" };
+      expect(
+        await store.loginRecovery("claude", { cwd: home, resolvedProfileId: "custom" }),
+      ).toEqual(api);
+      const project = path.join(home, "project");
+      mkdirSync(path.join(project, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(project, ".claude/settings.local.json"),
+        JSON.stringify(CLAUDE_SETTINGS),
+      );
+      expect(await store.loginRecovery("claude", { cwd: project })).toEqual(api);
+      expect(await store.loginRecovery("claude", { cwd: home })).toEqual({
+        mode: "official",
+        login: "no",
+      });
+      credentials.env.ANTHROPIC_API_KEY = KIMI_KEY;
+      expect(await store.loginRecovery("claude", { cwd: home })).toEqual(api);
+      writeFileSync(config, 'model_provider = "gateway"');
+      expect(await store.loginRecovery("codex", { cwd: home })).toEqual(api);
+      const gateway = '[profiles.work]\nmodel_provider = "gateway"';
+      writeFileSync(config, 'profile = "work"\n' + gateway);
+      expect(await store.loginRecovery("codex", { cwd: home })).toEqual(api);
+      writeFileSync(config, gateway);
+      expect(await store.loginRecovery("codex", { cwd: home })).toEqual({
+        mode: "official",
+        login: "no",
+      });
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("RuntimeProfileStore: per-agent Google profiles", () => {
   it.each(["agy", "gemini"] as const)(
     "encrypts %s keys, strips ambient routes and rolls back invalid edits",
@@ -543,7 +590,17 @@ describe("runtime profile routes", () => {
       localAgents: {
         cli: { command: "/usr/bin/node", args: ["cli.js"] },
         serverUrl: "http://127.0.0.1:8787",
-        spawn: vi.fn<SpawnAgent>(),
+        spawn: vi.fn<SpawnAgent>(() => {
+          let exit: (code: number) => void;
+          return {
+            pid: 12345,
+            onOutput: vi.fn(),
+            onExit: (listener) => {
+              exit = listener;
+            },
+            kill: () => exit(0),
+          };
+        }),
         probe: async () => ({ installed: true, version: "1.0.0" }),
         listModels,
         home: () => home,
@@ -569,6 +626,52 @@ describe("runtime profile routes", () => {
       listModels,
     };
   }
+
+  it("reports only the affected local agent's recovery mode and detects terminal login on return", async () => {
+    const { app, owner, home, logs, openTerminal } = await setup();
+    const create = async (provider: "claude" | "codex") => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider, name: "test-" + provider, cwd: home, access: "workspace" },
+      });
+      expect(response.statusCode, response.body).toBe(201);
+      return response.json().agent.id as string;
+    };
+    const claude = await create("claude");
+    const codex = await create("codex");
+    const base = "/api/local/runtime-config";
+    const url = `${base}/codex/login-recovery/${codex}`;
+    const check = () => app.inject({ method: "GET", headers: owner, url });
+    expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          headers: owner,
+          url: `${base}/claude/login-recovery/${codex}`,
+        })
+      ).statusCode,
+    ).toBe(400);
+    const api = await app.inject({
+      method: "GET",
+      headers: owner,
+      url: `${base}/claude/login-recovery/${claude}`,
+    });
+    expect(api.json()).toEqual({ mode: "configuration" });
+    const before = await check();
+    expect(before.headers["cache-control"]).toBe("no-store");
+    expect(before.json()).toEqual({ mode: "official", login: "no" });
+    await app.inject({ method: "POST", headers: owner, url: `${base}/codex/login` });
+    expect(openTerminal).toHaveBeenCalledWith("codex login");
+    const auth = path.join(home, ".codex", "auth.json");
+    writeFileSync(auth, JSON.stringify({ tokens: { access_token: KIMI_KEY } }));
+    expect((await check()).json()).toEqual({ mode: "official", login: "yes" });
+    writeFileSync(auth, JSON.stringify({ OPENAI_API_KEY: CC_KEY }));
+    expect((await check()).json()).toEqual({ mode: "configuration" });
+    for (const key of [GW_KEY, KIMI_KEY, CC_KEY]) expect(logs.join(" ")).not.toContain(key);
+  });
 
   it("keeps Hive defaults, model caches and the terminal configuration separate", async () => {
     const { app, owner, logs, readJson, listModels } = await setup();
@@ -865,5 +968,32 @@ describe("runtime profile routes", () => {
     expect(already.json().session.state).toBe("succeeded");
     expect(already.json().profiles.official.login).toBe("yes");
     expect(spawnRuntimeLogin).toHaveBeenCalledTimes(6);
+
+    // 失败卡显式要求重新登录，旧 oauthAccount 记录不能绕过登录或让轮询判为成功。
+    const renewed = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: { reauthenticate: true },
+    });
+    expect(renewed.json().session.state).toBe("pending");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(7);
+    for (let index = 0; index < 2; index++) {
+      const poll = await app.inject({
+        method: "GET",
+        url: `${base}/login-session`,
+        headers: owner,
+      });
+      expect(poll.json().session.state).toBe("pending");
+    }
+    spawned[6]!.child.emit("exit", 0, null);
+    await vi.waitFor(async () => {
+      const poll = await app.inject({
+        method: "GET",
+        url: `${base}/login-session`,
+        headers: owner,
+      });
+      expect(poll.json().session.state).toBe("succeeded");
+    });
   });
 });

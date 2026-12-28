@@ -578,6 +578,21 @@ export function registerRuntimeConfigRoutes(
     },
   );
 
+  // 失败卡不需要读取整套配置。按实际成员解析，房主在其他设备也不能探测登录状态。
+  app.get<{ Params: { provider: string; agentId: string } }>(
+    "/api/local/runtime-config/:provider/login-recovery/:agentId",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok) return reply;
+      if (ok.provider !== "claude" && ok.provider !== "codex") return badRequest(reply);
+      const agent = supervisor.list().find((item) => item.id === request.params.agentId);
+      if (!agent || agent.provider !== ok.provider) return badRequest(reply);
+      void reply.header("Cache-Control", "no-store");
+      return ok.profiles.loginRecovery(ok.provider, agent);
+    },
+  );
+
   /** 官方订阅还没登录：在这台电脑上开一个终端运行登录命令，登录由人在终端里完成 */
   app.post<{ Params: { provider: string } }>(
     "/api/local/runtime-config/:provider/login",
@@ -627,6 +642,7 @@ export function registerRuntimeConfigRoutes(
   app.get<{ Params: { provider: string } }>(
     "/api/local/runtime-config/:provider/login-session",
     async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
       const ok = beginProfiles(request, reply);
       if (!ok || !loginManager) return reply;
       if (ok.provider !== "claude") return badRequest(reply);

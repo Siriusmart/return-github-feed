@@ -55,6 +55,7 @@ type Entry = {
   session: RuntimeLoginSession;
   child?: RuntimeLoginChild | undefined;
   timer?: ReturnType<typeof setTimeout> | undefined;
+  waitForExit: boolean;
   loggedInSeenAt?: number | undefined;
   inFlight?: Promise<RuntimeLoginSession> | undefined;
 };
@@ -175,7 +176,7 @@ export class RuntimeLoginManager {
 
   start(
     provider: "claude",
-    options: { reopen?: boolean | undefined } = {},
+    options: { reopen?: boolean | undefined; reauthenticate?: boolean | undefined } = {},
   ): Promise<RuntimeLoginSession> {
     if (this.disposed) {
       return Promise.resolve({ provider, state: "cancelled", finishedAt: this.stamp() });
@@ -183,6 +184,8 @@ export class RuntimeLoginManager {
 
     const existing = this.entries.get(provider);
     if (existing?.session.state === "pending" && !options.reopen) {
+      // 设置页可能正在探测旧记录。复用同一次登录时，以失败卡要求的重新授权为准。
+      if (options.reauthenticate) existing.waitForExit = true;
       if (existing.inFlight) return existing.inFlight;
       return this.status(provider);
     }
@@ -195,6 +198,7 @@ export class RuntimeLoginManager {
     const at = this.stamp();
     const entry: Entry = {
       gen,
+      waitForExit: !!options.reauthenticate,
       session: { provider, state: "pending", id, startedAt: at },
     };
     this.entries.set(provider, entry);
@@ -214,10 +218,13 @@ export class RuntimeLoginManager {
     });
 
     const launch = (async (): Promise<RuntimeLoginSession> => {
-      const logged = await this.checkLogin(provider).catch(() => "no" as const);
+      const logged = entry.waitForExit
+        ? undefined
+        : await this.checkLogin(provider).catch(() => "no" as const);
       if (!isActive()) return currentSnapshot();
 
-      if (logged === "yes") {
+      // 等待期间可能收到重新登录请求，旧凭据不能代替本次 CLI 成功退出。
+      if (logged === "yes" && !entry.waitForExit) {
         entry.inFlight = undefined;
         entry.session = {
           provider,
@@ -341,13 +348,14 @@ export class RuntimeLoginManager {
   async status(provider: "claude"): Promise<RuntimeLoginSession> {
     const entry = this.entries.get(provider);
     if (!entry) return { provider, state: "idle" };
-    if (entry.session.state === "pending" && !entry.inFlight) {
+    if (entry.session.state === "pending" && !entry.inFlight && !entry.waitForExit) {
       const gen = entry.gen;
       const login = await this.checkLogin(provider).catch(() => "no" as const);
       if (
         this.disposed ||
         this.generations.get(provider) !== gen ||
         this.entries.get(provider) !== entry ||
+        entry.waitForExit ||
         entry.session.state !== "pending"
       ) {
         return { ...(this.entries.get(provider)?.session ?? { provider, state: "idle" }) };

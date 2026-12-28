@@ -83,7 +83,7 @@ const NODE_VERSION =
   /requires? node(?:\.js)?\s*(?:version\s*)?(?:>=?\s*)?v?\d{2}|unsupported engine|node: bad option|ERR_UNKNOWN_BUILTIN_MODULE/i;
 const PERMISSION = /\bEACCES\b|\bEPERM\b|permission denied|operation not permitted/i;
 const AUTH =
-  /invalid[ _-]?(?:x-)?api[ _-]?key|incorrect api key|unauthori[sz]ed|authentication (?:failed|error|required)|not (?:logged|signed) in|please (?:run \/login|log ?in|sign ?in)|(?:status|HTTP|API Error:?)\s*401|未登录|没有?登录|令牌已过期/i;
+  /invalid[ _-]?(?:x-)?api[ _-]?key|incorrect api key|(?:missing|no) api key|api key (?:is )?(?:missing|invalid)|token (?:has |is )?(?:expired|revoked)|invalid_grant|unauthori[sz]ed|authentication (?:failed|error|required)|not (?:logged|signed) in|please (?:run \/login|log ?in|sign ?in)|(?:status|HTTP|API Error:?)\s*401|未登录|没有?登录|令牌已过期/i;
 const QUOTA =
   /insufficient_quota|quota exceeded|exceeded your (?:current )?quota|usage limit (?:reached|exceeded)|额度已用(?:完|尽)/i;
 const BILLING = /credit balance|payment required|余额不足|欠费/i;
@@ -134,11 +134,11 @@ function kindOf(failure: FailureKind | undefined, text: string): FailureHelpKind
     default:
       break;
   }
-  if (AUTH.test(text)) return "auth";
   if (QUOTA.test(text)) return "quota";
   if (BILLING.test(text)) return "billing";
   if (DNS.test(text)) return "dns";
   if (NETWORK.test(text)) return "network";
+  if (AUTH.test(text)) return "auth";
   if (RATE.test(text)) return "rate_limited";
   if (MODEL.test(text)) return "model_unavailable";
   if (CONTEXT.test(text)) return "context_overflow";
@@ -195,7 +195,7 @@ export function explainFailure(input: {
     case "auth":
       return {
         kind,
-        tag: t("登录失效"),
+        tag: tool === "claude" || tool === "codex" ? t("认证失败") : t("登录失效"),
         text: t("{0} 没登录、登录过期，或者 API key 不对。", { 0: cli }),
         fix: t("在终端里重新登录 {0}，或者检查它的 API key，然后点「重试」。", { 0: cli }),
         actions: tool ? ["runtime_settings", ...logs] : logs,

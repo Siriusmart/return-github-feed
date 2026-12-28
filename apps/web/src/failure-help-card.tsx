@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentCliJob, AgentCliTool, Invocation } from "@superhive/protocol";
+import { LoginRecovery } from "./login-recovery";
 import { Button } from "./button";
 import { ConfirmPopover } from "./confirm-popover";
 import { CommandSteps, JobStatus, cliPlan, pending, useJobPolling } from "./agent-clis";
@@ -20,12 +21,14 @@ export function FailureHelpCard({
   provider,
   agentName,
   invocation,
+  onSource,
   leave,
 }: {
   help: FailureHelp;
   provider: string | undefined;
   agentName: string;
   invocation?: Invocation | undefined;
+  onSource?: (() => void) | undefined;
   leave?: (() => void) | undefined;
 }) {
   const actions = useDiagnosticsActions();
@@ -77,6 +80,52 @@ export function FailureHelpCard({
         ) : null;
     }
   };
+  if (help.kind === "auth" && (tool === "claude" || tool === "codex")) {
+    const local = actions.local;
+    const agent =
+      invocation &&
+      local?.enabled &&
+      local.canManage &&
+      (local.mode === "local" || local.mode === "device")
+        ? actions.managedAgentFor?.(invocation)
+        : undefined;
+    const canDiagnose = agent?.provider === tool;
+    const diagnostics = canDiagnose ? help.actions.map(button).filter(Boolean) : [];
+    return (
+      <section className="failure-help" aria-label={t("这是什么问题")}>
+        {canDiagnose &&
+        local?.mode === "local" &&
+        invocation?.status === "failed" &&
+        !invocation.resolution &&
+        actions.openRuntimeSettings ? (
+          <LoginRecovery
+            key={JSON.stringify([
+              invocation?.id,
+              invocation?.attempts,
+              agent.id,
+              agent.resolvedProfileId,
+              agent.profilePendingRestart,
+            ])}
+            provider={tool}
+            agent={agent}
+            local={local}
+            settings={then(() => actions.openRuntimeSettings!(tool))}
+            onSource={onSource ?? leave}
+          >
+            {button("logs")}
+          </LoginRecovery>
+        ) : (
+          <>
+            <p className="failure-help-text">
+              <strong>{help.tag}</strong>
+              {t("请在运行这个 Agent 的电脑上检查接入配置。")}
+            </p>
+            {diagnostics.length > 0 && <div className="failure-help-actions">{diagnostics}</div>}
+          </>
+        )}
+      </section>
+    );
+  }
   const buttons = help.actions.map(button).filter(Boolean);
   return (
     <section className="failure-help" aria-label={t("这是什么问题")}>

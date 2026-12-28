@@ -3459,7 +3459,15 @@ export const runtimeLoginStateSchema = z.enum([
   "timed_out",
   "cancelled",
 ]);
+/** 调用失败后的本机复检，配置与凭据本身不进入房间。 */
+export const runtimeLoginRecoverySchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("configuration") }),
+  z.object({ mode: z.literal("official"), login: z.enum(["yes", "no", "unknown"]) }),
+]);
+export type RuntimeLoginRecovery = z.infer<typeof runtimeLoginRecoverySchema>;
 export const startRuntimeLoginRequestSchema = z.object({
+  /** 认证失败后，已有的登录记录也可能过期。 */
+  reauthenticate: z.boolean().optional(),
   reopen: z.boolean().optional(),
 });
 export const runtimeLoginSessionSchema = z.object({

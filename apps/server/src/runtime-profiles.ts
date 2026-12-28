@@ -11,6 +11,8 @@ import {
   isGoogleAgent,
   type GoogleAgentProvider,
   type RuntimeProfileProvider,
+  type LocalAgent,
+  type RuntimeLoginRecovery,
   type RuntimeCredentialProvider,
   type RuntimeProfile,
   type RuntimeProfiles,
@@ -233,6 +235,69 @@ export class RuntimeProfileStore {
   /** 查询官方订阅登录态（yes / no / unknown） */
   loginStatus(provider: RuntimeCredentialProvider): Promise<"yes" | "no" | "unknown"> {
     return this.login(provider);
+  }
+
+  /** 只判断该成员能否用官方登录恢复。固定的 Hive 配置优先于终端的全局配置。 */
+  async loginRecovery(
+    provider: "claude" | "codex",
+    agent: Pick<LocalAgent, "resolvedProfileId" | "profilePendingRestart" | "cwd">,
+  ): Promise<RuntimeLoginRecovery> {
+    const id = agent.resolvedProfileId ?? "cli";
+    if (agent.profilePendingRestart || (id !== "official" && id !== "cli")) {
+      return { mode: "configuration" };
+    }
+    if (id === "cli" && !this.usesAccount(provider, agent.cwd)) {
+      return { mode: "configuration" };
+    }
+    return { mode: "official", login: await this.loginStatus(provider) };
+  }
+
+  private usesAccount(provider: "claude" | "codex", cwd: string | null): boolean {
+    const env = this.credentials.env;
+    if (provider === "codex") {
+      // Codex 的默认 profile 可以覆盖顶层提供商。未选用的 profile 不影响当前登录方式。
+      const config = parseToml(readText(this.codexConfig()) ?? "");
+      if (!config) return false;
+      const name = str(config.profile);
+      const profile = name ? record(record(config.profiles)?.[name]) : undefined;
+      if (name && !profile) return false;
+      const active = { ...config, ...profile };
+      // 内置 openai 也可以在 auth.json 里放 API key。
+      const raw = readText(path.join(this.credentials.codexHome, "auth.json"));
+      const auth = record(parseJsonc(raw ?? "{}"));
+      return Boolean(
+        auth &&
+        (active.model_provider ?? "openai") === "openai" &&
+        !active.openai_base_url &&
+        !record(active.model_providers)?.openai &&
+        active.forced_login_method !== "api" &&
+        auth.auth_mode !== "apikey" &&
+        !str(auth.OPENAI_API_KEY) &&
+        !env.OPENAI_API_KEY &&
+        !env.CODEX_API_KEY &&
+        !env.OPENAI_BASE_URL,
+      );
+    }
+    if (!this.officialActive(provider)) return false;
+    const settings = record(parseJsonc(readText(this.claudeSettings()) ?? "{}"));
+    if (!settings || settings.apiKeyHelper || settings.forceLoginMethod === "console") return false;
+    const overrides = { ...env, ...record(settings.env) };
+    if (
+      Object.keys(overrides).some(
+        (key) =>
+          /^(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL)|CLAUDE_CODE_(?:USE_.*|OAUTH_TOKEN|API_KEY))$/i.test(
+            key,
+          ) && str(overrides[key]),
+      )
+    )
+      return false;
+    try {
+      this.checkClaudeSettings(cwd);
+      return true;
+    } catch {
+      // 托管或项目配置覆盖了登录来源，不能引导用户改全局账号。
+      return false;
+    }
   }
 
   /** 后台执行 `claude auth login` 时的环境清理：去掉终端导出的代理/API key 覆盖，保留自定义配置目录 */
