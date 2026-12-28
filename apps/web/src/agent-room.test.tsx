@@ -509,6 +509,35 @@ describe("3D 房间操作与绘制", () => {
     expect(area.scrollTop).toBe(0);
   });
 
+  it("窄屏点场景里的电脑不跳到下方名单，再点同一成员的名单仍按名单定位", () => {
+    const view = renderRoom(data());
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    const art = seat.querySelector("canvas")!;
+    mockPointerFocus(seat);
+    Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 300));
+    vi.spyOn(art, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(180, 100 - area.scrollTop, 32, 32),
+    );
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(160, 900 - area.scrollTop, 140, 44),
+    );
+    const close = () => {
+      fireEvent.click(screen.getByRole("dialog").querySelector<HTMLElement>(".app-dialog-close")!);
+      expect(document.activeElement).toBe(seat);
+    };
+    seat.focus();
+    fireEvent.click(art);
+    close();
+    expect(area.scrollTop).toBe(0);
+    area.scrollTop = 700;
+    fireEvent.click(seat);
+    area.scrollTop = 0;
+    close();
+    expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(300);
+  });
+
   it.each(["键盘", "触屏"])("改变窗口大小后，仍将%s选中的工位留在视口里", (input) => {
     let resize!: () => void;
     vi.stubGlobal(

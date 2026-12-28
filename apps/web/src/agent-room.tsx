@@ -337,7 +337,7 @@ const Station = memo(function Station({
   mirror: boolean;
   nearSide?: boolean;
   directory: boolean;
-  inspect: (id: string) => void;
+  inspect: (id: string, fromCanvas: boolean) => void;
   locate?: () => void;
 } & Pick<Seat, "agent" | "mode" | "label" | "attention" | "speaker" | "error" | "working"> &
   Light) {
@@ -363,7 +363,7 @@ const Station = memo(function Station({
           aria-haspopup="dialog"
           aria-label={action + " · " + label}
           data-agent-id={agent.id}
-          onClick={() => inspect(agent.id)}
+          onClick={(event) => inspect(agent.id, event.target instanceof HTMLCanvasElement)}
         >
           {directory && (
             <span aria-hidden="true" className="office-avatar">
@@ -479,7 +479,7 @@ function fitOverview(area: HTMLElement) {
       : 0;
 }
 
-function revealStation(area: HTMLElement, reason: "focus" | "restore") {
+function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
   const control = area.ownerDocument.activeElement;
   if (!(control instanceof HTMLElement) || !area.contains(control)) return;
   const keyboard = control.matches("button:focus-visible");
@@ -488,7 +488,12 @@ function revealStation(area: HTMLElement, reason: "focus" | "restore") {
   const station = control.closest(".office-station");
   if (!station) return;
   const view = area.getBoundingClientRect();
-  const rect = control.getBoundingClientRect();
+  // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。
+  const art =
+    !keyboard && canvasAgent && control.dataset.agentId === canvasAgent
+      ? control.querySelector(".office-art")?.getBoundingClientRect()
+      : undefined;
+  const rect = art?.height ? art : control.getBoundingClientRect();
   // 原生 Tab 允许只露出一个角。键盘操作时还需保留底部短线和能放下的名牌。
   const tag = keyboard ? station.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
   const top =
@@ -516,6 +521,7 @@ function useCamera(
   fallback: boolean,
 ) {
   const floor = useRef<HTMLDivElement>(null);
+  const canvasAgent = useRef<string | undefined>(undefined);
   const [layout, setLayout] = useState<"wide" | "compact" | "short">("wide");
   const [zoom, setZoom] = useState(0);
   const overview = zoom === 0;
@@ -537,7 +543,7 @@ function useCamera(
       const short = area.clientHeight < 225;
       setLayout(short ? "short" : area.clientWidth < 640 ? "compact" : "wide");
       if (overview) fitOverview(area);
-      revealStation(area, "restore");
+      revealStation(area, "restore", canvasAgent.current);
     };
     fit();
     if (typeof ResizeObserver === "undefined") return;
@@ -580,7 +586,7 @@ function useCamera(
     el.scrollLeft = el.scrollWidth * x - el.clientWidth / 2;
     el.scrollTop = target.offsetTop + h * y - el.clientHeight / 2;
   }, [zoom]);
-  return { floor, zoom, changeZoom, directory, labels, setLabels, drag };
+  return { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag };
 }
 
 export default function AgentRoom(props: RoomProps) {
@@ -673,7 +679,7 @@ export default function AgentRoom(props: RoomProps) {
     filtered.unshift(...filtered.splice(garden, 1));
   const { large, dense, levels } = floorPlan(visibleTables, filtered);
   const { scene, failed, retry } = useScenery(lighting.dark, large);
-  const { floor, zoom, changeZoom, directory, labels, setLabels, drag } = useCamera(
+  const { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag } = useCamera(
     filter,
     key,
     large,
@@ -697,19 +703,20 @@ export default function AgentRoom(props: RoomProps) {
   }, [id, selected]);
   // AppDialog 可能已经自行还焦点。等两种回焦路径都结束后，按实际焦点检查位置。
   useEffect(() => {
-    if (!id && floor.current) revealStation(floor.current, "restore");
-  }, [floor, id]);
+    if (!id && floor.current) revealStation(floor.current, "restore", canvasAgent.current);
+  }, [floor, canvasAgent, id]);
 
   function locate(seat: Seat) {
     if (seat.request) onMessage(seat.request);
     else if (seat.task) onTask(seat.task);
   }
   const inspect = useCallback(
-    (agent: string) => {
+    (agent: string, fromCanvas: boolean) => {
+      canvasAgent.current = fromCanvas ? agent : undefined;
       openedFrom(agent);
       setId(agent);
     },
-    [openedFrom],
+    [canvasAgent, openedFrom],
   );
   const station = ({ seat, spot: [x, bottom, size], mirror, nearSide }: PlacedSeat) => (
     <Station
