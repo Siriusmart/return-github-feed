@@ -1,6 +1,9 @@
+import { GithubConnections } from "./github-connections.js";
 import { ActionsWatches } from "./actions-watch.js";
 import {
   artifactsQuerySchema,
+  connectGithubSchema,
+  updateGithubConnectionSchema,
   serverText,
   type RoomClearOptions,
   type RoomDeletePreview,
@@ -7590,11 +7593,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   }
 
-  const actionsWatches = sandbox
+  const githubFetch = options.actionsFetch ?? proxiedFetch(serverProxy);
+  const github = new GithubConnections(database, githubFetch, (ids) => actionsWatches?.revoke(ids));
+  const actionsWatches: ActionsWatches | undefined = sandbox
     ? undefined
     : new ActionsWatches(
         database,
-        options.actionsFetch ?? proxiedFetch(serverProxy),
+        github,
+        githubFetch,
         clock,
         (agent, input) => createAndDispatchMessage(agent, input, { receipt: true }),
         (iso) => scheduleTime(iso, serverTimeZone),
@@ -8917,6 +8923,46 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     throw error;
   }
+
+  app.get("/api/github/connections", async (request, reply) => {
+    if (!adminOnly(request, reply)) return reply;
+    return { enabled: !sandbox, connections: sandbox ? [] : github.list() };
+  });
+
+  app.post("/api/github/connections", async (request, reply) => {
+    if (!adminOnly(request, reply)) return reply;
+    const body = connectGithubSchema.safeParse(request.body);
+    if (sandbox || !body.success)
+      return reply.code(400).send(errorText(serverText("error.request.invalid")));
+    try {
+      return reply.code(201).send(await github.connect(body.data.repository, body.data.rooms));
+    } catch (error) {
+      if (error instanceof HiveError)
+        return reply
+          .code(error.code === "GITHUB_UNAVAILABLE" ? 422 : 409)
+          .send(hiveErrorBody(error));
+      throw error;
+    }
+  });
+
+  app.route<{ Params: { id: string } }>({
+    method: ["PATCH", "DELETE"],
+    url: "/api/github/connections/:id",
+    handler: async (request, reply) => {
+      if (!adminOnly(request, reply)) return reply;
+      const body =
+        request.method === "DELETE" ? null : updateGithubConnectionSchema.safeParse(request.body);
+      if (sandbox || (body && !body.success))
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        github.update(request.params.id, body?.data.rooms ?? null);
+        return { ok: true };
+      } catch (error) {
+        if (error instanceof HiveError) return reply.code(409).send(hiveErrorBody(error));
+        throw error;
+      }
+    },
+  });
 
   /** 房主的全部邮箱连接（不分房间：每个绑定一个房间） */
   app.get("/api/mail", async (request, reply) => {
@@ -11205,6 +11251,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       );
       return { requester, parent, agent: participant };
     };
+    const repositories =
+      actionsWatches &&
+      !guestSessionOf(participant) &&
+      request.headers["x-hive-tools"] !== "compact"
+        ? github.inRoom(participant.roomId).map((grant) => grant.repository)
+        : [];
     const mcpServer = createHiveMcpServer({
       compact: request.headers["x-hive-tools"] === "compact",
       roomId: participant.roomId,
@@ -11491,9 +11543,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       withdrawQuestion: (input) => withdrawQuestion(participant, input, sessionId),
       now: clock,
       timeZone: serverTimeZone,
-      ...(actionsWatches
+      ...(actionsWatches && repositories.length
         ? {
             actions: {
+              repositories,
+              get: (url) => actionsWatches.get(actionsTask, url),
               create: (url, minutes) => actionsWatches.create(actionsTask, url, minutes),
               list: () => actionsWatches.list(actionsTask()),
               cancel: (id) => actionsWatches.cancel(actionsTask(), id),

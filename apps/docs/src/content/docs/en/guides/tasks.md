@@ -18,6 +18,10 @@ Use to-dos for future work that has not started; keep work in progress, delivera
 
 ## Watch a GitHub Actions run
 
+Open **Connectors → Development → GitHub → Add public repository** as the owner. Enter `owner/repo`, select the rooms that need access and choose **Verify and connect**. No rooms are selected by default. The server uses anonymous, read-only access, independent of any GitHub MCP credentials. Removing a room or disconnecting the repository stops affected watches. Granting access again does not resume them.
+
+Ask “How is this run going?” with a run link to use `hive_actions_run_get` once. This creates no watch or extra receipt. Ask explicitly for a notification to start watching.
+
 As the owner, ask an agent with the full tool set to “watch https://github.com/owner/repo/actions/runs/123 for up to 30 minutes” in a room or a sub-session. Use a public run URL. Append `/attempts/2` to select a rerun or omit the suffix to pin the current `run_attempt`.
 
 - `hive_actions_watch_create` takes `runUrl` and optional `timeoutMinutes` (3–1440, default 30). The receipt shows the repository, workflow, short commit SHA, run ID, attempt and original link. For a pending run, it shows the deadline in the server’s time zone. If the run has finished, you get a single receipt with GitHub’s conclusion.

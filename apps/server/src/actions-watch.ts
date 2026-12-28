@@ -1,3 +1,4 @@
+import type { GithubConnections } from "./github-connections.js";
 import { randomUUID } from "node:crypto";
 import {
   serverText,
@@ -26,7 +27,7 @@ type Watch = {
   conclusion?: string;
 };
 
-type Row = { agent_id: string; scope: string; data: string };
+type Row = { id: string; grant_id: string; agent_id: string; scope: string; data: string };
 const read = (row: { data: string }) => JSON.parse(row.data) as Watch;
 const scopeOf = ({ agent, requester, parent }: Task) => [
   agent.roomId,
@@ -46,6 +47,7 @@ export class ActionsWatches {
 
   constructor(
     private readonly database: HiveDatabase,
+    private readonly github: GithubConnections,
     private readonly fetch: FetchFn,
     private readonly now: () => number,
     private readonly post: (agent: Participant, input: CreateMessageInput) => void,
@@ -70,6 +72,21 @@ export class ActionsWatches {
       CREATE INDEX IF NOT EXISTS actions_origin ON actions_watches(origin_id);
       CREATE INDEX IF NOT EXISTS actions_owner ON actions_watches(agent_id, scope, requester_id, room_id, run_key);
     `);
+    // 旧版本的记录没有房主授权，不能自动继承新连接。
+    if (
+      !this.db
+        .prepare("SELECT 1 FROM pragma_table_info('actions_watches') WHERE name='grant_id'")
+        .get()
+    ) {
+      this.db.exec(
+        "ALTER TABLE actions_watches ADD COLUMN grant_id TEXT REFERENCES github_grants(id) ON DELETE CASCADE",
+      );
+    }
+  }
+
+  revoke(grantIds: string[]) {
+    const remove = this.db.prepare("DELETE FROM actions_watches WHERE grant_id=?");
+    for (const id of grantIds) remove.run(id);
   }
 
   close() {
@@ -87,54 +104,81 @@ export class ActionsWatches {
     return (
       this.db
         .prepare(
-          `SELECT data FROM actions_watches WHERE ${scopeWhere}
+          `SELECT data, grant_id FROM actions_watches WHERE ${scopeWhere}
       ORDER BY next_at IS NULL, rowid DESC LIMIT 50`,
         )
-        .all(...scopeOf(task)) as { data: string }[]
-    ).map(read);
+        .all(...scopeOf(task)) as Row[]
+    )
+      .filter((row) => this.github.isActive(row.grant_id))
+      .map(read);
   }
 
   cancel(task: Task, id: string): Watch {
     const row = this.db
       .prepare(`SELECT * FROM actions_watches WHERE id=? AND next_at IS NOT NULL AND ${scopeWhere}`)
       .get(id, ...scopeOf(task)) as Row | undefined;
-    if (!row) throw new ToolInputError("当前会话中没有你可取消的这条跟踪。");
+    if (!row || !this.github.isActive(row.grant_id))
+      throw new ToolInputError("当前会话中没有你可取消的这条跟踪。");
     return this.finish(row, "cancelled");
   }
 
-  async create(authorize: () => Task, runUrl: string, timeoutMinutes: number) {
-    const { parent } = authorize();
+  private async query(authorize: () => Task, runUrl: string) {
+    const { agent, parent } = authorize();
     const target = parseRunUrl(runUrl);
+    const grant = this.github.grantFor(agent.roomId, target.repository);
+    if (!grant) throw new ToolInputError("本房间未授权该 GitHub 仓库。");
     if (this.now() < this.blockedUntil) {
       throw new ToolInputError(
-        "GitHub 限流，结果未知，未创建跟踪。请在 " +
-          new Date(this.blockedUntil).toISOString() +
-          " 后重试。",
+        "GitHub 限流，结果未知。请在 " + new Date(this.blockedUntil).toISOString() + " 后重试。",
       );
     }
     const result = await this.check(target);
-    if (result.kind === "unavailable") {
-      throw new ToolInputError(
-        "无法公开访问或核对这次 GitHub Actions 运行，结果未知，未创建跟踪。",
-      );
+    if (this.stop.signal.aborted || result.kind === "retry") {
+      throw new ToolInputError("GitHub 查询失败，结果未知。请稍后重试。");
     }
-    if (result.kind !== "run" || this.stop.signal.aborted) {
-      throw new ToolInputError(
-        "GitHub 查询失败，结果未知，未创建跟踪。请核对运行链接、公开访问权限或稍后重试。",
-      );
-    }
-    // 首次查询才能确定未带 /attempts/N 的链接指哪一次。在等待网络的过程中，任务可能已经结束或换人。
     const task = authorize();
-    if (task.parent.id !== parent.id) throw new ToolInputError("原任务已结束，未创建跟踪。");
-    const { agent } = task;
-    const run = result.run;
+    if (task.parent.id !== parent.id || !this.github.isActive(grant.id)) {
+      throw new ToolInputError("原任务已结束或房间授权已失效。");
+    }
+    if (result.kind !== "run" || result.run.repository.id !== grant.repositoryId) {
+      throw new ToolInputError(
+        "无法公开访问或核对这次 GitHub Actions 运行，结果未知。若仓库已更名，请重新连接。",
+      );
+    }
+    const { run } = result;
+    const info = {
+      repository: target.repository,
+      repositoryId: run.repository.id,
+      runId: run.id,
+      runAttempt: run.run_attempt,
+      // 外部工作流名只作展示，不允许 @ 成员、嵌入链接或另起一行。
+      workflow:
+        run.name
+          ?.replace(/[^\p{L}\p{N} ._/-]/gu, " ")
+          .trim()
+          .slice(0, 100) || "GitHub Actions",
+      headSha: run.head_sha,
+      runUrl,
+    };
+    return { grant, task, run, info };
+  }
+
+  async get(authorize: () => Task, runUrl: string) {
+    const { info, run } = await this.query(authorize, runUrl);
+    return { ...info, status: run.status, conclusion: run.conclusion };
+  }
+
+  async create(authorize: () => Task, runUrl: string, timeoutMinutes: number) {
+    const { grant, task, run, info } = await this.query(authorize, runUrl);
+    const { agent, parent } = task;
+    if (!this.github.isActive(grant.id)) throw new ToolInputError("房间授权已失效。");
     const key = [run.repository.id, run.id, run.run_attempt].join("/");
     const existing = this.db
       .prepare(
         `SELECT * FROM actions_watches WHERE ${scopeWhere}
-      AND run_key=? ORDER BY rowid DESC LIMIT 1`,
+      AND grant_id=? AND run_key=? ORDER BY rowid DESC LIMIT 1`,
       )
-      .get(...scopeOf(task), key) as (Row & { origin_id: string }) | undefined;
+      .get(...scopeOf(task), grant.id, key) as (Row & { origin_id: string }) | undefined;
     if (existing) {
       const watch = read(existing);
       if (watch.status === "watching" && run.status === "completed" && run.conclusion) {
@@ -163,18 +207,7 @@ export class ActionsWatches {
     }
     const watch: Watch = {
       id: randomUUID(),
-      repository: target.repository,
-      repositoryId: run.repository.id,
-      runId: run.id,
-      runAttempt: run.run_attempt,
-      // 外部工作流名只作展示，不允许 @ 成员、嵌入链接或另起一行。
-      workflow:
-        run.name
-          ?.replace(/[^\p{L}\p{N} ._/-]/gu, " ")
-          .trim()
-          .slice(0, 100) || "GitHub Actions",
-      headSha: run.head_sha,
-      runUrl,
+      ...info,
       deadline: new Date(this.now() + timeoutMinutes * 60_000).toISOString(),
       ...(conclusion ? { status: "completed", conclusion } : { status: "watching" }),
     };
@@ -183,8 +216,8 @@ export class ActionsWatches {
       this.db
         .prepare(
           `INSERT INTO actions_watches(
-          id, room_id, scope, requester_id, agent_id, origin_id, run_key, data, next_at
-        ) VALUES (?,?,?,?,?,?,?,?,?)`,
+          id, room_id, scope, requester_id, agent_id, origin_id, run_key, data, next_at, grant_id
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           watch.id,
@@ -193,6 +226,7 @@ export class ActionsWatches {
           key,
           data,
           conclusion ? null : this.now() + POLL_MS,
+          grant.id,
         );
     });
     return { created: true, watch };
@@ -243,6 +277,10 @@ export class ActionsWatches {
       const errors: unknown[] = [];
       for (const row of rows) {
         try {
+          if (!row.grant_id || !this.github.isActive(row.grant_id)) {
+            this.db.prepare("DELETE FROM actions_watches WHERE id=?").run(row.id);
+            continue;
+          }
           const watch = read(row);
           const deadline = Date.parse(watch.deadline);
           const pending = () =>
@@ -262,7 +300,7 @@ export class ActionsWatches {
             // 等待期间可以取消、删除房间、关服。绝不以迟到的响应覆盖已结束的跟踪。
             if (this.stop.signal.aborted) return;
             results.set(row.run_key, result);
-            if (!pending()) continue;
+            if (!pending() || !this.github.isActive(row.grant_id)) continue;
           }
           if (deadline <= this.now()) this.finish(row, "timeout");
           else if (

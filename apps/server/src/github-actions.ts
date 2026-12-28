@@ -1,3 +1,4 @@
+import { githubRepositorySchema } from "@superhive/protocol";
 import { z } from "zod";
 import type { FetchFn } from "./proxy-fetch.js";
 import { ToolInputError } from "./tool-input-error.js";
@@ -12,7 +13,11 @@ export function parseRunUrl(url: string): Target {
     /^https:\/\/github\.com\/([a-z\d][a-z\d-]{0,38})\/([a-z\d._-]{1,100})\/actions\/runs\/([1-9]\d{0,15})(?:\/attempts\/([1-9]\d{0,8}))?\/?$/i.exec(
       url,
     );
-  if (!match || /^\.{1,2}$/.test(match[2]!) || !Number.isSafeInteger(Number(match[3]))) {
+  if (
+    !match ||
+    !githubRepositorySchema.safeParse(match[1] + "/" + match[2]).success ||
+    !Number.isSafeInteger(Number(match[3]))
+  ) {
     throw new ToolInputError(
       "请提供公开仓库的 GitHub Actions 运行链接 https://github.com/owner/repo/actions/runs/123（可带 /attempts/1）。",
     );
@@ -24,17 +29,20 @@ export function parseRunUrl(url: string): Target {
   };
 }
 
+export const repositorySchema = z.object({
+  id: z.number().int().positive().safe(),
+  full_name: githubRepositorySchema,
+  private: z.literal(false),
+  visibility: z.literal("public").optional(),
+});
+
 const runSchema = z.object({
   id: z.number().int().positive().safe(),
-  repository: z.object({
-    id: z.number().int().positive().safe(),
-    full_name: z.string(),
-    private: z.literal(false),
-  }),
+  repository: repositorySchema,
   run_attempt: z.number().int().positive().safe(),
   head_sha: z.string().regex(/^[0-9a-f]{40}$/i),
   name: z.string().nullable(),
-  status: z.string().min(1),
+  status: z.string().regex(/^[a-z_]{1,64}$/),
   conclusion: z
     .string()
     .regex(/^[a-z_]{1,64}$/)
