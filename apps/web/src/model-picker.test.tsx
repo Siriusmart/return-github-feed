@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Invocation, LocalAgentModelsResponse } from "@superhive/protocol";
 import { InvocationChips } from "./invocations";
@@ -8,8 +8,10 @@ import {
   EffortPicker,
   ModelPicker,
   RetryModelDialog,
+  effortChoices,
   fitEffort,
   formatContext,
+  preserveModelEfforts,
   referenceEfforts,
 } from "./model-picker";
 
@@ -250,6 +252,129 @@ describe("换个模型重试", () => {
     await screen.findByText(/当前模型不支持 ultra/);
     fireEvent.submit(screen.getByRole("dialog"));
     expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it.each(["offline", "empty", "preset"])(
+    "keeps a retry effort and the inherited-effort guard on a failed refresh (%s)",
+    async (failure) => {
+      const onRetry = vi.fn();
+      const load = async (refresh: boolean): Promise<LocalAgentModelsResponse> => {
+        if (!refresh)
+          return {
+            source: "runtime",
+            models: [{ id: "small", efforts: ["low", "high"] }],
+            efforts: ["low", "high", "ultra"],
+          };
+        if (failure === "offline") throw new Error("offline");
+        return {
+          source: "preset",
+          models: failure === "empty" ? [] : [{ id: "small" }],
+          efforts: failure === "empty" ? [] : ["low", "high", "ultra"],
+          error: "offline",
+        };
+      };
+      render(
+        <RetryModelDialog
+          agentName="rd-codex"
+          currentModel="astra"
+          currentEffort="ultra"
+          load={load}
+          onRetry={onRetry}
+          onClose={vi.fn()}
+        />,
+      );
+      await screen.findByRole("combobox", { name: "思考强度" });
+      fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+      fireEvent.click(screen.getByRole("option", { name: "small" }));
+      const effort = () => screen.getByRole("combobox", { name: "思考强度" });
+      fireEvent.click(effort());
+      fireEvent.click(screen.getByRole("option", { name: /high/ }));
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await screen.findByText(/offline/);
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).toHaveBeenCalledWith("small", "high");
+      expect(effort().textContent).toContain("high");
+      fireEvent.click(effort());
+      expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /不换/ }));
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps manual entry on an initial local model load failure", async () => {
+    const onRetry = vi.fn();
+    render(
+      <RetryModelDialog
+        agentName="local"
+        load={async () => {
+          throw new Error("offline");
+        }}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.change(await screen.findByRole("textbox", { name: "模型名" }), {
+      target: { value: "manual" },
+    });
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).toHaveBeenCalledWith("manual", "");
+  });
+
+  it("ignores an old local list after switching to manual entry and back", async () => {
+    let finish!: (result: LocalAgentModelsResponse) => void;
+    const pending = new Promise<LocalAgentModelsResponse>((resolve) => {
+      finish = resolve;
+    });
+    const props = { agentName: "rd-codex", onRetry: vi.fn(), onClose: vi.fn() };
+    const load = vi
+      .fn<() => Promise<LocalAgentModelsResponse>>()
+      .mockReturnValueOnce(pending)
+      .mockResolvedValue({ source: "runtime", models: [{ id: "small" }], efforts: ["high"] });
+    const { rerender } = render(<RetryModelDialog {...props} load={load} />);
+    rerender(<RetryModelDialog {...props} />);
+    expect(screen.getByRole("textbox", { name: "模型名" })).toBeTruthy();
+    rerender(<RetryModelDialog {...props} load={load} />);
+    await screen.findByRole("combobox", { name: "思考强度" });
+    await act(async () => {
+      finish({ source: "runtime", models: [{ id: "astra" }], efforts: ["ultra"] });
+    });
+    fireEvent.click(screen.getByRole("combobox", { name: "思考强度" }));
+    expect(screen.getByRole("option", { name: /high/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+  });
+
+  it("only fills missing capabilities on partial errors, respecting a changed default and explicit empty levels", () => {
+    const previous: LocalAgentModelsResponse = {
+      source: "runtime",
+      models: [
+        { id: "astra", efforts: ["ultra"], isDefault: true },
+        { id: "small", efforts: ["high"] },
+      ],
+      efforts: ["high", "ultra"],
+      cliEffort: { layers: [], fallback: "model", defaultModel: "astra" },
+    };
+    const next: LocalAgentModelsResponse = {
+      source: "preset",
+      error: "partial",
+      models: [{ id: "small", efforts: [], isDefault: true }],
+      efforts: ["high", "ultra"],
+    };
+    const result = preserveModelEfforts(previous, next);
+    expect(fitEffort(result, "", "ultra")).toBe("");
+    expect(effortChoices(result, "astra").efforts).toEqual(["ultra"]);
+    expect(result.models.filter((item) => item.isDefault)).toEqual(next.models);
+    expect(preserveModelEfforts(previous, { ...next, error: undefined }).models).toEqual(
+      next.models,
+    );
+    expect(preserveModelEfforts(undefined, next)).toBe(next);
+    const partial = preserveModelEfforts(result, {
+      ...next,
+      models: [{ id: "astra" }],
+      cliEffort: { layers: [], fallback: "model" },
+    });
+    expect(effortChoices(partial, "").efforts).toEqual([]);
+    expect(partial.models.find((item) => item.isDefault)?.id).toBe("small");
   });
 
   it("asks for a typed model name when the agent is not on this computer", () => {

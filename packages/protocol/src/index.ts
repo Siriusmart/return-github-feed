@@ -2800,6 +2800,8 @@ export const runtimeProfileIdSchema = z.union([
 export const agentProfileIdSchema = z.union([z.literal("default"), runtimeProfileIdSchema]);
 export const launchModelsRequestSchema = z.object({
   cwd: z.string().trim().min(1).max(4096).optional(),
+  /** 预览这个房间的项目配置。房间未绑定工作区或目录失效时按成员自己的 cwd。 */
+  roomId: roomIdSchema.optional(),
   provider: localAgentProviderSchema,
   profileId: agentProfileIdSchema.optional(),
   refresh: z.boolean().optional(),

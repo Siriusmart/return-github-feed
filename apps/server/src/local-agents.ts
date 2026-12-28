@@ -1576,16 +1576,28 @@ export class LocalAgentSupervisor {
     profileId?: string,
     refresh = false,
     workspace?: string,
+    roomWorkspace?: string,
   ) {
     const id = this.resolvedProfile(profileId);
-    const cwd =
-      workspace &&
-      (provider === "claude" ||
-        provider === "codex" ||
-        provider === "copilot" ||
-        (provider === "gemini" && id !== "cli"))
-        ? resolveWorkspace(workspace)
-        : null;
+    let cwd: string | null = null;
+    if (
+      provider === "claude" ||
+      provider === "codex" ||
+      provider === "copilot" ||
+      (provider === "gemini" && id !== "cli")
+    ) {
+      // 本机 Bridge 即使只读也跟随房间工作区。与 resolveRoomWorkspace 一样，
+      // 已失效的房间目录不覆盖成员自己的工作目录，也不写回成员设置。
+      if (roomWorkspace) {
+        try {
+          cwd = resolveWorkspace(roomWorkspace);
+        } catch (error) {
+          if (!(error instanceof HiveError && error.code === "LOCAL_AGENT_CWD_INVALID"))
+            throw error;
+        }
+      }
+      if (!cwd && workspace) cwd = resolveWorkspace(workspace);
+    }
     this.profileEnv(provider, profileId, cwd);
     if (id === "cli") return this.cliModels({ provider, cwd }, refresh);
     const target = this.modelsKey({ provider, profileId: id, cwd });
@@ -1639,7 +1651,8 @@ export class LocalAgentSupervisor {
     }
   }
 
-  private async cachedModels(
+  // 保留缓存中的 Promise 身份，等候方据此判断请求期间是否已刷新或作废。
+  private cachedModels(
     provider: LocalAgentProvider,
     key: string,
     cwd: string | undefined,
@@ -1701,20 +1714,42 @@ export class LocalAgentSupervisor {
     // Copilot 的模型目录共用，但默认思考强度可以由项目覆盖。
     const cwd =
       provider === "copilot" ? (checkCwd(config.cwd, home)?.to ?? config.cwd) : target.cwd;
-    const cliEffort =
+    const readEffort = () =>
       provider === "codex" || (includeEffort && supportsReasoningEffort(provider))
         ? (this.options.readCliEffort ?? readCliEffort)(provider, {
             ...(cwd ? { cwd } : {}),
             ...(home ? { home } : {}),
           })
         : undefined;
-    const list = this.withCatalog(
-      await this.cachedModels(provider, target.key, target.cwd, refresh, {
-        codexModel: provider === "codex" ? cliEffort?.defaultModel : undefined,
-      }),
-      provider,
-    );
-    return includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
+    // CLI 子进程可能在另一个窗口保存配置之前或之后读到模型。等它返回后再读强度，
+    // 默认模型变了或缓存已被替换时，跟随新请求，不能把旧配置和新列表拼在一起。
+    let codexModel = provider === "codex" ? readEffort()?.defaultModel : undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const pending = this.cachedModels(provider, target.key, target.cwd, refresh && !attempt, {
+        codexModel,
+      });
+      const response = await pending;
+      const cliEffort = readEffort();
+      if (provider === "codex") {
+        const current = this.modelsCache.get(target.key)?.result;
+        // 失败的列表不缓存，但其中可能仍有可用的预设档位。
+        if (
+          codexModel !== cliEffort?.defaultModel ||
+          (current !== pending && (current || !response.error))
+        ) {
+          codexModel = cliEffort?.defaultModel;
+          continue;
+        }
+      }
+      const list = this.withCatalog(response, provider);
+      return includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
+    }
+    return {
+      source: "preset",
+      models: [],
+      efforts: [],
+      error: "Codex configuration changed while listing models.",
+    };
   }
 
   /** 固定来源按配置版本区分，Gemini 还受项目认证策略约束。终端的 Claude、Codex 按工作目录。 */

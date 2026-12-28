@@ -1726,6 +1726,68 @@ describe("local agent routes", () => {
     }
   });
 
+  it("uses the room project for the Codex preview without changing the agent's own startup folder", async () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-room-")));
+    try {
+      const project = path.join(home, "project");
+      const other = path.join(home, "other");
+      mkdirSync(path.join(project, ".git"), { recursive: true });
+      mkdirSync(path.join(project, ".codex"));
+      mkdirSync(path.join(home, ".codex"));
+      mkdirSync(other);
+      writeFileSync(path.join(project, ".codex/config.toml"), 'model="small"');
+      writeFileSync(
+        path.join(home, ".codex/config.toml"),
+        'model="astra"\n[projects.' + JSON.stringify(project) + ']\ntrust_level="trusted"\n',
+      );
+      const listModels = vi.fn(async (_provider: string, options: { cwd?: string }) => ({
+        source: "runtime" as const,
+        models: [{ id: options.cwd === project ? "small" : "astra", isDefault: true }],
+        efforts: ["high", "ultra"],
+      }));
+      const { app, owner } = await setup({
+        listModels,
+        home: () => home,
+        readCliEffort: (provider, options) =>
+          readCliEffort(provider, { ...options, env: {}, codexSystemDir: home }),
+      });
+      const room = await app.inject({
+        method: "POST",
+        url: "/api/rooms",
+        headers: { authorization: "Bearer join-token" },
+        payload: { id: "proj", workspace: project },
+      });
+      expect(room.statusCode).toBe(201);
+      const preview = async (cwd?: string, roomId?: string) => {
+        const result = await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex", cwd, roomId },
+        });
+        expect(result.statusCode).toBe(200);
+        const { models, cliEffort } = result.json();
+        expect(models[0].id).toBe(cliEffort.defaultModel);
+        return cliEffort.defaultModel;
+      };
+      expect(await preview(undefined, "proj")).toBe("small");
+      expect(await preview(other, "proj")).toBe("small");
+      expect(await preview(other)).toBe("astra");
+      expect(await preview()).toBe("astra");
+      expect(listModels.mock.calls.map(([, options]) => options.cwd)).toEqual([
+        project,
+        other,
+        undefined,
+      ]);
+      // 工作区目录消失时和 Bridge 一样留在原目录。
+      rmSync(project, { recursive: true });
+      expect(await preview(other, "proj")).toBe("astra");
+      expect(await preview(undefined, "proj")).toBe("astra");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("discards the cached Codex default when the trusted project stops overriding the model", async () => {
     const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-default-")));
     try {
@@ -1761,6 +1823,60 @@ describe("local agent routes", () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  it.each(["before", "after", "cleared", "effort only"] as const)(
+    "rechecks the Codex configuration when a second window changes it during a list request (%s)",
+    async (change) => {
+      let model: string | undefined = "astra";
+      let effort = "ultra";
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const listModels = vi.fn(async () => {
+        const previous = model;
+        await gate;
+        const actual = change === "after" ? model : previous;
+        return {
+          source: "runtime" as const,
+          models: [
+            { id: "astra", isDefault: actual === "astra", efforts: ["high", "ultra"] },
+            { id: "small", isDefault: actual !== "astra", efforts: ["low", "high"] },
+          ],
+          efforts: ["low", "high", "ultra"],
+        };
+      });
+      const { app, owner } = await setup({
+        listModels,
+        readCliEffort: () => ({
+          fallback: "model",
+          layers: [{ kind: "file", source: "~/.codex/config.toml", effort }],
+          ...(model ? { defaultModel: model } : {}),
+        }),
+      });
+      const preview = async () =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/local/launch-models",
+            headers: owner,
+            payload: { provider: "codex" },
+          })
+        ).json();
+      const first = preview();
+      await vi.waitFor(() => expect(listModels).toHaveBeenCalledOnce());
+      if (change !== "effort only") model = change === "cleared" ? undefined : "small";
+      effort = "high";
+      const second = preview();
+      release();
+      for (const result of await Promise.all([first, second, preview()])) {
+        expect(result.cliEffort.defaultModel).toBe(model);
+        expect(result.cliEffort.layers[0].effort).toBe("high");
+        expect(result.models.filter((item: { isDefault: boolean }) => item.isDefault)).toEqual([
+          expect.objectContaining({ id: model ?? "small" }),
+        ]);
+      }
+      expect(listModels).toHaveBeenCalledTimes(change === "effort only" ? 1 : 2);
+    },
+  );
 
   it("previews fresh CLI effort defaults in the launch form without a working directory", async () => {
     const listModels = vi.fn(async () => ({

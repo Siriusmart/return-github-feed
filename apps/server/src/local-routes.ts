@@ -1451,6 +1451,7 @@ export function registerLocalAgentRoutes(
         input.data.profileId,
         input.data.refresh,
         input.data.cwd,
+        input.data.roomId ? rooms.roomWorkspace?.(input.data.roomId) : undefined,
       );
     } catch (error) {
       return fail(reply, error);

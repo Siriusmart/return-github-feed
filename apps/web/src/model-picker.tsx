@@ -296,6 +296,36 @@ function effortModelId(data: LocalAgentModelsResponse | undefined, model: string
   );
 }
 
+/** 同一来源刷新失败时保留已知档位，避免把失败时的通用预设当成模型实际支持的全部选项。 */
+export function preserveModelEfforts(
+  previous: LocalAgentModelsResponse | undefined,
+  next: LocalAgentModelsResponse,
+): LocalAgentModelsResponse {
+  if (!previous || next.error === undefined) return next;
+  const defaultModel = effortModelId(next, "") || effortModelId(previous, "");
+  const cliEffort = next.cliEffort ?? previous.cliEffort;
+  // 带错误的列表也可能有新数据。明确返回的空数组表示不能调档，不能拿旧值盖掉。
+  const models = new Map(next.models.map((item) => [item.id, item]));
+  for (const known of previous.models) {
+    const item = models.get(known.id);
+    if (!item) {
+      if (!next.models.length || known.efforts || known.id === defaultModel)
+        models.set(known.id, known);
+    } else if (!item.efforts && known.efforts) {
+      models.set(item.id, { ...item, efforts: known.efforts });
+    }
+  }
+  return {
+    ...next,
+    models: Array.from(models.values(), (item) => ({
+      ...item,
+      isDefault: item.id === defaultModel,
+    })),
+    efforts: next.efforts.length ? next.efforts : previous.efforts,
+    ...(cliEffort && { cliEffort: { ...cliEffort, defaultModel: defaultModel || undefined } }),
+  };
+}
+
 /**
  * 这个模型能选的思考强度：运行时按模型列出的（Codex、omp）优先；没列出就用运行时接受的全部档位。
  * model 为空串表示运行时默认模型。
@@ -653,9 +683,13 @@ export function RetryModelDialog({
   onRetry: (model: string, effort: string) => void;
   onClose: () => void;
 }) {
-  const [data, setData] = useState<LocalAgentModelsResponse | undefined>(
-    load ? undefined : { source: "preset", models: [], efforts: [] },
-  );
+  const [list, setList] = useState<LocalAgentModelsResponse>();
+  const [loading, setLoading] = useState(false);
+  const data: LocalAgentModelsResponse | undefined = !load
+    ? { source: "preset", models: [], efforts: [] }
+    : loading
+      ? undefined
+      : list;
   const [model, setModel] = useState("");
   const [selectedEffort, setEffort] = useState("");
 
@@ -664,25 +698,39 @@ export function RetryModelDialog({
   const loadRef = useRef(load);
   loadRef.current = load;
   const canLoad = load !== undefined;
+  const latest = useRef(0);
 
   const fetchModels = useCallback(async (refresh: boolean) => {
     const current = loadRef.current;
     if (!current) return;
-    if (refresh) setData(undefined);
+    const id = ++latest.current;
+    setLoading(true);
+    let next: LocalAgentModelsResponse;
     try {
-      setData(await current(refresh));
+      next = await current(refresh);
     } catch (cause) {
-      setData({
+      next = {
         source: "preset",
         models: [],
         efforts: [],
         error: cause instanceof Error ? cause.message : String(cause),
-      });
+      };
     }
+    if (id !== latest.current) return;
+    setList((previous) => preserveModelEfforts(previous, next));
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    if (canLoad) void fetchModels(false);
+    if (!canLoad) {
+      setList(undefined);
+      setEffort("");
+      return;
+    }
+    void fetchModels(false);
+    return () => {
+      latest.current++;
+    };
   }, [fetchModels, canLoad]);
 
   useEffect(() => {

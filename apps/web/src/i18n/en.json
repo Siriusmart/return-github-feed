@@ -893,6 +893,7 @@
   "请选择权限": "Choose access",
   "模型已恢复为运行时默认。": "Model reset to runtime default.",
   "模型和思考强度已恢复为运行时默认。": "Model and reasoning effort reset to runtime defaults.",
+  "按「{0}」预览模型。其他房间的默认模型可能不同。": "Previewing models for “{0}”. Other rooms may have different defaults.",
   "访客": "Guest",
   "详情 ›": "Details ›",
   "语言、主题、密度与字号": "Language, theme, density and font size",

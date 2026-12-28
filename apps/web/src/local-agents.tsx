@@ -422,11 +422,12 @@ export type LocalAgentsState = {
   ): Promise<RuntimeCredentialsWithAgents>;
   /** 本机：Agent CLI 的配置面板（附加项、行为、MCP、提示词、原始文件） */
   runtimeConfig(provider: RuntimeCredentialProvider): Promise<RuntimeConfigResult>;
-  /** 本机：这个运行时按全局配置能选的模型（「接入」里的模型下拉）；refresh 让 Server 重新拉 */
+  /** 接入时按指定房间预览，cwd 仍为成员自己的工作目录。 */
   launchModels(
     provider: LocalAgentProvider,
     profileId?: string,
     cwd?: string,
+    roomId?: string,
   ): Promise<LocalAgentModelsResponse>;
   setHiveDefault(profileId: string): Promise<RuntimeProfilesResult>;
   runtimeModels(
@@ -1767,10 +1768,10 @@ export function useLocalAgents(
     [configRequest],
   );
   const launchModels = useCallback(
-    async (provider: LocalAgentProvider, profileId?: string, cwd?: string) => {
+    async (provider: LocalAgentProvider, profileId?: string, cwd?: string, roomId?: string) => {
       const response = await request("/api/local/launch-models", {
         method: "POST",
-        body: JSON.stringify({ provider, profileId, cwd }),
+        body: JSON.stringify({ provider, profileId, cwd, roomId }),
       });
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },

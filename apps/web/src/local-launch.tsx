@@ -35,7 +35,7 @@ import { AgentIdentityField } from "./agent-identity";
 import { agentAccessOptions, type AgentAccessMode } from "./agent-setup";
 import { workspaceLacksSandbox, noSandboxNote } from "./member-sandbox";
 import { McpChecklist } from "./agent-settings-dialog";
-import { EffortPicker, effortLabel, fitEffort } from "./model-picker";
+import { EffortPicker, effortLabel, fitEffort, preserveModelEfforts } from "./model-picker";
 import { agentBatchNames, agentNameProblem } from "./agent-name";
 import {
   ClaudeOfficialLoginStatus,
@@ -64,7 +64,7 @@ const MAX_BATCH = 5;
 
 type ModelRequest = { scope: string } & (
   | { result: Promise<LocalAgentModelsResponse>; data?: never }
-  | { data: LocalAgentModelsResponse; result?: never }
+  | { data: LocalAgentModelsResponse; result?: never; refreshOnOpen?: boolean }
 );
 type UpdateModelRequest = (
   id: number,
@@ -100,26 +100,54 @@ export type LaunchMemory = {
   error: { id: number; message: string } | undefined;
 };
 
-// 复制和返回上一步时只带走未完成的请求，已校验过的草稿下次展开下拉框再取新列表。
-function pendingOnly(row: Draft): Draft {
-  return row.modelRequest?.data ? { ...row, modelRequest: undefined } : row;
+// 复制和返回上一步时共用未完成的请求；旧列表只在同一来源重新读取失败时兜底。
+function refreshOnOpen(row: Draft): Draft {
+  const request = row.modelRequest;
+  return request?.data ? { ...row, modelRequest: { ...request, refreshOnOpen: true } } : row;
+}
+
+function refitDraft(row: Draft): Draft {
+  const data = row.modelRequest?.data;
+  if (!data || !row.effort) return row;
+  const effort = data.efforts.length ? fitEffort(data, row.model, row.effort) : "";
+  return effort === row.effort ? row : { ...row, effort };
 }
 
 // 与 Server 的 launchModels 一致：模型或 CLI 思考强度按项目读取时，换目录要重选。
-function modelScope(
+function modelContext(
   provider: LocalAgentProvider,
   draft: Draft,
   profiles: RuntimeProfiles | undefined,
   cwd: string,
+  rooms: RoomSummary[] | undefined,
+  current: string | undefined,
 ) {
   const source = draft.profileId === "default" ? (profiles?.hiveDefault ?? "cli") : draft.profileId;
   const project =
-    draft.access !== "read-only" &&
-    ((source === "cli" &&
+    (source === "cli" &&
       (provider === "claude" || provider === "codex" || provider === "copilot")) ||
-      (provider === "gemini" && source !== "cli"));
+    (provider === "gemini" && source !== "cli");
   const revision = profiles?.profiles.find((p) => p.id === source)?.revision;
-  return JSON.stringify([provider, source, revision, project ? cwd.trim() : ""]);
+  // 成员的设置跨房间共用，但 Bridge 会在每个房间单独选工作目录。
+  const joined = project
+    ? rooms?.filter((room) => !room.archivedAt && agentJoinsRoom(draft.roomScope, room.id))
+    : undefined;
+  const room = joined?.find((item) => item.id === current) ?? joined?.[0];
+  // 房间列表可能还没到，此时仍可让服务端按当前房间查工作区。
+  const roomId =
+    room?.id ??
+    (project && !rooms?.length && current && agentJoinsRoom(draft.roomScope, current)
+      ? current
+      : undefined);
+  const fallback = project && draft.access !== "read-only" ? cwd.trim() : "";
+  const scope = JSON.stringify([provider, source, revision, fallback, roomId, room?.workspace]);
+  return {
+    scope,
+    roomId,
+    previewName: joined?.some((item) => item.workspace !== room?.workspace)
+      ? room?.name
+      : undefined,
+  };
 }
 
 function launchModelLabel(model: string) {
@@ -129,6 +157,7 @@ function launchModelLabel(model: string) {
 
 function LaunchModels({
   scope,
+  roomId,
   local,
   provider,
   draft,
@@ -139,6 +168,7 @@ function LaunchModels({
   updateModelRequest,
 }: {
   scope: string;
+  roomId: string | undefined;
   local: LocalAgentsState;
   provider: LocalAgentProvider;
   draft: Draft;
@@ -153,7 +183,7 @@ function LaunchModels({
   const supportsEffort = supportsReasoningEffort(provider);
   const request = draft.modelRequest?.scope === scope ? draft.modelRequest : undefined;
   const loading = !!request?.result;
-  const data = request?.data;
+  const data = request?.data && !request.refreshOnOpen ? request.data : undefined;
   // 列表未返回时复制、撤销删除或返回上一步，草稿仍能接着等同一次请求。
   useEffect(() => {
     if (!request?.result) return;
@@ -168,12 +198,18 @@ function LaunchModels({
   // 打开才列举，以免仅浏览向导就拉起 CLI 或访问网关。
   const load = () => {
     if (!local.launchModels || loading || (data && !data.error)) return;
-    const result = local.launchModels(provider, profileId, cwd).catch(() => ({
-      models: [],
-      efforts: [...runtimeReasoningEfforts(provider)],
-      source: "preset" as const,
-      error: t("无法读取列表，可手动输入模型。"),
-    }));
+    const result = (
+      roomId
+        ? local.launchModels(provider, profileId, cwd, roomId)
+        : local.launchModels(provider, profileId, cwd)
+    )
+      .catch(() => ({
+        models: [],
+        efforts: request?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
+        source: "preset" as const,
+        error: t("无法读取列表，可手动输入模型。"),
+      }))
+      .then((next) => preserveModelEfforts(request?.data, next));
     updateModelRequest(draft.id, { scope, result });
   };
   return (
@@ -325,6 +361,7 @@ function LaunchMcp({
 
 function DraftFields({
   draft,
+  preview,
   local,
   provider,
   profileState,
@@ -343,6 +380,7 @@ function DraftFields({
   busy,
 }: {
   draft: Draft;
+  preview: ReturnType<typeof modelContext>;
   local: LocalAgentsState;
   provider: LocalAgentProvider;
   profileState: ReturnType<typeof useProfiles>;
@@ -367,7 +405,7 @@ function DraftFields({
   const choices = agentAccessOptions.filter((item) => !writableOnly || item.id !== "read-only");
   const access = draft.access;
   const workingDir = !access || access === "read-only" ? undefined : cwd.trim() || undefined;
-  const scope = modelScope(provider, draft, profiles, cwd);
+  const { scope, roomId, previewName } = preview;
   const profileId = profiles?.hiveDefault ? draft.profileId : undefined;
   const currentNeedsLogin = Boolean(
     profiles?.hiveDefault && needsClaudeLogin(profiles, draft.profileId),
@@ -443,6 +481,7 @@ function DraftFields({
         )}
         <LaunchModels
           scope={scope}
+          roomId={roomId}
           updateModelRequest={updateModelRequest}
           disabled={busy || loading || !!error}
           cwd={workingDir}
@@ -455,6 +494,11 @@ function DraftFields({
           }
         />
       </div>
+      {previewName && (
+        <small className="agent-mcp-hint">
+          {t("按「{0}」预览模型。其他房间的默认模型可能不同。", { 0: previewName })}
+        </small>
+      )}
       {loginActiveForDraft ? (
         <ClaudeOfficialLoginStatus
           login={claudeLogin}
@@ -832,20 +876,17 @@ function LaunchForm({
   const loginDraftRef = useRef(loginDraft);
   loginDraftRef.current = loginDraft;
   const cwdOf = (d: Draft) => d.cwd ?? defaultDir;
+  const previewOf = (d: Draft) =>
+    modelContext(provider, d, profiles, cwdOf(d), rooms, identity?.roomId);
   // 目录、权限和跟随的默认配置都可能换掉模型来源。折叠行和恢复的草稿也须在提交前同步检查。
   const checkModel = (d: Draft): Draft => {
     if (profileLoading || profileError) return d;
     if (d.access !== "read-only" && d.cwd === undefined && !defaultDir) return d;
-    const scope = modelScope(provider, d, profiles, cwdOf(d));
+    const { scope } = previewOf(d);
     if (d.modelRequest && d.modelRequest.scope !== scope) d = { ...d, modelRequest: undefined };
     if ((d.model || d.effort) && d.modelScope && d.modelScope !== scope)
       return { ...d, model: "", effort: "", modelReset: true };
-    const data = d.modelRequest?.data;
-    if (data && d.effort) {
-      const effort = data.efforts.length ? fitEffort(data, d.model, d.effort) : "";
-      if (effort !== d.effort) return { ...d, effort };
-    }
-    return d;
+    return refitDraft(d);
   };
   // 用最新草稿校验并同时解除提交限制。自动校正不算用户编辑，不能清掉接入失败的提示。
   const updateModelRequest = useCallback<UpdateModelRequest>((id, request, data) => {
@@ -854,7 +895,7 @@ function LaunchForm({
         if (row.id !== id) return row;
         if (!data) return { ...row, modelRequest: request };
         if (row.modelRequest !== request) return row;
-        return { ...row, modelRequest: { scope: request.scope, data } };
+        return refitDraft({ ...row, modelRequest: { scope: request.scope, data } });
       }),
     );
   }, []);
@@ -900,7 +941,7 @@ function LaunchForm({
     if (memory)
       memory.current = drafts.length
         ? {
-            drafts: drafts.map(pendingOnly),
+            drafts: drafts.map(refreshOnOpen),
             lastActive: active ?? lastActive.current,
             launched,
             model: model ?? "",
@@ -982,7 +1023,7 @@ function LaunchForm({
     ]);
     const name = agentBatchNames(first, 2, used)[1] ?? "";
     const added = {
-      ...pendingOnly(previous),
+      ...refreshOnOpen(previous),
       id: nextId.current++,
       name,
       manualName: true,
@@ -1003,7 +1044,7 @@ function LaunchForm({
     const next = remaining[Math.min(at, remaining.length - 1)]!;
     focusRow.current = next.id;
     if (!at) syncFirst(next);
-    setRemoved({ row: pendingOnly(row), at });
+    setRemoved({ row: refreshOnOpen(row), at });
     if (error?.id === row.id) setError(undefined);
     setRows(remaining.map((d) => ({ ...d, open: d.id === next.id })));
   };
@@ -1322,6 +1363,7 @@ function LaunchForm({
               )}
               <DraftFields
                 draft={draft}
+                preview={previewOf(draft)}
                 updateModelRequest={updateModelRequest}
                 local={local}
                 provider={provider}

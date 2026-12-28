@@ -215,6 +215,8 @@ Choose **Reasoning effort** next to **Model** to apply it from the first reply. 
 
 Claude Code and Codex can use a different model list in each project. Copilot can also read its reasoning effort from project settings. If you change the working directory or switch to or from Read-only while using terminal settings, both the model and reasoning effort reset to the runtime defaults. Make your selections again if needed. Independent Claude profiles keep their own model list and retain your choices when you change directories.
 
+When a room has an available workspace, the model and reasoning effort preview uses that workspace, including for read-only agents. If the agent joins several rooms, Hive previews the current room if selected, or the first selected, unarchived room in the list. The agent shares its settings across rooms. If projects use different default models, choose a model they all support or leave the effort on **Follow CLI config**.
+
 Starting locally is done by the computer running Hive Server, not by the browser installing a CLI on your current device. You can manage it when you open the page directly on the Server computer via `localhost` or a local IP, and equally from another device signed in with owner credentials, with no request or approval. Guests don't gain process management rights on the Server this way.
 
 ### Copy a command: have another computer join

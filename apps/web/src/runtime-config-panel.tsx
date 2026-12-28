@@ -34,13 +34,19 @@ import { Input, TextArea } from "./input";
 import { Select } from "./select";
 import { SkillsSection, type RuntimeSkillsApi } from "./runtime-skills-panel";
 import { ProfilesSection, type RuntimeProfilesApi } from "./runtime-profiles";
-import { effortChoices, effortLabel, ModelListHint, ModelPicker } from "./model-picker";
+import {
+  effortChoices,
+  effortLabel,
+  ModelListHint,
+  ModelPicker,
+  preserveModelEfforts,
+} from "./model-picker";
 import { optionLabel } from "./bee-providers";
 import { BeeSetup } from "./bee-setup";
 import { Pressable } from "./pressable";
 import { Icon } from "./app-icons";
 import { Tooltip } from "./tooltip";
-import { SaveStatus, useAutoSave } from "./auto-save";
+import { SaveStatus, type AutoSaveState } from "./auto-save";
 import { ConfigSection, RuntimeLoading } from "./runtime-ui";
 
 /**
@@ -124,25 +130,39 @@ export function RuntimeConfigPanel({
   const [error, setError] = useState<string>();
   const { runtimeConfig } = api;
   const tabRefs = useRef(new Map<Section, HTMLButtonElement | null>());
+  const readVersion = useRef(0);
 
   const reload = useCallback(() => {
+    const version = ++readVersion.current;
     setError(undefined);
-    runtimeConfig(provider).then(setResult, (reason: unknown) => setError(errorMessage(reason)));
+    runtimeConfig(provider).then(
+      (next) => {
+        if (readVersion.current === version) setResult(next);
+      },
+      (reason: unknown) => {
+        if (readVersion.current === version) setError(errorMessage(reason));
+      },
+    );
   }, [runtimeConfig, provider]);
   useEffect(reload, [reload]);
 
   /** 任何一项保存成功：换上最新配置，显示要不要重启 */
   const onSaved = useCallback((next?: RuntimeConfigResult) => {
-    if (next) setResult(next);
+    if (next) {
+      ++readVersion.current;
+      setResult(next);
+    }
     setSaved((count) => count + 1);
     setRestartHidden(false);
     setSaveFailed(false);
   }, []);
   const onSaveFailed = useCallback(() => setSaveFailed(true), []);
 
+  const fields = useRuntimeFields(api, provider, onSaved, onSaveFailed);
   const models = useRuntimeModels(
     api,
     provider,
+    fields.modelReset,
     // 只在「接入」里有能改的模型项时才拉：Codex 要起一次 app-server
     section === "access" &&
       Boolean(result?.config.fields.some((field) => field.kind === "model" && field.editable))
@@ -169,7 +189,7 @@ export function RuntimeConfigPanel({
     );
   }
   const { config, agents } = result;
-  const props = { api, provider, label, config, onSaved, onSaveFailed, models };
+  const props = { api, provider, label, config, onSaved, fields, models };
 
   // 左右方向键在几组之间切换，和系统里的标签页一样
   const moveTab = (from: Section, step: number) => {
@@ -242,8 +262,7 @@ type SectionProps = {
   label: string;
   config: RuntimeConfigResult["config"];
   onSaved: (next?: RuntimeConfigResult) => void;
-  /** 自动保存失败（已经回到原值并在本组标题旁说明了） */
-  onSaveFailed: () => void;
+  fields: ReturnType<typeof useRuntimeFields>;
   models: RuntimeModels;
 };
 
@@ -251,8 +270,6 @@ type RuntimeModels = {
   /** 还在读时 undefined */
   data: LocalAgentModelsResponse | undefined;
   refresh: () => void;
-  saving: boolean;
-  onSaving: (saving: boolean) => void;
 };
 
 /**
@@ -275,24 +292,27 @@ function modelsRevision(config: RuntimeConfig): string {
 function useRuntimeModels(
   api: RuntimeConfigApi,
   provider: RuntimeCredentialProvider,
+  modelReset: number,
   config: RuntimeConfig | undefined,
 ): RuntimeModels {
   const { runtimeModels } = api;
   const [loaded, setLoaded] = useState<{ key: string; data: LocalAgentModelsResponse }>();
   const latest = useRef(0);
   const requested = useRef<{ key: string; cliDefault: boolean }>(undefined);
-  // 切换标签页会卸载字段；切回来时仍需等之前的模型保存完成才能选强度。
-  const [saving, setSaving] = useState(0);
   // 只有拉列表时没指定模型，Codex 的 isDefault 才能用来判断「CLI 默认」支持的强度。
   const cliDefault = provider === "codex" && !config?.fields.find((f) => f.id === "model")?.value;
-  const key = config ? `${provider}\u0000${modelsRevision(config)}` : undefined;
+  const key = config ? `${provider}\u0000${modelsRevision(config)}\u0000${modelReset}` : undefined;
   const load = useCallback(
-    (target: string, refresh: boolean) => {
+    (target: string, refresh: boolean, previous?: LocalAgentModelsResponse) => {
       const id = ++latest.current;
       // 只认最后一次：连着保存几次时，先发的慢请求回来不会盖掉新的
       const done = (data: LocalAgentModelsResponse) => {
-        if (latest.current === id)
-          setLoaded({ key: target, data: cliDefault ? data : withoutDefault(data) });
+        if (latest.current !== id) return;
+        // 刷新失败不能把明确不支持的档位重新放出来。仅沿用同一网关已知的显式模型列表。
+        setLoaded({
+          key: target,
+          data: cliDefault ? data : withoutDefault(preserveModelEfforts(previous, data)),
+        });
       };
       runtimeModels(provider, refresh).then(done, (reason: unknown) =>
         done({ source: "preset", models: [], efforts: [], error: errorMessage(reason) }),
@@ -312,14 +332,16 @@ function useRuntimeModels(
   const refresh = useCallback(() => {
     if (!key) return;
     setLoaded(undefined);
-    load(key, true);
-  }, [key, load]);
+    load(
+      key,
+      true,
+      provider === "codex" && !cliDefault && loaded?.key === key ? loaded.data : undefined,
+    );
+  }, [key, load, provider, cliDefault, loaded]);
   // 配置变了、新列表还没到：按还在读显示，不拿上一个网关的列表给人选
   return {
     data: loaded && loaded.key === key ? loaded.data : undefined,
     refresh,
-    saving: saving > 0,
-    onSaving: (busy) => setSaving((count) => count + (busy ? 1 : -1)),
   };
 }
 
@@ -409,18 +431,75 @@ function AccessSection(props: SectionProps) {
   );
 }
 
-type FieldValue = string | boolean | null;
+type FieldValue = RuntimeConfigField["value"];
 
 /**
- * 一组字段（「接入」里的模型、「行为」）：改了就存。下拉、开关选完立刻存；文字和手填的模型名在回车或离开输入框时存。
- * 同一组的保存排队依次发，失败时回到原来的值并说明原因
+ * 切换页签会卸载字段，但「接入」「行为」保存后都会返回整份配置。
+ * 由面板持有草稿和同一条队列，按顺序写入，只有同一字段还没发出的请求可以相互替换。
  */
+function useRuntimeFields(
+  api: RuntimeConfigApi,
+  provider: RuntimeCredentialProvider,
+  onSaved: (next: RuntimeConfigResult) => void,
+  onSaveFailed: () => void,
+) {
+  const [draft, setDraft] = useState<Record<string, FieldValue>>({});
+  const [states, setStates] = useState<Record<string, AutoSaveState>>({});
+  const [modelReset, setModelReset] = useState(0);
+  const active = useRef<string>(undefined);
+  const pending = useRef(new Map<string, FieldValue>());
+  const edit = (field: RuntimeConfigField, value: FieldValue) =>
+    setDraft((current) => ({ ...current, [field.id]: value }));
+  const finish = (id: string, value: FieldValue) =>
+    setDraft((current) => {
+      // 保存期间可能已经在手填另一个值，不能把新输入抹掉。
+      if (current[id] !== value) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  const commit = async (field: RuntimeConfigField, value: FieldValue) => {
+    const { id } = field;
+    if (field.value === value && active.current !== id && !pending.current.has(id)) {
+      finish(id, value);
+      return;
+    }
+    edit(field, value);
+    setStates((all) => ({ ...all, [id]: { kind: "saving" } }));
+    pending.current.set(id, value);
+    if (active.current) return;
+    // 每项发出前先移出队列，等待时追加的修改会由同一迭代器继续处理。
+    for (const [key, nextValue] of pending.current) {
+      pending.current.delete(key);
+      active.current = key;
+      let state: AutoSaveState = { kind: "saved" };
+      try {
+        const next = await api.updateRuntimeFields(provider, { [key]: nextValue });
+        // 仅成功后合并重复操作。上次可能写入成功但响应丢失，仍要发送排队的还原操作。
+        if (pending.current.get(key) === nextValue) pending.current.delete(key);
+        // 从默认切到指定模型再清除，可能都在别的页签完成。回到接入时仍要重读默认模型。
+        if (provider === "codex" && key === "model" && nextValue === null)
+          setModelReset((count) => count + 1);
+        onSaved(next);
+      } catch (reason) {
+        state = { kind: "error", message: errorMessage(reason) };
+        onSaveFailed();
+      }
+      if (!pending.current.has(key)) {
+        finish(key, nextValue);
+        setStates((all) => ({ ...all, [key]: state }));
+      }
+    }
+    active.current = undefined;
+  };
+  return { draft, states, edit, commit, modelReset };
+}
+
+/** 下拉、开关选完立刻存；文字和手填的模型名在回车或离开输入框时存。 */
 function FieldsSection({
-  api,
   provider,
   config,
-  onSaved,
-  onSaveFailed,
+  fields: { draft, states, edit, commit },
   models,
   group,
   title,
@@ -429,22 +508,10 @@ function FieldsSection({
   const builtin = isBuiltinRuntime(provider);
   const idBase = useId();
   const hasPicker = fields.some((field) => field.kind === "model" && field.editable);
-  /** 还没存进配置的改动：正在打字的文字、刚选了还在存的值 */
-  const [draft, setDraft] = useState<Record<string, FieldValue>>({});
-  const committed = useRef(new Set<string>());
-  const latest = useRef(config);
-  latest.current = config;
-  const { state, save } = useAutoSave((ok) => {
-    if (!ok) onSaveFailed();
-    // 存完（或失败）：已提交的那几项改回用配置里的值，正在打字的别的项不动
-    const done = committed.current;
-    committed.current = new Set();
-    setDraft((current) => {
-      const next = { ...current };
-      for (const id of done) delete next[id];
-      return next;
-    });
-  });
+  const saves = fields.map((field) => states[field.id]);
+  const state: AutoSaveState = saves.find((item) => item?.kind === "saving") ??
+    saves.find((item) => item?.kind === "error") ??
+    saves.find(Boolean) ?? { kind: "idle" };
 
   if (!fields.length) {
     return group === "behavior" ? (
@@ -459,38 +526,8 @@ function FieldsSection({
   const modelField = fields.find((field) => field.id === "model");
   const model = modelField && valueOf(modelField);
   const waitingForModel =
-    models.saving || model !== modelField?.value || (hasPicker && !models.data);
+    state.kind === "saving" || model !== modelField?.value || (hasPicker && !models.data);
   const levels = effortChoices(models.data, typeof model === "string" ? model.trim() : "");
-  const edit = (field: RuntimeConfigField, value: FieldValue) =>
-    setDraft((current) => ({ ...current, [field.id]: value }));
-  const commit = (field: RuntimeConfigField, value: FieldValue) => {
-    const now = latest.current.fields.find((item) => item.id === field.id)?.value ?? null;
-    if (now === value && !committed.current.has(field.id)) {
-      // 没改（比如点进输入框又离开）：不发请求，也不闪「保存中…」
-      setDraft((current) => {
-        const next = { ...current };
-        delete next[field.id];
-        return next;
-      });
-      return;
-    }
-    edit(field, value);
-    committed.current.add(field.id);
-    save(async () => {
-      const now = latest.current.fields.find((item) => item.id === field.id)?.value ?? null;
-      if (now === value) return false;
-      // 清除模型可能还排在本组其他字段后面，等整组保存完成再按新模型选强度。
-      const savingCodexAccess = provider === "codex" && group === "access";
-      if (savingCodexAccess) models.onSaving(true);
-      try {
-        const next = await api.updateRuntimeFields(provider, { [field.id]: value });
-        latest.current = next.config;
-        onSaved(next);
-      } finally {
-        if (savingCodexAccess) models.onSaving(false);
-      }
-    });
-  };
   const text = (value: string) => (value.trim() ? value : null);
 
   return (
