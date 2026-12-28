@@ -4487,12 +4487,16 @@ async function configureApp(
     agent: Participant,
     batch?: Invocation[],
     sessionScope?: string,
+    purpose: "message" | "question" = "message",
   ): ChatMessage | undefined {
     const resolved = batch ?? executingBatch(agent, sessionScope);
     let best: ChatMessage | undefined;
     for (const invocation of resolved ?? []) {
       const trigger = database.getMessage(invocation.messageId);
       if (!trigger || trigger.roomId !== agent.roomId) continue;
+      // 提问与 Bridge 交付正文时的 liveMessages 对齐。其他工具仍沿完整调用链计算预算。
+      if (purpose === "question" && (trigger.deletedAt || database.questionStopped(invocation)))
+        continue;
       if (
         !best ||
         trigger.hopCount > best.hopCount ||
@@ -5187,6 +5191,7 @@ async function configureApp(
     if (own) return { source: invocation, draft: own };
     const turn = onlineAgent(agent.roomId, agent.username)?.turn;
     if (!turn || turn.size < 2 || turn.get(invocation.messageId) !== invocation.attempts) return;
+    if (database.questionStopped(invocation)) return;
     const batch = executingBatch(agent, invocation.sessionId ?? "main");
     if (!batch?.some((item) => item.id === invocation.id)) return;
     for (const source of batch) {
@@ -5245,7 +5250,7 @@ async function configureApp(
           multiple: input.multiple === true,
         }
       : undefined;
-    const parent = inferExecutingParent(agent, undefined, sessionScope);
+    const parent = inferExecutingParent(agent, undefined, sessionScope, "question");
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.agent.askOutsideTask"));

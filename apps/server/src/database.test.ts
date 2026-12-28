@@ -1579,6 +1579,71 @@ describe("HiveDatabase", () => {
     });
   });
 
+  it("部分停止的调研题在重启和同轮恢复后仍失效，真正结束或换轮才释放旧键", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "hive-deferred-stop-"));
+    const filename = path.join(directory, "hive.sqlite");
+    let disk = new HiveDatabase(filename);
+    try {
+      const user = disk.upsertParticipant({ roomId: "general", username: "Alice", type: "human" });
+      const agent = disk.upsertParticipant({
+        roomId: "general",
+        username: "helper",
+        type: "agent",
+      });
+      const start = (clientMessageId: string) => {
+        const message = disk.createMessage(user, {
+          clientMessageId,
+          content: "@helper 评估",
+        }).message;
+        const { invocation } = disk.createInvocation({ message, agent, status: "queued" });
+        return disk.updateInvocation(invocation.id, { status: "running" });
+      };
+      const first = start("request");
+      const other = start("steer");
+      const draft = {
+        id: crypto.randomUUID(),
+        clientMessageId: "original",
+        question: "不再需要的题干",
+      };
+      disk.setDeferredQuestion(first, draft);
+      disk.setDeferredQuestion(first, draft, "duplicate");
+      disk.updateInvocation(first.id, { status: "cancelling" });
+      disk.close();
+      disk = new HiveDatabase(filename);
+      const raw = () =>
+        disk
+          .connection()
+          .prepare("SELECT deferred_question FROM invocations WHERE id = ?")
+          .pluck()
+          .get(first.id);
+      expect(raw()).not.toContain(draft.question);
+      for (const status of ["cancelling", "timed_out", "running"] as const) {
+        const current = disk.updateInvocation(first.id, { status });
+        expect(disk.questionStopped(current)).toBe(true);
+        expect(disk.deferredQuestion(current)).toBeUndefined();
+        for (const clientMessageId of ["original", "duplicate"]) {
+          expect(() => disk.setDeferredQuestion(other, { ...draft, clientMessageId })).toThrow(
+            expect.objectContaining({ code: "CLIENT_MESSAGE_ID_IN_USE" }),
+          );
+        }
+      }
+      const retry = disk.updateInvocation(first.id, {
+        status: "running",
+        attempts: first.attempts + 1,
+      });
+      expect(raw()).toBeNull();
+      expect(disk.questionStopped(retry)).toBe(false);
+      disk.setDeferredQuestion(retry, draft);
+      disk.updateInvocation(retry.id, { status: "cancelled" });
+      expect(raw()).toBeNull();
+      disk.setDeferredQuestion(other, draft);
+      expect(disk.deferredQuestion(other)?.id).toBe(draft.id);
+    } finally {
+      disk.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("creates one invocation per message and agent and counts pair turns", () => {
     const { message } = db.createMessage(agentA, {
       content: "@agent-b help",

@@ -505,15 +505,27 @@ export type DeferredQuestion = {
 // 每轮至多一张待发卡。已收回的各张卡只保留 ID 和幂等键，直到这一轮结束。
 type WithdrawnDraft = Pick<DeferredQuestion, "id" | "clientMessageId"> & { withdrawn: true };
 type QuestionDraft = (DeferredQuestion | WithdrawnDraft) & { retryKeys?: string[] };
+type QuestionState = { drafts: QuestionDraft[]; stopped?: true };
 
 function hasDraftKey(item: QuestionDraft, key: string) {
   return item.clientMessageId === key || item.retryKeys?.includes(key);
 }
 
-function readDrafts(value: string): QuestionDraft[] {
-  const drafts = JSON.parse(value) as QuestionDraft | QuestionDraft[];
-  // 兼容升级前正在执行、只暂存了一张卡的调用。
-  return Array.isArray(drafts) ? drafts : [drafts];
+function readQuestionState(value: string | null): QuestionState {
+  if (!value) return { drafts: [] };
+  const state = JSON.parse(value) as QuestionState | QuestionDraft | QuestionDraft[];
+  // 兼容升级前正在执行的调用，原先只存了单张卡或卡片列表。
+  if (Array.isArray(state)) return { drafts: state };
+  return "drafts" in state ? state : { drafts: [state] };
+}
+
+function retiredDraft(item: QuestionDraft): QuestionDraft {
+  return {
+    id: item.id,
+    clientMessageId: item.clientMessageId,
+    ...(item.retryKeys ? { retryKeys: item.retryKeys } : {}),
+    withdrawn: true,
+  };
 }
 
 /**
@@ -3477,29 +3489,41 @@ export class HiveDatabase {
     const rows = this.db
       .prepare(
         `SELECT deferred_question FROM invocations WHERE agent_id = ? AND deferred_question IS NOT NULL
-         AND (status = 'running' OR (status = 'waiting_human' AND finished_at IS NULL))`,
+         AND (status IN ('running', 'cancelling')
+           OR (status = 'waiting_human' AND finished_at IS NULL)
+           OR (status = 'timed_out' AND resolution_kind IS NULL))`,
       )
       .all(agentId) as { deferred_question: string }[];
     for (const row of rows) {
-      if (readDrafts(row.deferred_question).some((item) => hasDraftKey(item, clientMessageId)))
+      if (
+        readQuestionState(row.deferred_question).drafts.some((item) =>
+          hasDraftKey(item, clientMessageId),
+        )
+      )
         throw new HiveError("CLIENT_MESSAGE_ID_IN_USE", serverText("error.request.invalid"));
     }
   }
 
-  private questionDrafts(invocation: Invocation): QuestionDraft[] {
+  private questionState(id: string, attempt?: number): QuestionState {
     const row = this.db
-      .prepare(
-        `SELECT deferred_question FROM invocations WHERE id = ? AND attempts = ?
-         AND (status = 'running' OR (status = 'waiting_human' AND finished_at IS NULL))`,
-      )
-      .get(invocation.id, invocation.attempts) as { deferred_question: string | null } | undefined;
-    return row?.deferred_question ? readDrafts(row.deferred_question) : [];
+      .prepare("SELECT attempts, deferred_question FROM invocations WHERE id = ?")
+      .get(id) as { attempts: number; deferred_question: string | null } | undefined;
+    if (!row || (attempt !== undefined && row.attempts !== attempt))
+      return { stopped: true, drafts: [] };
+    return readQuestionState(row.deferred_question);
+  }
+
+  questionStopped(invocation: Invocation): boolean {
+    return (
+      invocation.status === "cancelling" ||
+      !!this.questionState(invocation.id, invocation.attempts).stopped
+    );
   }
 
   deferredQuestion(invocation: Invocation): DeferredQuestion | undefined {
-    return this.questionDrafts(invocation).find(
-      (item): item is DeferredQuestion => "question" in item,
-    );
+    const state = this.questionState(invocation.id, invocation.attempts);
+    if (state.stopped || invocation.status !== "running") return;
+    return state.drafts.find((item): item is DeferredQuestion => "question" in item);
   }
 
   setDeferredQuestion(
@@ -3507,7 +3531,10 @@ export class HiveDatabase {
     draft: DeferredQuestion,
     key = draft.clientMessageId,
   ): void {
-    const drafts = this.questionDrafts(invocation);
+    const state = this.questionState(invocation.id, invocation.attempts);
+    if (state.stopped || invocation.status !== "running")
+      throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+    const { drafts } = state;
     const existing = drafts.find((item) => item.id === draft.id);
     if (existing && hasDraftKey(existing, key)) return;
     this.checkQuestionReservation(invocation.agentId, key);
@@ -3518,25 +3545,21 @@ export class HiveDatabase {
       .prepare(
         "UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ? AND status = 'running'",
       )
-      .run(JSON.stringify(drafts), invocation.id, invocation.attempts);
+      .run(JSON.stringify(state), invocation.id, invocation.attempts);
   }
 
   /** 收回、被即时提问替代或跟随引导移到新父消息时，旧调用均不再带出这张卡。 */
   retireDeferredQuestion(invocation: Invocation, id: string): { already: boolean } | undefined {
-    const drafts = this.questionDrafts(invocation);
+    const state = this.questionState(invocation.id, invocation.attempts);
+    const { drafts } = state;
     const index = drafts.findIndex((item) => item.id === id);
     const item = drafts[index];
     if (!item) return undefined;
     if ("withdrawn" in item) return { already: true };
-    drafts[index] = {
-      id,
-      clientMessageId: item.clientMessageId,
-      ...(item.retryKeys ? { retryKeys: item.retryKeys } : {}),
-      withdrawn: true,
-    };
+    drafts[index] = retiredDraft(item);
     this.db
       .prepare("UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ?")
-      .run(JSON.stringify(drafts), invocation.id, invocation.attempts);
+      .run(JSON.stringify(state), invocation.id, invocation.attempts);
     return { already: false };
   }
 
@@ -3559,13 +3582,19 @@ export class HiveDatabase {
     };
     const assignments: string[] = ["updated_at = ?"];
     const values: unknown[] = [new Date().toISOString()];
-    // 中途提问可以收回并回到 running，此时仍需保留本轮的收回记录。
+    // 停止一条消息时，合批里的其他消息可能仍在执行。stopDeferred 和随后的心跳
+    // 会恢复 running，不能再把提问挂回这条消息，或让迟到的旧键转给同批的其他人。
     if (
-      (patch.status && patch.status !== "running" && patch.status !== "waiting_human") ||
+      (patch.status && TERMINAL_INVOCATION_STATUSES.includes(patch.status)) ||
       patch.finishedAt ||
       patch.attempts !== undefined
-    )
+    ) {
       assignments.push("deferred_question = NULL");
+    } else if (patch.status === "cancelling") {
+      const { drafts } = this.questionState(id);
+      assignments.push("deferred_question = ?");
+      values.push(JSON.stringify({ stopped: true, drafts: drafts.map(retiredDraft) }));
+    }
     // 状态一变（重试、迟到的结果等），之前的「已忽略 / 已被取代」就不再成立
     if (patch.status !== undefined) {
       assignments.push(

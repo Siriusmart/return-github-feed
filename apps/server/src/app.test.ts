@@ -3857,17 +3857,14 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       await helperMcp.client.close();
     });
 
-    async function steerAfterRegistration(
+    type ResearchRoom = Awaited<ReturnType<typeof askRoom>>;
+
+    async function addSteer(
+      { helper, alice, trigger, join }: ResearchRoom,
       mode: "一起" | "另轮" | "旧轮次" | "撤回" | "另一人" = "一起",
     ) {
-      const room = await askRoom("@helper 评估方案");
-      const { helper, alice, trigger, ask, join } = room;
       const original = { messageId: trigger.id, attempt: 1 };
       helper.send({ type: "agent.typing", active: true, turn: [original] });
-      const register = () =>
-        ask("要实施吗？", { afterReply: true, clientMessageId: "first", options: ["做", "暂不"] });
-      const { data } = await register();
-      expect(data.deferred).toBe(true);
       const sender = mode === "另一人" ? (await join("Bob", "human")).peer : alice;
       sender.send({
         type: "message.send",
@@ -3921,8 +3918,150 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
         }
         return report.message;
       };
-      return { ...room, data, register, deliver, other };
+      return { sender, deliver, other };
     }
+
+    async function steerAfterRegistration(mode: Parameters<typeof addSteer>[1] = "一起") {
+      const room = await askRoom("@helper 评估方案");
+      room.helper.send({
+        type: "agent.typing",
+        active: true,
+        turn: [{ messageId: room.trigger.id, attempt: 1 }],
+      });
+      const register = () =>
+        room.ask("要实施吗？", {
+          afterReply: true,
+          clientMessageId: "first",
+          options: ["做", "暂不"],
+        });
+      const { data } = await register();
+      expect(data.deferred).toBe(true);
+      return { ...room, data, register, ...(await addSteer(room, mode)) };
+    }
+
+    async function recallTrigger(
+      { helper }: ResearchRoom,
+      sender: TestPeer,
+      messageId: string,
+      stop: boolean,
+    ) {
+      sender.send({ type: "message.delete", messageId, stop });
+      await helper.next((e) => e.type === "message.deleted" && e.message.id === messageId);
+      if (stop) await helper.next((e) => e.type === "agent.cancel" && e.messageId === messageId);
+    }
+
+    async function partialStop({ helper }: ResearchRoom, messageId: string) {
+      const running = (e: ServerEvent) =>
+        e.type === "invocation.updated" &&
+        e.invocation.messageId === messageId &&
+        e.invocation.status === "running";
+      helper.drain(running);
+      helper.send({ type: "invocation.report", messageId, status: "running", stopDeferred: true });
+      await helper.next(running);
+      // 普通心跳会覆盖说明文字，不能靠说明判断这条是否还能接收问题。
+      helper.send({
+        type: "invocation.report",
+        messageId,
+        status: "running",
+        progress: "继续处理其余任务",
+      });
+      await helper.next(running);
+    }
+
+    async function dropDraft({ helperMcp }: ResearchRoom, questionMessageId: string) {
+      const result = await helperMcp.client.callTool({
+        name: "hive_question_withdraw",
+        arguments: { questionMessageId, reason: "已有决定" },
+      });
+      expect(result.structuredContent).toMatchObject({ withdrawn: true });
+    }
+
+    it.each(["停止中", "继续", "已收回", "穿插登录", "只撤回"] as const)(
+      "引导后撤回原消息，旧题与同题第二个键均不能转给补充者（%s）",
+      async (scenario) => {
+        const room = await askRoom();
+        const { alice, helperMcp, trigger, ask } = room;
+        const register = (clientMessageId: string) =>
+          ask("原题", { afterReply: true, clientMessageId });
+        try {
+          const first = (await register("a")).data;
+          expect((await register("b")).data.questionMessageId).toBe(first.questionMessageId);
+          if (scenario === "已收回") await dropDraft(room, first.questionMessageId);
+          if (scenario === "穿插登录")
+            await dropDraft(room, (await ask("请先登录")).data.questionMessageId);
+          const { deliver } = await addSteer(room, "另一人");
+          await recallTrigger(room, alice, trigger.id, scenario !== "只撤回");
+          if (scenario !== "只撤回" && scenario !== "停止中") await partialStop(room, trigger.id);
+          for (const key of ["a", "b"]) expect((await register(key)).result.isError).toBe(true);
+          if (scenario === "停止中") await partialStop(room, trigger.id);
+          await deliver();
+          expect(
+            alice.drain(
+              (e) =>
+                e.type === "message.created" &&
+                e.message.kind === "question" &&
+                e.message.content.includes("原题"),
+            ),
+          ).toHaveLength(0);
+        } finally {
+          await helperMcp.client.close();
+        }
+      },
+    );
+
+    it.each([
+      ["一起", "只撤回", false],
+      ["另一人", "只撤回", true],
+      ["一起", "停止中", true],
+      ["另一人", "继续", false],
+      ["一起", "继续", true],
+    ] as const)(
+      "引导补充撤回后新题跟随仍有效的原消息（%s，%s，换题 %s）",
+      async (mode, scenario, replace) => {
+        const room = await askRoom();
+        const { trigger, helperMcp, ask, reply, alice } = room;
+        try {
+          const first = replace ? (await ask("旧题", { afterReply: true })).data : undefined;
+          const { other, sender } = await addSteer(room, mode);
+          await recallTrigger(room, sender, other.messageId, scenario !== "只撤回");
+          if (scenario === "继续") await partialStop(room, other.messageId);
+          if (first) await dropDraft(room, first.questionMessageId);
+          const { data } = await ask("新题", { afterReply: true });
+          expect(data).toMatchObject({ deferred: true, asked: false });
+          const report = await reply("完整分析", true);
+          await alice.next(
+            (e) => e.type === "invocation.updated" && e.invocation.replyMessageId === report.id,
+          );
+          expect(
+            alice.drain((e) => e.type === "message.created" && e.message.kind === "question"),
+          ).toMatchObject([
+            {
+              message: {
+                id: data.questionMessageId,
+                mentions: ["Alice"],
+                parentMessageId: trigger.id,
+                replyToMessageId: report.id,
+                seq: report.seq + 1,
+              },
+            },
+          ]);
+        } finally {
+          await helperMcp.client.close();
+        }
+      },
+    );
+
+    it("整轮触发消息都已撤回，明确拒绝暂存调研题", async () => {
+      const room = await askRoom();
+      try {
+        const { sender, other } = await addSteer(room, "另一人");
+        await recallTrigger(room, sender, other.messageId, false);
+        await recallTrigger(room, room.alice, room.trigger.id, false);
+        expect((await room.ask("还要做吗？", { afterReply: true })).result.isError).toBe(true);
+      } finally {
+        await room.helperMcp.client.close();
+      }
+    });
 
     it.each(["直接交付", "重试登记", "另一人"] as const)(
       "登记后接受引导，调研提问只发一次并能按原 ID 回读（%s）",
