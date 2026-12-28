@@ -301,6 +301,7 @@
   "有忽略文件，需先自行处理": "Ignored files; handle these first",
   "有任务占用": "In use by a task",
   "可清理": "Ready for cleanup",
+  "旧版登记的目录不会自动清理。请房主核对路径后手动处理。": "Directories registered in older versions are excluded from automatic cleanup. The owner can review the path and remove the directory manually.",
   "正在变基": "Rebasing",
   "正在应用补丁": "Applying patches",
   "正在二分查找": "Bisecting",

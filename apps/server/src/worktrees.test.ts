@@ -1188,7 +1188,7 @@ describe("managed worktrees", () => {
     );
 
     it.each(["legacy", "missing", "mismatch", "legacy ready"])(
-      "only installs a new checkout marker before the first removal (%s)",
+      "never installs a checkout marker during cleanup (%s)",
       async (mode) => {
         const w = await merged();
         const gitDir = await git(w.path, "rev-parse", "--absolute-git-dir");
@@ -1204,11 +1204,164 @@ describe("managed worktrees", () => {
             .run(JSON.stringify(w), w.id);
         } else interrupt(w, await git(w.path, "rev-parse", "HEAD"), true);
         await manager.scan();
-        expect(existsSync(w.path)).toBe(mode !== "legacy ready");
-        expect(manager.allRecords()).toHaveLength(mode === "legacy ready" ? 0 : 1);
+        expect(existsSync(w.path)).toBe(true);
+        expect(manager.allRecords()).toHaveLength(1);
         expect(existsSync(marker)).toBe(mode === "mismatch");
       },
     );
+
+    async function legacyRegistration(w: ManagedWorktree) {
+      const gitDir = await git(w.path, "rev-parse", "--absolute-git-dir");
+      rmSync(path.join(gitDir, "superhive-id"));
+      delete w.checkoutMarked;
+      database
+        .connection()
+        .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
+        .run(JSON.stringify(w), w.id);
+    }
+
+    it.each(["automatic", "available", "queued", "approved", "running", "reuse"])(
+      "never adopts a replacement checkout on upgrade (%s)",
+      async (mode) => {
+        const w = await merged();
+        manager.setAutoCleanup("general", false);
+        if (mode !== "automatic") await manager.scan();
+        const [batch] = manager.roomBatches("general");
+        if (mode === "approved") manager.requestCleanup(batch!.id, "Alice");
+        else if (mode !== "available") manager.setAutoCleanup("general", true);
+        if (mode === "running")
+          database
+            .connection()
+            .prepare("UPDATE managed_worktree_cleanup SET record = ? WHERE id = ?")
+            .run(JSON.stringify({ ...batch, state: "running", automatic: true }), batch!.id);
+        await legacyRegistration(w);
+        await git(repo, "worktree", "remove", w.path);
+        await git(repo, "worktree", "add", w.path, w.branch);
+        const dir = await git(w.path, "rev-parse", "--absolute-git-dir");
+        const notify = vi.fn();
+        manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+        if (mode === "reuse") expect((await create()).reused).toBe(true);
+        if (mode === "available") {
+          expect(manager.roomCleanupNotice("general").cleanupBatch).toBeNull();
+          expect(manager.requestCleanup(batch!.id, "Alice")).toBe(false);
+          manager.setAutoCleanup("general", true);
+        }
+        await manager.scan();
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(true);
+        expect(existsSync(path.join(dir, "superhive-id"))).toBe(false);
+        expect(manager.allRecords()[0]?.checkoutMarked).toBeUndefined();
+        expect(await git(repo, "rev-parse", w.branch)).toBe(await git(repo, "rev-parse", "main"));
+        expect(manager.roomBatches("general")).toEqual([]);
+        expect(
+          notify.mock.calls.some(([b]) => b.results?.some((r: { removed: boolean }) => r.removed)),
+        ).toBe(false);
+      },
+    );
+
+    it("cleans only the marked member of a mixed queued batch", async () => {
+      const w = await merged();
+      const { worktree: second } = await manager.create(repo, agent, "Alice", [], {
+        slug: "mixed",
+      });
+      await change(second, "second.txt");
+      await git(repo, "merge", "--ff-only", second.branch);
+      manager.setAutoCleanup("general", false);
+      await manager.scan();
+      const [batch] = manager.roomBatches("general");
+      manager.setAutoCleanup("general", true);
+      await legacyRegistration(w);
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect(existsSync(second.path)).toBe(false);
+      expect(manager.cleanupBatch(batch!.id)?.results).toMatchObject([
+        { path: w.path, removed: false },
+        { path: second.path, removed: true },
+      ]);
+    });
+
+    it.each(["cleanup", "discard"])(
+      "requires a current owner selection for legacy %s",
+      async (action) => {
+        const { worktree: w } = await create();
+        await change(w);
+        if (action === "cleanup") await git(repo, "merge", "--ff-only", w.branch);
+        await legacyRegistration(w);
+        const first = await manager.status(w);
+        const remove = (legacyCheckout?: string) => {
+          const selection = {
+            path: w.path,
+            expected: w,
+            expectedCommit: first.headCommit!,
+            ...(legacyCheckout ? { legacyCheckout } : {}),
+          };
+          return action === "cleanup"
+            ? manager.remove(repo, selection)
+            : manager.discard(repo, { ...selection, by: "Alice" });
+        };
+        await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(first.legacyCheckout).toBeTruthy();
+        await git(repo, "worktree", "remove", w.path);
+        await git(repo, "worktree", "add", w.path, w.branch);
+        await expect(remove(first.legacyCheckout)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        const current = await manager.status(w);
+        expect(current.legacyCheckout).not.toBe(first.legacyCheckout);
+        await expect(remove(current.legacyCheckout)).resolves.toMatchObject({ removed: true });
+        expect(existsSync(w.path)).toBe(false);
+      },
+    );
+
+    it("keeps a failed legacy cleanup manual and lets the owner retry it", async () => {
+      const w = await merged();
+      await legacyRegistration(w);
+      const { headCommit, legacyCheckout } = await manager.status(w);
+      interrupt(w, headCommit!, false, null);
+      database
+        .connection()
+        .prepare(
+          "UPDATE managed_worktrees SET record=json_set(record, '$.pendingRemoval.legacyCheckout', ?) WHERE id=?",
+        )
+        .run(legacyCheckout, w.id);
+      manager = new WorktreeManager({ database, activeInvocations: () => [] });
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      const [current] = manager.allRecords();
+      await expect(
+        manager.remove(repo, {
+          path: w.path,
+          expected: current!,
+          expectedCommit: headCommit!,
+          legacyCheckout,
+          deleteBranch: false,
+        }),
+      ).resolves.toMatchObject({ removed: true, branchDeleted: false });
+    });
+
+    it("reports a replaced batch member once and never resumes the refused removal", async () => {
+      const w = await merged();
+      manager.setAutoCleanup("general", false);
+      await manager.scan();
+      const [batch] = manager.roomBatches("general");
+      manager.setAutoCleanup("general", true);
+      interrupt(w, batch!.items[0]!.headCommit, true, batch!.id);
+      const dir = await git(w.path, "rev-parse", "--absolute-git-dir");
+      const marker = path.join(dir, "superhive-id");
+      rmSync(marker);
+      const notify = vi.fn();
+      manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+      await manager.scan();
+      expect(manager.cleanupBatch(batch!.id)).toMatchObject({
+        state: "completed",
+        results: [{ path: w.path, removed: false }],
+      });
+      writeFileSync(marker, w.id);
+      await manager.scan();
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(existsSync(w.path)).toBe(true);
+      expect(manager.allRecords()[0]?.pendingRemoval).toBeUndefined();
+    });
 
     it.each(["restore", "recreated file", "late edit"])(
       "recovers only missing tracked paths without overwriting edits (%s)",
@@ -1344,12 +1497,16 @@ describe("managed worktrees", () => {
       "occupied",
       "both occupied",
       "second occupied",
+      "single locked",
+      "multiple locked",
+      "single status failure",
+      "multiple status failure",
     ];
     it.each(recoveryStages)(
       "records one successful result per recovered batch item (%s)",
       async (stage) => {
         const w = await merged();
-        if (stage === "multiple" || stage.endsWith(" occupied")) {
+        if (stage.startsWith("multiple") || stage.endsWith(" occupied")) {
           const { worktree: second } = await manager.create(repo, agent, "Alice", [], {
             slug: "two",
           });
@@ -1382,6 +1539,25 @@ describe("managed worktrees", () => {
             stage === "second occupied" && record.id === w.id ? [] : active,
           onCleanup: notify,
         });
+        if (stage.endsWith("locked") || stage.endsWith("status failure")) {
+          const locked = stage.endsWith("locked");
+          if (locked) await git(repo, "worktree", "lock", w.path);
+          else {
+            // 只让重启首轮的第一项在仓库外执行 git status，下一轮恢复。
+            const internals = manager as unknown as {
+              changes: (dir: string, ...args: unknown[]) => Promise<unknown>;
+            };
+            const original = internals.changes.bind(manager);
+            vi.spyOn(internals, "changes").mockImplementationOnce((_, ...args) =>
+              original(root, ...args),
+            );
+          }
+          await manager.scan();
+          expect(existsSync(w.path)).toBe(true);
+          expect(notify).not.toHaveBeenCalled();
+          expect(manager.cleanupBatch(running.id)?.state).toBe("running");
+          if (locked) await git(repo, "worktree", "unlock", w.path);
+        }
         if (stage === "disabled" || stage.endsWith("occupied")) {
           if (stage === "disabled") manager.setAutoCleanup("general", false);
           else active = [randomUUID()];
@@ -1396,17 +1572,21 @@ describe("managed worktrees", () => {
         await manager.scan();
         expect(manager.allRecords()).toEqual([]);
         expect(notify).toHaveBeenCalledTimes(1);
-        const results = running.items.map((item) => ({
-          path: item.path,
-          removed: true,
-          branchDeleted: stage !== "removed" && stage !== "occupied",
-        }));
+        // 首项暂时不可用时第二项可能先完成。核对原批次里每个目录只结算一次。
+        const results = manager.cleanupBatch(running.id)?.results;
+        expect(results).toHaveLength(running.items.length);
+        for (const item of running.items) {
+          expect(existsSync(item.path)).toBe(false);
+          expect(results?.find((result) => result.path === item.path)).toMatchObject({
+            removed: true,
+            branchDeleted: stage !== "removed" && stage !== "occupied",
+          });
+        }
         expect(notify.mock.calls[0]![0]).toMatchObject({
           id: running.id,
           state: "completed",
           results,
         });
-        expect(manager.cleanupBatch(running.id)?.results).toMatchObject(results);
         expect(Boolean(await git(repo, "branch", "--list", w.branch))).toBe(
           stage === "removed" || stage === "occupied",
         );

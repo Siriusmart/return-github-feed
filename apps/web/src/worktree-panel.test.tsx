@@ -361,6 +361,44 @@ describe("WorktreePanel", () => {
     await screen.findByText("已清理 1 个目录，保留 0 个。");
   });
 
+  it("requires a new selection after a legacy checkout is rebuilt at the same commit", async () => {
+    const client = api();
+    const legacy = { ...row("legacy", true), legacyCheckout: "1".repeat(64) };
+    const current = row("new", true);
+    const inventory = { worktrees: [legacy, current], autoCleanup: true, cleanupBatch: null };
+    client.worktrees.mockResolvedValue(inventory);
+    client.cleanupWorktrees.mockResolvedValue({
+      results: [legacy, current].map(({ worktree }) => ({
+        id: worktree.id,
+        removed: true,
+        branchDeleted: true,
+      })),
+    });
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    await screen.findByText(/旧版登记的目录不会自动清理/);
+    const checkbox = screen.getByLabelText("选择目录 feat/legacy");
+    fireEvent.click(screen.getByText("选择可清理项（2）"));
+    fireEvent.click(screen.getByText("清理选中（2）"));
+    client.worktrees.mockResolvedValue({
+      ...inventory,
+      worktrees: [{ ...legacy, legacyCheckout: "2".repeat(64) }, current],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", false));
+    expect(screen.getByLabelText("选择目录 feat/new")).toHaveProperty("checked", true);
+    expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByText("确认清理"));
+    expect(client.cleanupWorktrees).toHaveBeenCalledWith("general", {
+      items: [
+        { id: "legacy", headCommit: legacy.headCommit, legacyCheckout: "2".repeat(64) },
+        { id: "new", headCommit: current.headCommit },
+      ],
+      deleteBranch: true,
+    });
+    await screen.findByText("已清理 2 个目录，保留 0 个。");
+  });
+
   it("shows the room's enabled setting and lets the owner turn it off without confirmation", async () => {
     const client = api();
     client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });
@@ -609,6 +647,53 @@ describe("WorktreePanel", () => {
     expect(screen.queryByText("确认丢弃 feat/rebased？")).toBeNull();
     expect(screen.getByText("feat/rebased")).toBeTruthy();
   });
+
+  it.each(["before", "after"])(
+    "invalidates discard if a legacy checkout changes %s the preview arrives",
+    async (when) => {
+      const client = api();
+      const unmerged = {
+        ...row("legacy", false),
+        dirty: false,
+        merged: false,
+        discardable: true,
+        legacyCheckout: "1".repeat(64),
+      };
+      const inventory = { worktrees: [unmerged], autoCleanup: true, cleanupBatch: null };
+      client.worktrees.mockResolvedValue(inventory);
+      let release!: () => void;
+      if (when === "before") {
+        client.worktreeDiscardPreview.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return { headCommit: "d".repeat(40), total: 0, commits: [] };
+        });
+      }
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
+      if (when === "after") await screen.findByText("确认丢弃 feat/legacy？");
+      client.worktrees.mockResolvedValue({
+        ...inventory,
+        worktrees: [{ ...unmerged, legacyCheckout: "2".repeat(64) }],
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      if (when === "before") await act(async () => release());
+      expect(screen.queryByText("确认丢弃 feat/legacy？")).toBeNull();
+      expect(client.discardWorktree).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "丢弃并删除" }));
+      fireEvent.click(await screen.findByRole("button", { name: "确认丢弃并删除" }));
+      expect(client.discardWorktree).toHaveBeenCalledWith(
+        "general",
+        "legacy",
+        "d".repeat(40),
+        "2".repeat(64),
+      );
+      await screen.findByText("已丢弃并删除 feat/legacy，丢掉 22 个提交。");
+    },
+  );
 
   it("requests a fresh worktree scan only when clicking manual refresh", async () => {
     const client = api();

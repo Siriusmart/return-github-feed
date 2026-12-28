@@ -181,6 +181,10 @@ export const serverTexts = {
     zh: "无法核实任务目录 {path} 的工作树标记，已暂停使用和清理。请房主在顶栏分支下拉菜单的「管理任务目录」中核对。",
     en: 'Hive could not verify the worktree marker for {path}. Work and cleanup are paused for this directory. The owner can check it under "Manage task directories" in the branch dropdown in the top bar.',
   },
+  "error.worktree.reviewLegacy": {
+    zh: "旧版登记的任务目录 {path} 需要重新确认。请房主在顶栏分支下拉菜单中打开「管理任务目录」，刷新列表并核对路径和分支后再操作。",
+    en: 'This directory was registered by an earlier version. The owner must open "Manage task directories" from the branch dropdown, refresh the list and verify the path and branch for {path} before proceeding.',
+  },
   "error.worktree.notCheckout": {
     zh: "任务目录 {path} 已不在仓库的 git worktree 列表里：不能在里面开工。",
     en: "Task workspace {path} is no longer listed by git worktree in the repository, so no work can start in it.",

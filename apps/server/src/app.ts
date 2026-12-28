@@ -2869,6 +2869,7 @@ async function configureApp(
               path: record.path,
               expected: record,
               expectedCommit: selection.headCommit,
+              legacyCheckout: selection.legacyCheckout,
               deleteBranch: input.deleteBranch,
             });
             results.push({ id: selection.id, ...result });
@@ -2897,12 +2898,13 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.discardPreview(workspace, record.path);
       },
-      discard: async (roomId, id, headCommit, by) => {
+      discard: async (roomId, id, headCommit, by, legacyCheckout) => {
         const { workspace, record } = roomWorktree(roomId, id);
         const result = await worktrees.discard(workspace, {
           path: record.path,
           expected: record,
           expectedCommit: headCommit,
+          legacyCheckout,
           by,
         });
         return { ...result, branch: record.branch };

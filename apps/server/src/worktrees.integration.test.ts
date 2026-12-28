@@ -17,7 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
 import { HiveDatabase } from "./database.js";
 import { Peer } from "./test-peer.js";
-import { worktreeGit } from "./worktrees.js";
+import { WorktreeManager, worktreeGit } from "./worktrees.js";
 import type { SpawnAgent } from "./local-agents.js";
 
 type ToolResult = {
@@ -1369,6 +1369,70 @@ describe("worktree MCP permissions and bindings", () => {
     await check("general", false);
     await check("new-room", true);
   });
+
+  it.each(["cleanup", "discard"])(
+    "requires the owner to review a legacy checkout again after replacement before %s",
+    async (action) => {
+      const server = await start();
+      const { repo, git } = server;
+      const db = new HiveDatabase(server.filename);
+      const w = await (async () => {
+        try {
+          const agent = db.upsertParticipant({
+            roomId: "general",
+            username: "helper",
+            type: "agent",
+          });
+          const manager = new WorktreeManager({ database: db, activeInvocations: () => [] });
+          const { worktree } = await manager.create(repo, agent, "Alice", [], { slug: "legacy" });
+          writeFileSync(path.join(worktree.path, "test.txt"), "feature\n");
+          await git(worktree.path, ["commit", "-am", "feature"]);
+          if (action === "cleanup") await git(repo, ["merge", "--ff-only", worktree.branch]);
+          // 升级前的登记既无标记字段，也没有 Git 私有目录里的标记文件。
+          db.connection()
+            .prepare(
+              "UPDATE managed_worktrees SET record = json_remove(record, '$.checkoutMarked') WHERE id = ?",
+            )
+            .run(worktree.id);
+          return worktree;
+        } finally {
+          db.close();
+        }
+      })();
+      const rebuild = async () => {
+        await git(repo, ["worktree", "remove", w.path]);
+        await git(repo, ["worktree", "add", w.path, w.branch]);
+      };
+      await rebuild();
+      await server.restart();
+      await (server.app as unknown as { runWorktreeCleanup(): Promise<void> }).runWorktreeCleanup();
+      const headers = await ownerSession(server.app);
+      const url = "/api/local/worktrees/general";
+      const list = async () =>
+        (await server.app.inject({ url: url + "?fresh=1", headers })).json()
+          .worktrees[0] as WorktreeStatus;
+      const first = await list();
+      expect(first.legacyCheckout).toBeTruthy();
+      const remove = async (legacyCheckout?: string) => {
+        const selection = { headCommit: first.headCommit, legacyCheckout };
+        const result = await server.app.inject({
+          method: "POST",
+          headers,
+          url: action === "cleanup" ? url + "/cleanup" : url + "/items/" + w.id + "/discard",
+          payload: action === "cleanup" ? { items: [{ id: w.id, ...selection }] } : selection,
+        });
+        if (action === "cleanup") return result.json().results[0].removed;
+        expect([200, 409]).toContain(result.statusCode);
+        return result.statusCode === 200;
+      };
+      expect(await remove()).toBe(false);
+      await rebuild();
+      expect(await remove(first.legacyCheckout)).toBe(false);
+      expect(existsSync(w.path)).toBe(true);
+      expect(await remove((await list()).legacyCheckout)).toBe(true);
+      expect(existsSync(w.path)).toBe(false);
+    },
+  );
 
   it("notifies only the owner, requires owner/device management auth and batch-cleans safely", async () => {
     const { app, repo, git, join, mcp, run, finish } = await start();

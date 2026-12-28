@@ -22,6 +22,17 @@ type WorktreeApi = Pick<
   | "canManage"
 >;
 
+// 旧版登记的工作树可能在同一路径、同一提交上被重建，不能沿用之前的选择或确认。
+function sameCheckout(previous: WorktreeStatus | undefined, current: WorktreeStatus | undefined) {
+  return (
+    previous &&
+    current &&
+    previous.worktree.branch === current.worktree.branch &&
+    previous.headCommit === current.headCommit &&
+    previous.legacyCheckout === current.legacyCheckout
+  );
+}
+
 function dependencyLabel(state: NonNullable<WorktreeStatus["dependencies"]>["state"]): string {
   switch (state) {
     case "preparing":
@@ -57,21 +68,28 @@ export function WorktreePanel({
   const [working, setBusy] = useState(false);
   const [result, setResult] = useState<string>();
   const [batch, setBatch] = useState<{ id: string; count: number } | null>();
-  const heads = useRef(new Map<string, string | undefined>());
+  const [discarding, setDiscarding] = useState<{
+    item: WorktreeStatus;
+    preview: WorktreeDiscardPreview;
+  }>();
+  const listed = useRef(new Map<string, WorktreeStatus>());
   const applyInventory = useCallback((inventory: Awaited<ReturnType<WorktreeApi["worktrees"]>>) => {
     const next = inventory.worktrees ?? [];
     setRows(next);
     setBatch(next.some((item) => item.removable) ? inventory.cleanupBatch : null);
-    const previousHeads = heads.current;
+    const previous = listed.current;
+    const updated = new Map(next.map((item) => [item.worktree.id, item]));
+    listed.current = updated;
     setSelected((current) =>
-      current.filter((id) =>
-        next.some(
-          (item) =>
-            item.worktree.id === id && item.removable && previousHeads.get(id) === item.headCommit,
-        ),
+      current.filter(
+        (id) => updated.get(id)?.removable && sameCheckout(previous.get(id), updated.get(id)),
       ),
     );
-    heads.current = new Map(next.map((item) => [item.worktree.id, item.headCommit]));
+    setDiscarding((current) => {
+      if (!current) return;
+      const item = updated.get(current.item.worktree.id);
+      return item?.discardable && sameCheckout(current.item, item) ? current : undefined;
+    });
   }, []);
   const cleanup = useWorktreeCleanup(api, roomId, applyInventory);
   const { refresh, refreshVersion, loading, error, setError } = cleanup;
@@ -89,7 +107,11 @@ export function WorktreePanel({
     setResult(undefined);
     try {
       const response = await api.cleanupWorktrees(roomId, {
-        items: picked.map((item) => ({ id: item.worktree.id, headCommit: item.headCommit! })),
+        items: picked.map((item) => ({
+          id: item.worktree.id,
+          headCommit: item.headCommit!,
+          ...(item.legacyCheckout ? { legacyCheckout: item.legacyCheckout } : {}),
+        })),
         deleteBranch: !keepBranch,
       });
       const removed = response.results.filter((item) => item.removed).length;
@@ -127,16 +149,14 @@ export function WorktreePanel({
       setBusy(false);
     }
   };
-  const [discarding, setDiscarding] = useState<{
-    item: WorktreeStatus;
-    preview: WorktreeDiscardPreview;
-  }>();
   const previewDiscard = async (item: WorktreeStatus) => {
     setBusy(true);
     setResult(undefined);
     setError(undefined);
     try {
-      setDiscarding({ item, preview: await api.worktreeDiscardPreview(roomId, item.worktree.id) });
+      const preview = await api.worktreeDiscardPreview(roomId, item.worktree.id);
+      const current = listed.current.get(item.worktree.id);
+      if (current?.discardable && sameCheckout(item, current)) setDiscarding({ item, preview });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -150,7 +170,14 @@ export function WorktreePanel({
     setBusy(true);
     setResult(undefined);
     try {
-      const response = await api.discardWorktree(roomId, item.worktree.id, preview.headCommit);
+      const response = item.legacyCheckout
+        ? await api.discardWorktree(
+            roomId,
+            item.worktree.id,
+            preview.headCommit,
+            item.legacyCheckout,
+          )
+        : await api.discardWorktree(roomId, item.worktree.id, preview.headCommit);
       setResult(
         [
           t("已丢弃并删除 {0}，丢掉 {1} 个提交。", {
@@ -287,6 +314,9 @@ export function WorktreePanel({
                     {item.activeInvocationIds.length > 0 && <span>{t("有任务占用")}</span>}
                     {item.removable && <span className="passed">{t("可清理")}</span>}
                   </div>
+                  {item.legacyCheckout && (
+                    <small>{t("旧版登记的目录不会自动清理。请房主核对路径后手动处理。")}</small>
+                  )}
                   {item.ignoredFiles && item.ignoredFiles.length > 0 && (
                     <small className="worktree-ignored">
                       {t("挡住清理的忽略文件：{0}", { 0: item.ignoredFiles.join(t("、")) })}

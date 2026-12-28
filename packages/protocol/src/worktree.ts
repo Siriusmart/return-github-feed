@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+const legacyCheckoutSchema = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/)
+  .optional();
+
 export const worktreeClaimSchema = z.object({
   repo: z.string().trim().min(1).max(4096),
   branch: z.string().trim().min(1).max(200),
@@ -47,6 +52,8 @@ export const managedWorktreeSchema = z.object({
       deleteBranch: z.boolean(),
       /** null 表示单独清理，旧的中断记录没有这一项。 */
       batchId: z.string().uuid().nullable().optional(),
+      /** 仅供核对房主上次手动选择的旧目录。不得用作自动续清的凭据。 */
+      legacyCheckout: legacyCheckoutSchema,
     })
     .optional(),
 });
@@ -69,6 +76,8 @@ export const worktreeDependenciesSchema = z.object({
 
 export const worktreeStatusSchema = z.object({
   worktree: managedWorktreeSchema,
+  /** 旧版登记没有独立标记，只有房主核对当前工作树后才能按本次看到的实例手动操作。 */
+  legacyCheckout: legacyCheckoutSchema,
   dirty: z.boolean(),
   untracked: z.boolean(),
   /** 有挡住清理的忽略文件。依赖目录、构建产物和只装着截图的根目录 output/ 不算 */
@@ -111,6 +120,7 @@ export const worktreeDiscardPreviewSchema = z.object({
 
 export const discardWorktreeRequestSchema = z.object({
   headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+  legacyCheckout: legacyCheckoutSchema,
 });
 
 export const worktreeCleanupEventSchema = z.object({

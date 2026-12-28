@@ -30,6 +30,7 @@ import {
   localAgentProviderSchema,
   repairWorktreeRequestSchema,
   discardWorktreeRequestSchema,
+  worktreeStatusSchema,
   restartLocalAgentRequestSchema,
   updateLocalAgentSettingsRequestSchema,
   updateRemoteAgentSettingsRequestSchema,
@@ -213,7 +214,10 @@ export type LocalRoomActions = {
     notice?: (roomId: string) => unknown;
     cleanup: (
       roomId: string,
-      input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
+      input: {
+        items: Array<{ id: string; headCommit: string; legacyCheckout?: string | undefined }>;
+        deleteBranch: boolean;
+      },
     ) => Promise<unknown>;
     configure: (roomId: string, autoCleanup: boolean) => void;
     request: (roomId: string, batchId: string) => boolean;
@@ -227,6 +231,7 @@ export type LocalRoomActions = {
       id: string,
       headCommit: string,
       by: string,
+      legacyCheckout?: string,
     ) => Promise<{ branch: string; discarded: string[] }>;
   };
   /** 本机房主校验（含本机密钥校验，或 --trust-loopback）；默认 checkLocalOwnerRequest */
@@ -721,6 +726,7 @@ export function registerLocalAgentRoutes(
               z.object({
                 id: z.string().uuid(),
                 headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+                legacyCheckout: worktreeStatusSchema.shape.legacyCheckout,
               }),
             )
             .min(1)
@@ -798,6 +804,7 @@ export function registerLocalAgentRoutes(
           id.data,
           input.data.headCommit,
           caller.kind === "device" ? `${caller.name}（房主设备）` : "本机房主",
+          input.data.legacyCheckout,
         );
         audit(
           request,

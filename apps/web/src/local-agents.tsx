@@ -124,6 +124,11 @@ export type RemoteJoinRequest = {
   model?: string;
 };
 
+type WorktreeCleanupInput = {
+  items: Array<{ id: string; headCommit: string; legacyCheckout?: string }>;
+  deleteBranch: boolean;
+};
+
 export type LocalAgentsState = {
   worktrees(
     roomId: string,
@@ -135,7 +140,7 @@ export type LocalAgentsState = {
   }>;
   cleanupWorktrees(
     roomId: string,
-    input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
+    input: WorktreeCleanupInput,
   ): Promise<{
     results: Array<{
       id: string;
@@ -156,6 +161,7 @@ export type LocalAgentsState = {
     roomId: string,
     id: string,
     headCommit: string,
+    legacyCheckout?: string,
   ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
   enabled: boolean | undefined;
@@ -745,10 +751,7 @@ export function useLocalAgents(
     [request],
   );
   const cleanupWorktrees = useCallback(
-    async (
-      roomId: string,
-      input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
-    ) => {
+    async (roomId: string, input: WorktreeCleanupInput) => {
       const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/cleanup`, {
         method: "POST",
         body: JSON.stringify(input),
@@ -796,10 +799,10 @@ export function useLocalAgents(
     [request],
   );
   const discardWorktree = useCallback(
-    async (roomId: string, id: string, headCommit: string) => {
+    async (roomId: string, id: string, headCommit: string, legacyCheckout?: string) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/discard`,
-        { method: "POST", body: JSON.stringify({ headCommit }) },
+        { method: "POST", body: JSON.stringify({ headCommit, legacyCheckout }) },
       );
       return response.json();
     },
