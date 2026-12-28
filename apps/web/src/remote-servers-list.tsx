@@ -445,16 +445,18 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
       (server.shownRoom ? server.rooms?.find((room) => room.id === server.shownRoom) : undefined) ??
       server.rooms?.find((room) => room.current);
     const roomId = server.shownRoom ?? currentRoom?.id;
-    const selected = server.legacySession
-      ? guest.find((entry) => entry.origin === server.origin && entry.room.id === roomId)?.room
-      : currentRoom;
-    const sessionId = selected?.sessions?.find((session) => session.current)?.id;
+    // 新建的会话还没同步、或超出摘要时，不能把实际选中的子会话当成主对话。
+    const legacy = server.legacySession;
+    const sessionId =
+      legacy && legacy.roomId === roomId
+        ? legacy.sessionId
+        : currentRoom?.sessions?.find((session) => session.current)?.id;
     return {
       origin: server.origin,
       ...(roomId ? { roomId } : {}),
       ...(sessionId ? { sessionId } : {}),
     };
-  }, [servers, guest]);
+  }, [servers]);
   useEffect(() => {
     if (!pendingSession) return;
     if (

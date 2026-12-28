@@ -1301,6 +1301,55 @@ describe("远程房间侧栏折叠子会话树", () => {
     expect(document.querySelector(".session-expand")).toBeNull();
   });
 
+  it("旧页选择摘要外会话不误标主对话，只在同房满额摘要补选中行，删除后不回填", async () => {
+    const { push, list } = installEmbedWithSessions();
+    const desktop = { ...list[0]!, rooms: [room("kx001", { current: true })] };
+    const legacySession = { roomId: "kx001", sessionId: subB };
+    const overflow = { ...sessions[2]!, title: "摘要外的旧会话" };
+    const summary = [
+      sessions[0]!,
+      ...Array.from({ length: 29 }, (_, i) => ({
+        ...sessions[1]!,
+        id: "11111111-2222-4333-8444-" + String(i).padStart(12, "0"),
+        title: "同步项 " + i,
+      })),
+    ];
+    const sync: GuestServer = {
+      origin,
+      key: "6c67d0d5187e",
+      host: desktop.host,
+      addedAt: new Date().toISOString(),
+      status: "ok",
+      pushMentions: true,
+      refreshedAt: new Date().toISOString(),
+      rooms: [{ id: "kx001", name: "测试", unread: false, sessions: summary }],
+    };
+    const local = {
+      ...installLocal([]).local,
+      ownerAccess: true,
+      guestRooms: { list: async () => [sync], mentions: async () => [] },
+    };
+    render(<SessionHarness local={local} />);
+    await act(async () => undefined);
+    push([{ ...desktop, legacySession }]);
+    const main = screen.getByRole("button", { name: "主对话" });
+    expect(main.getAttribute("aria-current")).toBe("false");
+    const selected = { ...desktop, legacySession: { ...legacySession, overflow } };
+    push([selected]);
+    expect(
+      screen.getByRole("button", { name: /^摘要外的旧会话/ }).getAttribute("aria-current"),
+    ).toBe("true");
+    expect(summary).toHaveLength(30);
+    const shorter = { ...sync, rooms: [{ ...sync.rooms[0]!, sessions: summary.slice(0, -1) }] };
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: shorter }));
+    expect(screen.queryByRole("button", { name: /^摘要外的旧会话/ })).toBeNull();
+    expect(main.getAttribute("aria-current")).toBe("false");
+    const cleared = { ...sync, rooms: [{ id: "kx001", name: "测试", unread: false }] };
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: cleared }));
+    push([selected]);
+    expect(document.querySelector(".session-expand")).toBeNull();
+  });
+
   it("有子会话时显示左侧展开箭头与缩进树；支持切换子会话、主对话、查看全部会话与新建，且访客菜单不展示归档和删除", async () => {
     const { show, push, list } = installEmbedWithSessions();
     const { local } = installLocal([]);

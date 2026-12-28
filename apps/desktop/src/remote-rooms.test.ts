@@ -48,6 +48,26 @@ describe("parseRoomsMessage：收得下的", () => {
     expect(fromRemote(line({ ...target, sessionId: "other" }))).toBeUndefined();
   });
 
+  it("旧页的摘要外会话只接收与选中 ID 相符的显示字段", () => {
+    const id = "11111111-2222-4333-8444-555555555555";
+    const target = { kind: "legacy-session", roomId: "build", sessionId: id };
+    const parse = (overflow: unknown) => fromRemote(line({ ...target, overflow }));
+    expect(parse({ id: "main" })).toEqual(target);
+    expect(parse({ id, title: 42 })).toEqual(target);
+    expect(parse({ id, title: "验\n收", action: "create" })).toEqual({
+      ...target,
+      overflow: {
+        id,
+        title: "验 收",
+        archived: false,
+        unread: false,
+        current: false,
+        firstSeq: 0,
+        latestSeq: 0,
+      },
+    });
+  });
+
   it("一份房间汇报：只留显示要用的字段，缺的按没有", () => {
     expect(
       fromRemote(

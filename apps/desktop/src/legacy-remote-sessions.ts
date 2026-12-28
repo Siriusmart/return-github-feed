@@ -8,7 +8,16 @@ import {
 /** 0.9.12 的 RoomWorkspace。只在对方页面内调用它原有的切换/打开弹窗方法。 */
 type LegacyWorkspace = {
   currentRoomId: string;
-  currentRoom?: { id: string; sessions?: { id: string }[] };
+  currentRoom?: {
+    id: string;
+    sessions?: {
+      id: string;
+      title: string;
+      archived: boolean;
+      firstSeq: number;
+      latestSeq: number;
+    }[];
+  };
   sessionNav: { id?: string; browse(trigger: HTMLElement): void; create(): void };
   switchSession(id?: string): void;
 };
@@ -30,7 +39,8 @@ function installLegacySessions() {
 
   const root = document.querySelector("section.workspace");
   const key = root && Object.keys(root).find((name) => name.startsWith("__reactProps$"));
-  if (!root || !key) return;
+  const shell = root?.parentElement;
+  if (!root || !key || !shell) return;
   type Child = { props?: { workspace?: LegacyWorkspace } };
   const active = () => {
     const children: Child[] | undefined = Reflect.get(root, key)?.children;
@@ -45,34 +55,59 @@ function installLegacySessions() {
   };
   if (!active()) return;
 
+  // 0.9.12 的 SessionDialog 是 workspace 的兄弟。只关它，不能误关别的表单。
+  type Panel = {
+    panel?: { roomId: string };
+    directory?: { room?: { id: string } };
+    close?: () => void;
+  };
+  const dialog = () => {
+    const children: { props?: Panel }[] | undefined = Reflect.get(shell, key)?.children;
+    if (!Array.isArray(children)) return;
+    for (const child of children) {
+      const props = child?.props;
+      if (
+        props?.panel?.roomId &&
+        props.panel.roomId === props.directory?.room?.id &&
+        typeof props.close === "function"
+      )
+        return { roomId: props.panel.roomId, close: props.close };
+    }
+  };
   let last: string | undefined;
   const report = () => {
     const view = active();
     if (!view || !root.isConnected) return;
     const roomId = view.currentRoomId;
     const sessionId = view.sessionNav.id ?? "main";
-    if (last === roomId + "/" + sessionId) return;
-    last = roomId + "/" + sessionId;
-    console.debug(
-      "[superhive-rooms] " + JSON.stringify({ kind: "legacy-session", roomId, sessionId }),
-    );
+    // 本机同步摘要只含前 30 项。超出时只补当前选中的这一项，不回传整间房。
+    const sessions = view.currentRoom?.id === roomId ? view.currentRoom.sessions : undefined;
+    const item =
+      sessionId !== "main" && Array.isArray(sessions) && sessions.length > 30
+        ? sessions.find((s) => s.id === sessionId)
+        : undefined;
+    const overflow = item && {
+      id: item.id,
+      title: item.title,
+      archived: item.archived,
+      firstSeq: item.firstSeq,
+      latestSeq: item.latestSeq,
+    };
+    const message = JSON.stringify({ kind: "legacy-session", roomId, sessionId, overflow });
+    if (last === message) return;
+    last = message;
+    console.debug("[superhive-rooms] " + message);
   };
+  // 菜单打开、异步新建同名会话都不会改变标题。弹窗从 shell 移除后读本次渲染的 ID。
+  const observer = new MutationObserver(report);
+  observer.observe(shell, { childList: true });
   const title = root.querySelector("#main-content .session-heading");
   if (title) {
-    new MutationObserver(report).observe(title, {
+    observer.observe(title, {
       childList: true,
       subtree: true,
       characterData: true,
     });
-    // 对方在会话弹窗里改选同名会话时，标题文字可能完全没变。
-    document.addEventListener(
-      "click",
-      (event) => {
-        if (event.target instanceof Element && event.target.closest(".session-row"))
-          requestAnimationFrame(report);
-      },
-      true,
-    );
   }
 
   // 同页跨房时 hash 先变，React 下一帧才画出目标房间。只处理最后一次点击，
@@ -83,13 +118,23 @@ function installLegacySessions() {
     const target = page.__superhiveSession;
     delete page.__superhiveSession;
     if (!target?.roomId) return;
+    const previous = dialog();
+    if (previous) {
+      const action = shell.querySelector(".session-dialog #session-create") ? "create" : "all";
+      previous.close();
+      if (previous.roomId === target.roomId && target.action === action) return;
+    }
     const deadline = performance.now() + 1500;
     const hash = "#" + target.roomId;
     let arrived = location.hash === hash;
     const select = () => {
       const view = active();
       if (!view || !root.isConnected || (arrived && location.hash !== hash)) return;
-      if (view.currentRoomId !== target.roomId || view.currentRoom?.id !== target.roomId) {
+      if (
+        view.currentRoomId !== target.roomId ||
+        view.currentRoom?.id !== target.roomId ||
+        (previous && dialog())
+      ) {
         arrived = location.hash === hash;
         if (arrived && performance.now() < deadline) frame = requestAnimationFrame(select);
         return;
@@ -98,6 +143,9 @@ function installLegacySessions() {
         const trigger = root.querySelector<HTMLElement>("#main-content .session-trigger");
         if (trigger) view.sessionNav.browse(trigger);
       } else if (target.action === "create") {
+        root
+          .querySelector<HTMLElement>("#main-content .session-trigger")
+          ?.focus({ preventScroll: true });
         view.sessionNav.create();
       } else if (
         target.sessionId === "main" ||
@@ -111,7 +159,14 @@ function installLegacySessions() {
     frame = requestAnimationFrame(select);
   };
   window.addEventListener("superhive:session", take);
-  window.addEventListener("superhive:jump", () => cancelAnimationFrame(frame));
+  window.addEventListener("hashchange", () => {
+    const previous = dialog();
+    if (previous && location.hash !== "#" + previous.roomId) previous.close();
+  });
+  window.addEventListener("superhive:jump", () => {
+    cancelAnimationFrame(frame);
+    dialog()?.close();
+  });
   report();
   take();
   return true;
@@ -127,6 +182,7 @@ export function remotePageSessions(
 ) {
   let mode: "initial" | "checking" | "native" | "legacy" = "initial";
   let pending: RemoteRoomsReport | undefined;
+  let installed = false;
   let selection: LegacySession | undefined;
   let timer: NodeJS.Timeout | undefined;
   function reset() {
@@ -143,10 +199,20 @@ export function remotePageSessions(
     reset();
     receive(report);
   }
+  // 控制台的选择回报可能先于执行结果到达。两者都到齐才信任这一页的兼容标识。
+  function confirm() {
+    if (!pending || !installed || !selection) return;
+    mode = "legacy";
+    clearTimeout(timer);
+    timer = undefined;
+    const report = pending;
+    pending = undefined;
+    receive(report);
+  }
   return {
     dispose: reset,
     get selection() {
-      return selection;
+      return mode === "legacy" ? selection : undefined;
     },
     rooms(report: RemoteRoomsReport) {
       if (report.rooms.some((room) => room.sessions)) reset();
@@ -154,28 +220,23 @@ export function remotePageSessions(
         mode = "checking";
         pending = report;
         timer = setTimeout(fallback, 1500);
-        void execute(legacySessionsScript).then((installed) => {
-          if (installed !== true) fallback();
+        void execute(legacySessionsScript).then((result) => {
+          if (mode !== "checking") return;
+          if (result !== true) return fallback();
+          installed = true;
+          confirm();
         }, fallback);
       } else if (mode === "checking") pending = report;
       else receive(report);
     },
-    select({ roomId, sessionId }: LegacySession) {
+    select({ roomId, sessionId, overflow }: LegacySession) {
       if (mode !== "checking" && mode !== "legacy") return;
-      selection = { roomId, sessionId };
-      if (pending) {
-        mode = "legacy";
-        clearTimeout(timer);
+      selection = { roomId, sessionId, ...(overflow ? { overflow } : {}) };
+      if (mode === "checking") return confirm();
+      timer ??= setTimeout(() => {
         timer = undefined;
-        const report = pending;
-        pending = undefined;
-        receive(report);
-      } else {
-        timer ??= setTimeout(() => {
-          timer = undefined;
-          push();
-        }, ROOMS_REPORT_MIN_GAP_MS);
-      }
+        push();
+      }, ROOMS_REPORT_MIN_GAP_MS);
     },
   };
 }

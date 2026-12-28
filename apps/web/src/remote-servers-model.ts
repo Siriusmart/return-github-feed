@@ -267,6 +267,13 @@ export function buildRemoteGroups(
       if (fallbackSessions && legacy?.roomId === room.id) {
         const selected = fallbackSessions.find((item) => item.id === legacy.sessionId);
         if (selected) selected.current = true;
+        // 仅在同步列表已达上限时临时展示当前项。不写回同步数据，也不能补回删空的列表。
+        else if (
+          !stale &&
+          fallbackSessions.length === 30 &&
+          legacy.overflow?.id === legacy.sessionId
+        )
+          fallbackSessions.push({ ...legacy.overflow, current: true });
       }
       return {
         kind: "remote",

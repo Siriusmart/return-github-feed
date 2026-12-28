@@ -419,6 +419,18 @@ describe("sanitizeRemoteServers", () => {
         },
       ])[0];
     expect(read()?.legacySession).toEqual(legacySession);
+    const id = "11111111-2222-4333-8444-555555555555";
+    const selection = { ...legacySession, sessionId: id };
+    const overflow = { id, title: "联调" };
+    expect(
+      read({ legacySession: { ...selection, overflow } })?.legacySession?.overflow,
+    ).toMatchObject(overflow);
+    expect(
+      read({ legacySession: { ...selection, overflow: { id: "main" } } })?.legacySession,
+    ).toEqual(selection);
+    expect(read({ legacySession: { ...legacySession, overflow } })?.legacySession).toEqual(
+      legacySession,
+    );
     expect(read({ open: false })?.legacySession).toBeUndefined();
     expect(read({ rooms: [{ ...room, id: "build" }] })?.legacySession).toBeUndefined();
     expect(

@@ -273,7 +273,7 @@ export type DesktopRemoteServer = {
   /** 正显示在主窗口右边的是哪个房间（对方页面地址里的） */
   shownRoom?: string;
   /** 旧页面不会汇报会话列表，桌面端只确认了它当前选中的房间和会话。 */
-  legacySession?: { roomId: string; sessionId: string };
+  legacySession?: { roomId: string; sessionId: string; overflow?: DesktopRemoteSession };
   /** 对方 Hive 的名字；没有就只显示地址 */
   name?: string;
   /** 对方页面上次汇报的房间；窗口没开着时是上次的 */
@@ -837,7 +837,7 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
     if (typeof server.origin !== "string" || !/^https?:\/\//.test(server.origin)) return [];
     const rooms = Array.isArray(server.rooms) ? sanitizeRemoteRooms(server.rooms) : [];
     const legacy = plain(server.legacySession);
-    const legacySession =
+    const legacySession: DesktopRemoteServer["legacySession"] =
       server.open === true &&
       !rooms.some((room) => room.sessions) &&
       typeof legacy?.roomId === "string" &&
@@ -846,6 +846,10 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
       REMOTE_SESSION_ID.test(legacy.sessionId)
         ? { roomId: legacy.roomId, sessionId: legacy.sessionId.toLowerCase() }
         : undefined;
+    if (legacySession && legacySession.sessionId !== "main" && legacy?.overflow) {
+      const overflow = sanitizeRemoteSessions([legacy.overflow])?.[0];
+      if (overflow?.id === legacySession.sessionId) legacySession.overflow = overflow;
+    }
     return [
       {
         origin: server.origin,

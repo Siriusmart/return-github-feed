@@ -17,9 +17,28 @@ function fixture() {
       sessionNav.id = id;
     }),
   };
-  const trigger = {};
+  const trigger = { focus: vi.fn() };
+  const dialogs: {
+    props: { panel: { roomId: string }; directory: { room: { id: string } }; close: () => void };
+  }[] = [];
+  let creating = false;
+  const shell = {
+    __reactProps$test: { children: dialogs },
+    querySelector: (query: string) => (query.endsWith("#session-create") && creating ? {} : null),
+  };
+  const open = (create = false) => {
+    creating = create;
+    const roomId = view.currentRoomId;
+    const close = vi.fn(() => {
+      dialogs.length = 0;
+    });
+    dialogs.push({ props: { panel: { roomId }, directory: { room: { id: roomId } }, close } });
+    return close;
+  };
+  const observers = new Map<unknown, () => void>();
   const root = {
     isConnected: true,
+    parentElement: shell,
     __reactProps$test: { children: [null, { props: { workspace: view } }] },
     querySelector: (query: string) => (query.endsWith(".session-trigger") ? trigger : null),
   };
@@ -41,6 +60,7 @@ function fixture() {
       "CustomEvent",
       "requestAnimationFrame",
       "cancelAnimationFrame",
+      "MutationObserver",
       "console",
       script,
     )(
@@ -53,6 +73,12 @@ function fixture() {
         return next;
       },
       (key: number) => frames.delete(key),
+      class {
+        constructor(readonly notify: () => void) {}
+        observe(target: unknown) {
+          observers.set(target, this.notify);
+        }
+      },
       {
         debug: (message: string) =>
           reports.push(
@@ -72,6 +98,8 @@ function fixture() {
     location,
     root,
     trigger,
+    open,
+    changed: () => observers.get(shell)?.(),
     tick,
     reports,
     send,
@@ -114,6 +142,65 @@ describe("旧页面的会话兼容", () => {
     f.send({ roomId: "build", action: "create" });
     f.tick();
     expect(f.view.sessionNav.create).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("跨房及同房切换先关闭会话弹窗，纯房间跳转也关闭（新建 %s）", (create) => {
+    const f = fixture();
+    f.install();
+    const close = f.open(create);
+    f.location.hash = "#zbot";
+    f.send({ roomId: "zbot", sessionId: sub });
+    expect(close).toHaveBeenCalledOnce();
+    f.view.currentRoomId = f.view.currentRoom.id = "zbot";
+    f.tick();
+    expect(f.view.switchSession).toHaveBeenCalledWith(sub);
+    const same = f.open(create);
+    f.send({ roomId: "zbot", sessionId: "main" });
+    f.tick();
+    expect(same).toHaveBeenCalledOnce();
+    expect(f.view.switchSession).toHaveBeenLastCalledWith(undefined);
+    const plain = f.open(create);
+    f.location.hash = "#build";
+    f.page.dispatchEvent(new Event("hashchange"));
+    expect(plain).toHaveBeenCalledOnce();
+  });
+
+  it("再次打开同一弹窗会收起，换一个操作先卸载原来的表单", () => {
+    const f = fixture();
+    f.install();
+    const close = f.open(true);
+    f.send({ roomId: "build", action: "create" });
+    f.tick();
+    expect(close).toHaveBeenCalledOnce();
+    expect(f.view.sessionNav.create).not.toHaveBeenCalled();
+    const browse = f.open(false);
+    f.send({ roomId: "build", action: "create" });
+    f.tick();
+    expect(browse).toHaveBeenCalledOnce();
+    expect(f.view.sessionNav.create).toHaveBeenCalledOnce();
+    expect(f.trigger.focus).toHaveBeenCalledOnce();
+  });
+
+  it("同名菜单和异步新建均在弹窗卸载后按 ID 回报，超过摘要上限只带选中项", () => {
+    const f = fixture();
+    f.view.sessionNav.id = sub;
+    f.install();
+    f.view.sessionNav.id = other;
+    f.changed();
+    f.changed();
+    expect(f.reports).toHaveLength(2);
+    expect(f.reports[1]).toEqual({ kind: "legacy-session", roomId: "build", sessionId: other });
+    const id = "11111111-2222-4333-8444-555555555555";
+    f.view.currentRoom.sessions.push(
+      ...Array.from({ length: 28 }, (_, i) => ({ id: String(i), title: "其它" })),
+      { id, title: "同名" },
+    );
+    f.view.sessionNav.id = id;
+    f.changed();
+    expect(f.reports.at(-1)).toMatchObject({ sessionId: id, overflow: { id, title: "同名" } });
+    f.view.currentRoom.sessions.pop();
+    f.changed();
+    expect(f.reports.at(-1)).not.toHaveProperty("overflow");
   });
 
   it("跨房等到页面切完，只接最后一次点击，已删除的 ID、已卸载的页面不跳", () => {
@@ -203,7 +290,24 @@ describe("桌面端按页面识别会话能力", () => {
     }
   });
 
-  it("新版或刷新跳过探测，探测异常和超时也仍交付房间", async () => {
+  it("早到的选择只在当前页面探测成功时交付，使用最后一次选择和房间报告", async () => {
+    const receive = vi.fn(),
+      push = vi.fn();
+    const page = remotePageSessions(async () => true, receive, push);
+    page.rooms(first);
+    page.select(selection);
+    page.rooms(second);
+    const latest = { ...selection, sessionId: other };
+    page.select(latest);
+    expect(page.selection).toBeUndefined();
+    expect(receive).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(page.selection).toEqual(latest);
+    expect(receive.mock.calls).toEqual([[second]]);
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("新版或刷新跳过探测，早到的选择不能让探测失败或超时的页面启用兼容", async () => {
     vi.useFakeTimers();
     try {
       const receive = vi.fn(),
@@ -213,6 +317,7 @@ describe("桌面端按页面识别会话能力", () => {
       expect(execute).not.toHaveBeenCalled();
       const old = remotePageSessions(execute, receive, push);
       old.rooms(first);
+      old.select(selection);
       old.dispose();
       old.select(selection);
       await Promise.resolve();
@@ -226,6 +331,7 @@ describe("桌面端按页面识别会话能力", () => {
       ]) {
         const page = remotePageSessions(run, receive, push);
         page.rooms(second);
+        page.select(selection);
         await vi.runAllTimersAsync();
         page.select(selection);
         expect(page.selection).toBeUndefined();
