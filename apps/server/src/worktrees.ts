@@ -150,6 +150,17 @@ export type WorktreeCleanupBatch = {
   results?: Array<{ path: string; removed: boolean; branchDeleted?: boolean; error?: string }>;
 };
 
+type RemovalResult = { removed: true; branchDeleted: boolean; branchError?: string };
+
+function successfulRemoval(path: string, result: RemovalResult) {
+  return {
+    path,
+    removed: true,
+    branchDeleted: result.branchDeleted,
+    ...(result.branchError ? { error: result.branchError } : {}),
+  };
+}
+
 /** 单条 git 命令的时限：建、删任务目录这类写操作在大仓库上可能要十几秒 */
 const GIT_TIMEOUT_MS = 20_000;
 
@@ -404,6 +415,57 @@ async function commit(repo: string, ref: string): Promise<string> {
   return (await git(repo, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`])).trim();
 }
 
+/**
+ * 只验证目标引用，不写入提交。prepare 成功后 Git 会锁住该引用，直到 abort 或管道关闭。
+ * 仅在删除前的短窗口持锁。若目标已经移动、被占用或 Git 不支持事务，本次放弃清理。
+ */
+async function withVerifiedTarget<T>(
+  record: ManagedWorktree,
+  target: string,
+  run: (held: () => boolean) => Promise<T>,
+): Promise<T> {
+  const unsafe = () =>
+    new HiveError("WORKTREE_UNSAFE", serverText("error.worktree.unsafe", { path: record.path }));
+  if (record.target.includes("\0") || !/^[0-9a-f]+$/.test(target)) throw unsafe();
+  const child = gitProcess(record.repo, [
+    "-c",
+    "core.filesRefLockTimeout=0",
+    "update-ref",
+    "--stdin",
+    "-z",
+  ]);
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const held = () =>
+    child.exitCode === null && child.signalCode === null && !child.killed && child.stdin.writable;
+  child.stderr.resume();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const fail = () => reject(unsafe());
+      timer = setTimeout(fail, GIT_TIMEOUT_MS);
+      child.on("error", fail);
+      child.stdin.on("error", fail);
+      child.once("close", fail);
+      let reply = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        reply += chunk;
+        if (reply.length > 1024) fail();
+        else if (/^start: ok\r?\nprepare: ok\r?\n$/.test(reply)) resolve();
+      });
+      child.stdin.write(`start\0verify refs/heads/${record.target}\0${target}\0prepare\0`);
+    });
+    clearTimeout(timer);
+    if (!held()) throw unsafe();
+    return await run(held);
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end("abort\0");
+    const timeout = setTimeout(() => child.kill(), GIT_TIMEOUT_MS);
+    await closed;
+    clearTimeout(timeout);
+  }
+}
+
 export async function worktreeRepository(workspace: string): Promise<Repository> {
   try {
     const cwd = await realpath(workspace);
@@ -606,6 +668,16 @@ async function workspacePath(workspace: string): Promise<string | undefined> {
 function containsWorkspace(directory: string, workspace: string): boolean {
   const relative = path.relative(directory, workspace);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function pathMissing(directory: string): Promise<boolean> {
+  try {
+    await lstat(directory);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
 }
 
 /** 尚未合入、但能确认后整条丢弃：目录完好、干净、没有任务占用（是否还在装依赖由调用方再看） */
@@ -972,6 +1044,13 @@ export class WorktreeManager {
           snapshot?.repository.target ?? record.target,
           snapshot,
         );
+        if (
+          (status.missing || status.error) &&
+          record.pendingRemoval &&
+          !this.writes.has(record.id)
+        ) {
+          if (await this.reconcileRemoval(record)) continue;
+        }
         statuses.push(status);
         // 被换了分支的目录：不清理，只在白板上提示房主
         if (status.branchSwitched) this.markSwitched(record, status.branchSwitched.current);
@@ -1043,6 +1122,12 @@ export class WorktreeManager {
       if (this.closed) return;
       await this.resumeRemoval(record);
     }
+    // 本轮因占用、开关或 Git 锁未能续清的项目仍由续清逻辑接管，原批次不能再次删除或提前报失败。
+    const recovering = new Map<string, string>();
+    for (const record of this.allRecords()) {
+      const batch = this.pendingBatch(record);
+      if (batch) recovering.set(record.id, batch.id);
+    }
     const pending = this.options.database
       .connection()
       .prepare(
@@ -1056,15 +1141,18 @@ export class WorktreeManager {
       batch.state = "running";
       this.saveBatch(batch);
       batch.results ??= [];
+      const waiting = batch.items.some((item) => recovering.get(item.id) === batch.id);
       for (const item of batch.items) {
         if (this.closed) return;
+        if (recovering.get(item.id) === batch.id) continue;
+        if (batch.results.some((result) => result.path === item.path)) continue;
         if (batch.automatic && !this.autoCleanup(batch.roomId)) {
+          if (waiting) continue batches;
           batch.automatic = false;
           batch.state = "available";
           this.saveBatch(batch);
           break;
         }
-        if (batch.results.some((result) => result.path === item.path)) continue;
         try {
           const result = await this.remove(item.repo, {
             path: item.path,
@@ -1073,12 +1161,7 @@ export class WorktreeManager {
             batchId: batch.id,
             automatic: batch.automatic,
           });
-          batch.results.push({
-            path: item.path,
-            removed: true,
-            branchDeleted: result.branchDeleted,
-            ...(result.branchError ? { error: result.branchError } : {}),
-          });
+          batch.results.push(successfulRemoval(item.path, result));
         } catch (error) {
           if (!this.cleanupBatch(batch.id)) continue batches;
           // 扫描后临时被占用或关闭了开关。下次符合条件时按房间当时的设置重新处理。
@@ -1097,11 +1180,63 @@ export class WorktreeManager {
         }
         if (!this.saveBatch(batch)) continue batches;
       }
-      if (batch.state === "available") continue;
+      if (waiting || batch.state === "available") continue;
       batch.state = "completed";
       this.saveBatch(batch);
       this.options.onCleanup?.(batch);
     }
+  }
+
+  /**
+   * Git 已移除目录、释放登记前服务退出。只核销登记，绝不重发删除命令。
+   * 手动保留分支时即便自动清理关闭也要收尾，不能把保留的分支当作目录损坏。
+   */
+  private async reconcileRemoval(record: ManagedWorktree): Promise<boolean> {
+    const pending = record.pendingRemoval;
+    if (!pending || !interruptedRemoval(record, pending.headCommit)) return false;
+    return this.serial(record.repo, "reconcile", async () => {
+      if (!this.stillRegistered(record)) return false;
+      let branchDeleted: boolean;
+      try {
+        if (!(await pathMissing(record.path))) return false;
+        const repository = await worktreeRepository(record.repo);
+        if (
+          repository.repo !== record.repo ||
+          repository.commonDir !== record.commonDir ||
+          repository.target !== record.target
+        )
+          return false;
+        const { checkouts, tips } = await this.buildSnapshot(repository);
+        if (checkouts.some((entry) => entry.path === record.path || entry.branch === record.branch))
+          return false;
+        const tip = tips.get(`refs/heads/${record.branch}`);
+        if (tip !== undefined && tip !== pending.headCommit) return false;
+        branchDeleted = tip === undefined;
+        if (!(await pathMissing(record.path))) return false;
+      } catch {
+        // 无法核实实际状态，保留原登记，等后续扫描再处理。
+        return false;
+      }
+      if (
+        this.closed ||
+        !this.stillRegistered(record) ||
+        this.dependencyJobs.has(record.id) ||
+        this.options.activeInvocations(record).length
+      )
+        return false;
+      this.finishRemoval(record, false, {
+        removed: true,
+        branchDeleted,
+        ...(pending.deleteBranch && !branchDeleted
+          ? {
+              branchError: zhText(
+                serverText("error.worktree.branchRetained", { branch: record.branch }),
+              ),
+            }
+          : {}),
+      });
+      return true;
+    });
   }
 
   /** 续清同样受当前开关、工作区和占用限制，只继续原登记和原提交上的清理（#4274）。 */
@@ -1525,10 +1660,52 @@ export class WorktreeManager {
     );
   }
 
-  private finishRemoval(record: ManagedWorktree, missing = false): RemovedWorktree {
-    delete record.pendingRemoval;
+  private pendingBatch(record: ManagedWorktree): WorktreeCleanupBatch | undefined {
+    const pending = record.pendingRemoval;
+    if (!pending || pending.batchId === null || !interruptedRemoval(record, pending.headCommit))
+      return;
+    // 旧版没有记录批次号，只能在唯一匹配的执行中批次里补记。
+    const candidates = pending.batchId
+      ? [this.cleanupBatch(pending.batchId)]
+      : this.roomBatches(record.roomId);
+    const matches = candidates.filter(
+      (batch) =>
+        batch &&
+        (batch.state === "running" || (pending.batchId && batch.state === "queued")) &&
+        batch.roomId === record.roomId &&
+        batch.ownerName === record.ownerName &&
+        batch.items.some(
+          (item) =>
+            item.id === record.id &&
+            item.repo === record.repo &&
+            item.path === record.path &&
+            item.branch === record.branch &&
+            item.headCommit === pending.headCommit,
+        ),
+    );
+    const batch = matches[0];
+    if (matches.length !== 1 || !batch || batch.results?.some((item) => item.path === record.path))
+      return;
+    return batch;
+  }
+
+  private finishRemoval(
+    record: ManagedWorktree,
+    missing = false,
+    result?: RemovalResult,
+  ): RemovedWorktree {
     this.invalidate(record.id);
     this.options.database.connection().transaction(() => {
+      // 与释放登记一起提交，重启后原批次不会把已删除的目录再次记成失败。
+      const batch = this.pendingBatch(record);
+      if (batch && (result || missing)) {
+        batch.results ??= [];
+        batch.results.push(
+          successfulRemoval(record.path, result ?? { removed: true, branchDeleted: true }),
+        );
+        this.saveBatch(batch);
+      }
+      delete record.pendingRemoval;
       this.options.database
         .connection()
         .prepare("INSERT INTO managed_worktree_removals (id, repo, record) VALUES (?, ?, ?)")
@@ -2137,14 +2314,7 @@ export class WorktreeManager {
     expectedTarget: string,
     snapshot?: RepositorySnapshot,
   ): Promise<boolean> {
-    const present = await lstat(record.path).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      },
-    );
-    if (present) return false;
+    if (!(await pathMissing(record.path))) return false;
     const repository =
       snapshot && snapshot.repository.repo === record.repo
         ? snapshot.repository
@@ -2904,7 +3074,7 @@ export class WorktreeManager {
       automatic?: boolean;
       resume?: boolean;
     },
-  ): Promise<{ removed: true; branchDeleted: boolean; branchError?: string }> {
+  ): Promise<RemovalResult> {
     this.assertWritable();
     const expected = input.expected ?? this.allRecords().find((item) => item.path === input.path);
     const repository = await worktreeRepository(workspace);
@@ -2953,73 +3123,88 @@ export class WorktreeManager {
         const target = await commit(record.repo, `refs/heads/${record.target}`);
         if (!(await this.merged(record, { tip, target })).merged) throw unsafe();
         const paths = input.automatic ? await this.workspacePaths() : undefined;
-        const changes = await this.changes(record.path, !!pending);
-        // Git 本身不拦忽略文件。身份复查之后再查一次，随后同步核对当前登记、占用和开关。
-        if (
-          changes.dirty ||
-          changes.untracked ||
-          !changes.matches(record.branch, tip) ||
-          changes.ignoredFiles.length ||
-          !this.stillRegistered(record) ||
-          (input.batchId && !this.cleanupBatch(input.batchId)) ||
-          this.dependencyJobs.has(record.id) ||
-          this.options.activeInvocations(record).length !== 0 ||
-          (paths && !this.canAutoRemove(record, tip, paths))
-        )
-          throw unsafe();
-        // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
-        record.pendingRemoval = {
-          roomId: record.roomId,
-          branch: record.branch,
-          headCommit: tip,
-          deleteBranch: input.deleteBranch !== false,
+        // 在申请目标锁前先确认文件状态，避免让耗时的合入计算、工作区解析阻塞主仓写入。
+        // 申请期间也可能出现 .env 等 Git 默认可删的文件，拿到锁后连同当前登记再查一遍。
+        const recheck = async () => {
+          const changes = await this.changes(record.path, !!pending);
+          if (
+            changes.dirty ||
+            changes.untracked ||
+            !changes.matches(record.branch, tip) ||
+            changes.ignoredFiles.length ||
+            !this.stillRegistered(record) ||
+            (input.batchId && !this.cleanupBatch(input.batchId)) ||
+            this.dependencyJobs.has(record.id) ||
+            this.options.activeInvocations(record).length !== 0 ||
+            (paths && !this.canAutoRemove(record, tip, paths))
+          )
+            throw unsafe();
+          return changes;
         };
-        record.phase = "removing";
-        this.save(record);
-        try {
-          // 上次没删完的目录里缺的文件会被 git 当成改动而拒绝；上面已确认只缺了已跟踪的文件，可以强制删
-          await git(record.repo, [
-            "worktree",
-            "remove",
-            ...(pending && changes.missingTracked ? ["--force"] : []),
-            "--",
-            record.path,
-          ]);
-        } catch (error) {
-          if (this.stillRegistered(record)) {
-            record.phase = "error";
-            this.save(record);
-          }
-          throw error;
-        }
-        let branchDeleted = false;
-        let branchError: string | undefined;
-        if (input.deleteBranch !== false) {
+        await recheck();
+        const result = await withVerifiedTarget(record, target, async (held) => {
+          const changes = await recheck();
+          if (!held()) throw unsafe();
+          // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
+          record.pendingRemoval =
+            input.resume && pending
+              ? pending
+              : {
+                  roomId: record.roomId,
+                  branch: record.branch,
+                  headCommit: tip,
+                  deleteBranch: input.deleteBranch !== false,
+                  batchId: input.batchId ?? null,
+                };
+          record.phase = "removing";
+          this.save(record);
           try {
-            if (
-              (await commit(record.repo, `refs/heads/${record.branch}`)) !== tip ||
-              !this.stillRegistered(record)
-            ) {
-              branchError = zhText(serverText("error.worktree.identity", { path: record.path }));
-            } else {
-              const deletion = await worktreeGit(record.repo, [
-                "branch",
-                "-d",
-                "--",
-                record.branch,
-              ]);
-              branchDeleted = deletion.code === 0;
-              if (!branchDeleted)
-                branchError = zhText(
-                  serverText("error.worktree.branchRetained", { branch: record.branch }),
-                );
-            }
+            // 上次没删完的目录里缺的文件会被 git 当成改动而拒绝；上面已确认只缺了已跟踪的文件，可以强制删
+            await git(record.repo, [
+              "worktree",
+              "remove",
+              ...(pending && changes.missingTracked ? ["--force"] : []),
+              "--",
+              record.path,
+            ]);
           } catch (error) {
-            branchError = error instanceof Error ? error.message : String(error);
+            if (this.stillRegistered(record)) {
+              record.phase = "error";
+              this.save(record);
+            }
+            throw error;
           }
-        }
-        if (this.stillRegistered(record)) this.finishRemoval(record);
-        return { removed: true, branchDeleted, ...(branchError ? { branchError } : {}) };
+          let branchDeleted = false;
+          let branchError: string | undefined;
+          if (input.deleteBranch !== false) {
+            try {
+              if (
+                (await commit(record.repo, `refs/heads/${record.branch}`)) !== tip ||
+                !held() ||
+                !this.stillRegistered(record)
+              ) {
+                branchError = zhText(serverText("error.worktree.identity", { path: record.path }));
+              } else {
+                const deletion = await worktreeGit(record.repo, [
+                  "branch",
+                  "-d",
+                  "--",
+                  record.branch,
+                ]);
+                branchDeleted = deletion.code === 0;
+                if (!branchDeleted)
+                  branchError = zhText(
+                    serverText("error.worktree.branchRetained", { branch: record.branch }),
+                  );
+              }
+            } catch (error) {
+              branchError = error instanceof Error ? error.message : String(error);
+            }
+          }
+          return { removed: true as const, branchDeleted, ...(branchError ? { branchError } : {}) };
+        });
+        if (this.stillRegistered(record)) this.finishRemoval(record, false, result);
+        return result;
       });
     });
   }

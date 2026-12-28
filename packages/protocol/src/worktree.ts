@@ -43,6 +43,8 @@ export const managedWorktreeSchema = z.object({
       branch: z.string(),
       headCommit: z.string(),
       deleteBranch: z.boolean(),
+      /** null 表示单独清理，旧的中断记录没有这一项。 */
+      batchId: z.string().uuid().nullable().optional(),
     })
     .optional(),
 });
