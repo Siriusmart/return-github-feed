@@ -83,16 +83,36 @@ const allowMotion = () =>
   window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
 
 // HTTP 200 也可能缓存了无法解码的图片。只给失败的素材换地址，退出房间再进也沿用新地址。
-const sceneryRetries = new Map<string, number>();
-function loadSceneryImage(image: HTMLImageElement, asset: string, fail: () => void) {
-  const retry = sceneryRetries.get(asset);
+const sceneryRequests = new Map<string, { retry: number }>();
+function loadSceneryImage(
+  image: HTMLImageElement,
+  asset: string,
+  ready: () => void,
+  fail: () => void,
+) {
+  const request = { retry: sceneryRequests.get(asset)?.retry ?? 0 };
+  sceneryRequests.set(asset, request);
   const url = new URL(asset, document.baseURI);
-  if (retry) url.searchParams.set("retry", String(retry));
-  image.onerror = () => {
-    if (sceneryRetries.get(asset) === retry) {
-      sceneryRetries.set(asset, Math.max((retry ?? 0) + 1, Date.now()));
+  if (request.retry) url.searchParams.set("retry", String(request.retry));
+  const failed = () => {
+    image.onload = image.onerror = null;
+    // 退出后仍要记住损坏的缓存，但旧请求不能覆盖同一素材的新结果。
+    if (sceneryRequests.get(asset) === request) {
+      request.retry = Math.max(request.retry + 1, Date.now());
     }
     fail();
+  };
+  image.onerror = failed;
+  image.onload = async () => {
+    image.onload = image.onerror = null;
+    // 截断的 WebP 也可能触发 load，等整张图可以绘制再切换。
+    try {
+      if (image.decode) await image.decode();
+    } catch {
+      failed();
+      return;
+    }
+    ready();
   };
   image.src = url.href;
 }
@@ -110,17 +130,19 @@ function useScenery(dark: boolean, large: boolean) {
   useEffect(() => {
     const room = new Image();
     const atlas = new Image();
+    let active = true;
     let loaded = 0;
     const ready = () => {
-      if (++loaded === 2) setImages({ room, atlas, large });
+      if (active && ++loaded === 2) setImages({ room, atlas, large });
     };
-    room.onload = atlas.onload = ready;
-    const fail = () => setFailed(true);
+    const fail = () => {
+      if (active) setFailed(true);
+    };
     setFailed(false);
-    loadSceneryImage(room, large ? (dark ? duskHall : hall) : dark ? night : daylight, fail);
-    loadSceneryImage(atlas, dark ? duskBees : bees, fail);
+    loadSceneryImage(room, large ? (dark ? duskHall : hall) : dark ? night : daylight, ready, fail);
+    loadSceneryImage(atlas, dark ? duskBees : bees, ready, fail);
     return () => {
-      room.onload = atlas.onload = room.onerror = atlas.onerror = null;
+      active = false;
     };
   }, [dark, large, revision]);
   return { scene, failed, retry: () => retry((n) => n + 1) };
@@ -505,6 +527,8 @@ function useCamera(
       const short = area.clientHeight < 225;
       setLayout(short ? "short" : area.clientWidth < 640 ? "compact" : "wide");
       if (overview) fitOverview(area);
+      const focused = area.ownerDocument.activeElement;
+      if (focused instanceof HTMLElement && area.contains(focused)) revealStation(area, focused);
     };
     fit();
     if (typeof ResizeObserver === "undefined") return;

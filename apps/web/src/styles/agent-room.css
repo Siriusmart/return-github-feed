@@ -133,7 +133,6 @@
   left: var(--x);
   top: var(--y);
   width: var(--size);
-  z-index: var(--order);
   aspect-ratio: 1;
   pointer-events: none;
 }
@@ -155,6 +154,31 @@
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+/* 工位本身不建层叠上下文。座位图像、点击区和圆桌按深度排列。 */
+.office-coffee,
+.office-screen .office-art,
+.office-screen::before {
+  z-index: var(--order);
+}
+.agent-room[data-directory="false"] {
+  .office-screen::before,
+  .office-screen:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .office-tag {
+    z-index: calc(var(--order) + 1);
+  }
+  /* 只把 base.css 的键盘标记画到前面，不拦截相邻工位的提醒。 */
+  .office-screen::after {
+    z-index: 1000;
+    background: inherit;
+    outline: inherit;
+    outline-offset: inherit;
+    pointer-events: none;
+  }
 }
 .office-tag {
   position: absolute;
@@ -311,7 +335,6 @@
     aspect-ratio: auto;
     min-width: 0;
     border-bottom: 1px solid var(--rim);
-    z-index: auto;
   }
   .office-screen {
     position: static;
@@ -343,7 +366,6 @@
     top: var(--y);
     width: var(--size);
     height: var(--size);
-    z-index: var(--order);
   }
   .office-station .office-tag {
     position: static;

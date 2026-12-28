@@ -341,6 +341,72 @@ describe("3D 房间操作与绘制", () => {
     );
   });
 
+  it.each([0, 1])("素材 %i 在离开房间后才报错，首次重进直接绕过损坏的缓存", (bad) => {
+    const images = captureImages();
+    const good = 1 - bad;
+    renderRoom(data()).unmount();
+    fireEvent.error(images[bad]!);
+    const reopened = renderRoom(data());
+    expect(images[bad + 2]!.src).not.toBe(images[bad]!.src);
+    expect(images[good + 2]!.src).toBe(images[good]!.src);
+    fireEvent.load(images[2]!);
+    fireEvent.load(images[3]!);
+    expect(reopened.container.querySelector(".agent-room")?.getAttribute("data-scenery")).toBe(
+      "ready",
+    );
+  });
+
+  it.each([0, 1])("素材 %i 触发 load 但解码失败，保留名单和重试入口", async (bad) => {
+    const images = captureImages();
+    const good = 1 - bad;
+    const view = renderRoom(data());
+    const scene = () => view.container.querySelector<HTMLElement>(".agent-room")!.dataset.scenery;
+    images[bad]!.decode = vi.fn().mockRejectedValue(new Error("truncated WebP"));
+    await act(async () => {
+      fireEvent.load(images[good]!);
+      fireEvent.load(images[bad]!);
+    });
+    expect(scene()).toBe("error");
+    expect(view.container.querySelector(".office-avatar")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(images[bad + 2]!.src).not.toBe(images[bad]!.src);
+    expect(images[good + 2]!.src).toBe(images[good]!.src);
+    let decoded!: () => void;
+    images[bad + 2]!.decode = () =>
+      new Promise((resolve) => {
+        decoded = resolve;
+      });
+    fireEvent.load(images[good + 2]!);
+    fireEvent.load(images[bad + 2]!);
+    expect(scene()).toBe("loading");
+    await act(async () => decoded());
+    expect(scene()).toBe("ready");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("重进后旧请求才解码失败，不改变新房间或已经可用的地址", async () => {
+    const images = captureImages();
+    const first = renderRoom(data());
+    let fail!: () => void;
+    images[0]!.decode = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          fail = () => reject(new Error("stale image"));
+        }),
+    );
+    fireEvent.load(images[0]!);
+    expect(images[0]!.decode).toHaveBeenCalledOnce();
+    first.unmount();
+    const second = renderRoom(data());
+    fireEvent.load(images[2]!);
+    fireEvent.load(images[3]!);
+    await act(async () => fail());
+    expect(screen.queryByRole("alert")).toBeNull();
+    second.unmount();
+    renderRoom(data());
+    expect(images[4]!.src).toBe(images[2]!.src);
+  });
+
   it("矮屏已在全景档再次复位，第一只蜂仍在可见区域", () => {
     const view = renderRoom(data());
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
@@ -387,6 +453,32 @@ describe("3D 房间操作与绘制", () => {
     area.scrollLeft = area.scrollTop = 0;
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     check();
+  });
+
+  it("改变窗口大小后，仍将键盘选中的工位留在视口里", () => {
+    let resize!: () => void;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(update: () => void) {
+          resize = update;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const view = renderRoom(data());
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 680 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 680, 300));
+    seat.focus();
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(45, 440 - area.scrollTop, 56, 56),
+    );
+    act(() => resize());
+    expect(document.activeElement).toBe(seat);
+    expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(300);
   });
 
   it("空房和筛选无匹配时，提示独立于可平移和缩放的楼层", () => {
