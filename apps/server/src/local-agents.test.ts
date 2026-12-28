@@ -2678,6 +2678,78 @@ describe("local agent routes", () => {
     },
   );
 
+  it.each(["global", "trusted project", "unreadable"])(
+    "rejects creation and member writes when the Codex default cannot be read (%s)",
+    async (where) => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-invalid-default-")));
+      const cwd = path.join(home, "project");
+      const user = path.join(home, ".codex/config.toml");
+      const project = path.join(cwd, ".codex/config.toml");
+      mkdirSync(path.dirname(user));
+      mkdirSync(path.dirname(project), { recursive: true });
+      mkdirSync(path.join(cwd, ".git"));
+      const expectedDefaultModel = where === "trusted project" ? "astra" : null;
+      if (expectedDefaultModel)
+        writeFileSync(
+          user,
+          `model="astra"\n[projects.${JSON.stringify(cwd)}]\ntrust_level="trusted"\n`,
+        );
+      const { app, owner, spawner } = await setup({
+        home: () => home,
+        readCliEffort: (provider, options) =>
+          readCliEffort(provider, { ...options, env: {}, codexSystemDir: home }),
+        listModels: async () => ({
+          source: "runtime",
+          models: [{ id: "astra", isDefault: true, efforts: ["high", "ultra"] }],
+          efforts: ["high", "ultra"],
+        }),
+      });
+      const create = (name: string) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/agents",
+          headers: owner,
+          payload: {
+            provider: "codex",
+            access: "workspace",
+            cwd,
+            name,
+            effort: "high",
+            expectedDefaultModel,
+          },
+        });
+      const original = await create("first");
+      expect(original.statusCode).toBe(201);
+      const url = "/api/local/agents/" + original.json().agent.id;
+      const save = () =>
+        app.inject({
+          method: "PUT",
+          url: url + "/settings",
+          headers: owner,
+          payload: { effort: "ultra", expectedModel: null, expectedDefaultModel },
+        });
+      const list = async () =>
+        (await app.inject({ method: "GET", url: url + "/models", headers: owner })).json();
+      expect((await list()).defaultModelUnknown).toBeUndefined();
+      const file = where === "trusted project" ? project : user;
+      if (where === "unreadable") mkdirSync(file);
+      else writeFileSync(file, "model = ");
+      const before = spawner.spawn.mock.calls.length;
+      expect.soft((await create("second")).statusCode).toBe(409);
+      expect.soft((await save()).statusCode).toBe(409);
+      expect.soft((await list()).defaultModelUnknown).toBe(true);
+      expect.soft(spawner.spawn).toHaveBeenCalledTimes(before);
+      const entries = (
+        await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })
+      ).json().agents;
+      expect.soft(entries.map((agent: { effort: string }) => agent.effort)).toEqual(["high"]);
+      rmSync(file, { recursive: true });
+      expect((await list()).defaultModelUnknown).toBeUndefined();
+      expect((await save()).statusCode).toBe(200);
+      expect((await create("recovered")).statusCode).toBe(201);
+    },
+  );
+
   it("rejects a stale member model before writing the effort or any other setting", async () => {
     const { app, owner } = await setup();
     const agent = (

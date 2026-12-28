@@ -747,6 +747,54 @@ describe("接入时选择思考强度", () => {
     },
   );
 
+  const previewOrders = ["012", "021", "102", "120", "201", "210"];
+  it.each(
+    previewOrders.flatMap((requests) => previewOrders.map((delivery) => ({ requests, delivery }))),
+  )(
+    "clears pre-change efforts in request order $requests and delivery order $delivery",
+    async ({ requests, delivery }) => {
+      const responses = [changedModels, preset, namesOnly];
+      const [first, second, third] = Array.from(requests, (id) => responses[Number(id)]!);
+      const batch = await overlappingPreviews(first!, second!, { count: 3 });
+      const latest = delayedPreview(third!);
+      vi.mocked(batch.local.launchModels).mockImplementationOnce(latest.load);
+      fireEvent.click(batchButton(/^alpha /));
+      refreshModels();
+      const releases = [batch.older, batch.newer, latest.release];
+      for (const index of delivery) await releases[Number(index)]!();
+      await batch.submit();
+    },
+  );
+
+  it.each(["older", "newer"] as const)(
+    "does not discard an overlapping Codex invalidation on a complete response (%s first)",
+    async (first) => {
+      const batch = await overlappingPreviews(changedModels, projectModels);
+      await batch[first]();
+      if (first === "newer") batch.expectPending();
+      await batch[first === "older" ? "newer" : "older"]();
+      await batch.submit();
+    },
+  );
+
+  it("keeps a level manually reselected from a newer list before an older invalidation arrives", async () => {
+    const batch = await overlappingPreviews(changedModels, preset, { count: 3 });
+    vi.mocked(batch.local.launchModels).mockResolvedValue(namesOnly);
+    fireEvent.click(batchButton(/^alpha /));
+    refreshModels();
+    await act(async () => undefined);
+    await batch.newer();
+    await pick("思考强度", /· high/);
+    await batch.older();
+    fireEvent.click(batch.start());
+    await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(3));
+    expect(batch.create.mock.calls[0]).toMatchObject([
+      { effort: "high", expectedDefaultModel: "gpt-5.5" },
+    ]);
+    for (const call of batch.create.mock.calls.slice(1))
+      expect(call.at(0)).not.toHaveProperty("effort");
+  });
+
   it.each([
     ["names", "astra", "levels"],
     ["names", "levels", "astra"],
@@ -876,7 +924,9 @@ describe("接入时选择思考强度", () => {
     async (scenario, earlier, later) => {
       const batch = await overlappingPreviews(earlier, later);
       await batch.newer();
-      expect(batch.start()).toHaveProperty("disabled", scenario === "offline");
+      // 即使预设有档位，另一份 Codex 请求也可能通知旧配置失效。
+      if (scenario === "changed") expect(batch.start()).toHaveProperty("disabled", false);
+      else batch.expectPending();
       await batch.older();
       await batch.submit(scenario === "changed" ? undefined : "xhigh");
     },
@@ -1170,6 +1220,102 @@ describe("接入时选择思考强度", () => {
       [{ name: "alpha3" }],
     ]);
     expect(create.mock.calls.at(-1)?.at(0)).not.toHaveProperty("effort");
+  });
+
+  it.each(["follow", "recover", "undo", "back"] as const)(
+    "does not reopen generic defaults after a launch conflict and an offline lookup (%s)",
+    async (next) => {
+      const { local, open, create } = launch();
+      create
+        .mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent)
+        .mockRejectedValueOnce(
+          new LocalApiError("default changed", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+        );
+      const view = open();
+      await pick("思考强度", /Ultra/);
+      fireEvent.click(batchButton("添加同类 Agent"));
+      fireEvent.click(batchButton("添加同类 Agent"));
+      fireEvent.click(batchButton("在本机启动 ×3"));
+      expect((await screen.findByRole("alert")).textContent).toBe("default changed");
+      if (next === "back") {
+        view.unmount();
+        open();
+      } else if (next === "undo") {
+        fireEvent.click(batchButton("移除 alpha2"));
+        fireEvent.click(batchButton("撤销"));
+      }
+      vi.mocked(local.launchModels).mockRejectedValue(new Error("offline"));
+      fireEvent.click(field("思考强度"));
+      await act(async () => undefined);
+      expect(screen.queryByRole("option", { name: /Ultra/ })).toBeNull();
+      fireEvent.keyDown(field("思考强度"), { key: "Escape" });
+      refreshModels();
+      await act(async () => undefined);
+      expect(field("思考强度")).toHaveProperty("disabled", true);
+      if (next === "recover") {
+        vi.mocked(local.launchModels).mockResolvedValue(projectModels);
+        refreshModels();
+        await act(async () => undefined);
+        await pick("思考强度", /· high/);
+      }
+      fireEvent.click(batchButton("重试剩余 2 个"));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(4));
+      expect(create.mock.calls.slice(2)).toMatchObject([
+        [{ name: "alpha2" }],
+        [{ name: "alpha3" }],
+      ]);
+      if (next === "recover")
+        expect(create.mock.calls[2]).toMatchObject([
+          { expectedDefaultModel: "gpt-5.5", effort: "high" },
+        ]);
+      else expect(create.mock.calls[2]?.at(0)).not.toHaveProperty("effort");
+      expect(create.mock.calls[3]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  it("requires a new CLI configuration and effort levels together after a default conflict", async () => {
+    const { local, open, create } = launch();
+    create.mockRejectedValueOnce(
+      new LocalApiError("default changed", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+    );
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("在本机启动"));
+    await screen.findByText("default changed");
+    const lookup = vi.mocked(local.launchModels);
+    const broken = {
+      ...preset,
+      defaultModelUnknown: true,
+      cliEffort: { ...preset.cliEffort, problems: ["~/.codex/config.toml"] },
+    };
+    const noCli = {
+      ...projectModels,
+      models: [{ id: "gpt-5.5", isDefault: true, efforts: ["high"] }],
+    };
+    for (const response of [broken, { ...noCli, cliEffort: undefined }, namesOnly, failedPreset]) {
+      lookup.mockResolvedValueOnce(response);
+      refreshModels();
+      await act(async () => undefined);
+      expect(field("思考强度")).toHaveProperty("disabled", true);
+      if (response === broken) {
+        expect(screen.getByText(/无法读取文件（~\/.codex\/config.toml）/)).toBeTruthy();
+        expect(screen.queryByText(/已读取网关模型/)).toBeNull();
+      }
+    }
+    lookup.mockResolvedValue(namesOnly);
+    await pick("模型", /^gpt-5.5$/);
+    expect(field("思考强度")).toHaveProperty("disabled", false);
+    await pick("模型", /^运行时默认/);
+    expect(field("思考强度")).toHaveProperty("disabled", true);
+    lookup.mockResolvedValue(preset);
+    refreshModels();
+    await act(async () => undefined);
+    await pick("思考强度", /· high/);
+    fireEvent.click(batchButton("在本机启动"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1]).toMatchObject([
+      { expectedDefaultModel: "gpt-5.5", effort: "high" },
+    ]);
   });
 
   it("keeps the model optional and drops the override when switching back to Follow CLI", async () => {

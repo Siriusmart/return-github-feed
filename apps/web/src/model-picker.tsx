@@ -240,6 +240,8 @@ function currentDefaultName(id: string, data: LocalAgentModelsResponse | undefin
 export function ModelListHint({ data }: { data: LocalAgentModelsResponse }) {
   let text: string | undefined;
   if (data.configurationChanged) text = t("模型配置已变更，请刷新模型列表后再选择思考强度。");
+  else if (data.defaultModelUnknown && data.cliEffort?.problems?.length)
+    text = t("无法读取文件（{0}）", { 0: data.cliEffort.problems[0]! });
   else if (data.error && data.source === "runtime")
     text = t("已读取网关模型，但未能更新每个模型的思考强度。请刷新列表。");
   else if (data.error)
@@ -789,6 +791,12 @@ export function RetryModelDialog({
   }, [onClose]);
 
   const picked = model.trim();
+  // 窗口打开期间，另一处可能改了成员模型。只换档位的选择不能挪到新的模型上。
+  const previousMemberModel = useRef(currentModel);
+  useEffect(() => {
+    if (!picked && previousMemberModel.current !== currentModel) setEffort("");
+    previousMemberModel.current = currentModel;
+  }, [currentModel, picked]);
   // 能只换思考强度：模型不选时按它设置里的模型列档位
   const effortModel = picked || currentModel || "";
   const effort = data?.efforts.length ? selectedEffort : "";
@@ -798,12 +806,17 @@ export function RetryModelDialog({
   const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
   // 只换档位时，CLI 默认模型可能已经改变，刷新失败后不能按上一次的默认模型提交。
   const unknownDefault = missingDefaultLevels(data, effortModel);
-  // 部分列表只包含网关模型名。没有上次校验过的档位时，不能默默沿用成员的设置。
-  const unverified = !!data?.error && !levels.perModel && !!currentEffort && !effort;
+  // 网关列表即使完整返回也可能漏掉成员后选的模型。通用档位不能作为该模型支持的依据。
+  const listsLevels =
+    data?.cliEffort?.fallback === "model" || data?.models.some((item) => item.efforts);
+  const unknownMember = !picked && !!currentModel && listsLevels && !levels.perModel;
+  const unverified =
+    (listsLevels || !!data?.error) && !levels.perModel && !!currentEffort && !effort;
+  const unknown = unknownDefault || unknownMember;
   const ready =
     !!data &&
     !data.configurationChanged &&
-    !unknownDefault &&
+    !unknown &&
     !!(picked || effort) &&
     !incompatible &&
     !unverified;
@@ -849,7 +862,12 @@ export function RetryModelDialog({
             onChange={(next) => {
               setModel(next);
               // 已选的档位新模型不支持就跟着降，不让人提交一个跑不起来的组合
-              setEffort((current) => fitEffort(data, next.trim() || currentModel || "", current));
+              const target = next.trim() || currentModel || "";
+              setEffort((current) =>
+                listsLevels && !effortChoices(data, target).perModel
+                  ? ""
+                  : fitEffort(data, target, current),
+              );
             }}
             {...(load ? { onRefresh: () => void fetchModels(true) } : {})}
           />
@@ -863,7 +881,12 @@ export function RetryModelDialog({
               {t("暂时无法确认默认模型，请刷新模型列表或为这次重试选择模型。")}
             </p>
           )}
-          {!unknownDefault && unverified && data && !data.configurationChanged && (
+          {unknownMember && !data?.configurationChanged && (
+            <p className="agent-mcp-hint" role="status">
+              {t("暂时无法确认模型支持的档位，请刷新模型列表。")}
+            </p>
+          )}
+          {!unknown && unverified && data && !data.configurationChanged && (
             <p className="agent-mcp-hint" role="status">
               {data.efforts.length
                 ? t("无法确认当前模型是否支持成员的思考强度，请刷新列表或明确选择这次重试的档位。")
@@ -874,13 +897,14 @@ export function RetryModelDialog({
             <div className="retry-effort">
               <span className="retry-effort-label">{t("思考强度")}</span>
               <EffortPicker
+                key={currentModel ?? ""}
                 data={data}
                 model={effortModel}
                 value={effort}
                 onChange={setEffort}
                 defaultLabel={t("不换")}
                 current={currentEffort}
-                disabled={unknownDefault}
+                disabled={unknown}
               />
               {!effort && incompatible && (
                 <p className="agent-mcp-hint" role="status">

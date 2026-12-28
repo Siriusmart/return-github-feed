@@ -980,7 +980,11 @@ describe("AgentSettingsDialog", () => {
     efforts: ["high", "xhigh", "ultra", "persistent"],
   };
 
-  async function openCodexSettings(member = codexMember, list = codexList) {
+  async function openCodexSettings(
+    member = codexMember,
+    list = codexList,
+    refreshAgent?: () => Promise<LocalAgent | undefined>,
+  ) {
     let current = member;
     const models = vi.fn<() => Promise<LocalAgentModelsResponse>>().mockResolvedValue(list);
     const updateSettings = vi.fn(async (_id: string, settings: Partial<LocalAgent>) => {
@@ -1003,6 +1007,7 @@ describe("AgentSettingsDialog", () => {
         agent={current}
         local={{
           mcpServers: async () => listed,
+          ...(refreshAgent && { refreshAgent }),
           updateSettings,
           rename: vi.fn(),
           act: vi.fn(),
@@ -1112,6 +1117,174 @@ describe("AgentSettingsDialog", () => {
     expect(field("模型").textContent).toContain("astra");
     expect(field("思考强度").textContent).toContain("Ultra");
   });
+
+  it.each(["revert", "effort", "clear"])(
+    "discards model writes queued before a conflict and allows a new edit (%s)",
+    async (queued) => {
+      const refreshAgent = vi.fn(async () => ({ ...codexMember, effort: "high" }));
+      const { select, delaySave, field, updateSettings } = await openCodexSettings(
+        codexMember,
+        {
+          ...codexList,
+          models: [
+            { id: "astra", isDefault: true, efforts: codexList.efforts },
+            { id: "gpt-5.5", efforts: ["high", "xhigh"] },
+          ],
+        },
+        refreshAgent,
+      );
+      const { reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("模型", /^astra/);
+      expect(field("思考强度").textContent).toContain("xhigh");
+      if (queued === "effort") select("思考强度", /persistent/);
+      if (queued === "clear") select("思考强度", /跟随 CLI/);
+      await act(async () =>
+        reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+      );
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(refreshAgent).toHaveBeenCalledTimes(1);
+      expect(field("模型").textContent).toContain("astra");
+      expect(field("思考强度").textContent).toContain(" · high");
+      expect(screen.getByText(/成员的模型或思考强度已变更/)).toBeTruthy();
+      select("模型", /^gpt-5.5/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "gpt-5.5",
+        expectedEffort: "high",
+        expectedModel: "astra",
+      });
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+    },
+  );
+
+  it("stops the queued downgrade even if the conflict reread failed", async () => {
+    const { select, delaySave, field, updateSettings, snapshot } = await openCodexSettings(
+      codexMember,
+      codexList,
+      async () => {
+        throw new Error("offline");
+      },
+    );
+    const { reject } = delaySave();
+    select("模型", /^gpt-5.5/);
+    select("模型", /^astra/);
+    await act(async () =>
+      reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+    );
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(field("思考强度").textContent).toContain("Ultra");
+    snapshot("astra", "high");
+    expect(field("思考强度").textContent).toContain(" · high");
+  });
+
+  it.each(["offline", "rejected"])(
+    "keeps a failed model write from sending its queued effort, without affecting other fields (%s)",
+    async (mode) => {
+      const { select, delaySave, field, updateSettings } = await openCodexSettings();
+      const { reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("模型", /^astra/);
+      fireEvent.click(screen.getByRole("checkbox", { name: /人发的消息自动引导/ }));
+      await act(async () =>
+        reject(
+          mode === "offline"
+            ? new Error("offline")
+            : new LocalApiError("rejected", 400, "INVALID", {}),
+        ),
+      );
+      expect(updateSettings).toHaveBeenCalledTimes(2);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { autoSteer: true });
+      expect(screen.getByText(new RegExp("保存失败.*" + mode))).toBeTruthy();
+      expect(field("思考强度").textContent).toContain("Ultra");
+    },
+  );
+
+  it.each(["reverted", "offline", "superseded", "early poll"])(
+    "checks an unchanged member poll against the late model receipt (%s)",
+    async (mode) => {
+      const updated = { ...codexMember, model: "gpt-5.5", effort: "xhigh" };
+      const refreshAgent = vi.fn(async () => {
+        if (mode === "offline") throw new Error("offline");
+        if (mode === "superseded") return;
+        return mode === "early poll" ? updated : codexMember;
+      });
+      const { select, field, snapshot, updateSettings, delaySave } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { finish } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("思考强度", / · high/);
+      snapshot("astra", "ultra");
+      expect(field("思考强度").textContent).toContain(" · high");
+      await act(async () => finish(updated));
+      if (mode === "early poll") {
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+          effort: "high",
+          expectedEffort: "xhigh",
+          expectedModel: "gpt-5.5",
+        });
+      } else {
+        expect(updateSettings).toHaveBeenCalledTimes(1);
+        expect(field("模型").textContent).toContain("astra");
+        expect(field("思考强度").textContent).toContain("Ultra");
+        snapshot("astra", "ultra");
+        expect(field("模型").textContent).toContain("astra");
+      }
+      expect(refreshAgent).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reconciles a same-value poll after saving, even if it never observed the intermediate model", async () => {
+    const { select, field, snapshot, delaySave } = await openCodexSettings();
+    const { finish } = delaySave();
+    select("模型", /^gpt-5.5/);
+    await act(async () => finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" }));
+    expect(field("模型").textContent).toContain("gpt-5.5");
+    snapshot("astra", "ultra");
+    expect(field("模型").textContent).toContain("astra");
+    expect(field("思考强度").textContent).toContain("Ultra");
+  });
+
+  it.each(["conflict", "success"])(
+    "ignores a stale reread if another snapshot arrived during reconciliation (%s)",
+    async (mode) => {
+      let release!: (value: LocalAgent) => void;
+      const reread = new Promise<LocalAgent>((resolve) => {
+        release = resolve;
+      });
+      const refreshAgent = vi.fn(() => reread);
+      const { select, field, snapshot, delaySave, updateSettings } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { finish, reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      snapshot("astra", "ultra");
+      await act(async () => {
+        if (mode === "conflict")
+          reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}));
+        else finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" });
+      });
+      expect(refreshAgent).toHaveBeenCalledTimes(1);
+      snapshot("astra", "high");
+      select("模型", /^手动输入/);
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: "custom" } });
+      await act(async () => release(codexMember));
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(field("思考强度").textContent).toContain(" · high");
+      expect(input).toHaveProperty("value", "custom");
+      fireEvent.blur(input);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "custom",
+        expectedModel: "astra",
+        expectedEffort: "high",
+      });
+    },
+  );
 
   it("guards both the original member settings and the configured target on return to the CLI default", async () => {
     const { select, updateSettings } = await openCodexSettings(codexMember, {
@@ -1334,6 +1507,7 @@ describe("AgentSettingsDialog", () => {
       expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
         effort: "high",
         expectedModel: "gpt-5.5",
+        expectedEffort: "xhigh",
       });
       expect(field("思考强度").textContent).toContain(" · high");
     },

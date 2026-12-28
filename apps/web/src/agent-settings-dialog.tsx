@@ -332,6 +332,7 @@ export function AgentSettingsDialog({
       Pick<
         LocalAgentsState,
         | "directories"
+        | "refreshAgent"
         | "hostPlatform"
         | "hostLabel"
         | "mode"
@@ -450,6 +451,7 @@ export function AgentSettingsDialog({
   const modelProfile = useRef(profileSource);
   const typingModel = useRef(false);
   const savingModel = useRef(false);
+  const modelFailure = useRef<Error | undefined>(undefined);
   const deferredMember = useRef<Pick<LocalAgent, "model" | "effort"> | undefined>(undefined);
   useLayoutEffect(() => {
     const next = { model: agent.model ?? null, effort: agent.effort ?? null };
@@ -459,17 +461,14 @@ export function AgentSettingsDialog({
       deferredMember.current = undefined;
       typingModel.current = false;
     } else if (savingModel.current) {
-      // 轮询也可能先于 PUT 回执到达。不能把本地还排在后面的选择改回中间状态。
-      const current = confirmed.current;
-      // 看到过新值后又回到原值，也是一次更新，不能被迟到的 PUT 回执覆盖。
-      if (deferredMember.current || current.model !== next.model || current.effort !== next.effort)
-        deferredMember.current = next;
+      // 另一窗口可能已改回原值，轮询没看到中间值。保留每份新快照，等回执后再核对。
+      deferredMember.current = next;
       return;
     }
     confirmed.current = { ...confirmed.current, ...next };
     if (!typingModel.current) setModel(next.model ?? "");
     setEffort(next.effort ?? "");
-  }, [profileSource, agent.model, agent.effort]);
+  }, [profileSource, agent]);
 
   useEffect(() => {
     void loadModels(false);
@@ -496,6 +495,7 @@ export function AgentSettingsDialog({
   /** 模型和思考强度写进设置文件，下一次回复就按新的跑，不用重启 */
   const modelSave = useAutoSave(() => {
     savingModel.current = false;
+    modelFailure.current = undefined;
     const member = deferredMember.current;
     deferredMember.current = undefined;
     if (member) confirmed.current = { ...confirmed.current, ...member };
@@ -503,16 +503,19 @@ export function AgentSettingsDialog({
     if (!typingModel.current) setModel(current.model ?? "");
     setEffort(current.effort ?? "");
   });
-  function confirmModelWrite(
-    model: string | null,
-    effort: string | null,
-    source: "response" | "snapshot",
-  ) {
-    // 写入成功后也可能断网。回执丢失时，只用和本次提交完全一致的快照确认写入。
+  async function recheckMember() {
+    const before = deferredMember.current;
+    const member = await local.refreshAgent?.(agent.id).catch(() => undefined);
+    // 回读也可能晚到或被更新的轮询取代。不能用旧结果覆盖期间收到的快照。
+    if (member && modelProfile.current === profileSource && deferredMember.current === before)
+      deferredMember.current = { model: member.model ?? null, effort: member.effort ?? null };
+  }
+  function snapshotMatches(model: string | null, effort: string | null) {
     const pending = deferredMember.current;
-    if (pending && pending.model === model && pending.effort === effort)
-      deferredMember.current = undefined;
-    else if (source === "snapshot") return;
+    return pending && pending.model === model && pending.effort === effort;
+  }
+  function confirmModelWrite(model: string | null, effort: string | null) {
+    if (snapshotMatches(model, effort)) deferredMember.current = undefined;
     confirmed.current = { ...confirmed.current, model, effort };
   }
   function saveModel(nextModel: string, nextEffort: string) {
@@ -520,10 +523,12 @@ export function AgentSettingsDialog({
     const withEffort = effortSupported;
     // 正在刷新时仍可提交手填的模型名。排队前记下当时读到的配置，不能把 isDefault 当作配置值。
     const selectedCli = (models ?? latestModels.current)?.cliEffort;
+    const queued = savingModel.current;
     savingModel.current = true;
     modelSave.save(async () => {
       if (modelProfile.current !== profileSource) return false;
       // 成员快照与上一笔保存的结果不同，不能再按旧选择发送排队的修改。
+      if (modelFailure.current) throw modelFailure.current;
       if (deferredMember.current)
         throw new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
       const current = confirmed.current;
@@ -536,10 +541,11 @@ export function AgentSettingsDialog({
       if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
       if (Object.keys(patch).length === 0) return false;
       // 换模型时，沿用、降档和清空都以原来的强度为依据，不能覆盖另一窗口刚改的档位。
-      if (patch.model !== undefined && withEffort) patch.expectedEffort = current.effort;
+      if (withEffort && (patch.model !== undefined || queued))
+        patch.expectedEffort = current.effort;
       // 切回运行时默认也可能保留上一个模型的档位。按真正发出请求时的列表和已确认设置核对。
       const savedEffort = patch.effort === undefined ? current.effort : patch.effort;
-      if (savedEffort || (patch.model !== undefined && patch.effort === null))
+      if (savedEffort || queued || (patch.model !== undefined && patch.effort === null))
         patch.expectedModel = current.model;
       if (savedEffort) {
         const source = latestModels.current;
@@ -557,19 +563,32 @@ export function AgentSettingsDialog({
         if (agent.provider === "codex" && !modelValue && selectedCli)
           patch.expectedDefaultModel = selectedCli.defaultModel ?? null;
       }
-      const updated = await local.updateSettings(agent.id, patch).catch((cause: unknown) => {
+      const updated = await local.updateSettings(agent.id, patch).catch(async (cause: unknown) => {
+        if (modelProfile.current !== profileSource) throw cause;
+        // 只有回执丢失且快照已确认此次保存时，才可以继续下一笔。明确拒绝则停止整批。
+        if (!(cause instanceof LocalApiError) && snapshotMatches(modelValue, savedEffort)) {
+          confirmModelWrite(modelValue, savedEffort);
+          throw cause;
+        }
+        let failure = cause instanceof Error ? cause : new Error(String(cause));
         if (
           cause instanceof LocalApiError &&
           cause.status === 409 &&
           cause.code === "LOCAL_AGENT_MODEL_CHANGED"
-        )
-          throw new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
-        if (modelProfile.current === profileSource)
-          confirmModelWrite(modelValue, savedEffort, "snapshot");
-        throw cause;
+        ) {
+          await recheckMember();
+          failure = new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
+        }
+        modelFailure.current = failure;
+        throw failure;
       });
       if (modelProfile.current !== profileSource) return false;
-      confirmModelWrite(updated.model ?? null, updated.effort ?? null, "response");
+      // 同值快照可能在保存前读到，也可能在另一窗口恢复原值后读到。仅此时需要再次回读。
+      if (snapshotMatches(current.model, current.effort)) {
+        await recheckMember();
+        if (modelProfile.current !== profileSource) return false;
+      }
+      confirmModelWrite(updated.model ?? null, updated.effort ?? null);
     });
   }
   function changeEffort(next: string) {

@@ -64,7 +64,10 @@ function str(raw: unknown): string | undefined {
 /** 读文件：不存在是 undefined；读到了交给 parse，解析失败记进 problems */
 class Reader {
   readonly problems: string[] = [];
-  constructor(readonly home: string) {}
+  constructor(
+    readonly home: string,
+    private readonly reportReadErrors = false,
+  ) {}
 
   display(file: string): string {
     return file.startsWith(this.home + path.sep) ? `~${file.slice(this.home.length)}` : file;
@@ -74,7 +77,14 @@ class Reader {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
-    } catch {
+    } catch (error) {
+      // Codex 用这次读取的结果校验默认模型。文件不存在才是没有该配置层。
+      if (
+        this.reportReadErrors &&
+        (error as NodeJS.ErrnoException).code !== "ENOENT" &&
+        this.problems.length < 10
+      )
+        this.problems.push(this.display(file));
       return undefined;
     }
     const data = record(parse(text));
@@ -257,7 +267,7 @@ function codexEffort(raw: unknown): string | undefined {
 export function readCodexEffort(options: CliEffortOptions = {}): CliEffortConfig {
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
-  const reader = new Reader(home);
+  const reader = new Reader(home, true);
   const codexHome = str(env.CODEX_HOME) ?? path.join(home, ".codex");
   const platform = options.platform ?? process.platform;
   const systemDir = options.codexSystemDir ?? (platform === "win32" ? "" : "/etc/codex");

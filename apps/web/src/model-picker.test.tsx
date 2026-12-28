@@ -172,6 +172,150 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("", effort);
   });
 
+  const retryModels = {
+    source: "runtime" as const,
+    models: [
+      { id: "astra", isDefault: true, efforts: ["high", "ultra"] },
+      { id: "small", efforts: ["high"] },
+    ],
+    efforts: ["high", "ultra"],
+  };
+
+  function liveRetry(
+    load: (refresh: boolean) => Promise<LocalAgentModelsResponse> = async () => retryModels,
+    initialModel: string | null = "astra",
+    initialEffort: string | null = null,
+  ) {
+    const onRetry = vi.fn();
+    const dialog = (currentModel: string | null, currentEffort: string | null) => (
+      <RetryModelDialog
+        agentName="rd-codex"
+        currentModel={currentModel}
+        currentEffort={currentEffort}
+        load={load}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />
+    );
+    const view = render(dialog(initialModel, initialEffort));
+    return {
+      snapshot: (model: string | null, effort: string | null = null) =>
+        view.rerender(dialog(model, effort)),
+      onRetry,
+      effort: () => screen.findByRole("combobox", { name: "思考强度" }),
+    };
+  }
+
+  it.each(["missing", "no-levels", "partial"])(
+    "does not reuse an effort when a member snapshot changes to a %s model",
+    async (mode) => {
+      const load = vi.fn(async (refresh: boolean): Promise<LocalAgentModelsResponse> => {
+        if (refresh) return { ...retryModels, models: [{ id: "gpt-5.5", efforts: ["high"] }] };
+        if (mode === "missing") return retryModels;
+        return {
+          ...retryModels,
+          models: [...retryModels.models, { id: "gpt-5.5" }],
+          ...(mode === "partial" && { error: "partial" }),
+        };
+      });
+      const { snapshot, onRetry, effort } = liveRetry(load);
+      fireEvent.click(await effort());
+      fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+      snapshot("gpt-5.5");
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).not.toHaveBeenCalled();
+      expect(await effort()).toHaveProperty("disabled", true);
+      expect(screen.getByText(/暂时无法确认模型支持的档位/)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      fireEvent.click(await effort());
+      expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /high/ }));
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).toHaveBeenCalledWith("", "high");
+    },
+  );
+
+  it("keeps a compatible choice when switching back to the same member model", async () => {
+    const { onRetry, effort } = liveRetry();
+    await effort();
+    const model = () => screen.getByRole("combobox", { name: "模型" });
+    fireEvent.click(model());
+    fireEvent.click(screen.getByRole("option", { name: "small" }));
+    fireEvent.click(await effort());
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    fireEvent.click(model());
+    fireEvent.click(screen.getByRole("option", { name: /手动输入/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "模型名" }), { target: { value: "" } });
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).toHaveBeenCalledWith("", "high");
+  });
+
+  it("requires a fresh choice if an implicit member model changes and returns", async () => {
+    const load = vi.fn(async () => retryModels);
+    const { snapshot, onRetry, effort } = liveRetry(load, null);
+    fireEvent.click(await effort());
+    fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+    for (const next of ["small", null]) {
+      snapshot(next);
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).not.toHaveBeenCalled();
+    }
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the old effort menu when the member model changes, including during a refresh", async () => {
+    let release!: (data: LocalAgentModelsResponse) => void;
+    const load = async (refresh: boolean) =>
+      refresh ? new Promise<LocalAgentModelsResponse>((done) => (release = done)) : retryModels;
+    const { snapshot, onRetry, effort } = liveRetry(load);
+    fireEvent.click(await effort());
+    snapshot("gpt-5.5");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    snapshot("astra");
+    fireEvent.click(await effort());
+    fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    snapshot("gpt-5.5");
+    release(retryModels);
+    expect(await effort()).toHaveProperty("disabled", true);
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it("rechecks a changed inherited effort while preserving an explicit retry choice", async () => {
+    const { snapshot, onRetry, effort } = liveRetry(undefined, "astra", "high");
+    await effort();
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: "small" }));
+    snapshot("astra", "ultra");
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("combobox", { name: "思考强度" }));
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    snapshot("gpt-5.5", "ultra");
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).toHaveBeenCalledWith("small", "high");
+  });
+
+  it("does not silently carry a member effort into a typed model missing from the catalog", async () => {
+    const { snapshot, onRetry, effort } = liveRetry();
+    fireEvent.click(await effort());
+    fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /手动输入/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "模型名" }), {
+      target: { value: "gpt-5.5" },
+    });
+    expect(screen.getByRole("combobox", { name: "思考强度" }).textContent).toContain("不换");
+    snapshot("astra", "ultra");
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("combobox", { name: "思考强度" }));
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).toHaveBeenCalledWith("gpt-5.5", "high");
+  });
+
   it("checks the inherited agent effort when retrying with only a different model", async () => {
     const onRetry = vi.fn();
     const load = async () => ({
@@ -675,6 +819,19 @@ describe("ModelPicker hint", () => {
 
   it("says nothing for a full list from the runtime", () => {
     expect(hint({ source: "runtime", models: aliases, efforts })).toBeNull();
+  });
+
+  it("reports the unreadable configuration when the catalog is available", () => {
+    expect(
+      hint({
+        source: "runtime",
+        models: aliases,
+        efforts,
+        error: "invalid configuration",
+        defaultModelUnknown: true,
+        cliEffort: { fallback: "model", layers: [], problems: ["~/.codex/config.toml"] },
+      }),
+    ).toContain("~/.codex/config.toml");
   });
 
   it("explains why only common choices are shown", () => {

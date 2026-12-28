@@ -1727,7 +1727,11 @@ export class LocalAgentSupervisor {
   // 只读配置，不启动 CLI。没有显式模型和无法读取配置不能视为同一种情况。
   private matchesCodexDefault(cwd: string | null | undefined, expected: string | null): boolean {
     const current = this.cliEffortAt("codex", cwd);
-    return current?.fallback === "model" && (current.defaultModel ?? null) === expected;
+    return (
+      current?.fallback === "model" &&
+      !current.problems?.length &&
+      (current.defaultModel ?? null) === expected
+    );
   }
 
   /**
@@ -1775,6 +1779,16 @@ export class LocalAgentSupervisor {
       const list = this.withCatalog(response, provider);
       const result =
         includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
+      // 目录能列出模型，也不能据此推断损坏或不可读的配置层有没有覆盖默认模型。
+      if (
+        provider === "codex" &&
+        (cliEffort?.problems?.length || cliEffort?.fallback === "unknown")
+      )
+        return {
+          ...result,
+          defaultModelUnknown: true,
+          error: "Could not read the Codex default model configuration.",
+        };
       // 网关名称列表可能可用，但 CLI 没有返回实际默认模型。不能从上一次读取中借用它。
       if (
         provider === "codex" &&
