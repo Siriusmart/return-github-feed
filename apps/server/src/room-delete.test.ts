@@ -482,7 +482,7 @@ describe("彻底删除房间", () => {
       "INSERT INTO managed_worktree_session_focus(room_id, agent_name, session_scope, worktree_id) VALUES('scratch', 'worker', 'sess-1', ?)",
       worktreeId,
     );
-    insert("INSERT INTO managed_worktree_preferences(room_id, auto_cleanup) VALUES('scratch', 1)");
+    insert("UPDATE managed_worktree_preferences SET auto_cleanup = 0 WHERE room_id = 'scratch'");
     insert(
       "INSERT INTO managed_worktree_cleanup(id, record) VALUES(?, ?)",
       randomUUID(),

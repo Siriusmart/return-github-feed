@@ -52,7 +52,7 @@ export function WorktreePanel({
 }) {
   const [rows, setRows] = useState<WorktreeStatus[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
-  const [automatic, setAutomatic] = useState(false);
+  const [automatic, setAutomatic] = useState<boolean>();
   const [confirmAuto, setConfirmAuto] = useState(false);
   const autoRef = useRef<HTMLInputElement>(null);
   const closeAutoConfirm = useCallback(() => {
@@ -252,9 +252,9 @@ export function WorktreePanel({
           <label className="worktree-auto">
             <Checkbox
               ref={autoRef}
-              checked={automatic}
+              checked={automatic ?? false}
               aria-expanded={confirmAuto}
-              disabled={busy || !api.canManage}
+              disabled={automatic === undefined || busy || !api.canManage}
               onChange={(event) =>
                 event.target.checked ? setConfirmAuto(true) : void configure(false)
               }
@@ -263,7 +263,7 @@ export function WorktreePanel({
               <strong>{t("自动清理已合入的任务目录")}</strong>
               <small>
                 {t(
-                  "默认关闭；只回收已登记、干净且无任务占用的目录。node_modules 和构建产物随目录一起删，其他忽略文件会阻止删除。",
+                  "新房间默认开启，已有房间保留原设置。只清理已登记、干净且空闲的目录。依赖、构建产物和 output 下的截图录屏会一起删除。",
                 )}
               </small>
             </span>

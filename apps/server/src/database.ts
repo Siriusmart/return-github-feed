@@ -918,10 +918,9 @@ export class HiveDatabase {
     this.db = new Database(filename);
     // 删掉的数据要能还给磁盘：auto_vacuum=0 时删了文件也不变小。新库建表前直接设成增量回收；
     // 老库要整理一次（VACUUM），在构造函数最后决定这次启动做不做（见 compactOnStartup）
-    const fresh =
-      this.db.pragma("auto_vacuum", { simple: true }) === 0 &&
-      !this.db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
-    if (fresh) this.db.pragma("auto_vacuum = INCREMENTAL");
+    const fresh = !this.db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    if (fresh && this.db.pragma("auto_vacuum", { simple: true }) === 0)
+      this.db.pragma("auto_vacuum = INCREMENTAL");
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     // 撤回会清空正文；secure_delete 让被覆盖的旧内容在页内被清零，而不是留在空闲空间里
@@ -987,6 +986,10 @@ export class HiveDatabase {
         created_at TEXT NOT NULL,
         created_by TEXT,
         archived_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_worktree_preferences (
+        room_id TEXT PRIMARY KEY, auto_cleanup INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS invocations (
@@ -1431,18 +1434,19 @@ export class HiveDatabase {
       END;
     `);
     if (!ftsExists) this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')");
-    const roomSeedTime = new Date().toISOString();
-    this.db
-      .prepare("INSERT OR IGNORE INTO rooms(id, name, created_at) VALUES('general', 'general', ?)")
-      .run(roomSeedTime);
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO rooms(id, name, created_at)
-         SELECT room_id, room_id, ? FROM (
-           SELECT room_id FROM participants UNION SELECT room_id FROM messages
-         )`,
-      )
-      .run(roomSeedTime);
+    if (fresh) {
+      this.createRoom({ id: "general" });
+    } else {
+      // 从老库恢复的房间沿用原设置，不能因为升级就开始清理历史任务目录。
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO rooms(id, name, created_at)
+           SELECT room_id, room_id, ? FROM (
+             SELECT 'general' AS room_id UNION SELECT room_id FROM participants UNION SELECT room_id FROM messages
+           )`,
+        )
+        .run(new Date().toISOString());
+    }
     this.db.prepare("UPDATE participants SET status = 'offline'").run();
     this.compactOnStartup();
   }
@@ -1799,15 +1803,15 @@ export class HiveDatabase {
   }
 
   /**
-   * 没归档、设了工作区的房间，只读 id 和工作区。定时看各房间分支变没变只要这两列：listRooms 要把所有消息
+   * 设了工作区的房间，默认跳过归档房间，只读 id 和工作区。定时看各房间分支变没变只要这两列：listRooms 要把所有消息
    * 按房间聚合一遍（几千条消息时要几十到几百毫秒），每 10 秒在主线程上跑一次不值
    */
-  listRoomWorkspaces(): Array<{ id: string; workspace: string }> {
+  listRoomWorkspaces(includeArchived = false): Array<{ id: string; workspace: string }> {
     return this.db
       .prepare(
-        "SELECT id, workspace FROM rooms WHERE archived_at IS NULL AND workspace IS NOT NULL AND workspace <> '' ORDER BY created_at, id",
+        "SELECT id, workspace FROM rooms WHERE (? OR archived_at IS NULL) AND workspace IS NOT NULL AND workspace <> '' ORDER BY created_at, id",
       )
-      .all() as Array<{ id: string; workspace: string }>;
+      .all(includeArchived ? 1 : 0) as Array<{ id: string; workspace: string }>;
   }
 
   getRoom(id: string): RoomSummary | undefined {
@@ -1824,17 +1828,23 @@ export class HiveDatabase {
   }): RoomSummary {
     const existing = this.db.prepare("SELECT id FROM rooms WHERE id = ?").get(input.id);
     if (existing) throw new HiveError("ROOM_EXISTS", serverText("error.room.exists"));
-    this.db
-      .prepare(
-        "INSERT INTO rooms(id, name, created_at, created_by, workspace) VALUES(?, ?, ?, ?, ?)",
-      )
-      .run(
-        input.id,
-        input.name ?? input.id,
-        new Date().toISOString(),
-        input.createdBy ?? null,
-        input.workspace ?? null,
-      );
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          "INSERT INTO rooms(id, name, created_at, created_by, workspace) VALUES(?, ?, ?, ?, ?)",
+        )
+        .run(
+          input.id,
+          input.name ?? input.id,
+          new Date().toISOString(),
+          input.createdBy ?? null,
+          input.workspace ?? null,
+        );
+      // 仅新房间默认开启。旧房间没有偏好行时仍然关闭。
+      this.db
+        .prepare("INSERT INTO managed_worktree_preferences(room_id, auto_cleanup) VALUES(?, 1)")
+        .run(input.id);
+    })();
     return this.getRoom(input.id)!;
   }
 
@@ -1896,6 +1906,7 @@ export class HiveDatabase {
     const whiteboard = run("DELETE FROM whiteboard_entries WHERE room_id = ?");
     const todos = run("DELETE FROM room_todos WHERE room_id = ?");
     run("DELETE FROM agent_usage WHERE room_id = ?");
+    run("DELETE FROM managed_worktree_preferences WHERE room_id = ?");
     run(
       "DELETE FROM read_positions WHERE room_id = ? OR substr(room_id,1,?) = ? OR substr(reader, 1, ?) = ?",
       roomId.length + 1,

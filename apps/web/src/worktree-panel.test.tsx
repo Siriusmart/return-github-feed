@@ -257,6 +257,21 @@ describe("WorktreePanel", () => {
     await screen.findByText("已清理 1 个目录，保留 0 个。");
   });
 
+  it("shows the room's enabled setting and lets the owner turn it off without confirmation", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });
+    render(<WorktreePanel roomId="project" api={client} onClose={() => undefined} />);
+    const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    expect(checkbox).toHaveProperty("disabled", true);
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+    expect(screen.getByText(/新房间默认开启，已有房间保留原设置/)).toBeTruthy();
+    expect(client.configureWorktreeCleanup).not.toHaveBeenCalled();
+    fireEvent.click(checkbox);
+    expect(client.configureWorktreeCleanup).toHaveBeenCalledWith("project", false);
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", false));
+    expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+  });
+
   it("keeps automatic cleanup off until explicitly confirmed", async () => {
     const client = api();
     render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);

@@ -2831,7 +2831,7 @@ async function configureApp(
     worktrees: {
       list: async (roomId, options) => {
         const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: false };
+        if (!workspace) return { worktrees: [], autoCleanup: worktrees.autoCleanup(roomId) };
         const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
@@ -2844,7 +2844,8 @@ async function configureApp(
       },
       notice: (roomId) => {
         const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: false, cleanupBatch: null };
+        if (!workspace)
+          return { worktrees: [], autoCleanup: worktrees.autoCleanup(roomId), cleanupBatch: null };
         return { worktrees: [], ...worktrees.roomCleanupNotice(roomId) };
       },
       cleanup: async (roomId, input) => {

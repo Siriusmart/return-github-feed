@@ -313,7 +313,7 @@
   "不保留时也只用安全删除；squash 后 Git 拒绝删分支就保留并告知。": "Branch deletion is always safe-only. If Git refuses after a squash merge, the branch is retained and reported.",
   "确认清理": "Confirm cleanup",
   "自动清理已合入的任务目录": "Automatically clean up merged task directories",
-  "默认关闭；只回收已登记、干净且无任务占用的目录。node_modules 和构建产物随目录一起删，其他忽略文件会阻止删除。": "Off by default. Only registered, clean and unoccupied checkouts are reclaimed. node_modules and build output are removed with the checkout; other ignored files block removal.",
+  "新房间默认开启，已有房间保留原设置。只清理已登记、干净且空闲的目录。依赖、构建产物和 output 下的截图录屏会一起删除。": "On by default in new rooms. Existing rooms keep their settings. Only clean, idle, registered checkouts are removed, including dependencies, build output and screenshots or recordings in output.",
   "挡住清理的忽略文件：{0}": "Ignored files blocking removal: {0}",
   " [代码] ": " [code] ",
   " · 可直接调度 Agent": " · Agents can be invoked directly",

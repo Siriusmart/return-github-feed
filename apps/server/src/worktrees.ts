@@ -677,8 +677,6 @@ export class WorktreeManager {
       worktree_id TEXT PRIMARY KEY, head_commit TEXT NOT NULL
     ); CREATE TABLE IF NOT EXISTS managed_worktree_cleanup (
       id TEXT PRIMARY KEY, record TEXT NOT NULL
-    ); CREATE TABLE IF NOT EXISTS managed_worktree_preferences (
-      room_id TEXT PRIMARY KEY, auto_cleanup INTEGER NOT NULL DEFAULT 0
     ); CREATE TABLE IF NOT EXISTS managed_worktree_dependencies (
       worktree_id TEXT PRIMARY KEY, record TEXT NOT NULL
     )`);
@@ -716,6 +714,18 @@ export class WorktreeManager {
           .get(roomId) as { auto_cleanup: number } | undefined
       )?.auto_cleanup,
     );
+  }
+
+  /** 起点也可能是主分支的祖先。还没提交的目录、被用作房间工作区的目录都留给人手动处理。 */
+  private canAutoRemove(record: ManagedWorktree, headCommit: string): boolean {
+    if (headCommit === record.baseCommit) return false;
+    // 房间工作区按真实路径保存。删房转登记后，接收房间可能正用着这个目录或它的子目录。
+    return !this.options.database.listRoomWorkspaces(true).some(({ workspace }) => {
+      const relative = path.relative(record.path, workspace);
+      return (
+        relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+      );
+    });
   }
 
   setAutoCleanup(roomId: string, enabled: boolean): void {
@@ -919,6 +929,7 @@ export class WorktreeManager {
         if (notice?.head_commit === status.headCommit) continue;
         const key = `${record.roomId}\0${record.ownerName}`;
         const automatic = this.autoCleanup(record.roomId);
+        if (automatic && !this.canAutoRemove(record, status.headCommit)) continue;
         const batch = groups.get(key) ?? {
           id: randomUUID(),
           roomId: record.roomId,
@@ -975,6 +986,7 @@ export class WorktreeManager {
           const result = await this.remove(item.repo, {
             path: item.path,
             expectedCommit: item.headCommit,
+            ...(batch.automatic ? { automatic: { id: item.id, roomId: batch.roomId } } : {}),
           });
           batch.results.push({
             path: item.path,
@@ -983,6 +995,14 @@ export class WorktreeManager {
             ...(result.branchError ? { error: result.branchError } : {}),
           });
         } catch (error) {
+          // 扫描后临时被占用或关闭了开关。下次符合条件时按房间当时的设置重新处理。
+          if (batch.automatic && error instanceof HiveError && error.code === "WORKTREE_UNSAFE")
+            this.options.database
+              .connection()
+              .prepare(
+                "DELETE FROM managed_worktree_notices WHERE worktree_id = ? AND head_commit = ?",
+              )
+              .run(item.id, item.headCommit);
           batch.results.push({
             path: item.path,
             removed: false,
@@ -1211,7 +1231,7 @@ export class WorktreeManager {
   }
 
   /**
-   * 在删除房间的事务里调：按 roomHandoff 的结果转登记或解除登记；这个房间的聚焦、清理偏好、清理批次、
+   * 在删除房间的事务里调：按 roomHandoff 的结果转登记或解除登记；这个房间的聚焦、清理批次、
    * 调用绑定和清理记录一起删掉。转过去的不带这个房间的调用，提醒记录也清掉，下次扫描在新房间里重新提醒清理
    */
   releaseRoom(
@@ -1254,7 +1274,6 @@ export class WorktreeManager {
     }
     db.prepare("DELETE FROM managed_worktree_focus WHERE room_id = ?").run(roomId);
     db.prepare("DELETE FROM managed_worktree_session_focus WHERE room_id = ?").run(roomId);
-    db.prepare("DELETE FROM managed_worktree_preferences WHERE room_id = ?").run(roomId);
     db.prepare(
       "DELETE FROM managed_worktree_bindings WHERE invocation_id IN (SELECT id FROM invocations WHERE room_id = ?)",
     ).run(roomId);
@@ -2773,7 +2792,12 @@ export class WorktreeManager {
 
   async remove(
     workspace: string,
-    input: { path: string; deleteBranch?: boolean; expectedCommit?: string },
+    input: {
+      path: string;
+      deleteBranch?: boolean;
+      expectedCommit?: string;
+      automatic?: { id: string; roomId: string };
+    },
   ): Promise<{ removed: true; branchDeleted: boolean; branchError?: string }> {
     this.assertWritable();
     const repository = await worktreeRepository(workspace);
@@ -2811,23 +2835,27 @@ export class WorktreeManager {
             "WORKTREE_UNSAFE",
             serverText("error.worktree.unsafe", { path: record.path }),
           );
+        const operation = await this.identity(record);
+        if (operation) throw operationInProgress(record.path, operation);
+        if (
+          (await commit(record.repo, `refs/heads/${record.branch}`)) !== tip ||
+          this.options.activeInvocations(record).length !== 0 ||
+          (input.automatic &&
+            (record.id !== input.automatic.id ||
+              record.roomId !== input.automatic.roomId ||
+              !this.autoCleanup(record.roomId) ||
+              !this.canAutoRemove(record, tip)))
+        ) {
+          throw new HiveError(
+            "WORKTREE_UNSAFE",
+            serverText("error.worktree.unsafe", { path: record.path }),
+          );
+        }
+        // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
         const resuming = unfinished(record);
-        const phase = record.phase;
-        let started: HiveError | undefined;
         record.phase = "removing";
         this.save(record);
         try {
-          const operation = await this.identity(record);
-          if (operation) throw (started = operationInProgress(record.path, operation));
-          if (
-            this.options.activeInvocations(record).length !== 0 ||
-            (await commit(record.repo, `refs/heads/${record.branch}`)) !== tip
-          ) {
-            throw new HiveError(
-              "WORKTREE_UNSAFE",
-              serverText("error.worktree.unsafe", { path: record.path }),
-            );
-          }
           // 上次没删完的目录里缺的文件会被 git 当成改动而拒绝；上面已确认只缺了已跟踪的文件，可以强制删
           await git(record.repo, [
             "worktree",
@@ -2837,8 +2865,7 @@ export class WorktreeManager {
             record.path,
           ]);
         } catch (error) {
-          // 动手前才发现刚开始变基、二分：目录还没动过，退回原来的阶段，里面的活照常能接着做
-          record.phase = error === started ? phase : "error";
+          record.phase = "error";
           this.save(record);
           throw error;
         }

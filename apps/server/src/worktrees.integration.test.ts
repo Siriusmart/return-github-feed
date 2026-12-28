@@ -187,6 +187,26 @@ async function start(now?: () => number) {
   };
 }
 
+async function ownerSession(app: FastifyInstance) {
+  const session = await app.inject({
+    url: "/api/local/session",
+    headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+  });
+  return { "x-hive-owner": session.json().ownerToken as string };
+}
+
+async function useManualCleanup(app: FastifyInstance) {
+  const headers = await ownerSession(app);
+  const result = await app.inject({
+    method: "PUT",
+    url: "/api/local/worktrees/general/settings",
+    headers,
+    payload: { autoCleanup: false },
+  });
+  expect(result.statusCode).toBe(200);
+  return headers;
+}
+
 /** 发一份邀请（可选允许直接让 Agent 干活），用它进来一个访客，返回访客的令牌 */
 async function inviteGuest(app: FastifyInstance, username: string, allowAgents: boolean) {
   const invite = (
@@ -1322,8 +1342,37 @@ describe("worktree MCP permissions and bindings", () => {
     expect(removed.structuredContent).toMatchObject({ removed: true, branchDeleted: true });
   }, 30_000);
 
+  it("reports the room's cleanup setting before workspace selection and after restart", async () => {
+    const server = await start();
+    const check = async (roomId: string, enabled: boolean) => {
+      const headers = await ownerSession(server.app);
+      for (const suffix of ["", "?notice=1"]) {
+        const response = await server.app.inject({
+          url: `/api/local/worktrees/${roomId}${suffix}`,
+          headers,
+        });
+        expect(response.statusCode).toBe(200);
+        expect(response.json().autoCleanup).toBe(enabled);
+      }
+    };
+    await check("general", true);
+    await useManualCleanup(server.app);
+    const created = await server.app.inject({
+      method: "POST",
+      url: "/api/rooms",
+      headers: { authorization: "Bearer test-token" },
+      payload: { id: "new-room", name: "New room" },
+    });
+    expect(created.statusCode).toBe(201);
+    await check("new-room", true);
+    await server.restart();
+    await check("general", false);
+    await check("new-room", true);
+  });
+
   it("notifies only the owner, requires owner/device management auth and batch-cleans safely", async () => {
     const { app, repo, git, join, mcp, run, finish } = await start();
+    const ownerHeaders = await useManualCleanup(app);
     const owner = await join("Alice", "human");
     const helper = await join("helper", "agent");
     const task = await run(owner, helper, "helper");
@@ -1368,14 +1417,6 @@ describe("worktree MCP permissions and bindings", () => {
     expect(notice).toMatchObject({ type: "worktree.cleanup", count: 1, state: "available" });
     if (notice.type !== "worktree.cleanup") throw new Error("Missing cleanup notice");
     expect(helper.events.some((event) => event.type === "worktree.cleanup")).toBe(false);
-    const session = (
-      await app.inject({
-        method: "GET",
-        url: "/api/local/session",
-        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
-      })
-    ).json();
-    const ownerHeaders = { "x-hive-owner": session.ownerToken };
     const lightweight = await app.inject({
       method: "GET",
       url: "/api/local/worktrees/general?notice=1",
@@ -1772,6 +1813,7 @@ describe("worktree MCP permissions and bindings", () => {
 
   it("lets a guest whose invite allows agents open and remove only their own task workspaces", async () => {
     const { app, repo, git, join, mcp, run, finish } = await start();
+    await useManualCleanup(app);
     const owner = await join("Alice", "human");
     const helper = await join("helper", "agent");
     const call = await mcp("helper");

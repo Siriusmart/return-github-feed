@@ -733,7 +733,48 @@ describe("managed worktrees", () => {
     );
   });
 
+  it("enables cleanup for new rooms and preserves old rooms and explicit choices across restarts", () => {
+    const filename = path.join(root, "rooms.sqlite");
+    const original = new HiveDatabase(filename);
+    const settings = new WorktreeManager({ database: original, activeInvocations: () => [] });
+    try {
+      expect(settings.autoCleanup("general")).toBe(true);
+      original.createRoom({ id: "legacy" });
+      original.createRoom({ id: "on" });
+      original.createRoom({ id: "off" });
+      settings.setAutoCleanup("on", true);
+      settings.setAutoCleanup("off", false);
+      // 旧版从未操作过开关的房间没有偏好行。更早的库还会从成员记录恢复房间。
+      original
+        .connection()
+        .exec("DELETE FROM managed_worktree_preferences WHERE room_id IN ('general', 'legacy')");
+      original.upsertParticipant({ roomId: "restored", username: "Alice", type: "human" });
+    } finally {
+      original.close();
+    }
+    const reopened = new HiveDatabase(filename);
+    onTestFinished(() => reopened.close());
+    const current = new WorktreeManager({ database: reopened, activeInvocations: () => [] });
+    for (const id of ["general", "legacy", "restored", "off"]) {
+      expect(reopened.ensureRoom(id).created).toBe(false);
+      expect(current.autoCleanup(id)).toBe(false);
+    }
+    expect(current.autoCleanup("on")).toBe(true);
+    expect(current.autoCleanup("unknown")).toBe(false);
+    reopened.createRoom({ id: "project", workspace: repo });
+    expect(current.autoCleanup("project")).toBe(true);
+    expect(reopened.ensureRoom("implicit").created).toBe(true);
+    expect(current.autoCleanup("implicit")).toBe(true);
+    current.setAutoCleanup("project", false);
+    expect(current.autoCleanup("project")).toBe(false);
+    expect(current.autoCleanup("implicit")).toBe(true);
+    reopened.deleteRoomRecords("project");
+    reopened.createRoom({ id: "project" });
+    expect(current.autoCleanup("project")).toBe(true);
+  });
+
   it("batches merged clean worktrees, reminds only once and rechecks before confirmed cleanup", async () => {
+    manager.setAutoCleanup("general", false);
     const notify = vi.fn();
     manager = new WorktreeManager({ database, activeInvocations: () => active, onCleanup: notify });
     const first = await manager.create(repo, agent, "Alice", [randomUUID()], { slug: "one" });
@@ -793,6 +834,7 @@ describe("managed worktrees", () => {
   }, 15_000);
 
   it("retains a worktree if a cleanup batch becomes stale or a task starts", async () => {
+    manager.setAutoCleanup("general", false);
     const notify = vi.fn();
     manager = new WorktreeManager({ database, activeInvocations: () => active, onCleanup: notify });
     const { worktree } = await create();
@@ -814,11 +856,25 @@ describe("managed worktrees", () => {
     expect(existsSync(worktree.path)).toBe(true);
   });
 
-  it("only automatically cleans after explicit opt-in and never deletes ignored files", async () => {
+  it("automatically cleans merged worktrees by default only once they are clean and idle", async () => {
     const notify = vi.fn();
     manager = new WorktreeManager({ database, activeInvocations: () => active, onCleanup: notify });
     const { worktree } = await create();
-    manager.setAutoCleanup("general", true);
+    expect(manager.autoCleanup("general")).toBe(true);
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    await change(worktree);
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    active = [randomUUID()];
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    active = [];
+    writeFileSync(path.join(worktree.path, "first.txt"), "local edits");
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    await git(worktree.path, "restore", "first.txt");
     writeFileSync(path.join(worktree.path, "ignored"), "private data");
     await manager.scan();
     expect(notify).not.toHaveBeenCalled();
@@ -830,7 +886,46 @@ describe("managed worktrees", () => {
     expect(notify.mock.calls[0]![0]).toMatchObject({ automatic: true, state: "completed" });
   });
 
+  it("protects a merged checkout used as a room workspace, including after handoff and archive", async () => {
+    const { worktree } = await create();
+    await change(worktree);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    database.createRoom({ id: "project", workspace: worktree.path });
+    const plan = await manager.roomHandoff("general", database.listRoomWorkspaces());
+    expect(manager.releaseRoom("general", plan)).toMatchObject({ moved: 1 });
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    const nested = path.join(worktree.path, "subdir");
+    mkdirSync(nested);
+    database.updateRoom("project", { workspace: nested, archived: true });
+    await manager.scan();
+    expect(existsSync(nested)).toBe(true);
+    database.updateRoom("project", { workspace: repo, archived: false });
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(false);
+  });
+
+  it("rechecks queued automatic cleanup when another room starts using the checkout", async () => {
+    manager.setAutoCleanup("general", false);
+    const { worktree } = await create();
+    await change(worktree);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    await manager.scan();
+    const [batch] = manager.roomBatches("general");
+    manager.setAutoCleanup("general", true);
+    expect(manager.cleanupBatch(batch!.id)?.state).toBe("queued");
+    database.createRoom({ id: "second", workspace: worktree.path });
+    await manager.scan();
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(true);
+    expect(manager.allRecords()[0]?.phase).toBe("ready");
+    database.updateRoom("second", { workspace: null });
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(false);
+  });
+
   it("expires an available cleanup notice after its checkout is removed manually", async () => {
+    manager.setAutoCleanup("general", false);
     const notify = vi.fn();
     manager = new WorktreeManager({ database, activeInvocations: () => active, onCleanup: notify });
     const { worktree } = await create();
@@ -848,6 +943,7 @@ describe("managed worktrees", () => {
   });
 
   it("retains only live entries when part of a notified batch is cleaned manually", async () => {
+    manager.setAutoCleanup("general", false);
     const notify = vi.fn();
     manager = new WorktreeManager({ database, activeInvocations: () => active, onCleanup: notify });
     const first = await manager.create(repo, agent, "Alice", [], { slug: "one" });
@@ -867,6 +963,7 @@ describe("managed worktrees", () => {
   });
 
   it("expires stale commit notices and hides temporarily unsafe entries", async () => {
+    manager.setAutoCleanup("general", false);
     const notify = vi.fn();
     manager = new WorktreeManager({ database, activeInvocations: () => active, onCleanup: notify });
     const { worktree } = await create();
@@ -1976,6 +2073,7 @@ describe("managed worktrees", () => {
   });
 
   it("reads cleanup notices from SQLite without spawning git and refreshes cache when fresh=true", async () => {
+    manager.setAutoCleanup("general", false);
     const { worktree } = await create();
     await change(worktree);
     await git(repo, "merge", "--ff-only", worktree.branch);
