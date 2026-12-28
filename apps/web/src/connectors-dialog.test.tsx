@@ -852,7 +852,8 @@ describe("连接器", () => {
     });
     renderDialog();
     expect(await screen.findByRole("heading", { name: "连接器" })).toBeTruthy();
-    const group = screen.getByRole("list", { name: "邮箱" });
+    // 标题先出现，目录要等邮箱列表返回后才渲染。
+    const group = await screen.findByRole("list", { name: "邮箱" });
     expect(
       within(group)
         .getAllByRole("listitem")

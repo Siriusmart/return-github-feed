@@ -252,6 +252,11 @@ export function GithubConnector({
       ? t("每个仓库最多可授权 {0} 个房间。", { 0: GITHUB_ROOM_LIMIT })
       : undefined;
   const problem = verifying ? undefined : (blocked ?? error);
+  const warning = problem && (
+    <p role="alert" className="room-dialog-error">
+      {problem}
+    </p>
+  );
   const start = (connection?: GithubConnection) => {
     openedFrom(connection?.id ?? "new");
     setEditingId(connection?.id ?? "new");
@@ -344,6 +349,8 @@ export function GithubConnector({
               <small className="im-failed">{t("请填写 owner/repo，不含网址或路径。")}</small>
             )}
           </div>
+          {/* 旧服务只读，进入表单时就要看见原因，不应等用户滚过整份房间列表。 */}
+          {legacy && warning}
           <div className="github-room-picker" role="group" aria-label={t("可用房间")}>
             <h4 className="connectors-heading">
               {t("可用房间")}
@@ -398,19 +405,16 @@ export function GithubConnector({
               ))}
             </div>
           </div>
-          {problem ? (
-            <p role="alert" className="room-dialog-error">
-              {problem}
-            </p>
-          ) : (
-            <p className="connectors-empty">
-              {!adding
-                ? t("移除房间会停止该房间的跟踪，重新授权不会恢复。")
-                : selected.length
-                  ? t("新房间不会自动获得授权。")
-                  : t("请至少选择一个房间。新房间不会自动获得授权。")}
-            </p>
-          )}
+          {!legacy &&
+            (warning || (
+              <p className="connectors-empty">
+                {!adding
+                  ? t("移除房间会停止该房间的跟踪，重新授权不会恢复。")
+                  : selected.length
+                    ? t("新房间不会自动获得授权。")
+                    : t("请至少选择一个房间。新房间不会自动获得授权。")}
+              </p>
+            ))}
           <div className="dialog-actions">
             <Button
               disabled={!!github.pending}
