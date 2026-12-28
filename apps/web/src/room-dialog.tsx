@@ -232,6 +232,7 @@ export function RoomDialog({
               key={JSON.stringify([roomDialog.room.id, roomDialog.room.createdAt])}
               api={local}
               roomId={roomDialog.room.id}
+              roomCreatedAt={roomDialog.room.createdAt}
               busy={roomDialogBusy}
             />
           )}

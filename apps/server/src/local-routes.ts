@@ -148,6 +148,7 @@ const ERROR_STATUS: Record<string, number> = {
   LOCAL_DIRECTORY_INVALID: 400,
   LOCAL_DIRECTORY_NOT_FOUND: 404,
   ROOM_NOT_FOUND: 404,
+  ROOM_CHANGED: 409,
   AGENT_ROOM_BUSY: 409,
   ROOM_SCOPE_INVALID: 400,
   ROOM_PROTECTED: 409,
@@ -219,7 +220,7 @@ export type LocalRoomActions = {
         deleteBranch: boolean;
       },
     ) => Promise<unknown>;
-    configure: (roomId: string, autoCleanup: boolean) => void;
+    configure: (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => void;
     request: (roomId: string, batchId: string) => boolean;
     /** 被换了分支的任务目录：切回登记分支，或按当前分支重新登记 */
     repair?: (roomId: string, id: string, action: "restore" | "adopt") => Promise<unknown>;
@@ -836,20 +837,30 @@ export function registerLocalAgentRoutes(
     async (request, reply) => {
       const caller = authorize(request, reply);
       if (!caller) return reply;
-      const input = z.object({ autoCleanup: z.boolean() }).safeParse(request.body);
+      const input = z
+        .object({
+          autoCleanup: z.boolean(),
+          expectedCreatedAt: z.string().min(1).max(128).optional(),
+        })
+        .safeParse(request.body);
       if (!input.success || !rooms.worktrees)
         return reply.code(400).send({ error: "Invalid cleanup settings" });
-      rooms.worktrees.configure(request.params.roomId, input.data.autoCleanup);
+      const { autoCleanup, expectedCreatedAt } = input.data;
+      try {
+        rooms.worktrees.configure(request.params.roomId, autoCleanup, expectedCreatedAt);
+      } catch (error) {
+        return fail(reply, error);
+      }
       audit(
         request,
         caller,
         {
           key: "im.worktree.autoAudit",
-          params: { enabled: String(input.data.autoCleanup) },
+          params: { enabled: String(autoCleanup) },
         },
         true,
       );
-      return input.data;
+      return { autoCleanup };
     },
   );
 

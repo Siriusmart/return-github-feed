@@ -2525,6 +2525,14 @@ async function configureApp(
     return deleted;
   }
 
+  /** 自动清理设置属于创建时的房间。同一 ID 的新房间不能接收旧弹窗的写入。 */
+  function worktreeRoom(roomId: string, expectedCreatedAt?: string) {
+    const room = database.getRoom(roomId);
+    if (!room || (expectedCreatedAt !== undefined && room.createdAt !== expectedCreatedAt))
+      throw new HiveError("ROOM_CHANGED", serverText("error.room.notFound"));
+    return room;
+  }
+
   /** 房间里登记的一条任务线；别的房间的一律当不存在 */
   function roomWorktree(roomId: string, id: string) {
     const workspace = database.getRoom(roomId)?.workspace;
@@ -2830,23 +2838,32 @@ async function configureApp(
     },
     worktrees: {
       list: async (roomId, options) => {
-        const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: worktrees.autoCleanup(roomId) };
+        const { workspace, createdAt: roomCreatedAt } = worktreeRoom(roomId);
+        if (!workspace)
+          return { worktrees: [], roomCreatedAt, autoCleanup: worktrees.autoCleanup(roomId) };
         const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
+        // 清单查询期间同一 ID 可能已被新房间占用，不把旧清单和新设置拼在一起。
+        worktreeRoom(roomId, roomCreatedAt);
         const batches = worktrees.roomBatches(roomId, statuses);
         return {
           worktrees: statuses,
+          roomCreatedAt,
           autoCleanup: worktrees.autoCleanup(roomId),
           cleanupBatch: batches[0] ? { id: batches[0].id, count: batches[0].items.length } : null,
         };
       },
       notice: (roomId) => {
-        const workspace = database.getRoom(roomId)?.workspace;
+        const { workspace, createdAt: roomCreatedAt } = worktreeRoom(roomId);
         if (!workspace)
-          return { worktrees: [], autoCleanup: worktrees.autoCleanup(roomId), cleanupBatch: null };
-        return { worktrees: [], ...worktrees.roomCleanupNotice(roomId) };
+          return {
+            worktrees: [],
+            roomCreatedAt,
+            autoCleanup: worktrees.autoCleanup(roomId),
+            cleanupBatch: null,
+          };
+        return { worktrees: [], roomCreatedAt, ...worktrees.roomCleanupNotice(roomId) };
       },
       cleanup: async (roomId, input) => {
         const workspace = database.getRoom(roomId)?.workspace;
@@ -2909,9 +2926,8 @@ async function configureApp(
         });
         return { ...result, branch: record.branch };
       },
-      configure: (roomId, enabled) => {
-        if (!database.getRoom(roomId))
-          throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+      configure: (roomId, enabled, expectedCreatedAt) => {
+        worktreeRoom(roomId, expectedCreatedAt);
         worktrees.setAutoCleanup(roomId, enabled);
       },
       request: (roomId, batchId) => {

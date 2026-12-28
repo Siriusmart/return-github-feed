@@ -1344,7 +1344,7 @@ describe("worktree MCP permissions and bindings", () => {
 
   it("reports the room's cleanup setting before workspace selection and after restart", async () => {
     const server = await start();
-    const check = async (roomId: string, enabled: boolean) => {
+    const check = async (roomId: string, enabled: boolean, createdAt?: string) => {
       const headers = await ownerSession(server.app);
       for (const suffix of ["", "?notice=1"]) {
         const response = await server.app.inject({
@@ -1352,10 +1352,14 @@ describe("worktree MCP permissions and bindings", () => {
           headers,
         });
         expect(response.statusCode).toBe(200);
-        expect(response.json().autoCleanup).toBe(enabled);
+        const settings = response.json();
+        expect(settings.autoCleanup).toBe(enabled);
+        expect(settings.roomCreatedAt).toEqual(createdAt ?? expect.any(String));
+        createdAt = settings.roomCreatedAt;
       }
+      return createdAt;
     };
-    await check("general", true);
+    const general = await check("general", true);
     await useManualCleanup(server.app);
     const created = await server.app.inject({
       method: "POST",
@@ -1364,10 +1368,102 @@ describe("worktree MCP permissions and bindings", () => {
       payload: { id: "new-room", name: "New room" },
     });
     expect(created.statusCode).toBe(201);
-    await check("new-room", true);
+    const joined = created.json().room.createdAt;
+    await check("new-room", true, joined);
     await server.restart();
-    await check("general", false);
-    await check("new-room", true);
+    await check("general", false, general);
+    await check("new-room", true, joined);
+  });
+
+  it("rejects stale cleanup writes after room deletion or recreation, including a late inventory", async () => {
+    const { app, repo } = await start();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 1_000);
+    const headers = await ownerSession(app);
+    const url = "/api/local/worktrees/dev";
+    const token = { authorization: "Bearer test-token" };
+    const create = async (workspace?: string) => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/rooms",
+        headers: token,
+        payload: { id: "dev", name: "Dev", workspace },
+      });
+      expect(response.statusCode).toBe(201);
+      return response.json().room.createdAt as string;
+    };
+    const save = async (autoCleanup: boolean, expectedCreatedAt?: string) =>
+      (
+        await app.inject({
+          method: "PUT",
+          url: url + "/settings",
+          headers,
+          payload: { autoCleanup, expectedCreatedAt },
+        })
+      ).statusCode;
+    const first = await create(repo);
+    expect(await save(false, first)).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: url + "/settings",
+          headers: token,
+          payload: { autoCleanup: true, expectedCreatedAt: first },
+        })
+      ).statusCode,
+    ).toBe(401);
+    const other = (
+      await app.inject({ url: "/api/local/worktrees/general?notice=1", headers })
+    ).json();
+    expect(await save(true, other.roomCreatedAt)).toBe(409);
+    expect((await app.inject({ url: url + "?notice=1", headers })).json().autoCleanup).toBe(false);
+
+    // 让原房间的 Git 清单晚于删房重建完成，不能把旧清单和新设置拼在一起。
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const list = vi.spyOn(WorktreeManager.prototype, "list").mockImplementationOnce(async () => {
+      started();
+      await gate;
+      return [];
+    });
+    const pending = app.inject({ url, headers }).then((reply) => reply.statusCode);
+    try {
+      await ready;
+      const deleted = await app.inject({
+        method: "POST",
+        url: "/api/local/rooms/dev/delete",
+        headers,
+        payload: { username: "Alice", confirmName: "Dev" },
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(await save(true, first)).toBe(409);
+      expect((await app.inject({ url: url + "?notice=1", headers })).statusCode).toBe(409);
+      const second = await create();
+      expect(second).not.toBe(first);
+      expect(await save(false, first)).toBe(409);
+      expect((await app.inject({ url, headers })).json()).toMatchObject({
+        roomCreatedAt: second,
+        autoCleanup: true,
+      });
+      expect(await save(false, second)).toBe(200);
+      expect(await save(true, first)).toBe(409);
+      expect((await app.inject({ url: url + "?notice=1", headers })).json()).toMatchObject({
+        roomCreatedAt: second,
+        autoCleanup: false,
+      });
+      expect(await save(true)).toBe(200);
+    } finally {
+      release();
+      list.mockRestore();
+    }
+    expect(await pending).toBe(409);
   });
 
   it.each(["cleanup", "discard"])(

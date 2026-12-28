@@ -2634,7 +2634,7 @@ describe("App mention autocomplete", () => {
     }
   });
 
-  it("房主从房间设置和任务目录管理同一个自动清理开关，清单只放在任务目录面板", async () => {
+  async function renderWorktreeSettings() {
     const user = userEvent.setup();
     localApi.enabled = true;
     localApi.cleanupBatch = { id: "00000000-0000-4000-8000-000000000093", count: 2 };
@@ -2667,6 +2667,16 @@ describe("App mention autocomplete", () => {
         true,
       ),
     );
+    return { user, socket };
+  }
+
+  const cleanupSettingsRequests = (roomId: string) =>
+    localApi.requests.filter((item) =>
+      item.url.endsWith(`/api/local/worktrees/${roomId}/settings`),
+    );
+
+  it("房主从房间设置和任务目录管理同一个自动清理开关，清单只放在任务目录面板", async () => {
+    const { user } = await renderWorktreeSettings();
     const toggle = await screen.findByRole("button", { name: /^main/ });
     await user.click(toggle);
     await user.click(await screen.findByRole("button", { name: "管理任务目录" }));
@@ -2701,23 +2711,129 @@ describe("App mention autocomplete", () => {
     await user.click(checkbox);
     await user.click(screen.getByRole("button", { name: "开启" }));
     await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
-    expect(
-      localApi.requests.filter((item) =>
-        item.url.endsWith("/api/local/worktrees/general/settings"),
-      ),
-    ).toMatchObject([{ method: "PUT", body: { autoCleanup: true } }]);
+    const expectedCreatedAt = roomSummary("general").createdAt;
+    expect(cleanupSettingsRequests("general")).toMatchObject([
+      { method: "PUT", body: { autoCleanup: true, expectedCreatedAt } },
+    ]);
     await waitFor(() => expect(screen.queryByText("清理这批目录")).toBeNull());
     await user.click(within(dialog).getByRole("button", { name: "关闭" }));
     await user.click(toggle);
     await user.click(await screen.findByRole("button", { name: "管理任务目录" }));
     const reopened = await screen.findByRole("dialog", { name: "任务目录" });
-    await waitFor(() =>
-      expect(within(reopened).getByRole("checkbox", { name: /自动清理/ })).toHaveProperty(
-        "checked",
-        true,
-      ),
-    );
+    const panelCheckbox = within(reopened).getByRole("checkbox", { name: /自动清理/ });
+    await waitFor(() => expect(panelCheckbox).toHaveProperty("checked", true));
+    await user.click(panelCheckbox);
+    await screen.findByText("清理这批目录");
+    expect(cleanupSettingsRequests("general")).toMatchObject([
+      { method: "PUT", body: { autoCleanup: true, expectedCreatedAt } },
+      { method: "PUT", body: { autoCleanup: false, expectedCreatedAt } },
+    ]);
   });
+
+  it.each(["room.deleted", "rooms.changed"])(
+    "停在 general 时收到 %s，关闭旧 frontend 的设置和自动清理确认，重新打开只写新房间",
+    async (event) => {
+      const { user, socket } = await renderWorktreeSettings();
+      const openConfirmation = async () => {
+        await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+        const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+        const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+        await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+        await user.click(checkbox);
+        return screen.getByRole("dialog", { name: "确认开启自动清理" });
+      };
+      const oldConfirmation = await openConfirmation();
+      // 同一房间的普通更新不应打断确认。
+      act(() =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: roomSummary("frontend", { onlineCount: 2 }),
+        }),
+      );
+      expect(screen.getByRole("dialog", { name: "确认开启自动清理" })).toBe(oldConfirmation);
+      const expectedCreatedAt = "2026-12-01T01:00:00.000Z";
+      const recreate = () =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: roomSummary("frontend", { createdAt: expectedCreatedAt, workspace: "/new" }),
+        });
+      if (event === "room.deleted") {
+        act(() =>
+          socket.serverEvent({
+            type: "room.deleted",
+            roomId: "frontend",
+            fallbackRoomId: "general",
+          }),
+        );
+      } else {
+        act(recreate);
+      }
+      expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "房间设置 · # frontend" })).toBeNull();
+      expect(cleanupSettingsRequests("frontend")).toHaveLength(0);
+      if (event === "room.deleted") act(recreate);
+      const confirmation = await openConfirmation();
+      await user.click(within(confirmation).getByRole("button", { name: "开启" }));
+      expect(cleanupSettingsRequests("frontend")).toMatchObject([
+        { method: "PUT", body: { autoCleanup: true, expectedCreatedAt } },
+      ]);
+      expect(cleanupSettingsRequests("general")).toHaveLength(0);
+    },
+  );
+
+  it.each(["开启", "关闭"])(
+    "保存自动清理后（%s），其他房间的清理事件不影响当前房间顶栏提醒的回读",
+    async (action) => {
+      const { user, socket } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+      const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      const enable = async () => {
+        await user.click(checkbox);
+        await user.click(screen.getByRole("button", { name: "开启" }));
+      };
+      const hasNotice = () => screen.queryByText("清理这批目录") !== null;
+      const enabling = action === "开启";
+      if (!enabling) {
+        await enable();
+        await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+        await waitFor(() => expect(hasNotice()).toBe(false));
+      }
+      const original = globalThis.fetch;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let waiting = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await original(input, init);
+        if (
+          String(input).endsWith("/api/local/worktrees/general?notice=1") &&
+          cleanupSettingsRequests("general").length === (enabling ? 1 : 2)
+        ) {
+          waiting = true;
+          await gate;
+        }
+        return response;
+      });
+      if (enabling) await enable();
+      else await user.click(checkbox);
+      await waitFor(() => expect(waiting).toBe(true));
+      expect(hasNotice()).toBe(enabling);
+      act(() =>
+        socket.serverEvent({
+          type: "worktree.cleanup",
+          roomId: "frontend",
+          batchId: "00000000-0000-4000-8000-000000000094",
+          count: 3,
+          state: "available",
+          automatic: false,
+        }),
+      );
+      release();
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      expect(checkbox).toHaveProperty("checked", enabling);
+      await waitFor(() => expect(hasNotice()).toBe(!enabling));
+    },
+  );
 
   it("再次选择当前房间时也关闭手机房间列表，并把焦点还给入口", async () => {
     localStorage.setItem("superhive.username", "Alice");

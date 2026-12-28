@@ -1112,7 +1112,7 @@ export class HiveDatabase {
         cwd TEXT
       );
       -- 删除日志：房主彻底删除房间时记一条（谁、什么时候、删了哪个房间、各删了多少条）。
-      -- 房间本身的记录都删掉了，只剩这一条；同一个 ID 有过删除记录时，加入房间不会再自动建出这个房间
+      -- 同一个 ID 有过删除记录时，加入房间不会再自动建出这个房间
       CREATE TABLE IF NOT EXISTS room_deletions (
         id TEXT PRIMARY KEY,
         room_id TEXT NOT NULL,
@@ -1829,6 +1829,13 @@ export class HiveDatabase {
     const existing = this.db.prepare("SELECT id FROM rooms WHERE id = ?").get(input.id);
     if (existing) throw new HiveError("ROOM_EXISTS", serverText("error.room.exists"));
     this.db.transaction(() => {
+      // 创建时间区分同 ID 的不同房间，即使在同一毫秒重建或系统时间回拨也不能复用。
+      const previous = this.db
+        .prepare("DELETE FROM meta WHERE key = ? RETURNING value")
+        .get(`deleted-room-created-at:${input.id}`) as { value: string } | undefined;
+      const previousTime = previous ? Date.parse(previous.value) : NaN;
+      const now = Date.now();
+      const createdAt = new Date(previousTime >= now ? previousTime + 1 : now);
       this.db
         .prepare(
           "INSERT INTO rooms(id, name, created_at, created_by, workspace) VALUES(?, ?, ?, ?, ?)",
@@ -1836,7 +1843,7 @@ export class HiveDatabase {
         .run(
           input.id,
           input.name ?? input.id,
-          new Date().toISOString(),
+          createdAt.toISOString(),
           input.createdBy ?? null,
           input.workspace ?? null,
         );
@@ -1939,6 +1946,10 @@ export class HiveDatabase {
       const scope = agentRoomScopeSchema.parse(JSON.parse(row.room_scope));
       this.writeRoomScope(row.name, withAgentRoom(scope, roomId, scope.mode === "all"));
     }
+    // 只保留上一次创建时间，供重启后重建同 ID 房间时核对。
+    run(
+      "INSERT OR REPLACE INTO meta(key, value) SELECT 'deleted-room-created-at:' || id, created_at FROM rooms WHERE id = ?",
+    );
     this.db.prepare("DELETE FROM rooms WHERE id = ?").run(roomId);
     return { messages, invocations, whiteboard, todos, schedules, members };
   }

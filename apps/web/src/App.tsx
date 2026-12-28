@@ -550,6 +550,11 @@ export function App({
     remote: remote.guest,
     remoteReady: remote.ready,
   });
+  const currentRoom = useMemo(
+    () => rooms.find((room) => room.id === currentRoomId),
+    [currentRoomId, rooms],
+  );
+  const currentRoomCreatedAt = currentRoom?.createdAt;
   // 跨房间入口：搜索、提及我、Agent 任务
   const [activityView, setActivityView] = useState<ActivityView>();
   const [gotoOpen, setGotoOpen] = useState(false);
@@ -829,9 +834,11 @@ export function App({
         : true,
   );
   useEffect(() => {
-    if (!isOwner || !local.enabled) return;
+    if (!isOwner || !local.enabled || !currentRoomCreatedAt) return;
     let cancelled = false;
+    let saving = false;
     const refresh = () => {
+      if (saving) return;
       const version = ++worktreeNoticeVersion.current;
       // 仅向 Server 读取当前房间已登记的可清理批次（?notice=1 只查 SQLite、不拉起 git）；
       // 新的可清理批次和过期变更由后台 scan() 实时推送 worktree.cleanup
@@ -839,6 +846,7 @@ export function App({
         .worktrees(currentRoomId, { notice: true })
         .then((inventory) => {
           if (cancelled || version !== worktreeNoticeVersion.current) return;
+          if (inventory.roomCreatedAt && inventory.roomCreatedAt !== currentRoomCreatedAt) return;
           setWorktreeNotices((current) => {
             const next = new Map(current);
             if (inventory.cleanupBatch)
@@ -852,7 +860,6 @@ export function App({
         })
         .catch(() => undefined);
     };
-    refresh();
     const timer = window.setInterval(() => {
       if (!document.hidden) refresh();
     }, WORKTREE_NOTICE_POLL_MS);
@@ -860,14 +867,18 @@ export function App({
     const unsubscribe = observeCleanupWrites(
       local.configureWorktreeCleanup,
       currentRoomId,
+      currentRoomCreatedAt,
       ({ result }) => {
+        saving = true;
         worktreeNoticeVersion.current++;
         const reload = () => {
+          saving = false;
           if (!cancelled) refresh();
         };
         void result.then(reload, reload);
       },
     );
+    refresh();
     const onVisible = () => {
       if (!document.hidden) refresh();
     };
@@ -878,7 +889,14 @@ export function App({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [currentRoomId, isOwner, local.enabled, local.worktrees, local.configureWorktreeCleanup]);
+  }, [
+    currentRoomId,
+    currentRoomCreatedAt,
+    isOwner,
+    local.enabled,
+    local.worktrees,
+    local.configureWorktreeCleanup,
+  ]);
   // 本机进程名单跨房间，访客在当前房间可以带入同名 Agent。按名字查设置、日志或模型前，
   // 先排除这些访客，避免把两个成员的操作放在一起。
   const roomLocalAgents = useMemo(() => {
@@ -1006,10 +1024,6 @@ export function App({
     messageNotifications !== "off" &&
     notificationPermission === "default" &&
     !notificationPromptDismissed;
-  const currentRoom = useMemo(
-    () => rooms.find((room) => room.id === currentRoomId),
-    [currentRoomId, rooms],
-  );
   const currentRoomWorkspace = currentRoom?.workspace;
   /** 没归档的房间：设置里「接入远端 Agent」选进哪个房间 */
   const liveRooms = useMemo(
@@ -1576,6 +1590,14 @@ export function App({
     [],
   );
 
+  // 侧栏可以管理另一个房间。房间删除或同 ID 重建时，不能把旧草稿、确认气泡交给新房间。
+  useLayoutEffect(() => {
+    if (roomDialog?.mode !== "manage") return;
+    const original = roomDialog.room;
+    const live = rooms.find((room) => room.id === original.id);
+    if (!live || live.createdAt !== original.createdAt) closeRoomDialog();
+  }, [closeRoomDialog, roomDialog, rooms]);
+
   useEffect(() => {
     if (!roomDialog) return;
     window.requestAnimationFrame(() => roomDialogCloseRef.current?.focus());
@@ -2094,6 +2116,17 @@ export function App({
     previousRooms.current = rooms;
     const removed = new Set<string>();
     const byId = new Map(rooms.map((item) => [item.id, item]));
+    // 断线重连时可能只拿到完整列表，没有单独的删房事件。旧批次不能出现在同名新房间。
+    const gone = before.filter((item) => byId.get(item.id)?.createdAt !== item.createdAt);
+    if (gone.length) {
+      if (gone.some((item) => item.id === currentRoomId)) worktreeNoticeVersion.current++;
+      setWorktreeNotices((current) => {
+        if (!gone.some((item) => current.has(item.id))) return current;
+        const next = new Map(current);
+        for (const item of gone) next.delete(item.id);
+        return next;
+      });
+    }
     for (const old of before) {
       const next = byId.get(old.id);
       if (!next || !old.sessions || next.sessions === old.sessions) continue;

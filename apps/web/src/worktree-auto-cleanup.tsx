@@ -13,26 +13,30 @@ type Inventory = Awaited<ReturnType<CleanupApi["worktrees"]>>;
 type Write = {
   save: CleanupApi["configureWorktreeCleanup"];
   roomId: string;
-  enabled: boolean;
+  roomCreatedAt: string | undefined;
   result: Promise<void>;
 };
 const writes = new Set<Write>();
 const listeners = new Set<(write: Write) => void>();
 
-function pending(save: Write["save"], roomId: string) {
-  for (const write of writes) if (write.save === save && write.roomId === roomId) return write;
+function pending(save: Write["save"], roomId: string, roomCreatedAt: string | undefined) {
+  for (const write of writes)
+    if (write.save === save && write.roomId === roomId && write.roomCreatedAt === roomCreatedAt)
+      return write;
 }
 
 export function observeCleanupWrites(
   save: Write["save"],
   roomId: string,
+  roomCreatedAt: string | undefined,
   notify: (write: Write) => void,
 ) {
   const listener = (write: Write) => {
-    if (write.save === save && write.roomId === roomId) notify(write);
+    if (write.save === save && write.roomId === roomId && write.roomCreatedAt === roomCreatedAt)
+      notify(write);
   };
   listeners.add(listener);
-  const current = pending(save, roomId);
+  const current = pending(save, roomId, roomCreatedAt);
   if (current) notify(current);
   return () => listeners.delete(listener);
 }
@@ -45,6 +49,7 @@ function errorText(reason: unknown) {
 export function useWorktreeCleanup(
   { worktrees, configureWorktreeCleanup: save, canManage }: CleanupApi,
   roomId: string,
+  roomCreatedAt: string | undefined,
   onInventory?: (inventory: Inventory) => void,
 ) {
   const [automatic, setAutomatic] = useState<boolean>();
@@ -52,14 +57,9 @@ export function useWorktreeCleanup(
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const refreshVersion = useRef(0);
-  const hasInventory = useRef(false);
   const refresh = useCallback(
     async (fresh = false, saveError?: string) => {
-      if (pending(save, roomId)) {
-        // 另一入口保存时，清理、修复等操作也可能刚结束。保存完成后补拉一次清单。
-        hasInventory.current = false;
-        return;
-      }
+      if (pending(save, roomId, roomCreatedAt)) return;
       const version = ++refreshVersion.current;
       try {
         const inventory = !onInventory
@@ -68,10 +68,11 @@ export function useWorktreeCleanup(
             ? await worktrees(roomId, { fresh: true })
             : await worktrees(roomId);
         if (version !== refreshVersion.current) return;
+        if (roomCreatedAt && inventory.roomCreatedAt && inventory.roomCreatedAt !== roomCreatedAt)
+          throw new Error(t("原房间已删除或重建，请重新打开当前房间的设置。"));
         if (typeof inventory.autoCleanup !== "boolean")
           throw new Error(t("无法读取自动清理设置。"));
         onInventory?.(inventory);
-        hasInventory.current = true;
         setAutomatic(inventory.autoCleanup);
         setError(saveError);
       } catch (reason) {
@@ -82,33 +83,27 @@ export function useWorktreeCleanup(
         if (version === refreshVersion.current) setLoading(false);
       }
     },
-    [worktrees, save, roomId, onInventory],
+    [worktrees, save, roomId, roomCreatedAt, onInventory],
   );
 
   useEffect(() => {
     let active = true;
-    hasInventory.current = false;
+    setLoading(true);
     setSaving(false);
+    setError(undefined);
     setAutomatic(undefined);
-    const unsubscribe = observeCleanupWrites(save, roomId, async (write) => {
+    const unsubscribe = observeCleanupWrites(save, roomId, roomCreatedAt, async (write) => {
       // 两处都作废保存前发出的查询，不能让迟到的刷新覆盖新值。
       refreshVersion.current++;
       setSaving(true);
       setError(undefined);
-      try {
-        await write.result;
-        if (!active) return;
-        setAutomatic(write.enabled);
-        // 保存时才打开的面板仍要加载清单，不能只显示开关。
-        if (!hasInventory.current) void refresh();
-      } catch (reason) {
-        if (!active) return;
-        // 丢回执时可能已落盘。读回失败就保留禁用状态。
-        setAutomatic(undefined);
-        void refresh(false, errorText(reason));
-      } finally {
-        if (active) setSaving(false);
-      }
+      const error = await write.result.then(() => undefined, errorText);
+      if (!active) return;
+      // 另一窗口可能在回执到达前改过开关，清理或修复后的清单请求也可能刚被作废。
+      // 成功和失败都重新读取，回读前保持禁用，不能用这次写入的值代替服务端现值。
+      setAutomatic(undefined);
+      setSaving(false);
+      void refresh(false, error);
     });
     void refresh();
     const poll = () => {
@@ -123,12 +118,18 @@ export function useWorktreeCleanup(
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [refresh, roomId, save]);
+  }, [refresh, roomId, roomCreatedAt, save]);
 
   const configure = (enabled: boolean) => {
-    if (!canManage || automatic === undefined || automatic === enabled || pending(save, roomId))
+    if (
+      !canManage ||
+      automatic === undefined ||
+      automatic === enabled ||
+      pending(save, roomId, roomCreatedAt)
+    )
       return;
-    const write: Write = { save, roomId, enabled, result: save(roomId, enabled) };
+    const result = roomCreatedAt ? save(roomId, enabled, roomCreatedAt) : save(roomId, enabled);
+    const write: Write = { save, roomId, roomCreatedAt, result };
     writes.add(write);
     const finish = () => writes.delete(write);
     void write.result.then(finish, finish);
@@ -162,6 +163,13 @@ export function WorktreeAutoCleanup({
           checked={automatic ?? false}
           aria-expanded={confirm}
           disabled={blocked}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") return;
+            // 房间设置是表单，Enter 默认会连同未保存的房名和工作区一起提交。
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat && !event.nativeEvent.isComposing) event.currentTarget.click();
+          }}
           onChange={(event) => (event.target.checked ? setConfirm(true) : configure(false))}
         />
         <span>
@@ -211,12 +219,14 @@ export function WorktreeAutoCleanup({
 export function RoomWorktreeCleanup({
   api,
   roomId,
+  roomCreatedAt,
   busy,
 }: {
   api: CleanupApi;
   roomId: string;
+  roomCreatedAt?: string;
   busy: boolean;
 }) {
-  const state = useWorktreeCleanup(api, roomId);
+  const state = useWorktreeCleanup(api, roomId, roomCreatedAt);
   return <WorktreeAutoCleanup state={state} disabled={!api.canManage || busy} inRoom />;
 }

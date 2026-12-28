@@ -628,7 +628,8 @@ export function useRoomConnection({
           // 别人的房间（本机 Hive 的后台连接，只推给房主页面）：侧栏、右下角提示各自订阅（remote-rooms-events.ts）
           emitRemoteRoomsEvent(event);
         } else if (event.type === "worktree.cleanup") {
-          worktreeNoticeVersion.current++;
+          // 顶栏只回读当前房间，其他房间的推送不能作废这次回读。
+          if (event.roomId === currentRoomId) worktreeNoticeVersion.current++;
           setWorktreeNotices((current) => {
             const next = new Map(current);
             if (event.state === "available")

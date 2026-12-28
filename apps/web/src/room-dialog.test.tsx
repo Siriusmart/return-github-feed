@@ -137,14 +137,20 @@ describe("房间设置 → 自动清理已合入的任务目录", () => {
   function client() {
     // 飞书群和消息保留各自加载，测试只驱动任务目录接口。
     vi.stubGlobal("fetch", () => new Promise(() => undefined));
+    const settings = new Map<string, boolean>();
     return {
       enabled: true,
       ownerAccess: true,
       canManage: true,
       roomStorage: () => new Promise(() => undefined),
       roomStorageUpdates: { subscribe: () => () => undefined },
-      worktrees: vi.fn(async () => ({ worktrees: [], autoCleanup: false })),
-      configureWorktreeCleanup: vi.fn(async () => undefined),
+      worktrees: vi.fn(async (id: string) => ({
+        worktrees: [],
+        autoCleanup: settings.get(id) ?? false,
+      })),
+      configureWorktreeCleanup: vi.fn(async (id: string, enabled: boolean) => {
+        settings.set(id, enabled);
+      }),
     } as unknown as LocalAgentsState;
   }
   afterEach(() => {
@@ -170,11 +176,61 @@ describe("房间设置 → 自动清理已合入的任务目录", () => {
     await user.click(checkbox());
     await waitFor(() => expect(checkbox()).toHaveProperty("checked", false));
     expect(vi.mocked(local.configureWorktreeCleanup).mock.calls).toEqual([
-      [room.id, true],
-      [room.id, false],
+      [room.id, true, room.createdAt],
+      [room.id, false, room.createdAt],
     ]);
     expect(submitRenameRoom).not.toHaveBeenCalled();
   });
+
+  it.each(["{Enter}", " "])(
+    "工作区后用 Tab 聚焦开关，按 %j 只打开确认，Tab 和 Esc 不提交或关闭房间草稿",
+    async (key) => {
+      const user = userEvent.setup();
+      const local = client();
+      const submitRenameRoom = vi.fn();
+      const closeRoomDialog = vi.fn();
+      dialog({
+        local,
+        submitRenameRoom,
+        closeRoomDialog,
+        roomDialogName: "未保存的名称",
+        roomDialogWorkspace: "/draft",
+      });
+      await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+      const workspace = screen.getByRole("textbox", { name: "工作区" });
+      workspace.focus();
+      await user.tab();
+      expect(document.activeElement).toBe(checkbox());
+      await user.keyboard(key);
+      expect(submitRenameRoom).not.toHaveBeenCalled();
+      const confirm = within(screen.getByRole("dialog", { name: "确认开启自动清理" }));
+      const enable = confirm.getByRole("button", { name: "开启" });
+      const cancel = confirm.getByRole("button", { name: "取消" });
+      expect(document.activeElement).toBe(enable);
+      await user.tab();
+      expect(document.activeElement).toBe(cancel);
+      await user.tab({ shift: true });
+      expect(document.activeElement).toBe(enable);
+      await user.tab();
+      // App 在 window 上监听 Esc 来关闭房间设置。
+      const outer = (event: KeyboardEvent) => {
+        if (event.key === "Escape") closeRoomDialog();
+      };
+      window.addEventListener("keydown", outer);
+      try {
+        await user.keyboard("{Escape}");
+      } finally {
+        window.removeEventListener("keydown", outer);
+      }
+      expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+      expect(document.activeElement).toBe(checkbox());
+      expect(workspace).toHaveProperty("value", "/draft");
+      expect(screen.getByDisplayValue("未保存的名称")).toBeTruthy();
+      expect(closeRoomDialog).not.toHaveBeenCalled();
+      expect(submitRenameRoom).not.toHaveBeenCalled();
+      expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+    },
+  );
 
   it("新建房间和访客不读取开关，只读设备不能改动", async () => {
     const local = client();

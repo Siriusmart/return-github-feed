@@ -136,6 +136,7 @@ export type LocalAgentsState = {
   ): Promise<{
     worktrees: WorktreeStatus[];
     autoCleanup: boolean;
+    roomCreatedAt?: string;
     cleanupBatch?: { id: string; count: number } | null;
   }>;
   cleanupWorktrees(
@@ -150,7 +151,11 @@ export type LocalAgentsState = {
       error?: string;
     }>;
   }>;
-  configureWorktreeCleanup(roomId: string, autoCleanup: boolean): Promise<void>;
+  configureWorktreeCleanup(
+    roomId: string,
+    autoCleanup: boolean,
+    expectedCreatedAt?: string,
+  ): Promise<void>;
   cleanWorktreeBatch(roomId: string, batchId: string): Promise<void>;
   /** 被换了分支的任务目录：restore=切回登记分支，adopt=按当前分支重新登记 */
   repairWorktree(roomId: string, id: string, action: "restore" | "adopt"): Promise<void>;
@@ -761,10 +766,10 @@ export function useLocalAgents(
     [request],
   );
   const configureWorktreeCleanup = useCallback(
-    async (roomId: string, autoCleanup: boolean) => {
+    async (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => {
       await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/settings`, {
         method: "PUT",
-        body: JSON.stringify({ autoCleanup }),
+        body: JSON.stringify({ autoCleanup, expectedCreatedAt }),
       });
     },
     [request],
