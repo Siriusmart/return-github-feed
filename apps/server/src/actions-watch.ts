@@ -67,7 +67,7 @@ export class ActionsWatches {
     {
       grantId: string;
       revoked: boolean;
-      result: ReturnType<typeof checkRun>;
+      response: Promise<{ result: Awaited<ReturnType<typeof checkRun>>; observedAt: number }>;
     }
   >();
   private timer: NodeJS.Timeout | undefined;
@@ -198,13 +198,16 @@ export class ActionsWatches {
     ]);
     const pending = this.queries.get(key);
     if (pending) return pending;
-    const result = checkRun(this.fetch, target, this.stop.signal, this.now, (until) => {
+    // 同一响应只取一次确认时间，避免先写的回执让后处理的订阅跨过截止时间。
+    const response = checkRun(this.fetch, target, this.stop.signal, this.now, (until) => {
       if (this.stop.signal.aborted) return;
       this.blockedUntil = Math.max(this.blockedUntil, until);
       this.database.setSetting(BACKOFF_KEY, String(this.blockedUntil));
       this.reschedule();
-    }).finally(() => this.queries.delete(key));
-    const query = { grantId, revoked: false, result };
+    })
+      .then((result) => ({ result, observedAt: this.now() }))
+      .finally(() => this.queries.delete(key));
+    const query = { grantId, revoked: false, response };
     this.queries.set(key, query);
     return query;
   }
@@ -351,8 +354,7 @@ export class ActionsWatches {
       );
     }
     const query = this.check(target, grantId);
-    const result = await query.result;
-    const observedAt = this.now();
+    const { result, observedAt } = await query.response;
     if (query.revoked) throw new ToolInputError("仓库授权已失效，未创建跟踪。");
     if (
       result.kind === "unavailable" ||
@@ -587,10 +589,9 @@ export class ActionsWatches {
         const due = group.find((row) => row.next_at <= this.now() && ready(row));
         if (!due) continue;
         this.reschedule();
-        const result = await this.check(read(due), due.grant_id!).result;
+        const { result, observedAt } = await this.check(read(due), due.grant_id!).response;
         if (this.stop.signal.aborted) return;
         // 同一轮里即使登记时间错开，也只查一次。只处理请求发出前已存在的订阅。
-        const observedAt = this.now();
         const receipts: Row[] = [];
         for (const row of group) {
           if (!ready(row, observedAt)) continue;

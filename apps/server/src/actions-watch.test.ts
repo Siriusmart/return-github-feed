@@ -617,6 +617,62 @@ describe("GitHub Actions watches", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([
+    ["registration", 179_999, "completed"],
+    ["poll", 179_999, "completed"],
+    ["registration", 180_000, "timeout"],
+    ["poll", 180_001, "timeout"],
+  ] as const)(
+    "shares the observation time with a %s at %i ms (earlier watch %s)",
+    async (mode, at, expected) => {
+      const s = setup(true);
+      const start = Date.now();
+      await s.create(3);
+      vi.setSystemTime(start + 1_000);
+      await s.watches.create(() => s.main, runUrl, 3);
+
+      // 手动控制复查顺序。较晚截止的订阅先重复登记，另一条复用同一个锁定尝试的查询。
+      vi.setSystemTime(start + 175_000);
+      const reply = s.holdQuery();
+      const pinned = runUrl + "/attempts/1";
+      const later = s.watches.create(() => s.main, pinned, 3);
+      vi.setSystemTime(start + 175_150);
+      const earlier =
+        mode === "poll" ? s.watches.sweep() : s.watches.create(() => s.task, pinned, 3);
+      expect(s.fetch).toHaveBeenCalledTimes(3);
+
+      const write = s.db.createMessage.bind(s.db);
+      vi.spyOn(s.db, "createMessage").mockImplementationOnce((...args) => {
+        const posted = write(...args);
+        vi.setSystemTime(Date.now() + 5);
+        return posted;
+      });
+      vi.setSystemTime(start + at);
+      reply(done("success"));
+      const [laterResult, earlierResult] = await Promise.all([later, earlier]);
+      expect(laterResult).toMatchObject({ created: false, watch: { status: "completed" } });
+      if (mode === "registration") {
+        expect(earlierResult).toMatchObject({ created: false, watch: { status: expected } });
+      }
+      expect(s.messages("main").map((m) => m.text?.key)).toEqual([
+        "actions.created",
+        "actions.completed",
+      ]);
+      expect(s.messages().map((m) => m.text?.key)).toEqual([
+        "actions.created",
+        "actions." + expected,
+      ]);
+      const seen = s.db
+        .connection()
+        .prepare("SELECT observed_at FROM actions_watches WHERE scope=?");
+      expect(seen.get("main")).toEqual({ observed_at: start + at });
+      expect(seen.get(s.sessionId)).toEqual({
+        observed_at: expected === "completed" ? start + at : null,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it("keeps the first confirmed result when a repeated registration races a slower poll and delivery fails twice", async () => {
     const s = setup(true);
     await s.create(3);
