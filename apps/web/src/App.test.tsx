@@ -588,12 +588,19 @@ describe("App mention autocomplete", () => {
           }
           if (/\/api\/local\/rooms\/[^/]+\/attachments\/[^/]+\/open$/.test(url))
             return jsonResponse({ opened: true, name: "plan.md" });
-          if (url.includes("/api/local/worktrees/"))
+          if (url.includes("/api/local/worktrees/")) {
+            const settings = url.split("?")[0]!.replace(/\/settings$/, "") + "/settings";
+            const latest = localApi.requests
+              .filter((item) => item.url === settings && item.method === "PUT")
+              .at(-1);
+            const autoCleanup =
+              (latest?.body as { autoCleanup?: boolean } | undefined)?.autoCleanup ?? false;
             return jsonResponse({
               worktrees: [],
-              autoCleanup: false,
-              cleanupBatch: localApi.cleanupBatch,
+              autoCleanup,
+              cleanupBatch: autoCleanup ? null : localApi.cleanupBatch,
             });
+          }
         }
         if (url.includes("/api/mentions")) {
           return jsonResponse({ messages: crossRoom.mentions });
@@ -2627,9 +2634,10 @@ describe("App mention autocomplete", () => {
     }
   });
 
-  it("本机房主从顶栏「⎇ 分支」下拉打开「任务目录」面板；房间设置里不再放任务目录清单", async () => {
+  it("房主从房间设置和任务目录管理同一个自动清理开关，清单只放在任务目录面板", async () => {
     const user = userEvent.setup();
     localApi.enabled = true;
+    localApi.cleanupBatch = { id: "00000000-0000-4000-8000-000000000093", count: 2 };
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");
     render(<App />);
@@ -2682,8 +2690,33 @@ describe("App mention autocomplete", () => {
 
     await user.click(screen.getByRole("button", { name: "管理房间 general" }));
     const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
-    expect(within(dialog).queryByRole("checkbox", { name: /自动清理/ })).toBeNull();
+    const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
     expect(within(dialog).queryByText("清理选中（0）")).toBeNull();
+    expect(screen.getByText("清理这批目录")).toBeTruthy();
+    await user.click(checkbox);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+    expect(document.activeElement).toBe(checkbox);
+    await user.click(checkbox);
+    await user.click(screen.getByRole("button", { name: "开启" }));
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+    expect(
+      localApi.requests.filter((item) =>
+        item.url.endsWith("/api/local/worktrees/general/settings"),
+      ),
+    ).toMatchObject([{ method: "PUT", body: { autoCleanup: true } }]);
+    await waitFor(() => expect(screen.queryByText("清理这批目录")).toBeNull());
+    await user.click(within(dialog).getByRole("button", { name: "关闭" }));
+    await user.click(toggle);
+    await user.click(await screen.findByRole("button", { name: "管理任务目录" }));
+    const reopened = await screen.findByRole("dialog", { name: "任务目录" });
+    await waitFor(() =>
+      expect(within(reopened).getByRole("checkbox", { name: /自动清理/ })).toHaveProperty(
+        "checked",
+        true,
+      ),
+    );
   });
 
   it("再次选择当前房间时也关闭手机房间列表，并把焦点还给入口", async () => {

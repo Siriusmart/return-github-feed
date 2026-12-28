@@ -312,6 +312,8 @@
   "保留分支": "Keep branches",
   "不保留时也只用安全删除；squash 后 Git 拒绝删分支就保留并告知。": "Branch deletion is always safe-only. If Git refuses after a squash merge, the branch is retained and reported.",
   "确认清理": "Confirm cleanup",
+  "更改立即生效。仅清理本房间已登记、无改动且无任务占用的目录。依赖、构建产物及 output 下的截图和录屏会一并删除。": "Changes take effect immediately. Cleanup removes only clean, idle task directories registered in this room, including dependencies, build output and screenshots or recordings in output.",
+  "无法读取自动清理设置。": "Could not read the automatic cleanup setting.",
   "自动清理已合入的任务目录": "Automatically clean up merged task directories",
   "新房间默认开启，已有房间保留原设置。只清理已登记、干净且空闲的目录。依赖、构建产物和 output 下的截图录屏会一起删除。": "On by default in new rooms. Existing rooms keep their settings. Only clean, idle, registered checkouts are removed, including dependencies, build output and screenshots or recordings in output.",
   "挡住清理的忽略文件：{0}": "Ignored files blocking removal: {0}",

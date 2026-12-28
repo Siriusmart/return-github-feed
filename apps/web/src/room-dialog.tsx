@@ -12,6 +12,7 @@ import type { RoomSummary } from "@superhive/protocol";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { RoomImGroups } from "./im-groups-panel";
+import { RoomWorktreeCleanup } from "./worktree-auto-cleanup";
 import { RoomStorageSection } from "./room-storage";
 import { confirmAction } from "./confirm-dialog";
 import { RoomDeleteConfirmation } from "./room-delete-confirmation";
@@ -225,6 +226,14 @@ export function RoomDialog({
                 )}
               </small>
             </div>
+          )}
+          {isOwner && local.enabled && roomDialog.mode === "manage" && (
+            <RoomWorktreeCleanup
+              key={JSON.stringify([roomDialog.room.id, roomDialog.room.createdAt])}
+              api={local}
+              roomId={roomDialog.room.id}
+              busy={roomDialogBusy}
+            />
           )}
           {isOwner && local.ownerAccess && setAgentChanges && (
             <RoomAgentPicker

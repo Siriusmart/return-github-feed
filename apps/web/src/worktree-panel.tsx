@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { WorktreeDiscardPreview, WorktreeStatus } from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
-import { ConfirmPopover } from "./confirm-popover";
+import { useWorktreeCleanup, WorktreeAutoCleanup } from "./worktree-auto-cleanup";
 import { SheetPanel } from "./sheet-panel";
 import { BranchGlyph, worktreeOperationLabel } from "./worktree-switcher";
 import { t } from "./i18n";
@@ -52,65 +52,33 @@ export function WorktreePanel({
 }) {
   const [rows, setRows] = useState<WorktreeStatus[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
-  const [automatic, setAutomatic] = useState<boolean>();
-  const [confirmAuto, setConfirmAuto] = useState(false);
-  const autoRef = useRef<HTMLInputElement>(null);
-  const closeAutoConfirm = useCallback(() => {
-    setConfirmAuto(false);
-    autoRef.current?.focus();
-  }, []);
   const [confirmCleanup, setConfirmCleanup] = useState(false);
   const [keepBranch, setKeepBranch] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const [working, setBusy] = useState(false);
   const [result, setResult] = useState<string>();
   const [batch, setBatch] = useState<{ id: string; count: number } | null>();
   const heads = useRef(new Map<string, string | undefined>());
-  const refreshVersion = useRef(0);
-  const configuring = useRef(false);
-  const refresh = useCallback(
-    async (fresh = false) => {
-      if (configuring.current) return;
-      const version = ++refreshVersion.current;
-      try {
-        const inventory = fresh
-          ? await api.worktrees(roomId, { fresh: true })
-          : await api.worktrees(roomId);
-        const next = inventory.worktrees ?? [];
-        if (version !== refreshVersion.current) return;
-        setRows(next);
-        setAutomatic(inventory.autoCleanup);
-        setBatch(next.some((item) => item.removable) ? inventory.cleanupBatch : null);
-        const previousHeads = heads.current;
-        setSelected((current) =>
-          current.filter((id) =>
-            next.some(
-              (item) =>
-                item.worktree.id === id &&
-                item.removable &&
-                previousHeads.get(id) === item.headCommit,
-            ),
-          ),
-        );
-        heads.current = new Map(next.map((item) => [item.worktree.id, item.headCommit]));
-        setError(undefined);
-      } catch (reason) {
-        if (version === refreshVersion.current)
-          setError(reason instanceof Error ? reason.message : String(reason));
-      } finally {
-        if (version === refreshVersion.current) setLoading(false);
-      }
-    },
-    [api.worktrees, roomId],
-  );
+  const applyInventory = useCallback((inventory: Awaited<ReturnType<WorktreeApi["worktrees"]>>) => {
+    const next = inventory.worktrees ?? [];
+    setRows(next);
+    setBatch(next.some((item) => item.removable) ? inventory.cleanupBatch : null);
+    const previousHeads = heads.current;
+    setSelected((current) =>
+      current.filter((id) =>
+        next.some(
+          (item) =>
+            item.worktree.id === id && item.removable && previousHeads.get(id) === item.headCommit,
+        ),
+      ),
+    );
+    heads.current = new Map(next.map((item) => [item.worktree.id, item.headCommit]));
+  }, []);
+  const cleanup = useWorktreeCleanup(api, roomId, applyInventory);
+  const { refresh, refreshVersion, loading, error, setError } = cleanup;
+  const busy = working || cleanup.saving;
   useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh();
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [refresh]);
+    if (cleanup.automatic) setBatch(null);
+  }, [cleanup.automatic]);
   const eligible = rows.filter((item) => item.removable);
   const picked = rows.filter(
     (item) => selected.includes(item.worktree.id) && item.removable && item.headCommit,
@@ -203,28 +171,6 @@ export function WorktreePanel({
       setBusy(false);
     }
   };
-  const configure = async (enabled: boolean) => {
-    // 保存前发出的查询不能覆盖新开关，保存期间的轮询也等下一次再读。
-    refreshVersion.current++;
-    configuring.current = true;
-    setBusy(true);
-    setError(undefined);
-    try {
-      await api.configureWorktreeCleanup(roomId, enabled);
-      setAutomatic(enabled);
-      if (enabled) setBatch(null);
-    } catch (reason) {
-      // 回执丢失时服务端可能已经保存。回读失败时保持禁用，避免继续按旧值操作。
-      setAutomatic(undefined);
-      configuring.current = false;
-      await refresh();
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setConfirmAuto(false);
-      configuring.current = false;
-      setBusy(false);
-    }
-  };
   return (
     <SheetPanel
       storageKey="superhive.worktrees"
@@ -258,41 +204,7 @@ export function WorktreePanel({
           {t("一条开发任务一个目录；合入后安全回收，不删除聊天记录。")}{" "}
           <DocsLink to="worktrees">{t("任务目录指南")}</DocsLink>
         </p>
-        {/* 这个房间的自动清理开关，管的就是下面这份清单，所以放在清单上面。
-            开启要确认：就地弹一个轻量确认气泡，确认后才勾上；关闭不用确认 */}
-        <div className="worktree-auto-setting">
-          <label className="worktree-auto">
-            <Checkbox
-              ref={autoRef}
-              checked={automatic ?? false}
-              aria-expanded={confirmAuto}
-              disabled={automatic === undefined || busy || !api.canManage}
-              onChange={(event) =>
-                event.target.checked ? setConfirmAuto(true) : void configure(false)
-              }
-            />
-            <span>
-              <strong>{t("自动清理已合入的任务目录")}</strong>
-              <small>
-                {t(
-                  "新房间默认开启，已有房间保留原设置。只清理已登记、干净且空闲的目录。依赖、构建产物和 output 下的截图录屏会一起删除。",
-                )}
-              </small>
-            </span>
-          </label>
-          {confirmAuto && (
-            <ConfirmPopover
-              ariaLabel={t("确认开启自动清理")}
-              message={t("开启后符合安全条件的目录会直接回收，不再逐次询问。")}
-              confirmLabel={t("开启")}
-              cancelLabel={t("取消")}
-              anchorRef={autoRef}
-              busy={busy}
-              onConfirm={() => void configure(true)}
-              onCancel={closeAutoConfirm}
-            />
-          )}
-        </div>
+        <WorktreeAutoCleanup state={cleanup} disabled={working || !api.canManage} />
         {batch && (
           <div className="worktree-batch" role="status">
             <span>{t("{0} 个任务目录已合入，可清理。", { 0: batch.count })}</span>

@@ -178,6 +178,7 @@ import {
 } from "./host-settings";
 import { LoginDialog } from "./login-dialog";
 import { RoomDialog } from "./room-dialog";
+import { observeCleanupWrites } from "./worktree-auto-cleanup";
 import { isAutoLead, leadChoiceOf, leadPatchOf } from "./lead-agent";
 import { SettingsDialog } from "./settings-dialog";
 import { RuntimeHubDialog } from "./runtime-hub";
@@ -831,7 +832,7 @@ export function App({
     if (!isOwner || !local.enabled) return;
     let cancelled = false;
     const refresh = () => {
-      const version = worktreeNoticeVersion.current;
+      const version = ++worktreeNoticeVersion.current;
       // 仅向 Server 读取当前房间已登记的可清理批次（?notice=1 只查 SQLite、不拉起 git）；
       // 新的可清理批次和过期变更由后台 scan() 实时推送 worktree.cleanup
       void local
@@ -855,16 +856,29 @@ export function App({
     const timer = window.setInterval(() => {
       if (!document.hidden) refresh();
     }, WORKTREE_NOTICE_POLL_MS);
+    // 开关变化会让手动批次入队或恢复为可清理。即使保存回执丢失，也重新核对顶栏提醒。
+    const unsubscribe = observeCleanupWrites(
+      local.configureWorktreeCleanup,
+      currentRoomId,
+      ({ result }) => {
+        worktreeNoticeVersion.current++;
+        const reload = () => {
+          if (!cancelled) refresh();
+        };
+        void result.then(reload, reload);
+      },
+    );
     const onVisible = () => {
       if (!document.hidden) refresh();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
+      unsubscribe();
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [currentRoomId, isOwner, local.enabled, local.worktrees]);
+  }, [currentRoomId, isOwner, local.enabled, local.worktrees, local.configureWorktreeCleanup]);
   // 本机进程名单跨房间，访客在当前房间可以带入同名 Agent。按名字查设置、日志或模型前，
   // 先排除这些访客，避免把两个成员的操作放在一起。
   const roomLocalAgents = useMemo(() => {
