@@ -15,9 +15,11 @@ import {
 } from "node:fs";
 
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   PLUGIN_MANIFEST_FILE,
   PLUGIN_MARKET_MAX_TOTAL_BYTES,
+  PLUGIN_MAX_ROOMS,
   PLUGIN_RESERVED_IDS,
   PLUGIN_SOURCE_FILE,
   PLUGIN_V2_MEDIA_TYPE,
@@ -26,6 +28,7 @@ import {
   pluginIdSchema,
   pluginInstallRequestSchema,
   pluginInstallSourceSchema,
+  pluginRoomRefSchema,
   type PluginApproval,
   type PluginGroup,
   type PluginInstallResponse,
@@ -41,7 +44,6 @@ import {
   type ServerText,
   type LocalPlugin,
   type LocalPluginMcp,
-  type PluginGrant,
   type PluginManifest,
   type PluginMcpProvider,
   type PluginSummary,
@@ -68,8 +70,15 @@ function forClient<T extends Pick<LocalPlugin, "apiVersion">>(
 }
 
 const GRANTS_FILE = ".grants.json";
-const grantsFileSchema = z.record(pluginGrantSchema);
-type Room = Pick<RoomSummary, "id" | "name" | "createdAt">;
+// 待重审的房间和授权一起原子落盘，只记房间身份，不保存旧权限或侧栏固定。
+const storedGrantSchema = pluginGrantSchema.extend({
+  pendingRooms: z.array(pluginRoomRefSchema).optional(),
+});
+type StoredGrant = z.infer<typeof storedGrantSchema>;
+const grantsFileSchema = z.record(storedGrantSchema);
+export type PluginRegistryRoom = Pick<RoomSummary, "id" | "name" | "createdAt"> & {
+  archivedAt?: string | null;
+};
 // 绑定的是房主实际看到的清单，避免先看旧版、点批准时已换了资源或权限。
 function revision(manifest: PluginManifest): string {
   return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
@@ -210,16 +219,16 @@ export class PluginRegistry {
   // 版本仅供在途请求比对，重启后重新生成，不改变已落盘的授权和清单摘要。
   private readonly approvalVersions = new Map<string, { stamp: string; version: string }>();
   /** 批准记录的缓存：文件的修改时间和大小没变就不重读；房主手动删改 .grants.json 也随即生效 */
-  private grantsCache: { stamp: string; value: Record<string, PluginGrant> } | undefined;
+  private grantsCache: { stamp: string; value: Record<string, StoredGrant> } | undefined;
   private readonly onChange: (() => void) | undefined;
   private mcpWriter: PluginMcpWriter | undefined;
 
   private readonly builtinDir: string | undefined;
-  readonly rooms: () => Room[];
+  readonly rooms: (includeArchived?: boolean) => PluginRegistryRoom[];
   private readonly checkSchema: ((manifest: PluginManifest, roomIds: string[]) => void) | undefined;
   constructor(options: {
     builtinDir?: string;
-    rooms?: () => Room[];
+    rooms?: (includeArchived?: boolean) => PluginRegistryRoom[];
     checkSchema?: (manifest: PluginManifest, roomIds: string[]) => void;
     dir: string;
     hostVersion: string;
@@ -285,12 +294,12 @@ export class PluginRegistry {
     }
   }
 
-  private get grants(): Record<string, PluginGrant> {
+  private get grants(): Record<string, StoredGrant> {
     const stamp = this.grantsStamp();
     if (this.grantsCache?.stamp === stamp) return this.grantsCache.value;
     // 授权文件被外部改写或删除，无法确认哪些插件经历过撤销。
     if (this.grantsCache) this.approvalVersions.clear();
-    let value: Record<string, PluginGrant> = {};
+    let value: Record<string, StoredGrant> = {};
     try {
       const parsed = grantsFileSchema.safeParse(
         JSON.parse(readFileSync(path.join(this.dir, GRANTS_FILE), "utf8")),
@@ -304,7 +313,7 @@ export class PluginRegistry {
   }
 
   // 读、改、原子替换在同一轮完成，落盘成功后才更新授权缓存。
-  private writeGrants(value: Record<string, PluginGrant>): void {
+  private writeGrants(value: Record<string, StoredGrant>): void {
     mkdirSync(this.dir, { recursive: true });
     const file = path.join(this.dir, GRANTS_FILE);
     const temp = `${file}.${process.pid}.tmp`;
@@ -394,8 +403,23 @@ export class PluginRegistry {
     return result.sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  private approvalState(id: string, revision: string | undefined) {
+    const entries = this.grants;
+    const stored = Object.hasOwn(entries, id) ? entries[id] : undefined;
+    if (!stored) return { grant: undefined, pendingRooms: [] };
+    const { pendingRooms = [], ...grant } = stored;
+    // 市场覆盖安装后旧授权已撤销，只留下待审名单。旧版读到空 rooms 也不会放行。
+    if (pendingRooms.length && grant.rooms?.length === 0) return { grant: undefined, pendingRooms };
+    if (!revision || revision === grant.revision || !grant.rooms) return { grant, pendingRooms };
+    // 连续升级时还要保留更早版本未审完的房间。
+    const pending = new Map(pendingRooms.map((r) => [r.roomId, r]));
+    for (const { roomId, createdAt } of grant.rooms) pending.set(roomId, { roomId, createdAt });
+    return { grant, pendingRooms: [...pending.values()] };
+  }
+
   private describe(item: Loaded): LocalPlugin {
-    const grant = Object.hasOwn(this.grants, item.id) ? this.grants[item.id] : undefined;
+    const current = item.manifest && revision(item.manifest);
+    const { grant, pendingRooms } = this.approvalState(item.id, current);
     if (!item.manifest)
       return {
         id: item.id,
@@ -413,7 +437,7 @@ export class PluginRegistry {
     const covered = Boolean(
       grant &&
       (manifest.apiVersion === 2
-        ? grant.revision === revision(manifest) && grant.rooms?.length
+        ? grant.revision === current && grant.rooms?.length
         : !grant.rooms && (!manifest.guests || grant.guests === true)) &&
       manifest.permissions.every((permission) => grant.permissions.includes(permission)),
     );
@@ -444,7 +468,7 @@ export class PluginRegistry {
       ...(item.source ? { source: item.source } : {}),
       requested: manifest.permissions,
       apiVersion: manifest.apiVersion,
-      revision: revision(manifest),
+      revision: current,
       approvalVersion: this.approvalVersion(item.id, item.directoryStamp),
       resources: manifest.contributes.resources,
       guests: manifest.guests,
@@ -452,6 +476,7 @@ export class PluginRegistry {
       commands: manifest.contributes.commands,
       mcpServers,
       ...(grant ? { grant } : {}),
+      ...(manifest.apiVersion === 2 && pendingRooms.length ? { pendingRooms } : {}),
       state: covered ? "enabled" : "needs-approval",
     };
   }
@@ -507,25 +532,48 @@ export class PluginRegistry {
   async grant(id: string, now: Date, approval: PluginApproval): Promise<LocalPlugin | undefined> {
     const [item] = this.scan(id);
     if (!item?.manifest) return item ? this.describe(item) : undefined;
-    const previous = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
     const manifest = item.manifest;
+    const current = revision(manifest);
+    const { grant: previous, pendingRooms } = this.approvalState(id, current);
+    let pending = pendingRooms;
     const reviewed = this.approvalVersions.get(id);
     if (
       !reviewed ||
-      approval.revision !== revision(manifest) ||
+      approval.revision !== current ||
       approval.approvalVersion !== reviewed.version ||
       approval.previous !== (previous?.grantedAt ?? null) ||
       (manifest.apiVersion === 2) !== (approval.rooms !== undefined)
     )
       throw new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalChanged"));
-    if (approval.rooms) {
-      const rooms = this.rooms();
+    let roomGrants = approval.rooms;
+    if (roomGrants) {
+      const rooms = new Map(this.rooms(true).map((room) => [room.id, room]));
+      const changed = previous ? previous.revision !== current : pendingRooms.length > 0;
+      const exists = (r: { roomId: string; createdAt: string }) =>
+        rooms.get(r.roomId)?.createdAt === r.createdAt;
+      const existing = changed ? [] : (previous?.rooms ?? []).filter(exists);
+      // 归档的房间不在设置页可选范围内。只保留同一版已授予的配置，不接受客户端增改。
+      const archived = existing.filter((r) => rooms.get(r.roomId)?.archivedAt);
+      if (archived.length) {
+        const saved = new Map(archived.map((r) => [r.roomId, r]));
+        // 批量追加会原样带回归档配置，避免填表期间恢复的房间被误停用。
+        // 旧客户端不带这些配置也能保存。任何修改仍由下面的归档检查拒绝。
+        roomGrants = roomGrants.filter((r) => !isDeepStrictEqual(saved.get(r.roomId), r));
+      }
+      const enabled = new Set(existing.map((r) => r.roomId));
+      const added = roomGrants.filter((r) => !enabled.has(r.roomId));
+      const selected = new Set(roomGrants.map((r) => r.roomId));
+      const toReview = pendingRooms.filter(exists);
+      pending = toReview.filter((r) => !selected.has(r.roomId));
+      // 首次重审后仍只允许逐房重审。未曾授权的新房间可以继续批量追加。
       if (
-        !approval.rooms.length ||
-        (previous && previous.revision !== approval.revision && approval.rooms.length > 1) ||
-        approval.rooms.some(
+        !roomGrants.length ||
+        roomGrants.length + archived.length > PLUGIN_MAX_ROOMS ||
+        (added.length > 1 && (changed || pending.length !== toReview.length)) ||
+        roomGrants.some(
           (r) =>
-            !rooms.some((room) => room.id === r.roomId && room.createdAt === r.createdAt) ||
+            !exists(r) ||
+            rooms.get(r.roomId)?.archivedAt ||
             !r.owner.includes("read") ||
             (!manifest.guests && (r.guest.length || r.guestAgent.length)) ||
             (!manifest.permissions.includes("records:write") &&
@@ -535,7 +583,7 @@ export class PluginRegistry {
         )
       )
         throw new PluginError("PLUGIN_INVALID", "请检查房间和成员权限。");
-      const pinned = approval.rooms.filter((r) => r.pin);
+      const pinned = roomGrants.filter((r) => r.pin);
       if (
         pinned.length &&
         (!manifest.contributes.panels.some((p) => p.placement === "side-tab") ||
@@ -555,11 +603,13 @@ export class PluginRegistry {
         );
       this.checkSchema?.(
         manifest,
-        approval.rooms.map((r) => r.roomId),
+        roomGrants.map((r) => r.roomId),
       );
+      if (archived.length) roomGrants = [...roomGrants, ...archived];
     }
-    const grant: PluginGrant = {
-      ...(approval.rooms ? { revision: approval.revision, rooms: approval.rooms } : {}),
+    const grant: StoredGrant = {
+      ...(roomGrants ? { revision: approval.revision, rooms: roomGrants } : {}),
+      ...(roomGrants && pending.length ? { pendingRooms: pending } : {}),
       guests: manifest.guests,
       permissions: [...item.manifest.permissions],
       version: item.manifest.version,
@@ -590,7 +640,7 @@ export class PluginRegistry {
   }
 
   /** 撤销：面板、命令立即失效，写进运行时的 MCP 一并删掉 */
-  revoke(id: string): boolean {
+  revoke(id: string, replacement?: PluginManifest): boolean {
     const grant = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
     if (!grant) {
       this.approvalVersions.delete(id);
@@ -600,6 +650,18 @@ export class PluginRegistry {
       for (const provider of approved.providers) this.removeEntry(provider, approved.entry);
     const next = { ...this.grants };
     delete next[id];
+    if (replacement?.apiVersion === 2) {
+      const { pendingRooms } = this.approvalState(id, revision(replacement));
+      if (pendingRooms.length) {
+        next[id] = {
+          rooms: [],
+          permissions: [],
+          version: grant.version,
+          grantedAt: grant.grantedAt,
+          pendingRooms,
+        };
+      }
+    }
     this.writeGrants(next);
     this.notifyChanged(id);
     return true;
@@ -788,12 +850,24 @@ export function registerPluginLocalRoutes(
   };
   app.get("/api/local/plugins", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
+    const rooms = registry.rooms(true);
+    const current = new Map(rooms.map((r) => [r.id, r.createdAt]));
+    const plugins = forClient(request, registry.list());
+    // 容量包含归档房间，但已删除、同名重建的旧记录不占名额。
+    for (const plugin of plugins) {
+      if (plugin.grant?.rooms)
+        plugin.grant.rooms = plugin.grant.rooms.filter(
+          (r) => current.get(r.roomId) === r.createdAt,
+        );
+    }
     return reply.header("Cache-Control", "no-store").send({
       dir: registry.dir,
       canOpenDir: Boolean(options.openDir),
       mcpProviders: registry.canWriteMcp ? pluginMcpProviders : [],
-      plugins: forClient(request, registry.list()),
-      rooms: registry.rooms().map(({ id, name, createdAt }) => ({ id, name, createdAt })),
+      plugins,
+      rooms: rooms
+        .filter((r) => !r.archivedAt)
+        .map(({ id, name, createdAt }) => ({ id, name, createdAt })),
     });
   });
   app.get<{ Querystring: { refresh?: string } }>(

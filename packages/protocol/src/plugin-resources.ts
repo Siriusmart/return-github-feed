@@ -51,9 +51,11 @@ export const pluginRoomSchema = z
   })
   .strict();
 export type PluginRoom = z.infer<typeof pluginRoomSchema>;
+export const pluginRoomRefSchema = pluginRoomSchema.pick({ roomId: true, createdAt: true });
+export const PLUGIN_MAX_ROOMS = 512;
 export const pluginRoomsSchema = z
   .array(pluginRoomSchema)
-  .max(512)
+  .max(PLUGIN_MAX_ROOMS)
   .refine((rooms) => unique(rooms.map((room) => room.roomId)), "Duplicate room");
 
 const action = z

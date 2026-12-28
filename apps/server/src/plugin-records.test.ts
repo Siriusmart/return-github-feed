@@ -437,6 +437,108 @@ describe("shared records in an isolated Hive", () => {
       200,
     );
   });
+  it("retains archived grants when adding rooms without enabling access during the archive", async () => {
+    const { app, join, list, headers, scope } = await start();
+    const other = await join("owner", "human", "test-token", "other");
+    const { rooms, plugins } = await list();
+    const archived = {
+      ...scope,
+      roomId: "other",
+      createdAt: rooms.find((r) => r.id === "other")!.createdAt,
+      pin: false,
+      agent: [],
+    };
+    const post = async (previous: string | null, selected: PluginRoom[]) =>
+      app.inject({
+        url,
+        method: "POST",
+        headers,
+        payload: {
+          revision: plugins[0]!.revision,
+          approvalVersion: (await list()).plugins[0]!.approvalVersion,
+          previous,
+          rooms: selected,
+        },
+      });
+    expect((await post(null, [archived])).statusCode).toBe(200);
+    const archive = (archived: boolean) =>
+      app.inject({
+        method: "PATCH",
+        url: "/api/rooms/other",
+        headers: owner,
+        payload: { archived },
+      });
+    expect((await archive(true)).statusCode).toBe(200);
+    const current = await list();
+    expect(current.rooms.some((r) => r.id === "other")).toBe(false);
+    const previous = current.plugins[0]!.grant!.grantedAt;
+    expect((await post(previous, [scope, { ...archived, pin: true }])).statusCode).toBe(409);
+    expect((await post(previous, [archived, scope])).statusCode).toBe(200);
+    const saved = (await list()).plugins[0]!.grant!;
+    expect(saved.rooms).toEqual([scope, archived]);
+    // 旧页面提交时省略了归档房间，也不能撤掉原授权。
+    expect((await post(saved.grantedAt, [scope])).statusCode).toBe(200);
+    expect((await list()).plugins[0]!.grant?.rooms).toContainEqual(archived);
+    await expect(other.call("records.list", { resource: "issues" })).rejects.toThrow(
+      "PERMISSION_DENIED",
+    );
+    expect((await archive(false)).statusCode).toBe(200);
+    expect((await other.call("records.list", { resource: "issues" })).records).toEqual([]);
+  });
+  it("keeps outstanding rooms out of batches after the first reapproval and a restart", async () => {
+    const { app, join, list, headers, scope } = await start();
+    for (const id of ["two", "three", "four", "five"])
+      await join("owner", "human", "test-token", id);
+    const { rooms, plugins } = await list();
+    const roomScope = (roomId: string) => ({
+      ...scope,
+      roomId,
+      createdAt: rooms.find((r) => r.id === roomId)!.createdAt,
+    });
+    const two = roomScope("two");
+    const three = roomScope("three");
+    const four = roomScope("four");
+    const five = roomScope("five");
+    const approve = (plugin: LocalPlugin, selected: PluginRoom[]) => ({
+      url,
+      method: "POST" as const,
+      headers,
+      payload: {
+        revision: plugin.revision,
+        approvalVersion: plugin.approvalVersion,
+        previous: plugin.grant?.grantedAt ?? null,
+        rooms: selected,
+      },
+    });
+    const first = approve(plugins[0]!, [scope, two, three]);
+    expect((await app.inject(first)).statusCode).toBe(200);
+    const file = path.join(dir, "plugins", "testing", "superhive-plugin.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), version: "2.0.0" }),
+    );
+    const changed = (await list()).plugins[0]!;
+    expect(changed.state).toBe("needs-approval");
+    expect((await app.inject(approve(changed, [scope, two]))).statusCode).toBe(409);
+    expect((await app.inject(approve(changed, [scope]))).statusCode).toBe(200);
+
+    for (const peer of peers.splice(0)) peer.socket.close();
+    await app.close();
+    const next = await start({ existing: dir });
+    const post = (plugin: LocalPlugin, selected: PluginRoom[]) =>
+      next.app.inject({ ...approve(plugin, selected), headers: next.headers });
+    const current = (await next.list()).plugins[0]!;
+    expect((await post(current, [scope, two, three])).statusCode).toBe(409);
+    expect((await post(current, [scope, two, four])).statusCode).toBe(409);
+    expect((await post(current, [scope, four, five])).statusCode).toBe(200);
+    const more = (await next.list()).plugins[0]!;
+    expect(more.grant?.rooms).toEqual([scope, four, five]);
+    expect((await post(more, [scope, four, five, two])).statusCode).toBe(200);
+    const reviewed = (await next.list()).plugins[0]!;
+    expect(reviewed.pendingRooms).toEqual([{ roomId: three.roomId, createdAt: three.createdAt }]);
+    expect((await post(reviewed, [scope, four, five, two, three])).statusCode).toBe(200);
+    expect((await next.list()).plugins[0]!.pendingRooms).toBeUndefined();
+  });
   it("does not restore old data or approval when the same room ID is reused", async () => {
     const { app, join, list, headers, scope } = await start();
     const old = await join("Rosa", "human", "test-token", "reused");

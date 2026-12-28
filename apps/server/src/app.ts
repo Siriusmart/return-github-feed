@@ -186,7 +186,12 @@ import {
   PluginRecords,
   type PluginActor,
 } from "./plugin-records.js";
-import { PluginRegistry, registerPluginRoomRoutes, type PluginMarketService } from "./plugins.js";
+import {
+  PluginRegistry,
+  registerPluginRoomRoutes,
+  type PluginMarketService,
+  type PluginRegistryRoom,
+} from "./plugins.js";
 import { PluginMarket } from "./plugin-market.js";
 import { readOnlyGit, resolveInside } from "./workspace-files.js";
 import {
@@ -1104,13 +1109,13 @@ async function configureApp(
         ),
         onChange: pushPluginsChanged,
         // 不用 listRooms，避免每次操作都聚合全库的消息。
-        rooms: () =>
+        rooms: (includeArchived = false) =>
           database
             .connection()
             .prepare(
-              "SELECT id,name,created_at AS createdAt FROM rooms WHERE archived_at IS NULL ORDER BY created_at,id",
+              "SELECT id,name,created_at AS createdAt,archived_at AS archivedAt FROM rooms WHERE archived_at IS NULL OR ? ORDER BY created_at,id",
             )
-            .all() as Pick<RoomSummary, "id" | "name" | "createdAt">[],
+            .all(Number(includeArchived)) as PluginRegistryRoom[],
         checkSchema: (manifest, rooms) => checkPluginSchema(database.connection(), manifest, rooms),
       })
     : undefined;

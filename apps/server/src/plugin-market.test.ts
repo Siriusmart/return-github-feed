@@ -677,6 +677,39 @@ describe("插件市场（Phase 1）", () => {
       updated: true,
       plugin: { id: "kanban", version: "1.1.0", state: "needs-approval" },
     });
+    expect(updated.json().plugin.grant).toBeUndefined();
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    expect(updated.json().plugin.pendingRooms).toEqual([{ roomId: "general", createdAt }]);
+    const restarted = new PluginRegistry({
+      dir,
+      hostVersion: "0.9.12",
+      rooms: () => ["general", "new"].map((id) => ({ id, name: id, createdAt })),
+    });
+    const renewed = {
+      revision: updated.json().plugin.revision,
+      approvalVersion: restarted.list().find((p) => p.id === "kanban")!.approvalVersion!,
+      previous: null,
+      rooms: ["general", "new"].map((roomId) => ({
+        roomId,
+        createdAt,
+        owner: ["read" as const],
+        agent: [],
+        guest: [],
+        guestAgent: [],
+        pin: false,
+      })),
+    };
+    await expect(restarted.grant("kanban", new Date(), renewed)).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
+    expect(restarted.enabled("owner", "general")).toEqual([]);
+    const approved = await restarted.grant("kanban", new Date(), {
+      ...renewed,
+      rooms: renewed.rooms.slice(0, 1),
+    });
+    expect(approved?.state).toBe("enabled");
+    expect(approved?.pendingRooms).toBeUndefined();
+    expect(restarted.enabled("owner", "new")).toEqual([]);
   });
 
   it("卸载会先撤销授权并移除运行时 MCP，再删除目录；内置 testing 不可卸载", async () => {

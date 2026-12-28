@@ -1,5 +1,6 @@
 import {
   pluginResourcesSchema,
+  pluginRoomRefSchema,
   pluginRoomsSchema,
   pluginOperations,
   type PluginRecordsChanged,
@@ -287,6 +288,8 @@ export const localPluginSchema = z.object({
   commands: z.array(commandSchema).optional(),
   mcpServers: z.array(localPluginMcpSchema),
   grant: pluginGrantSchema.optional(),
+  /** 仅供房主逐房重审，不包含旧权限，也不授予任何访问权。 */
+  pendingRooms: z.array(pluginRoomRefSchema).optional(),
   /** enabled：已批准且清单没多申请；needs-approval：没批准或升级后多申请了；invalid：清单不合法或版本不兼容 */
   state: z.enum(["enabled", "needs-approval", "invalid"]),
   problem: z.string().optional(),

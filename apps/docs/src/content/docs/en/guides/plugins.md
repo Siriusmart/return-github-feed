@@ -31,17 +31,21 @@ If someone approves, revokes, or reinstalls the same plugin before your approval
 2. For a plugin with a panel, click **Open in room** to go to the selected room. A v1 plugin opens in the current room. Save any edits to permissions first.
 3. A pinned panel opens in its own sidebar tab. Other panels open under **Plugins**. If the only panel is pinned, **Plugins** still offers a button to open that tab.
 
+When enabling a v2 plugin for the first time or adding rooms, click **Enable in bulk** if at least two rooms are available. Pick rooms or use **Select all available rooms**, choose permissions for each member group, check the room count and click **Approve and enable**. With a filter, **Select all matches** affects only matching rooms. Earlier selections outside the filter still count. Each plugin supports up to 512 rooms, including archived rooms.
+
+Rooms where the plugin is already enabled keep their permissions and sidebar settings. In rooms with another panel pinned, open the new panel under **Plugins**. Enable newly created rooms separately. After the manifest changes, use the single-room selector to approve each previously enabled room again. Rooms awaiting review stay out of the bulk list.
+
+Disabling a plugin in one room affects only that room. Revoking it closes its panels, commands and data access across rooms and removes the MCP entries it installed. Existing records remain available for a later authorized installation.
+
 ### Using the plugin directory
 
 Place the plugin folder under `plugins/` in the data directory next to `hive.sqlite`. Its name must match the manifest `id`. Administrators can set `HIVE_PLUGINS_DIR` to change the location or `HIVE_PLUGINS=0` to disable plugins.
 
-On the Server computer or a paired owner device, open **Settings → Plugins**, click **Refresh** and review the permissions. Approve a legacy plugin directly or enable a v2 plugin room by room. Guests and agents cannot approve plugins. Panel and record management also work with local agents disabled. Adding local MCP tools requires local agents and separate confirmation for each runtime.
+On the Server computer or a paired owner device, open **Settings → Plugins → Installed**, click **Refresh** and review the permissions. Approve a legacy plugin directly or choose rooms for a v2 plugin. Guests and agents cannot approve plugins. Panel and record management also work with local agents disabled. Adding local MCP tools requires local agents and separate confirmation for each runtime.
 
 To replace an enabled plugin, use **Settings → Plugins → Installed → Import plugin**. If you need to replace the folder manually, click **Revoke** on the plugin card and confirm first. Swapping folders by hand leaves saved grants and MCP settings in place.
 
 If the Server detects a missing plugin, an invalid manifest, or a rebuilt or replaced folder, it rejects pending approval requests even if the ID and manifest are unchanged. Click **Installed → Refresh** and review the plugin again before approving. The folder check cannot detect every edit to files inside the original folder.
-
-Disabling a plugin in one room affects only that room. Revoking it closes its panels, commands and data access across rooms and removes the MCP entries it installed. Existing records remain available for a later authorized installation.
 
 ## Create and check a plugin
 

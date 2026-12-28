@@ -752,12 +752,228 @@ it("requires a fresh decision per room on upgrade without carrying over guest gr
   const save = vi.fn();
   render(<PluginAccessEditor plugin={plugin} rooms={rooms} others={[]} save={save} busy={false} />);
   expect(screen.queryByText("在此房间停用")).toBeNull();
+  expect(screen.queryByText("批量启用")).toBeNull();
   fireEvent.click(screen.getByText("重新批准"));
   expect(save).toHaveBeenCalledWith({
     revision: "after",
     approvalVersion: "s1",
     previous: grant.grantedAt,
     rooms: [{ ...grant.rooms[0], guest: [] }],
+  });
+});
+
+describe("v2 插件批量启用", () => {
+  const rooms = ["one", "two", "three", "four", "five"].map((id, i) => ({
+    id,
+    name: id,
+    createdAt: new Date(i).toISOString(),
+  }));
+  const scope = (i: number) => ({
+    roomId: rooms[i]!.id,
+    createdAt: rooms[i]!.createdAt,
+    owner: ["read" as const],
+    guest: [],
+    agent: [],
+    guestAgent: [],
+    pin: true,
+  });
+  const grant = {
+    revision: "r1",
+    grantedAt: "previous",
+    version: "1.0.0",
+    permissions: [],
+    rooms: [{ ...scope(0), pin: false, guest: ["read" as const] }],
+  };
+  const plugin = localPlugin({
+    apiVersion: 2,
+    revision: "r1",
+    guests: true,
+    mcpServers: [],
+    panels: [{ id: "notes", title: "笔记", placement: "side-tab", entry: "index.html" }],
+  });
+  const enabled = { ...plugin, state: "enabled" as const, grant };
+  const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+  const check = (name: string) => screen.getByRole("checkbox", { name }) as HTMLInputElement;
+
+  it("首次启用可多选、全选和取消，按所选快照提交一次，忽略新建和同名重建的房间", () => {
+    const save = vi.fn();
+    const props = { plugin, rooms: rooms.slice(0, 3), others: [], busy: false, save };
+    const { rerender } = render(<PluginAccessEditor {...props} />);
+    fireEvent.click(button("批量启用"));
+    expect(button("批准并启用 0 个房间").disabled).toBe(true);
+    fireEvent.click(check("#two"));
+    expect(check("全选未启用的房间").indeterminate).toBe(true);
+    fireEvent.click(check("全选未启用的房间"));
+    expect(check("#one").checked).toBe(true);
+    fireEvent.click(check("全选未启用的房间"));
+    expect(button("批准并启用 0 个房间").disabled).toBe(true);
+    fireEvent.click(check("全选未启用的房间"));
+    fireEvent.click(check("房主的 Agent · 查看"));
+    fireEvent.click(check("固定「笔记」到侧栏"));
+    const changed = rooms.map((room, i) =>
+      i === 1 ? { ...room, createdAt: new Date(99).toISOString() } : room,
+    );
+    rerender(<PluginAccessEditor {...props} rooms={changed} busy />);
+    expect(check("#two").checked).toBe(false);
+    expect(check("#four").checked).toBe(false);
+    expect(check("#one").disabled).toBe(true);
+    expect(button("批准并启用 2 个房间").disabled).toBe(true);
+    rerender(<PluginAccessEditor {...props} rooms={changed} />);
+    fireEvent.click(button("批准并启用 2 个房间"));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith({
+      revision: "r1",
+      approvalVersion: "s1",
+      previous: null,
+      rooms: [0, 2].map((i) => ({ ...scope(i), pin: false, agent: ["read"] })),
+    });
+  });
+
+  it("追加保留已启用房间的独立配置，跳过待重审房间和被占用的固定位置", () => {
+    const save = vi.fn();
+    const other = { ...enabled, id: "board", name: "看板", grant: { ...grant, rooms: [scope(1)] } };
+    const pendingRooms = [{ roomId: "three", createdAt: rooms[2]!.createdAt }];
+    render(
+      <PluginAccessEditor
+        plugin={{ ...enabled, pendingRooms }}
+        rooms={rooms}
+        others={[other]}
+        busy={false}
+        save={save}
+      />,
+    );
+    fireEvent.click(check("访客的 Agent · 查看"));
+    fireEvent.click(button("批量启用"));
+    expect(screen.queryByText("#one")).toBeNull();
+    expect(screen.queryByText("#three")).toBeNull();
+    expect(check("访客 · 查看").checked).toBe(false);
+    expect(check("访客的 Agent · 查看").checked).toBe(false);
+    fireEvent.click(check("全选未启用的房间"));
+    fireEvent.click(check("#five"));
+    fireEvent.click(button("批准并启用 2 个房间"));
+    expect(save).toHaveBeenCalledWith({
+      revision: "r1",
+      approvalVersion: "s1",
+      previous: grant.grantedAt,
+      rooms: [...grant.rooms, { ...scope(1), pin: false }, scope(3)],
+    });
+    fireEvent.click(button("返回单个房间"));
+    expect(check("访客的 Agent · 查看").checked).toBe(true);
+    fireEvent.click(screen.getByRole("combobox", { name: "启用房间" }));
+    fireEvent.click(screen.getByRole("option", { name: /#three/ }));
+    fireEvent.click(button("重新批准"));
+    expect(save.mock.calls[1]![0].rooms).toEqual([...grant.rooms, scope(2)]);
+  });
+
+  it("市场更新撤销旧授权后仍需逐房重审，重审不复制旧权限", () => {
+    const save = vi.fn();
+    const pendingRooms = [{ roomId: "two", createdAt: rooms[1]!.createdAt }];
+    render(
+      <PluginAccessEditor
+        plugin={{ ...plugin, pendingRooms }}
+        rooms={rooms}
+        others={[]}
+        busy={false}
+        save={save}
+      />,
+    );
+    expect(screen.queryByText("批量启用")).toBeNull();
+    fireEvent.click(button("重新批准"));
+    expect(save).toHaveBeenCalledWith({
+      revision: "r1",
+      approvalVersion: "s1",
+      previous: null,
+      rooms: [scope(1)],
+    });
+  });
+
+  it("不列出归档房间，追加原样带回其配置，避免提交前恢复房间导致误停用", () => {
+    const save = vi.fn();
+    const props = { plugin: enabled, rooms: rooms.slice(1), others: [], busy: false, save };
+    const { rerender } = render(<PluginAccessEditor {...props} />);
+    fireEvent.click(button("批量启用"));
+    expect(screen.queryByText("#one")).toBeNull();
+    fireEvent.click(check("#two"));
+    fireEvent.click(check("#three"));
+    fireEvent.click(button("批准并启用 2 个房间"));
+    expect(save.mock.calls[0]![0].rooms).toEqual([...grant.rooms, scope(1), scope(2)]);
+    const recreated = { ...rooms[0]!, createdAt: new Date(100).toISOString() };
+    rerender(<PluginAccessEditor {...props} rooms={[recreated, ...props.rooms]} />);
+    expect(check("#one").checked).toBe(false);
+    fireEvent.click(button("批准并启用 2 个房间"));
+    expect(save.mock.calls[1]![0].rooms).toEqual([scope(1), scope(2)]);
+  });
+
+  it("批量批准后回到已勾选的房间，单独停用只移除该房间", async () => {
+    const save = vi.fn();
+    const props = { plugin, rooms, others: [], busy: false, save };
+    const { rerender } = render(<PluginAccessEditor {...props} />);
+    fireEvent.click(button("批量启用"));
+    fireEvent.click(check("#two"));
+    fireEvent.click(check("#three"));
+    fireEvent.click(button("批准并启用 2 个房间"));
+    const granted = { ...enabled, grant: { ...grant, rooms: [scope(1), scope(2)] } };
+    rerender(<PluginAccessEditor {...props} plugin={granted} />);
+    expect(screen.getByRole("combobox").textContent).toContain("#two");
+    fireEvent.click(button("在此房间停用"));
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "停用" }),
+    );
+    await waitFor(() =>
+      expect(save).toHaveBeenLastCalledWith({
+        revision: "r1",
+        approvalVersion: "s1",
+        previous: grant.grantedAt,
+        rooms: [scope(2)],
+      }),
+    );
+  });
+
+  it("刷新清单或授权后丢弃未提交的批量选择和访客权限", () => {
+    const save = vi.fn();
+    const props = { plugin, rooms, others: [], busy: false, save };
+    const { rerender } = render(<PluginAccessEditor {...props} />);
+    fireEvent.click(button("批量启用"));
+    fireEvent.click(check("全选未启用的房间"));
+    fireEvent.click(check("访客 · 查看"));
+    rerender(<PluginAccessEditor {...props} plugin={{ ...plugin, revision: "r2" }} />);
+    fireEvent.click(button("批量启用"));
+    expect(check("访客 · 查看").checked).toBe(false);
+    expect(button("批准并启用 0 个房间").disabled).toBe(true);
+    fireEvent.click(check("#two"));
+    rerender(
+      <PluginAccessEditor
+        {...props}
+        plugin={{ ...enabled, revision: "r2", grant: { ...grant, revision: "r2" } }}
+      />,
+    );
+    expect(screen.queryByText("批准并启用 1 个房间")).toBeNull();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("筛选只全选匹配项，保留其它选择，超出总数限制不会静默截断", () => {
+    const save = vi.fn();
+    const extra = Array.from({ length: 510 }, (_, i) => ({
+      id: "lab-" + i,
+      name: "研发",
+      createdAt: new Date(i).toISOString(),
+    }));
+    const props = { plugin: enabled, rooms: [...rooms, ...extra], others: [], busy: false, save };
+    render(<PluginAccessEditor {...props} />);
+    fireEvent.click(button("批量启用"));
+    fireEvent.click(screen.getByLabelText("#two"));
+    const search = screen.getByRole("searchbox", { name: "过滤房间" });
+    fireEvent.change(search, { target: { value: "研发" } });
+    fireEvent.click(screen.getByLabelText("全选筛选结果"));
+    expect(button("批准并启用 511 个房间").disabled).toBe(false);
+    fireEvent.change(search, { target: { value: "THREE" } });
+    fireEvent.click(screen.getByLabelText("全选筛选结果"));
+    expect(button("批准并启用 512 个房间").disabled).toBe(true);
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText("#three"));
+    fireEvent.click(button("批准并启用 511 个房间"));
+    expect(save.mock.calls[0]![0].rooms).toHaveLength(512);
+    expect(save.mock.calls[0]![0].rooms.slice(0, 2)).toEqual([...grant.rooms, scope(1)]);
   });
 });
 

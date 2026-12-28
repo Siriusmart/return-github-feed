@@ -540,7 +540,7 @@ export class PluginMarket implements PluginMarketService {
         // 写入/覆盖前强制撤销同 id 旧授权与已写入本机运行时的 MCP 配置（覆盖或残留旧授权均适用），
         // 确保新代码或新 MCP 绝不会静默沿用旧授权
         // 从撤销到目录替换之间不让出执行权，避免在这段间隙批准旧目录。
-        this.registry.revoke(manifest.id);
+        this.registry.revoke(manifest.id, updated ? manifest : undefined);
         if (backup) {
           renameSync(target, backup);
         }

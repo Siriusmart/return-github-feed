@@ -287,6 +287,38 @@
 .plugin-access small {
   color: var(--text-secondary);
 }
+.plugin-batch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 8px 10px;
+  gap: 6px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+}
+.plugin-batch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  border-bottom: 1px solid var(--border-light);
+  padding-bottom: 6px;
+}
+.plugin-batch-list {
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.plugin-batch-list label {
+  min-height: 30px;
+  padding: 3px 2px;
+}
+.plugin-batch-list small {
+  margin-left: auto;
+}
+.plugin-batch label:not(:has(:disabled)) {
+  cursor: pointer;
+}
 .plugin-row,
 .plugin-list,
 .plugin-facts dd {
