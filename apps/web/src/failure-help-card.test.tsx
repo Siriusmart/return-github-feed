@@ -364,15 +364,50 @@ describe("local sign-in recovery", () => {
     },
   );
 
-  it("does not open Codex login when the member changed to an API profile after the card opened", async () => {
-    const { show, state } = recovery("codex");
+  it.each(["claude", "codex"] as const)(
+    "does not open %s login when the member switched to an API profile after opening the card",
+    async (provider) => {
+      const { show, state } = recovery(provider);
+      show();
+      const start = await screen.findByText("重新登录");
+      vi.mocked(state.runtimeLoginRecovery).mockResolvedValueOnce({ mode: "configuration" });
+      fireEvent.click(start);
+      expect(await screen.findByText("检查配置")).toBeTruthy();
+      expect(state.openRuntimeLogin).not.toHaveBeenCalled();
+      expect(state.startRuntimeLogin).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rechecks the current Claude configuration before reopening the browser", async () => {
+    const { show, state } = recovery("claude");
     show();
-    const start = await screen.findByText("重新登录");
+    fireEvent.click(await screen.findByText("重新登录"));
+    const reopen = await screen.findByText("重新打开");
     vi.mocked(state.runtimeLoginRecovery).mockResolvedValueOnce({ mode: "configuration" });
-    fireEvent.click(start);
+    fireEvent.click(reopen);
     expect(await screen.findByText("检查配置")).toBeTruthy();
-    expect(state.openRuntimeLogin).not.toHaveBeenCalled();
+    expect(state.startRuntimeLogin).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["claude", "codex"] as const)(
+    "does not open %s after leaving the card during a slow configuration check",
+    async (provider) => {
+      const { show, state } = recovery(provider);
+      const { unmount } = show();
+      const start = await screen.findByText("重新登录");
+      let finish!: (value: RuntimeLoginRecovery) => void;
+      vi.mocked(state.runtimeLoginRecovery).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      fireEvent.click(start);
+      unmount();
+      await act(async () => finish({ mode: "official", login: "yes" }));
+      expect(state.startRuntimeLogin).not.toHaveBeenCalled();
+      expect(state.openRuntimeLogin).not.toHaveBeenCalled();
+    },
+  );
 
   it("rechecks Codex on focus and ignores responses after Stop checking", async () => {
     const { show, state, leave } = recovery("codex");

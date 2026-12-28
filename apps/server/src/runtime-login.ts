@@ -55,7 +55,7 @@ type Entry = {
   session: RuntimeLoginSession;
   child?: RuntimeLoginChild | undefined;
   timer?: ReturnType<typeof setTimeout> | undefined;
-  waitForExit?: boolean;
+  waitForExit: boolean;
   loggedInSeenAt?: number | undefined;
   inFlight?: Promise<RuntimeLoginSession> | undefined;
 };
@@ -184,6 +184,8 @@ export class RuntimeLoginManager {
 
     const existing = this.entries.get(provider);
     if (existing?.session.state === "pending" && !options.reopen) {
+      // 设置页可能正在探测旧记录。复用同一次登录时，以失败卡要求的重新授权为准。
+      if (options.reauthenticate) existing.waitForExit = true;
       if (existing.inFlight) return existing.inFlight;
       return this.status(provider);
     }
@@ -196,6 +198,7 @@ export class RuntimeLoginManager {
     const at = this.stamp();
     const entry: Entry = {
       gen,
+      waitForExit: !!options.reauthenticate,
       session: { provider, state: "pending", id, startedAt: at },
     };
     this.entries.set(provider, entry);
@@ -215,12 +218,13 @@ export class RuntimeLoginManager {
     });
 
     const launch = (async (): Promise<RuntimeLoginSession> => {
-      const logged = await this.checkLogin(provider).catch(() => "no" as const);
+      const logged = entry.waitForExit
+        ? undefined
+        : await this.checkLogin(provider).catch(() => "no" as const);
       if (!isActive()) return currentSnapshot();
 
-      // 旧凭据可能仍在磁盘上。强制重新登录时等 CLI 确认成功退出，不能用这份记录提前结束它。
-      entry.waitForExit = Boolean(options.reauthenticate && logged !== "no");
-      if (logged === "yes" && !options.reauthenticate) {
+      // 等待期间可能收到重新登录请求，旧凭据不能代替本次 CLI 成功退出。
+      if (logged === "yes" && !entry.waitForExit) {
         entry.inFlight = undefined;
         entry.session = {
           provider,
@@ -351,6 +355,7 @@ export class RuntimeLoginManager {
         this.disposed ||
         this.generations.get(provider) !== gen ||
         this.entries.get(provider) !== entry ||
+        entry.waitForExit ||
         entry.session.state !== "pending"
       ) {
         return { ...(this.entries.get(provider)?.session ?? { provider, state: "idle" }) };

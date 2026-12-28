@@ -78,7 +78,12 @@ export function LoginRecovery({
           </>
         ) : profile?.mode === "official" ? (
           provider === "claude" ? (
-            <ClaudeRecovery local={local} complete={() => setDone(true)} />
+            <ClaudeRecovery
+              local={local}
+              inspect={inspect}
+              configuration={() => setProfile({ mode: "configuration" })}
+              complete={() => setDone(true)}
+            />
           ) : (
             <CodexRecovery
               local={local}
@@ -100,13 +105,36 @@ export function LoginRecovery({
   );
 }
 
-function ClaudeRecovery({ local, complete }: { local: LocalAgentsState; complete: () => void }) {
+function ClaudeRecovery({
+  local,
+  inspect,
+  configuration,
+  complete,
+}: {
+  local: LocalAgentsState;
+  inspect: () => Promise<RuntimeLoginRecovery>;
+  configuration: () => void;
+  complete: () => void;
+}) {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const login = useClaudeOfficialLogin({
     api: {
       ...local,
-      // 登录记录可能已经失效，不能按首次接入的「已登录」快路径跳过授权。
-      startRuntimeLogin: (provider, options) =>
-        local.startRuntimeLogin(provider, { ...options, reauthenticate: true }),
+      // 打开卡片后，用户可能在终端改过配置。每次打开浏览器前重新核对。
+      startRuntimeLogin: async (provider, options) => {
+        const current = await inspect();
+        if (!mounted.current || current.mode === "configuration") {
+          if (mounted.current) configuration();
+          return { session: { provider, state: "cancelled" } };
+        }
+        return local.startRuntimeLogin(provider, { ...options, reauthenticate: true });
+      },
     },
     onLoggedIn: complete,
   });

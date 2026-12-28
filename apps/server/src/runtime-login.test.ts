@@ -60,6 +60,62 @@ describe("RuntimeLoginManager concurrency and lifecycle", () => {
     }
   });
 
+  it("upgrades an in-flight sign-in check when a failed call requests reauthentication", async () => {
+    const check = deferred<"yes">();
+    const child = new FakeChild();
+    const spawn = vi.fn(() => child);
+    const manager = new RuntimeLoginManager({
+      prepare: async () => SPEC,
+      checkLogin: () => check.promise,
+      spawn,
+      graceMs: 0,
+    });
+    try {
+      const initial = manager.start("claude");
+      const recovery = manager.start("claude", { reauthenticate: true });
+      check.resolve("yes");
+      const [a, b] = await Promise.all([initial, recovery]);
+      expect(b).toMatchObject({ id: a.id, state: "pending" });
+      expect(spawn).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 2; i++) expect((await manager.status("claude")).state).toBe("pending");
+      child.emit("exit", 0, null);
+      await vi.waitFor(async () =>
+        expect((await manager.status("claude")).state).toBe("succeeded"),
+      );
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("ignores a stale status check that finishes after explicit reauthentication", async () => {
+    const check = deferred<"yes">();
+    const child = new FakeChild();
+    const manager = new RuntimeLoginManager({
+      prepare: async () => SPEC,
+      checkLogin: vi
+        .fn<() => Promise<"yes" | "no">>()
+        .mockResolvedValueOnce("no")
+        .mockResolvedValueOnce("yes")
+        .mockReturnValue(check.promise),
+      spawn: () => child,
+      graceMs: 0,
+    });
+    try {
+      await manager.start("claude");
+      await manager.status("claude");
+      const polling = manager.status("claude");
+      const recovery = manager.start("claude", { reauthenticate: true });
+      check.resolve("yes");
+      expect((await polling).state).toBe("pending");
+      expect((await recovery).state).toBe("pending");
+      expect(child.killed).toEqual([]);
+      child.emit("exit", 1, null);
+      expect((await manager.status("claude")).state).toBe("failed");
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it("shares a single in-flight start across concurrent calls without leaking processes", async () => {
     const prep = deferred<RuntimeLoginLaunchSpec>();
     const children: FakeChild[] = [];
