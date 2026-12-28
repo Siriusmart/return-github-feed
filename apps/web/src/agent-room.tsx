@@ -82,6 +82,21 @@ const allowMotion = () =>
   document.documentElement.dataset.reduceMotion !== "true" &&
   window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
 
+// HTTP 200 也可能缓存了无法解码的图片。只给失败的素材换地址，退出房间再进也沿用新地址。
+const sceneryRetries = new Map<string, number>();
+function loadSceneryImage(image: HTMLImageElement, asset: string, fail: () => void) {
+  const retry = sceneryRetries.get(asset);
+  const url = new URL(asset, document.baseURI);
+  if (retry) url.searchParams.set("retry", String(retry));
+  image.onerror = () => {
+    if (sceneryRetries.get(asset) === retry) {
+      sceneryRetries.set(asset, Math.max((retry ?? 0) + 1, Date.now()));
+    }
+    fail();
+  };
+  image.src = url.href;
+}
+
 // 资源只从按需模块引用。一次只解码一种光照，切主题时保留上一帧直到两张图都准备好。
 function useScenery(dark: boolean, large: boolean) {
   const [revision, retry] = useState(0);
@@ -100,10 +115,10 @@ function useScenery(dark: boolean, large: boolean) {
       if (++loaded === 2) setImages({ room, atlas, large });
     };
     room.onload = atlas.onload = ready;
-    room.onerror = atlas.onerror = () => setFailed(true);
+    const fail = () => setFailed(true);
     setFailed(false);
-    room.src = large ? (dark ? duskHall : hall) : dark ? night : daylight;
-    atlas.src = dark ? duskBees : bees;
+    loadSceneryImage(room, large ? (dark ? duskHall : hall) : dark ? night : daylight, fail);
+    loadSceneryImage(atlas, dark ? duskBees : bees, fail);
     return () => {
       room.onload = atlas.onload = room.onerror = atlas.onerror = null;
     };
@@ -426,6 +441,40 @@ function Output({
   );
 }
 
+// 初次进入、退出放大、全景档再次复位共用同一个取景位置。矮屏可以向上滚动看窗景。
+function fitOverview(area: HTMLElement) {
+  area.scrollLeft = (area.scrollWidth - area.clientWidth) / 2;
+  const first = area.querySelector<HTMLElement>(".office-station .office-art");
+  const height = area.clientHeight;
+  if (!first?.offsetHeight) {
+    area.scrollTop = 0;
+    return;
+  }
+  const y = first.getBoundingClientRect().top - area.getBoundingClientRect().top + area.scrollTop;
+  area.scrollTop =
+    height < 225 || y + first.offsetHeight > height
+      ? y - Math.max(23, (height - first.offsetHeight) / 2)
+      : 0;
+}
+
+// 原生 Tab 允许只露出一个角。在房间内补足被裁的距离，保留底部键盘标记和上方名牌。
+function revealStation(area: HTMLElement, control: HTMLElement) {
+  if (!control.matches("button:focus-visible")) return;
+  const station = control.closest(".office-station");
+  if (!station) return;
+  const view = area.getBoundingClientRect();
+  const rect = control.getBoundingClientRect();
+  const tag = station.querySelector(".office-tag")?.getBoundingClientRect();
+  const top =
+    tag?.height && rect.bottom - tag.top <= area.clientHeight - 8
+      ? Math.min(tag.top, rect.top)
+      : rect.top;
+  const offset = (start: number, end: number, length: number) =>
+    end > length - 4 || end - start > length - 8 ? end - length + 4 : Math.min(0, start - 4);
+  area.scrollLeft += offset(rect.left - view.left, rect.right - view.left, area.clientWidth);
+  area.scrollTop += offset(top - view.top, rect.bottom - view.top, area.clientHeight);
+}
+
 // 坐标只跟随视口、用户筛选和缩放变化，不随任务进度重置。
 function useCamera(
   filter: string,
@@ -452,19 +501,10 @@ function useCamera(
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
-    // 横屏只有一行高时，首次定位到第一只蜜蜂，也可以向上滚动看窗景。
     const fit = () => {
       const short = area.clientHeight < 225;
       setLayout(short ? "short" : area.clientWidth < 640 ? "compact" : "wide");
-      if (!overview) return;
-      area.scrollLeft = (area.scrollWidth - area.clientWidth) / 2;
-      area.scrollTop = 0;
-      if (short) {
-        const first = area.querySelector<HTMLElement>(".office-station");
-        if (!first) return;
-        const y = first.getBoundingClientRect().top - area.getBoundingClientRect().top;
-        area.scrollTop = y - Math.max(23, (area.clientHeight - first.offsetHeight) / 2);
-      }
+      if (overview) fitOverview(area);
     };
     fit();
     if (typeof ResizeObserver === "undefined") return;
@@ -477,7 +517,7 @@ function useCamera(
     if (!el) return;
     if (step === 0) {
       view.current = undefined;
-      el.scrollTop = 0;
+      if (overview) fitOverview(el);
       setZoom(0);
       return;
     }
@@ -490,7 +530,7 @@ function useCamera(
     const current = levels[level];
     const h = current?.querySelector<HTMLElement>(".office-house")?.offsetHeight;
     view.current = {
-      x: (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth,
+      x: el.scrollWidth ? (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth : 0.5,
       y: current && h && !directory ? Math.min(1, (center - current.offsetTop) / h) : 0.5,
       level,
     };
@@ -764,6 +804,7 @@ export default function AgentRoom(props: RoomProps) {
       <div
         className="office-floor"
         ref={floor}
+        onFocus={(event) => revealStation(event.currentTarget, event.target)}
         onPointerDown={(event) => {
           if (
             !zoom ||
@@ -820,15 +861,15 @@ export default function AgentRoom(props: RoomProps) {
                     </Button>
                   ),
               )}
-              {!level.stations.length && !level.meetings.length && (
-                <p className="office-empty" role="status">
-                  {seats.length ? t("没有匹配的 Agent") : t("房间里还没有 Agent")}
-                </p>
-              )}
             </div>
           ))}
         </div>
       </div>
+      {!filtered.length && !visibleTables.length && (
+        <p className="office-empty" role="status">
+          {seats.length ? t("没有匹配的 Agent") : t("房间里还没有 Agent")}
+        </p>
+      )}
       {selected && (
         <Output
           seat={selected}

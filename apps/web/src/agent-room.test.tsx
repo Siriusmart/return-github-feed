@@ -273,19 +273,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function captureImages() {
+  const images: HTMLImageElement[] = [];
+  vi.stubGlobal(
+    "Image",
+    class {
+      constructor() {
+        const image = document.createElement("img");
+        images.push(image);
+        return image;
+      }
+    },
+  );
+  return images;
+}
+
 describe("3D 房间操作与绘制", () => {
   it("等待房间和动作图集都到齐，失败可从名单查看输出，重试和切换房型忽略旧资源", () => {
-    const images: HTMLImageElement[] = [];
-    vi.stubGlobal(
-      "Image",
-      class {
-        constructor() {
-          const image = document.createElement("img");
-          images.push(image);
-          return image;
-        }
-      },
-    );
+    const images = captureImages();
     const view = renderRoom(data());
     const scene = () => view.container.querySelector<HTMLElement>(".agent-room")!.dataset.scenery;
     expect(images).toHaveLength(2);
@@ -308,7 +313,92 @@ describe("3D 房间操作与绘制", () => {
     expect(scene()).toBe("ready");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(images[4]!.src).not.toBe(images[0]!.src);
-    expect(images[1]!.src).toBe(images[5]!.src);
+    expect(images[3]!.src).toBe(images[5]!.src);
+    expect(new URL(images[1]!.src).pathname).toBe(new URL(images[5]!.src).pathname);
+  });
+
+  it.each([0, 1])("素材 %i 连续损坏，点击重试和退出再进入都只更新失败地址", (bad) => {
+    const images = captureImages();
+    const view = renderRoom(data());
+    const good = 1 - bad;
+    fireEvent.load(images[good]!);
+    fireEvent.error(images[bad]!);
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    fireEvent.error(images[bad + 2]!);
+    view.unmount();
+    const reopened = renderRoom(data());
+    const urls = [0, 2, 4].map((i) => images[bad + i]!.src);
+    expect(new Set(urls).size).toBe(3);
+    expect(new Set(urls.map((url) => new URL(url).pathname)).size).toBe(1);
+    expect([images[good + 2]!.src, images[good + 4]!.src]).toEqual([
+      images[good]!.src,
+      images[good]!.src,
+    ]);
+    fireEvent.load(images[4]!);
+    fireEvent.load(images[5]!);
+    expect(reopened.container.querySelector(".agent-room")?.getAttribute("data-scenery")).toBe(
+      "ready",
+    );
+  });
+
+  it("矮屏已在全景档再次复位，第一只蜂仍在可见区域", () => {
+    const view = renderRoom(data());
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const bee = area.querySelector<HTMLCanvasElement>(".office-screen canvas")!;
+    Object.defineProperties(area, {
+      clientHeight: { value: 90 },
+      clientWidth: { value: 568 },
+      scrollWidth: { value: 568 },
+    });
+    Object.defineProperty(bee, "offsetHeight", { value: 48 });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 88, 568, 90));
+    vi.spyOn(bee, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(230, 212 - area.scrollTop, 48, 48),
+    );
+    for (const position of [101, 0, 220]) {
+      area.scrollTop = position;
+      fireEvent.click(screen.getByRole("button", { name: "房间全景" }));
+      const rect = bee.getBoundingClientRect();
+      expect(rect.top).toBeGreaterThanOrEqual(88);
+      expect(rect.bottom).toBeLessThanOrEqual(178);
+    }
+  });
+
+  it("放大后聚焦、关闭回焦只补足房间内被裁掉的范围", () => {
+    const view = renderRoom(data());
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 100, 320, 300));
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(291 - area.scrollLeft, 373 - area.scrollTop, 70, 70),
+    );
+    const check = () => {
+      expect(document.activeElement).toBe(seat);
+      expect(seat.getBoundingClientRect().right).toBeLessThanOrEqual(330);
+      expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(400);
+      expect(area.scrollLeft).toBeLessThan(50);
+      expect(area.scrollTop).toBeLessThan(60);
+    };
+    seat.focus();
+    check();
+    fireEvent.click(seat);
+    area.scrollLeft = area.scrollTop = 0;
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    check();
+  });
+
+  it("空房和筛选无匹配时，提示独立于可平移和缩放的楼层", () => {
+    const view = renderRoom(data([], [], { participants: [] }));
+    const floor = view.container.querySelector(".office-floor")!;
+    expect(floor.contains(screen.getByText("房间里还没有 Agent"))).toBe(false);
+    view.update(
+      data([], [], { participants: Array.from({ length: 48 }, (_, i) => bot("Bee" + i)) }),
+    );
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "nobody" } });
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    expect(floor.contains(screen.getByText("没有匹配的 Agent"))).toBe(false);
   });
 
   it("可放大和恢复全景，筛选成员时退出局部视图，保留手动设置的名牌状态", () => {
