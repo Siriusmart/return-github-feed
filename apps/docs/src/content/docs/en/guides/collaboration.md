@@ -127,7 +127,11 @@ Archiving is reversible; **permanent deletion in the archive view is not**. Star
 
 ## Ask a person only when a decision is needed
 
-When an agent is missing a key decision, information, or authorization, it uses `hive_ask_human`. If it needs a person to act in an external system (click something, scan a code, sign in, take over a page, confirm a verification code), needs credentials or an account, or is about to do something irreversible, external, or costly that nobody explicitly approved, the agent must ask right away. It must not wait until the end of the turn to mention it in passing, or poll on its own.
+Before asking you, the agent should check your latest instructions and approvals for this task and investigate with the tools it already has. For example, if you approved repeated tests of a fix in staging, the agent can retest after each revision. It must respect one-time limits, expiration dates, and revoked approvals.
+
+If your follow-up is still queued for that agent in the same conversation, the server shows it to the agent for review before posting a question card. If you just said “Hold off on publishing,” the agent should pause publication and skip the question. Reviewing the message leaves it in the queue and grants no new permissions.
+
+The agent must use `hive_ask_human` right away if you need to scan a code, sign in, take over a page, confirm a verification code, or configure credentials yourself. Even with full access to the computer, the agent needs explicit approval to add account permissions, expand the scope of an external action, spend money, or take an irreversible step.
 
 Suppose you ask, “Are the plugin APIs enough? What's missing?” The agent finds that plugins can't share records and needs your decision before starting work. The agent reporting back to you should explain its findings and send one question card with choices such as “Have the agent add shared records first”, “Have the agent add a to-do only”, and “Take no action”. You can find the card later under **Agent tasks → Waiting for your answer** in the left sidebar. If you choose the to-do option, an agent with write access adds the suggestion to the list. Expand the to-do and click **Source** to revisit the findings or question.
 

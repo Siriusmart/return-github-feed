@@ -3206,6 +3206,32 @@ export class HiveDatabase {
   }
 
   /**
+   * 提问前只查实际派给该 Agent、仍在排队的人类消息。不能靠 mentions 判断主 Agent 接话，
+   * 也不能靠工具收件箱的游标判断是否已核对。先只取索引，避免长队列一次拉出全部正文。
+   */
+  queuedHumanMessages(agent: Participant, afterSeq: number, sessionId?: string) {
+    const topic = this.currentTopicSeq(agent.roomId, sessionId ?? "main");
+    return this.db
+      .prepare(
+        `SELECT m.id, m.seq, i.attempts FROM invocations i JOIN messages m ON m.id = i.message_id
+         WHERE i.agent_id = ? AND i.status = 'queued'
+           AND m.room_id = ? AND m.session_id IS ? AND m.seq > ?
+           AND m.sender_type = 'human' AND m.kind IS NULL AND m.deleted_at IS NULL
+           AND CASE WHEN json_valid(m.meta) THEN
+             json_extract(m.meta, '$.text') IS NULL
+             AND NOT COALESCE(json_extract(m.meta, '$.via.passive'), 0)
+             AND NOT COALESCE(json_extract(m.meta, '$.via.bot'), 0)
+           ELSE 1 END
+         ORDER BY m.seq`,
+      )
+      .all(agent.id, agent.roomId, sessionId ?? null, Math.max(topic, afterSeq)) as Array<{
+      id: string;
+      seq: number;
+      attempts: number;
+    }>;
+  }
+
+  /**
    * 原子地把回执状态从 pending 推进到 next；返回 false 表示已被别处处理（例如 hive_wait 已取走结果），
    * 用来保证同一个子任务的结果只回执一次。
    */
