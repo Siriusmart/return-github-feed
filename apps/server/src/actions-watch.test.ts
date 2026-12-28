@@ -25,21 +25,37 @@ const done = (conclusion: string, attempt = 1) =>
 const cleanup: Array<() => void> = [];
 afterEach(() => {
   while (cleanup.length) cleanup.pop()!();
+  vi.useRealTimers();
 });
 
-function setup() {
+function setup(automatic = false) {
+  if (automatic) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const dir = mkdtempSync(path.join(tmpdir(), "hive-actions-"));
   let time = Date.now();
   const fetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(run));
+  const grants = new Map([["general", "grant-1"]]);
+  const failed = vi.fn();
   const open = () => {
     const db = new HiveDatabase(path.join(dir, "hive.sqlite"));
     const watches = new ActionsWatches(
       db,
       fetch,
-      () => time,
+      automatic ? Date.now : () => time,
       (agent, input) => db.createMessage(agent, input),
       (time) => serverText("schedule.time", { time, timeZone: "UTC" }),
+      {
+        resolve(roomId: string, repository: string) {
+          const id = grants.get(roomId);
+          return id && repository.toLowerCase() === "org/repo"
+            ? { id, repositoryId: 456 }
+            : undefined;
+        },
+        valid(id: string, roomId: string, repositoryId: number) {
+          return grants.get(roomId) === id && repositoryId === 456;
+        },
+      },
     );
+    if (automatic) watches.start(failed);
     return { db, watches };
   };
   let state = open();
@@ -66,7 +82,19 @@ function setup() {
     main,
     sessionId,
     fetch,
-    db,
+    grants,
+    failed,
+    get db() {
+      return state.db;
+    },
+    holdQuery() {
+      let reply!: (r: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        reply = resolve;
+      });
+      fetch.mockReturnValueOnce(pending);
+      return reply;
+    },
     get watches() {
       return state.watches;
     },
@@ -156,6 +184,387 @@ describe("GitHub Actions watches", () => {
     ]);
     await s.tick();
     expect(s.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("shares simultaneous lookups without merging subscriptions or attempts", async () => {
+    const s = setup();
+    const reply = s.holdQuery();
+    const first = s.create(3);
+    const duplicate = s.create();
+    const other = s.watches.create(() => s.main, runUrl.toLowerCase(), 30);
+    s.fetch.mockResolvedValueOnce(done("success", 2));
+    const rerun = s.watches.create(() => s.task, runUrl + "/attempts/2", 30);
+    reply(Response.json(run));
+    const [a, b, c, d] = await Promise.all([first, duplicate, other, rerun]);
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(b).toEqual({ created: false, watch: a.watch });
+    expect(c.watch.id).not.toBe(a.watch.id);
+    expect(c.watch.deadline).not.toBe(a.watch.deadline);
+    expect(d.watch.runAttempt).toBe(2);
+    expect(s.messages()).toHaveLength(2);
+    expect(s.messages("main")).toHaveLength(1);
+  });
+
+  it("uses one pinned lookup for staggered subscriptions even if the first is cancelled mid-query", async () => {
+    const s = setup();
+    const { watch } = await s.create(3);
+    await s.tick(45_000);
+    await s.watches.create(() => s.main, runUrl + "/attempts/1", 30);
+    const reply = s.holdQuery();
+    const sweep = s.tick(POLL_MS - 45_000);
+    s.watches.cancel(s.task, watch.id);
+    reply(done("success"));
+    await sweep;
+    expect(s.messages()[1]!.text?.key).toBe("actions.cancelled");
+    expect(s.messages("main")[1]?.text?.key).toBe("actions.completed");
+    s.restart();
+    await s.tick();
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.messages("main")).toHaveLength(2);
+  });
+
+  function otherRoom(s: ReturnType<typeof setup>) {
+    s.db.createRoom({ id: "other" });
+    const requester = s.db.upsertParticipant({ roomId: "other", username: "Alice", type: "human" });
+    const agent = s.db.upsertParticipant({ roomId: "other", username: "bot", type: "agent" });
+    const parent = s.db.createMessage(requester, {
+      clientMessageId: "other",
+      content: "watch",
+    }).message;
+    return { requester, agent, parent };
+  }
+
+  it("never issues a first query for an unconnected room or repository, and checks repository ID", async () => {
+    const s = setup();
+    const other = otherRoom(s);
+    await expect(s.watches.create(() => other, runUrl, 30)).rejects.toThrow();
+    await expect(
+      s.watches.create(() => s.task, runUrl.replace("Repo", "Other"), 30),
+    ).rejects.toThrow();
+    expect(s.fetch).not.toHaveBeenCalled();
+    s.fetch.mockResolvedValueOnce(
+      Response.json({ ...run, repository: { ...run.repository, id: 999 } }),
+    );
+    await expect(s.create()).rejects.toThrow("结果未知");
+    expect(s.messages()).toEqual([]);
+  });
+
+  it("keeps a shared result for the other room if one grant is revoked in flight", async () => {
+    const s = setup();
+    const other = otherRoom(s);
+    s.grants.set("other", "other-grant");
+    await s.create();
+    await s.watches.create(() => other, runUrl, 30);
+    const reply = s.holdQuery();
+    const sweep = s.tick();
+    s.grants.delete("general");
+    s.watches.revoke(["grant-1"]);
+    s.grants.set("general", "grant-2");
+    reply(done("success"));
+    await sweep;
+    s.restart();
+    await s.tick();
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.messages()).toHaveLength(1);
+    expect(s.watches.list(s.task)).toEqual([]);
+    expect(s.watches.list(other)).toMatchObject([{ status: "completed", conclusion: "success" }]);
+    expect(
+      s.db
+        .getMessages("other", 0, 100)
+        .filter((m) => m.kind === "receipt")
+        .map((m) => m.text?.key),
+    ).toEqual(["actions.created", "actions.completed"]);
+  });
+
+  it("does not adopt watches from before the connector when the server restarts", async () => {
+    const s = setup(true);
+    await s.create();
+    s.watches.close();
+    // 还原旧版本的跟踪表，保留原消息、跟踪及待查时间。
+    s.db.connection().exec(`
+      DROP TRIGGER actions_recalled;
+      DROP INDEX actions_request;
+      ALTER TABLE actions_watches DROP COLUMN request_id;
+      ALTER TABLE actions_watches DROP COLUMN grant_id;
+    `);
+    s.restart();
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(s.fetch).toHaveBeenCalledTimes(1);
+    expect(s.messages()).toHaveLength(1);
+    expect(s.watches.list(s.task)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect((await s.create()).created).toBe(true);
+    expect(s.failed).not.toHaveBeenCalled();
+  });
+
+  it("stops an in-flight registration immediately on the connector's revocation callback", async () => {
+    const s = setup();
+    const reply = s.holdQuery();
+    const registration = s.create();
+    s.watches.revoke(["grant-1"]);
+    reply(done("success"));
+    await expect(registration).rejects.toThrow("已失效");
+    expect(s.messages()).toEqual([]);
+  });
+
+  it.each(["recall", "regrant", "remove"] as const)(
+    "rejects an in-flight registration after %s",
+    async (change) => {
+      const s = setup();
+      const reply = s.holdQuery();
+      const registration = s.create();
+      if (change === "recall") s.db.deleteMessage(s.task.requester, s.task.parent.id);
+      if (change === "regrant") s.grants.set("general", "grant-2");
+      if (change === "remove") s.db.setRoomBlocked(s.task.agent, true);
+      reply(done("success"));
+      await expect(registration).rejects.toThrow();
+      expect(s.messages()).toHaveLength(0);
+      expect(s.watches.list(s.task)).toEqual([]);
+    },
+  );
+
+  it.each(["recall", "regrant", "remove", "hide"] as const)(
+    "drops late checks after %s even across a restart",
+    async (change) => {
+      const s = setup();
+      await s.create();
+      const reply = s.holdQuery();
+      const sweep = s.tick();
+      if (change === "recall") s.db.deleteMessage(s.task.requester, s.task.parent.id);
+      if (change === "regrant") s.grants.set("general", "grant-2");
+      if (change === "remove") {
+        s.db.setRoomBlocked(s.task.agent, true);
+        s.db.setRoomBlocked(s.db.getParticipant(s.task.agent.id)!, false);
+      }
+      if (change === "hide") s.db.hideParticipant(s.task.agent.id);
+      reply(done("success"));
+      await sweep;
+      s.restart();
+      await s.tick();
+      expect(s.messages()).toHaveLength(1);
+      expect(s.watches.list(s.task)).toEqual([]);
+      expect(s.fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("removes only the recalled origin immediately, even when no poll is due", async () => {
+    const s = setup();
+    await s.create();
+    await s.watches.create(() => s.main, runUrl, 30);
+    s.db.deleteMessage(s.task.requester, s.task.parent.id);
+    expect(s.db.connection().prepare("SELECT origin_id FROM actions_watches").all()).toEqual([
+      { origin_id: s.main.parent.id },
+    ]);
+    await expect(s.create()).rejects.toThrow();
+    s.restart();
+    s.fetch.mockResolvedValueOnce(done("success"));
+    await s.tick();
+    expect(s.messages()).toHaveLength(1);
+    expect(s.messages("main")[1]!.text?.key).toBe("actions.completed");
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("revalidates a persisted grant before querying or accepting a cancellation", async () => {
+    const s = setup();
+    const { watch } = await s.create();
+    s.grants.set("general", "grant-2");
+    s.restart();
+    expect(() => s.watches.cancel(s.task, watch.id)).toThrow();
+    await s.tick();
+    expect(s.fetch).toHaveBeenCalledTimes(1);
+    expect(s.messages()).toHaveLength(1);
+    const fresh = await s.create();
+    expect(fresh.created).toBe(true);
+    expect(fresh.watch.id).not.toBe(watch.id);
+    expect(s.watches.list(s.task)).toEqual([fresh.watch]);
+  });
+
+  it.each(["reset", "retry-after"] as const)(
+    "wakes at second 175 before a 180-second deadline with only the watch timer (%s)",
+    async (limit) => {
+      const s = setup(true);
+      vi.setSystemTime(Math.floor(Date.now() / 1000) * 1000);
+      if (limit === "reset") {
+        s.fetch.mockResolvedValueOnce(
+          Response.json(run, {
+            headers: {
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Date.now() / 1000 + 175),
+            },
+          }),
+        );
+      }
+      await s.create(3);
+      if (limit === "retry-after") {
+        s.fetch.mockResolvedValueOnce(
+          new Response(null, { status: 429, headers: { "retry-after": "55" } }),
+        );
+      }
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      const before = limit === "reset" ? 1 : 2;
+      expect(s.fetch).toHaveBeenCalledTimes(before);
+      s.restart();
+      s.fetch.mockResolvedValueOnce(done("success"));
+      await vi.advanceTimersByTimeAsync(54_999);
+      expect(s.fetch).toHaveBeenCalledTimes(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(s.fetch).toHaveBeenCalledTimes(before + 1);
+      expect(s.messages()[1]?.text?.key).toBe("actions.completed");
+      expect(vi.getTimerCount()).toBe(0);
+      s.restart();
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      expect(s.messages()).toHaveLength(2);
+      expect(s.failed).not.toHaveBeenCalled();
+    },
+  );
+
+  it("expires one subscription while the shared request is in flight without overlapping queries", async () => {
+    const s = setup(true);
+    await s.create(3);
+    await s.watches.create(() => s.main, runUrl, 30);
+    const reply = s.holdQuery();
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.messages()[1]?.text?.key).toBe("actions.timeout");
+    expect(s.messages("main")).toHaveLength(1);
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    reply(done("success"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.messages()).toHaveLength(2);
+    expect(s.messages("main")[1]?.text?.key).toBe("actions.completed");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps independent deadlines while all requests are blocked", async () => {
+    const s = setup(true);
+    await s.create(3);
+    await s.watches.create(() => s.main, runUrl, 30);
+    s.fetch.mockResolvedValueOnce(
+      new Response(null, { status: 429, headers: { "retry-after": "300" } }),
+    );
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(s.messages()[1]?.text?.key).toBe("actions.timeout");
+    expect(s.messages("main")).toHaveLength(1);
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    s.fetch.mockResolvedValueOnce(done("failure"));
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(s.fetch).toHaveBeenCalledTimes(4);
+    expect(s.messages("main")[1]?.content).toContain("failure");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("polls the most urgent run first when several runs become eligible at the same reset", async () => {
+    const s = setup(true);
+    await s.create(30);
+    s.fetch.mockResolvedValueOnce(
+      Response.json({ ...run, run_attempt: 2 }, { headers: { "retry-after": "175" } }),
+    );
+    await s.watches.create(() => s.main, runUrl + "/attempts/2", 3);
+    let reply!: (r: Response) => void;
+    const slow = new Promise<Response>((resolve) => {
+      reply = resolve;
+    });
+    s.fetch.mockImplementation(async (url) =>
+      url.endsWith("/attempts/1") ? slow : done("success", 2),
+    );
+    await vi.advanceTimersByTimeAsync(181_000);
+    reply(done("success"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.messages("main")[1]?.text?.key).toBe("actions.completed");
+    expect(s.messages()[1]?.text?.key).toBe("actions.completed");
+    expect(s.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not let a failed timeout receipt push another subscription past its quota window", async () => {
+    const s = setup(true);
+    await s.create(3);
+    await vi.advanceTimersByTimeAsync(3_000);
+    s.fetch.mockResolvedValueOnce(Response.json(run, { headers: { "retry-after": "179" } }));
+    await s.watches.create(() => s.main, runUrl, 3);
+    s.db.connection().exec(`CREATE TRIGGER fail_timeout BEFORE INSERT ON messages
+      WHEN NEW.session_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
+    s.fetch.mockResolvedValueOnce(done("success"));
+    await vi.advanceTimersByTimeAsync(179_000);
+    expect(s.messages("main")[1]?.text?.key).toBe("actions.completed");
+    expect(s.failed).toHaveBeenCalledTimes(1);
+    s.db.connection().exec("DROP TRIGGER fail_timeout");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(s.messages()[1]?.text?.key).toBe("actions.timeout");
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops the last timer on cancellation, grant revocation or close", async () => {
+    const s = setup(true);
+    const { watch } = await s.create();
+    expect(vi.getTimerCount()).toBe(1);
+    s.watches.cancel(s.task, watch.id);
+    expect(vi.getTimerCount()).toBe(0);
+    await s.watches.create(() => s.main, runUrl, 30);
+    s.grants.delete("general");
+    s.watches.revoke(["unrelated", "grant-1"]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(s.messages("main")).toHaveLength(1);
+    s.grants.set("general", "grant-2");
+    await s.create();
+    expect(vi.getTimerCount()).toBe(1);
+    s.watches.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not reuse a revoked in-flight query under a new grant", async () => {
+    const s = setup(true);
+    const reply = s.holdQuery();
+    const first = s.create();
+    s.grants.set("general", "grant-2");
+    s.watches.revoke(["grant-1"]);
+    s.fetch.mockResolvedValueOnce(done("success"));
+    const fresh = s.create();
+    reply(done("failure"));
+    await expect(first).rejects.toThrow();
+    expect((await fresh).watch.conclusion).toBe("success");
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.messages()).toHaveLength(1);
+    expect(s.messages()[0]?.content).toContain("success");
+  });
+
+  it("does not duplicate a terminal receipt when a registration races a poll", async () => {
+    const s = setup(true);
+    const { watch } = await s.create();
+    const reply = s.holdQuery();
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    s.fetch.mockResolvedValueOnce(done("success"));
+    const repeated = await s.create();
+    expect(repeated).toMatchObject({
+      created: false,
+      watch: { id: watch.id, status: "completed" },
+    });
+    reply(Response.json(run));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    s.restart();
+    const explicit = await s.watches.create(() => s.task, runUrl + "/attempts/1", 30);
+    expect(explicit.watch).toEqual(repeated.watch);
+    expect(s.fetch).toHaveBeenCalledTimes(4);
+    expect(s.messages().map((m) => m.text?.key)).toEqual(["actions.created", "actions.completed"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retries a rolled-back receipt without spinning or delaying a second subscriber", async () => {
+    const s = setup(true);
+    await s.create();
+    await s.watches.create(() => s.main, runUrl, 30);
+    s.db.connection().exec(`CREATE TRIGGER fail_receipt BEFORE INSERT ON messages
+      WHEN NEW.session_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'simulated error'); END;`);
+    s.fetch.mockImplementation(async () => done("success"));
+    await vi.advanceTimersByTimeAsync(POLL_MS + 1_000);
+    expect(s.failed).toHaveBeenCalledTimes(1);
+    expect(s.messages()).toHaveLength(1);
+    expect(s.messages("main")).toHaveLength(2);
+    s.db.connection().exec("DROP TRIGGER fail_receipt");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(s.messages()).toHaveLength(2);
+    expect(s.messages("main")).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("commits a new completed watch and its only receipt together", async () => {

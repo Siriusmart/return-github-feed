@@ -75,7 +75,13 @@ export async function checkRun(
         /\b(?:secondary rate limit|rate limit exceeded)\b/i.test(body.message);
     }
     if (limited) {
-      backoff(Math.max(now() + POLL_MS, now() + (wait || 0), exhausted ? reset || 0 : 0));
+      // 有明确的恢复时刻就按它复查。再强加两分钟，可能越过这条订阅的截止时间。
+      const at = now();
+      const until = Math.max(
+        Number.isFinite(wait) && wait > 0 ? at + wait : 0,
+        exhausted && Number.isFinite(reset) ? reset : 0,
+      );
+      backoff(until > at ? until : at + POLL_MS);
     }
     if (!response.ok) {
       if (!response.bodyUsed) await response.body?.cancel();

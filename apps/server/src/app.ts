@@ -1,4 +1,4 @@
-import { ActionsWatches } from "./actions-watch.js";
+import { ActionsWatches, type ActionsAccess } from "./actions-watch.js";
 import {
   artifactsQuerySchema,
   serverText,
@@ -500,6 +500,11 @@ export type BuildAppOptions = {
   modelCatalog?: ModelCatalog | false;
   /** GitHub Actions 只查询公开运行。测试注入响应，生产环境走底栏代理。 */
   actionsFetch?: FetchFn;
+  /** GitHub 连接器负责授权。没有授权源时不开放工具，也不恢复查询。 */
+  actionsAccess?: ActionsAccess & {
+    inRoom(roomId: string): boolean;
+    onRevoke?(stop: (grantIds: readonly string[]) => void): () => void;
+  };
   /**
    * 发布说明摘要（更新后「已更新到 x」卡片、网页版更新弹窗的「本版改动」），从 GitHub Release 拿、按底栏代理联网。
    * 测试里默认关闭（拿不到，notes 是 null），false 也关闭
@@ -2183,6 +2188,7 @@ async function configureApp(
       throw new HiveError("NOT_A_MEMBER", serverText("error.room.clearMembersOnly"));
     }
     const { archivedEntries, ...removed } = database.clearRoom(roomId, actor.username, options);
+    actionsWatches?.reschedule();
     for (const [invocationId, trace] of traces)
       if (trace.roomId === roomId) traces.delete(invocationId);
     // 提问消息已经删了：挂着的申请（含 24 小时的代发邮件）一并作废，到期时不再往删掉的消息下面回执
@@ -2269,6 +2275,7 @@ async function configureApp(
   }
   /** 删了一批旧消息：正在看这个房间的网页从已载入的消息里去掉。Agent 不用管（只往后读） */
   function broadcastPruned(roomId: string, outcome: PruneOutcome): void {
+    actionsWatches?.reschedule();
     broadcastRoomReaders(roomId, {
       type: "messages.pruned",
       roomId,
@@ -2482,6 +2489,7 @@ async function configureApp(
     })();
 
     // 事务已提交：文件按引用计数删，内存里的状态跟着清掉
+    actionsWatches?.reschedule();
     const files = attachments.removeUnreferenced(result.blobs);
     void mailHub.forget(result.mailboxesDisconnected);
     for (const [invocationId, trace] of traces)
@@ -2650,6 +2658,7 @@ async function configureApp(
     const member = database.findParticipant(roomId, name);
     if (!member || member.type !== "agent") return;
     if (member.roomBlocked) {
+      actionsWatches?.reschedule();
       const target = onlineAgent(roomId, name);
       if (target) {
         send(target.socket, {
@@ -2798,6 +2807,7 @@ async function configureApp(
       },
       hide: (id) => {
         const participant = database.hideParticipant(id);
+        actionsWatches?.reschedule();
         lastQuotas.delete(id);
         broadcast(participant.roomId, {
           type: "presence.changed",
@@ -2806,6 +2816,7 @@ async function configureApp(
         reconcileLead(participant.roomId);
       },
       agentRemoved: async (name) => {
+        actionsWatches?.reschedule();
         const members = database.participantsNamed(name);
         reconcileLeads(members.map((participant) => participant.roomId));
         // 进程退出通知可能比本机连接的断开先到。只等删除当下的连接，不追着后来同名接入的成员等。
@@ -7676,7 +7687,11 @@ async function configureApp(
         clock,
         (agent, input) => createAndDispatchMessage(agent, input, { receipt: true }),
         (iso) => scheduleTime(iso, serverTimeZone),
+        options.actionsAccess,
+        (participant) => Boolean(guestSessionOf(participant)),
       );
+  const unsubscribeActions =
+    actionsWatches && options.actionsAccess?.onRevoke?.((ids) => actionsWatches.revoke(ids));
 
   let scheduleTimer: NodeJS.Timeout | undefined;
   /** 按最近一个待执行的时间定一个闹钟；最多一分钟复查一次，系统睡眠、改时间后也能很快对上 */
@@ -7697,9 +7712,6 @@ async function configureApp(
   function runSchedules(): void {
     // 沙箱里的定时任务是副本，到点发出去会唤醒（不存在的）Agent、往 IM 推消息：一律不跑
     if (shuttingDown || sandbox) return;
-    void actionsWatches?.sweep().catch((error: unknown) => {
-      app.log.warn({ err: error }, "GitHub Actions watch sweep failed");
-    });
     // 每个任务单独兜住：一个出错不能让同一轮其余的到点任务和补发说明都跳过
     const each = (schedules: Schedule[], step: (id: string) => void) => {
       for (const schedule of schedules) {
@@ -7827,6 +7839,7 @@ async function configureApp(
    */
   function recallMessage(actor: Participant, messageId: string, stop: boolean): ChatMessage {
     const message = database.deleteMessage(actor, messageId);
+    actionsWatches?.reschedule();
     attachments.revokeForMessages(actor.roomId, [message.id]);
     broadcast(actor.roomId, { type: "message.deleted", message });
     for (const invocation of database.invocationsForMessage(message.id)) {
@@ -11275,13 +11288,19 @@ async function configureApp(
           "NOT_EXECUTING",
           serverText("error.room.outsideTask", { action: serverText("action.actionsWatch") }),
         );
-      const { requester, parent } = ownerTask(
+      const { requester, parent, invocation } = ownerTask(
         participant,
         serverText("action.actionsWatch"),
         { relay: "forbid" },
         requestedScope,
       );
-      return { requester, parent, agent: participant };
+      const requestId =
+        parent.senderId === requester.id
+          ? parent.id
+          : database
+              .invocationAncestors(invocation.id)
+              .find((item) => item.requesterId === requester.id)?.messageId;
+      return { requester, parent, agent: participant, ...(requestId ? { requestId } : {}) };
     };
     const mcpServer = createHiveMcpServer({
       compact: request.headers["x-hive-tools"] === "compact",
@@ -11569,7 +11588,7 @@ async function configureApp(
       withdrawQuestion: (input) => withdrawQuestion(participant, input, sessionId),
       now: clock,
       timeZone: serverTimeZone,
-      ...(actionsWatches
+      ...(actionsWatches && options.actionsAccess?.inRoom(participant.roomId)
         ? {
             actions: {
               create: (url, minutes) => actionsWatches.create(actionsTask, url, minutes),
@@ -11837,6 +11856,7 @@ async function configureApp(
         return reply.code(404).send(errorText(serverText("error.room.notFoundOrArchived")));
       try {
         roomPruner.deleteSession(roomId, sessionId, body.data.latestSeq);
+        actionsWatches?.reschedule();
       } catch (error) {
         if (error instanceof HiveError)
           return reply
@@ -14228,6 +14248,9 @@ async function configureApp(
         deliverContinuation(invocation.id);
       // 重启前到点没发出的定时任务：宽限期内照常发出，超过的标为错过
       runSchedules();
+      actionsWatches?.start((error) =>
+        app.log.warn({ err: error }, "GitHub Actions watch sweep failed"),
+      );
       // 消息保留：启动后等一会儿（Agent 都连上、补发做完）删一次，之后每天一次
       if (options.roomRetention !== false)
         roomRetention.start(options.roomRetentionDelayMs ?? 60_000, 24 * 60 * 60_000);
@@ -14239,6 +14262,7 @@ async function configureApp(
   app.addHook("onClose", async () => {
     shuttingDown = true;
     actionsWatches?.close();
+    unsubscribeActions?.();
     clearTimeout(worktreeTimer);
     clearInterval(milestoneTimer);
     await worktrees.close();

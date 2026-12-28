@@ -18,7 +18,7 @@ import {
   type ServerEvent,
 } from "@superhive/protocol";
 import type { FetchFn } from "./proxy-fetch.js";
-import { buildApp } from "./app.js";
+import { buildApp, type BuildAppOptions } from "./app.js";
 import { HiveDatabase } from "./database.js";
 import { Peer } from "./test-peer.js";
 
@@ -33,6 +33,13 @@ const shanghai = (minutes: number) =>
 
 let cleanup: Array<() => Promise<void> | void> = [];
 
+const actionsAccess: NonNullable<BuildAppOptions["actionsAccess"]> = {
+  inRoom: (id) => id === "general" || id === "side",
+  resolve: (roomId, repository) =>
+    repository === "org/repo" ? { id: roomId + "-grant", repositoryId: 12 } : undefined,
+  valid: (id, roomId, repositoryId) => id === roomId + "-grant" && repositoryId === 12,
+};
+
 afterEach(async () => {
   for (const step of cleanup.reverse()) await step();
   cleanup = [];
@@ -45,13 +52,19 @@ async function startRoom(
     now?: () => number;
     sandbox?: boolean;
     actionsFetch?: FetchFn;
+    actionsAccess?: NonNullable<BuildAppOptions["actionsAccess"]>;
   } = {},
 ) {
   let time = BASE;
   const app = await buildApp({
     databasePath: options.databasePath ?? ":memory:",
     ...(options.sandbox ? { sandbox: true } : {}),
-    ...(options.actionsFetch ? { actionsFetch: options.actionsFetch } : {}),
+    ...(options.actionsFetch
+      ? {
+          actionsFetch: options.actionsFetch,
+          actionsAccess: options.actionsAccess ?? actionsAccess,
+        }
+      : {}),
     token: "test-token",
     staticDir: "/definitely-not-present",
     now: options.now ?? (() => time),
@@ -119,7 +132,9 @@ const messageOf = (event: ServerEvent): ChatMessage =>
   (event as Extract<ServerEvent, { type: "message.created" }>).message;
 
 /** Alice @ helper，helper 开工；返回 helper 的 MCP 客户端与创建定时任务的快捷方法 */
-async function executingRoom(options: { sandbox?: boolean; actionsFetch?: FetchFn } = {}) {
+async function executingRoom(
+  options: Pick<BuildAppOptions, "sandbox" | "actionsFetch" | "actionsAccess" | "now"> = {},
+) {
   const started = await startRoom(options);
   const { peer: alice } = await started.join("Alice", "human");
   const { peer: helper } = await started.join("helper", "agent");
@@ -145,6 +160,16 @@ const watchCalls = [
   ["hive_actions_watch_list", {}],
   ["hive_actions_watch_cancel", { watchId: "00000000-0000-4000-8000-000000000001" }],
 ] as const;
+
+const queuedRun = {
+  id: 123,
+  repository: { id: 12, full_name: "org/repo", private: false },
+  name: "CI @helper",
+  head_sha: "a".repeat(40),
+  run_attempt: 1,
+  status: "queued",
+  conclusion: null,
+};
 
 describe("hive_actions_watch", () => {
   const expectDenied = async (client: Client, reason?: string) => {
@@ -172,6 +197,141 @@ describe("hive_actions_watch", () => {
     for (const [name] of watchCalls) expect(names).not.toContain(name);
     await expectDenied(client);
     expect(actionsFetch).not.toHaveBeenCalled();
+  });
+
+  it("hides the tools outside connected rooms and rejects a direct call", async () => {
+    const actionsFetch = vi.fn<FetchFn>();
+    const { client } = await executingRoom({
+      actionsFetch,
+      actionsAccess: { ...actionsAccess, inRoom: () => false },
+    });
+    const names = (await client.listTools()).tools.map((tool) => tool.name);
+    for (const [name] of watchCalls) expect(names).not.toContain(name);
+    await expectDenied(client);
+    expect(actionsFetch).not.toHaveBeenCalled();
+  });
+
+  it("polls at the quota reset without a schedule or manual sweep and posts exactly one result", async () => {
+    const actionsFetch = vi
+      .fn<FetchFn>()
+      .mockResolvedValueOnce(
+        Response.json(queuedRun, {
+          headers: {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": String(BASE / 1000 + 175),
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ ...queuedRun, status: "completed", conclusion: "success" }),
+      );
+    const { client, app, helper, alice } = await executingRoom({
+      actionsFetch,
+      now: () => Date.now(),
+    });
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const names = (await client.listTools()).tools.map((tool) => tool.name);
+    for (const [name] of watchCalls) expect(names).toContain(name);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      vi.setSystemTime(BASE);
+      const [name, args] = watchCalls[0];
+      const result = await client.callTool({ name, arguments: { ...args, timeoutMinutes: 3 } });
+      expect(result.isError).toBeFalsy();
+      expect(db.listSchedules("general")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(174_999);
+      expect(actionsFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(actionsFetch).toHaveBeenCalledTimes(2);
+      expect(actionsFetch.mock.calls[1]?.[0]).toMatch(/\/attempts\/1$/);
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(
+        db
+          .getMessages("general", 0, 100)
+          .filter((m) => m.kind === "receipt")
+          .map((m) => m.text?.key),
+      ).toEqual(["actions.created", "actions.completed"]);
+    } finally {
+      vi.useRealTimers();
+    }
+    await alice.next(
+      (event) =>
+        event.type === "message.created" && event.message.text?.key === "actions.completed",
+    );
+    expect(helper.events.some((event) => event.type === "agent.mentioned")).toBe(false);
+  });
+
+  it.each(["recall", "revoke"])(
+    "stops a persisted subscription immediately on %s",
+    async (action) => {
+      const actionsFetch = vi
+        .fn<FetchFn>()
+        .mockImplementation(async () => Response.json(queuedRun));
+      let stop!: (ids: readonly string[]) => void;
+      const detach = vi.fn();
+      const { client, alice, trigger, app, close } = await executingRoom({
+        actionsFetch,
+        actionsAccess: {
+          ...actionsAccess,
+          onRevoke: (callback) => {
+            stop = callback;
+            return detach;
+          },
+        },
+      });
+      const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+      const [name, args] = watchCalls[0];
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBeFalsy();
+      const pending = db
+        .connection()
+        .prepare("SELECT grant_id FROM actions_watches WHERE next_at IS NOT NULL");
+      expect(pending.all()).toEqual([{ grant_id: "general-grant" }]);
+      if (action === "recall") {
+        alice.send({ type: "message.delete", messageId: trigger.id });
+        await alice.next((event) => event.type === "message.deleted");
+      } else {
+        stop(["general-grant"]);
+      }
+      expect(pending.all()).toEqual([]);
+      expect(db.getMessages("general", 0, 100).filter((m) => m.kind === "receipt")).toHaveLength(1);
+      expect(actionsFetch).toHaveBeenCalledTimes(1);
+      await close();
+      expect(detach).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("also stops delegated watches when the owner recalls the original request", async () => {
+    const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(queuedRun));
+    const { client, alice, trigger, app, join, mcp } = await executingRoom({ actionsFetch });
+    const { peer: worker } = await join("worker", "agent");
+    const delegated = await client.callTool({
+      name: "hive_invoke",
+      arguments: { agent: "worker", task: "请跟踪这次运行" },
+    });
+    expect(delegated.isError).toBeFalsy();
+    const mention = await worker.next((e) => e.type === "agent.mentioned");
+    if (mention.type !== "agent.mentioned") throw new Error("Missing delegation");
+    worker.send({ type: "invocation.report", messageId: mention.message.id, status: "running" });
+    await alice.next(
+      (e) =>
+        e.type === "invocation.updated" &&
+        e.invocation.agentName === "worker" &&
+        e.invocation.status === "running",
+    );
+    const assignee = await mcp("worker");
+    const [name, args] = watchCalls[0];
+    expect((await assignee.callTool({ name, arguments: args })).isError).toBeFalsy();
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const pending = db
+      .connection()
+      .prepare("SELECT id FROM actions_watches WHERE next_at IS NOT NULL");
+    expect(pending.all()).toHaveLength(1);
+    alice.send({ type: "message.delete", messageId: trigger.id });
+    await alice.next((e) => e.type === "message.deleted");
+    expect(pending.all()).toEqual([]);
+    expect((await assignee.callTool({ name, arguments: args })).isError).toBe(true);
+    expect(actionsFetch).toHaveBeenCalledTimes(1);
   });
 
   it.each(["requester", "agent"])(
@@ -224,17 +384,7 @@ describe("hive_actions_watch", () => {
   );
 
   it("uses room receipts without dispatching a task and cancels locally", async () => {
-    const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () =>
-      Response.json({
-        id: 123,
-        repository: { id: 12, full_name: "org/repo", private: false },
-        name: "CI @helper",
-        head_sha: "a".repeat(40),
-        run_attempt: 1,
-        status: "queued",
-        conclusion: null,
-      }),
-    );
+    const actionsFetch = vi.fn<FetchFn>().mockImplementation(async () => Response.json(queuedRun));
     const { client, alice, helper, advance } = await executingRoom({ actionsFetch });
     const call = async (name: string, args: Record<string, unknown> = {}) =>
       (await client.callTool({ name: "hive_actions_watch_" + name, arguments: args })) as {
@@ -1355,7 +1505,9 @@ describe("hive_room_create", () => {
   });
 
   it("counts a task forwarded on the owner's behalf as the owner's own in the target room, for one hop only", async () => {
-    const { client, port, join, mcp, advance, app } = await executingRoom();
+    const { client, port, join, mcp, advance, app } = await executingRoom({
+      actionsFetch: vi.fn<FetchFn>(),
+    });
     const database = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     type Result = {
       isError?: boolean;
