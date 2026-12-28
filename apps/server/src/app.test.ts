@@ -294,6 +294,9 @@ describe("Hive WebSocket protocol", () => {
 
     const listed = await client.listTools();
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
+      "hive_actions_watch_cancel",
+      "hive_actions_watch_create",
+      "hive_actions_watch_list",
       "hive_ask_human",
       "hive_attachment_read",
       "hive_board_read",

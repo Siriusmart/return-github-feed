@@ -632,6 +632,27 @@ export const serverTexts = {
   },
   "schedule.status.missed": { zh: "已错过", en: "Missed" },
   "schedule.status.failed": { zh: "没能发出", en: "Couldn't be sent" },
+  "action.actionsWatch": { zh: "跟踪 GitHub Actions 运行", en: "watch a GitHub Actions run" },
+  "actions.created": {
+    zh: "已跟踪 GitHub Actions · {run} · 截止 {deadline}\n{url}",
+    en: "Watching GitHub Actions · {run} · Until {deadline}\n{url}",
+  },
+  "actions.completed": {
+    zh: "GitHub Actions 已结束 · {run} · GitHub 结论 `{conclusion}`\n{url}",
+    en: "GitHub Actions finished · {run} · GitHub conclusion `{conclusion}`\n{url}",
+  },
+  "actions.cancelled": {
+    zh: "已停止跟踪 GitHub Actions · {run} · 未取消 GitHub 上的运行\n{url}",
+    en: "Stopped watching GitHub Actions · {run} · The run on GitHub is unaffected\n{url}",
+  },
+  "actions.timeout": {
+    zh: "GitHub Actions 等待超时，结果未知 · {run}\n{url}",
+    en: "GitHub Actions watch timed out, result unknown · {run}\n{url}",
+  },
+  "actions.unavailable": {
+    zh: "GitHub Actions 查询失败，无法公开访问或核对这次运行，结果未知 · {run}\n{url}",
+    en: "Could not publicly access or verify this GitHub Actions run, result unknown · {run}\n{url}",
+  },
   "schedule.cancelledBy": { zh: "{name} 取消了", en: "Cancelled by {name}" },
   "schedule.pausedBy": { zh: "{name} 暂停了", en: "Paused by {name}" },
   "schedule.skippedBusy": {

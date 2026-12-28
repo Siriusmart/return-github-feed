@@ -1,3 +1,4 @@
+import { ActionsWatches } from "./actions-watch.js";
 import {
   artifactsQuerySchema,
   serverText,
@@ -221,7 +222,7 @@ import {
 import { ModelCatalog } from "./model-catalog.js";
 import { ReleaseNotes } from "./release-notes.js";
 import { WhatsNew } from "./whats-new.js";
-import { hostBypassesProxy, proxiedFetch, type ProxyTarget } from "./proxy-fetch.js";
+import { hostBypassesProxy, proxiedFetch, type FetchFn, type ProxyTarget } from "./proxy-fetch.js";
 import { OwnerDevices, isOwnerDeviceToken } from "./owner-devices.js";
 import { Onboarding } from "./onboarding.js";
 import { Tours } from "./tours.js";
@@ -497,6 +498,8 @@ export type BuildAppOptions = {
    * 测试里默认关闭，false 也关闭
    */
   modelCatalog?: ModelCatalog | false;
+  /** GitHub Actions 只查询公开运行。测试注入响应，生产环境走底栏代理。 */
+  actionsFetch?: FetchFn;
   /**
    * 发布说明摘要（更新后「已更新到 x」卡片、网页版更新弹窗的「本版改动」），从 GitHub Release 拿、按底栏代理联网。
    * 测试里默认关闭（拿不到，notes 是 null），false 也关闭
@@ -7665,6 +7668,16 @@ async function configureApp(
     }
   }
 
+  const actionsWatches = sandbox
+    ? undefined
+    : new ActionsWatches(
+        database,
+        options.actionsFetch ?? proxiedFetch(serverProxy),
+        clock,
+        (agent, input) => createAndDispatchMessage(agent, input, { receipt: true }),
+        (iso) => scheduleTime(iso, serverTimeZone),
+      );
+
   let scheduleTimer: NodeJS.Timeout | undefined;
   /** 按最近一个待执行的时间定一个闹钟；最多一分钟复查一次，系统睡眠、改时间后也能很快对上 */
   function armScheduleTimer(): void {
@@ -7684,6 +7697,9 @@ async function configureApp(
   function runSchedules(): void {
     // 沙箱里的定时任务是副本，到点发出去会唤醒（不存在的）Agent、往 IM 推消息：一律不跑
     if (shuttingDown || sandbox) return;
+    void actionsWatches?.sweep().catch((error: unknown) => {
+      app.log.warn({ err: error }, "GitHub Actions watch sweep failed");
+    });
     // 每个任务单独兜住：一个出错不能让同一轮其余的到点任务和补发说明都跳过
     const each = (schedules: Schedule[], step: (id: string) => void) => {
       for (const schedule of schedules) {
@@ -11253,6 +11269,20 @@ async function configureApp(
           : requestedScope
         : trigger?.sessionId;
     const scope = sessionId ?? "main";
+    const actionsTask = () => {
+      if (!isCurrentTurn())
+        throw new HiveError(
+          "NOT_EXECUTING",
+          serverText("error.room.outsideTask", { action: serverText("action.actionsWatch") }),
+        );
+      const { requester, parent } = ownerTask(
+        participant,
+        serverText("action.actionsWatch"),
+        { relay: "forbid" },
+        requestedScope,
+      );
+      return { requester, parent, agent: participant };
+    };
     const mcpServer = createHiveMcpServer({
       compact: request.headers["x-hive-tools"] === "compact",
       roomId: participant.roomId,
@@ -11539,6 +11569,15 @@ async function configureApp(
       withdrawQuestion: (input) => withdrawQuestion(participant, input, sessionId),
       now: clock,
       timeZone: serverTimeZone,
+      ...(actionsWatches
+        ? {
+            actions: {
+              create: (url, minutes) => actionsWatches.create(actionsTask, url, minutes),
+              list: () => actionsWatches.list(actionsTask()),
+              cancel: (id) => actionsWatches.cancel(actionsTask(), id),
+            },
+          }
+        : {}),
       createSchedule: (input) => createSchedule(participant, input, requestedScope),
       listSchedules: () => database.listSchedules(participant.roomId),
       cancelSchedule: (id) => changeSchedule(participant, id, "cancel"),
@@ -14199,6 +14238,7 @@ async function configureApp(
 
   app.addHook("onClose", async () => {
     shuttingDown = true;
+    actionsWatches?.close();
     clearTimeout(worktreeTimer);
     clearInterval(milestoneTimer);
     await worktrees.close();

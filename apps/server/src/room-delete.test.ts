@@ -352,6 +352,16 @@ describe("彻底删除房间", () => {
       now,
       now,
     );
+    // 仍在等待的 Actions 跟踪必须跟随原消息删除，避免之后继续查询或发回执。
+    insert(
+      `INSERT INTO actions_watches(id, room_id, scope, requester_id, agent_id, origin_id, run_key, data, next_at)
+       VALUES(?, 'scratch', 'main', ?, ?, ?, '1/2/1', '{}', ?)`,
+      randomUUID(),
+      mention.senderId,
+      running.agentId,
+      mention.id,
+      Date.now() + 3_600_000,
+    );
     insert(
       `INSERT INTO agent_usage(turn_key, invocation_id, room_id, message_id, agent_id, agent_name, usage, created_at)
        VALUES(?, ?, 'scratch', ?, ?, 'worker', '{}', ?)`,
@@ -595,6 +605,7 @@ describe("彻底删除房间", () => {
     expect(tables.sort()).toEqual(
       [
         "access_sessions",
+        "actions_watches",
         "agent_tunnels",
         "agent_usage",
         "attachments",
