@@ -409,6 +409,32 @@ describe("local sign-in recovery", () => {
     },
   );
 
+  it("rechecks Codex if focus returns as soon as the terminal controls appear", async () => {
+    const { show, state } = recovery("codex");
+    const { container } = show();
+    const start = await screen.findByText("重新登录");
+    const inspect = vi
+      .mocked(state.runtimeLoginRecovery)
+      .mockResolvedValueOnce({ mode: "official", login: "unknown" })
+      .mockResolvedValue({ mode: "official", login: "yes" });
+
+    // 在按钮刚出现时切回一次，不能等到下一轮事件循环再模拟焦点。
+    const observer = new MutationObserver(() => {
+      if (!screen.queryByText("检查登录状态")) return;
+      observer.disconnect();
+      window.dispatchEvent(new Event("focus"));
+    });
+    observer.observe(container, { childList: true, subtree: true });
+    try {
+      fireEvent.click(start);
+      expect(await screen.findByText(/可能是旧登录记录/)).toBeTruthy();
+      expect(inspect).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("重新登录")).toBeTruthy();
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it("rechecks Codex on focus and ignores responses after Stop checking", async () => {
     const { show, state, leave } = recovery("codex");
     show();

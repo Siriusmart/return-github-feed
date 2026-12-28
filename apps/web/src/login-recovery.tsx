@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { LocalAgent, RuntimeLoginRecovery } from "@superhive/protocol";
 import { ClaudeOfficialLoginStatus, useClaudeOfficialLogin } from "./agent-profile";
 import { Button } from "./button";
@@ -223,8 +223,8 @@ function CodexRecovery({
       }
     }
   }, [inspect, configuration, complete]);
-  // 终端归用户控制，只在切回本页面时复检，也可以手动检查。
-  useEffect(() => {
+  // 等待界面出现时就要能接住从终端切回的首次焦点，避免错过自动复检。
+  useLayoutEffect(() => {
     if (phase !== "waiting") return;
     window.addEventListener("focus", check);
     return () => window.removeEventListener("focus", check);
