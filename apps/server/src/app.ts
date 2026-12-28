@@ -9038,7 +9038,8 @@ async function configureApp(
       if (sandbox || (body && !body.success))
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
-        github.update(request.params.id, body?.data.rooms ?? null);
+        if (body) return { ok: true, rooms: github.patch(request.params.id, body.data) };
+        github.update(request.params.id, null);
         return { ok: true };
       } catch (error) {
         if (error instanceof HiveError) return reply.code(409).send(hiveErrorBody(error));

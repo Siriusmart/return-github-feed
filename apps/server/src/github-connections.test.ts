@@ -2,7 +2,7 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import { GithubConnections } from "./github-connections.js";
 import { HiveDatabase } from "./database.js";
 import type { FetchFn } from "./proxy-fetch.js";
-import { connectGithubSchema } from "@superhive/protocol";
+import { connectGithubSchema, updateGithubConnectionSchema } from "@superhive/protocol";
 
 const repo = { id: 456, full_name: "Org/Repo", private: false };
 const cleanup: HiveDatabase[] = [];
@@ -68,7 +68,12 @@ describe("GitHub connections", () => {
     const { github, revoke, a, b, fetch } = setup();
     const c = await github.connect("org/repo", [a]);
     expect(github.list()).toEqual([
-      { ...c, repository: "Org/Repo", repositoryId: 456, rooms: [a] },
+      {
+        ...c,
+        repository: "Org/Repo",
+        repositoryId: 456,
+        rooms: [{ ...a, grantId: github.inRoom(a.id)[0]!.id }],
+      },
     ]);
     expect(github.inRoom(b.id)).toEqual([]);
     const grant = github.grantFor(a.id, "ORG/repo")!;
@@ -97,7 +102,55 @@ describe("GitHub connections", () => {
     db.connection().prepare("UPDATE rooms SET archived_at='archived' WHERE id=?").run(b.id);
     expect(() => github.update(c.id, [b])).toThrow("变更");
     expect(revoke).not.toHaveBeenCalled();
-    expect(github.list()[0]!.rooms).toEqual([a]);
+    expect(github.list()[0]!.rooms).toEqual(c.rooms);
+  });
+
+  it("applies only explicit room changes across editors and repeated saves", async () => {
+    const { github, db, a, b, revoke } = setup();
+    const create = (id: string) => ({ id, createdAt: db.createRoom({ id }).createdAt });
+    const other = create("other");
+    const extra = create("extra");
+    const c = await github.connect("Org/Repo", [a, b]);
+    const first = { add: [other], remove: [c.rooms[1]!] };
+    const latest = github.patch(c.id, first);
+    expect(latest).toEqual([c.rooms[0], { ...other, grantId: github.inRoom(other.id)[0]!.id }]);
+    const final = github.patch(c.id, { add: [extra], remove: [] });
+    expect(final).toEqual([...latest, { ...extra, grantId: github.inRoom(extra.id)[0]!.id }]);
+    expect(github.patch(c.id, first)).toEqual(final);
+    expect(github.patch(c.id, { add: [], remove: [] })).toEqual(final);
+    expect(github.list()[0]!.rooms).toEqual(final);
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(revoke).toHaveBeenCalledWith([c.rooms[1]!.grantId]);
+  });
+
+  it("refuses a stale revocation without changing other grants or stopping watches", async () => {
+    const { github, a, b, revoke } = setup();
+    const c = await github.connect("Org/Repo", [a]);
+    github.patch(c.id, { add: [], remove: c.rooms });
+    const fresh = github.patch(c.id, { add: [a], remove: [] });
+    expect(fresh[0]!.grantId).not.toBe(c.rooms[0]!.grantId);
+    revoke.mockClear();
+    expect(() => github.patch(c.id, { add: [b], remove: c.rooms })).toThrow("变更");
+    expect(() =>
+      github.patch(c.id, { add: [{ ...b, createdAt: "stale" }], remove: fresh }),
+    ).toThrow("变更");
+    expect(github.list()[0]!.rooms).toEqual(fresh);
+    expect(revoke).not.toHaveBeenCalled();
+  });
+
+  it("rejects replacement lists, unversioned removals and ambiguous room changes", async () => {
+    const { github, a, b } = setup();
+    const { rooms } = await github.connect("Org/Repo", [a]);
+    expect(updateGithubConnectionSchema.safeParse({ add: [b], remove: rooms }).success).toBe(true);
+    for (const body of [
+      { rooms: [a] },
+      { add: [], remove: [a] },
+      { add: [a], remove: rooms },
+      { add: [b, b], remove: [] },
+      { add: [], remove: [...rooms, ...rooms] },
+      { add: [], remove: [], rooms: [] },
+    ])
+      expect(updateGithubConnectionSchema.safeParse(body).success).toBe(false);
   });
 
   it("does not grant a recreated room or persist a partial connection on stale input", async () => {

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { Mailbox } from "@superhive/protocol";
+import type { GithubRoom, GithubRoomChanges, Mailbox } from "@superhive/protocol";
 import { ConnectorsDialog, connectorIssueCount } from "./connectors-dialog";
 import { emitMailFlagsChanged, onMailFlagsChanged } from "./mail-api";
 import { TimeFormatContext } from "./message-time";
@@ -12,6 +12,11 @@ import { hoverTooltip } from "./test-hover";
 
 type Route = { method: string; url: string; body?: unknown };
 type Reply = { status?: number; body: unknown };
+
+const grant = (room: GithubRoom) => ({ ...room, grantId: "grant-" + room.id });
+function applyChanges(rooms: GithubRoom[], { add, remove }: GithubRoomChanges) {
+  return [...rooms.filter((r) => !remove.some((g) => g.id === r.id)), ...add];
+}
 
 function mockServer(handler: (route: Route) => Reply | Promise<Reply>) {
   const calls: Route[] = [];
@@ -68,7 +73,7 @@ describe("连接器", () => {
   });
 
   it("GitHub 默认不勾选房间，验证失败保留输入，可修改范围和断开", async () => {
-    let rooms: unknown[] = [];
+    let rooms: GithubRoom[] = [];
     let fail = true;
     const path = "/api/github/connections";
     const calls = mockServer((route) => {
@@ -78,7 +83,7 @@ describe("连接器", () => {
           body: {
             enabled: true,
             connections: rooms.length
-              ? [{ id: "c", repository: "Org/Repo", repositoryId: 12, rooms }]
+              ? [{ id: "c", repository: "Org/Repo", repositoryId: 12, rooms: rooms.map(grant) }]
               : [],
           },
         };
@@ -86,8 +91,11 @@ describe("连接器", () => {
         fail = false;
         return { status: 422, body: { error: "无法验证公开仓库" } };
       }
-      rooms = route.method === "DELETE" ? [] : (route.body as { rooms: unknown[] }).rooms;
-      return { body: { ok: true } };
+      if (route.method === "DELETE") rooms = [];
+      else if (route.method === "PATCH")
+        rooms = applyChanges(rooms, route.body as GithubRoomChanges);
+      else rooms = (route.body as { rooms: GithubRoom[] }).rooms;
+      return { body: { ok: true, rooms: rooms.map(grant) } };
     });
     renderDialog();
     fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
@@ -112,7 +120,10 @@ describe("连接器", () => {
     await screen.findByText("# ops");
     expect(calls.find((c) => c.method === "PATCH")).toMatchObject({
       url: path + "/c",
-      body: { rooms: [{ id: "ops", createdAt: "2026-01-01" }] },
+      body: {
+        add: [{ id: "ops", createdAt: "2026-01-01" }],
+        remove: [grant({ id: "build", createdAt: "2026-01-01" })],
+      },
     });
     fireEvent.click(screen.getByRole("button", { name: "断开" }));
     const dialog = await screen.findByRole("alertdialog");
@@ -341,6 +352,101 @@ describe("连接器", () => {
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
   });
 
+  it.each(["直接保存", "勾选后复原"])(
+    "GitHub 双窗口编辑时%s只提交实际变更，刷新失败仍显示合并结果",
+    async (mode) => {
+      const build = { id: "build", createdAt: "2026-01-01" };
+      const ops = { id: "ops", createdAt: "2026-01-01" };
+      const other = { id: "other", createdAt: "2026-01-01" };
+      let saved = false;
+      const calls = mockServer(({ url, method }) => {
+        if (url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
+        if (method === "PATCH") {
+          saved = true;
+          // 另一个窗口已取消 build、添加 other。
+          return { body: { ok: true, rooms: [grant(other), grant(ops)] } };
+        }
+        if (saved) return { status: 503, body: { error: "读取失败" } };
+        return {
+          body: {
+            enabled: true,
+            connections: [{ id: "c", repository: "Org/Repo", rooms: [grant(build)] }],
+          },
+        };
+      });
+      renderDialog();
+      fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "修改房间" }));
+      if (mode === "勾选后复原") {
+        fireEvent.click(screen.getByLabelText("build"));
+        fireEvent.click(screen.getByLabelText("build"));
+      }
+      fireEvent.click(screen.getByLabelText("ops"));
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await screen.findByRole("alert");
+      expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+        { add: [ops], remove: [] },
+      ]);
+      fireEvent.click(screen.getByRole("button", { name: "修改房间" }));
+      expect((screen.getByLabelText("build") as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText("ops") as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByLabelText(/other/) as HTMLInputElement).checked).toBe(true);
+    },
+  );
+
+  it("GitHub 撤销时授权已更新，刷新后保留其他选择，重试不会误删新授权", async () => {
+    const build = grant({ id: "build", createdAt: "2026-01-01" });
+    const ops = { id: "ops", createdAt: "2026-01-01" };
+    const fresh = { ...build, grantId: "fresh" };
+    let rooms = [build];
+    const calls = mockServer(({ url, method }) => {
+      if (url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
+      if (method === "PATCH") {
+        if (rooms[0] === fresh) {
+          rooms = [fresh, grant(ops)];
+          return { body: { ok: true, rooms } };
+        }
+        rooms = [fresh];
+        return { status: 409, body: { error: "授权已变更" } };
+      }
+      return { body: { enabled: true, connections: [{ id: "c", repository: "Org/Repo", rooms }] } };
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "修改房间" }));
+    fireEvent.click(screen.getByLabelText("build"));
+    fireEvent.click(screen.getByLabelText("ops"));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("授权已变更");
+    await waitFor(() =>
+      expect((screen.getByLabelText("build") as HTMLInputElement).checked).toBe(true),
+    );
+    expect((screen.getByLabelText("ops") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("button", { name: "修改房间" });
+    expect(screen.getByText("# ops")).toBeTruthy();
+    expect(screen.getByText("# build")).toBeTruthy();
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { add: [ops], remove: [build] },
+      { add: [ops], remove: [] },
+    ]);
+  });
+
+  it("窗口变窄且原入口卸载，关闭连接器后回到房间列表按钮", async () => {
+    mockServer(() => ({ body: { enabled: true, mailboxes: [], connections: [] } }));
+    const entry = render(<button>连接器</button>);
+    screen.getByRole("button", { name: "连接器" }).focus();
+    const dialog = renderDialog();
+    await screen.findByRole("dialog");
+    entry.rerender(
+      <header className="chat-header">
+        <button className="mobile-only">打开房间列表</button>
+      </header>,
+    );
+    dialog.unmount();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "打开房间列表" }));
+  });
+
   it.each(["不重试", "先修改再重试", "先重试再修改", "修改中刷新到另一份授权"])(
     "GitHub 移除房间后刷新失败，%s不会写回旧授权",
     async (order) => {
@@ -352,12 +458,15 @@ describe("连接器", () => {
       const calls = mockServer(({ url, method, body }) => {
         if (url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
         if (method === "PATCH") {
-          rooms = (body as { rooms: typeof rooms }).rooms;
-          return { body: { ok: true } };
+          rooms = applyChanges(rooms, body as GithubRoomChanges);
+          return { body: { ok: true, rooms: rooms.map(grant) } };
         }
         if (++reads === 2) return { status: 503, body: { error: "读取失败" } };
         return {
-          body: { enabled: true, connections: [{ id: "c", repository: "Org/Repo", rooms }] },
+          body: {
+            enabled: true,
+            connections: [{ id: "c", repository: "Org/Repo", rooms: rooms.map(grant) }],
+          },
         };
       });
       render(
@@ -397,9 +506,10 @@ describe("连接器", () => {
       save();
       await screen.findByText("# other");
       expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
-        { rooms: [build] },
-        { rooms: order === "修改中刷新到另一份授权" ? [other] : [build, other] },
+        { add: [], remove: [grant(ops)] },
+        { add: [other], remove: [] },
       ]);
+      expect(rooms).toEqual(order === "修改中刷新到另一份授权" ? [other] : [build, other]);
     },
   );
 

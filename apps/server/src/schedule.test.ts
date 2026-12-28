@@ -321,7 +321,7 @@ describe("hive_actions_watch", () => {
           method: "PATCH",
           url: githubPath + "/" + connection.id,
           headers: githubHeaders,
-          payload: { rooms: [] },
+          payload: { add: [], remove: connection.rooms },
         });
         expect(revoked.statusCode).toBe(200);
       }
@@ -348,18 +348,22 @@ describe("hive_actions_watch", () => {
       const request = { name, arguments: watchCall[1] };
       const waiting = client.callTool(request);
       await vi.waitFor(() => expect(actionsFetch).toHaveBeenCalledOnce());
-      for (const rooms of [[], connection.rooms]) {
+      const [{ id, createdAt }] = connection.rooms;
+      for (const changes of [
+        { add: [], remove: connection.rooms },
+        { add: [{ id, createdAt }], remove: [] },
+      ]) {
         const update = await app.inject({
           method: "PATCH",
           url: githubPath + "/" + connection.id,
           headers: githubHeaders,
-          payload: { rooms },
+          payload: changes,
         });
         expect(update.statusCode).toBe(200);
         const visible = (await client.listTools()).tools.filter((t) =>
           t.name.startsWith("hive_actions_"),
         );
-        expect(visible).toHaveLength(rooms.length ? 4 : 0);
+        expect(visible).toHaveLength(changes.add.length ? 4 : 0);
       }
       expect(grant.get()).toBeDefined();
       expect(grant.get()).not.toEqual(oldGrant);
@@ -574,6 +578,43 @@ describe("hive_actions_watch", () => {
     expect(actionsFetch).not.toHaveBeenCalled();
   });
 
+  it("rejects obsolete GitHub replacement lists and revocation of a newer grant over HTTP", async () => {
+    const actionsFetch = vi.fn<FetchFn>();
+    const { app, client } = await executingRoom({ actionsFetch });
+    const connection = await connectRepo(app, actionsFetch);
+    const url = githubPath + "/" + connection.id;
+    const patch = (payload: object) =>
+      app.inject({ method: "PATCH", url, headers: githubHeaders, payload });
+    const [{ id, createdAt }] = connection.rooms;
+    expect((await patch({ rooms: [] })).statusCode).toBe(400);
+    const remove = { add: [], remove: connection.rooms };
+    const removed = await patch(remove);
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json().rooms).toEqual([]);
+    const restored = await patch({ add: [{ id, createdAt }], remove: [] });
+    expect(restored.statusCode).toBe(200);
+    expect(restored.json().rooms[0].grantId).not.toBe(connection.rooms[0].grantId);
+    actionsFetch.mockResolvedValueOnce(Response.json(queuedRun));
+    const [name, args] = watchCall;
+    expect((await client.callTool({ name, arguments: args })).isError).toBeFalsy();
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const pending = db
+      .connection()
+      .prepare("SELECT grant_id FROM actions_watches WHERE next_at IS NOT NULL");
+    expect(pending.all()).toEqual([{ grant_id: restored.json().rooms[0].grantId }]);
+    expect((await patch(remove)).statusCode).toBe(409);
+    const side = db.createRoom({ id: "side" });
+    const added = await patch({ add: [{ id: side.id, createdAt: side.createdAt }], remove: [] });
+    expect(added.statusCode).toBe(200);
+    expect(added.json().rooms).toEqual([
+      ...restored.json().rooms,
+      expect.objectContaining({ id: "side" }),
+    ]);
+    const list = await app.inject({ url: githubPath, headers: githubHeaders });
+    expect(list.json().connections[0].rooms).toEqual(added.json().rooms);
+    expect(pending.all()).toEqual([{ grant_id: restored.json().rooms[0].grantId }]);
+  });
+
   it("loads tools only for connected rooms and rechecks cached calls without scheduling a one-off lookup", async () => {
     const actionsFetch = vi.fn<FetchFn>();
     const { app, client, advance } = await executingRoom({ actionsFetch });
@@ -618,8 +659,14 @@ describe("hive_actions_watch", () => {
     advance(180000);
     const url = githubPath + "/" + connection.id;
     expect(
-      (await app.inject({ method: "PATCH", url, headers: githubHeaders, payload: { rooms: [] } }))
-        .statusCode,
+      (
+        await app.inject({
+          method: "PATCH",
+          url,
+          headers: githubHeaders,
+          payload: { add: [], remove: connection.rooms },
+        })
+      ).statusCode,
     ).toBe(200);
     expect(await tools()).toEqual([]);
     await expectDenied(client);

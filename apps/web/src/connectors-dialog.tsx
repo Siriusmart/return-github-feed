@@ -318,7 +318,19 @@ export function ConnectorsDialog({
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     searchRef.current?.focus({ preventScroll: true });
-    return () => returnFocus(opener?.isConnected ? opener : null);
+    return () => {
+      if (opener?.isConnected) returnFocus(opener);
+      // 调整窗口宽度时，侧栏入口可能已折叠、隐藏或卸载。
+      for (const selector of [
+        '.sidebar-tools [data-entry="connectors"]',
+        '.sidebar-tools [data-entry="more"]',
+        ".chat-header .mobile-only",
+        ".chat-header .rooms-toggle",
+      ]) {
+        if (document.activeElement !== document.body) break;
+        returnFocus(document.querySelector<HTMLElement>(selector));
+      }
+    };
   }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import {
   githubRepositorySchema,
   type GithubRoom,
+  type GithubRoomChanges,
   type GithubConnection,
 } from "@superhive/protocol";
 import { Icon } from "./app-icons";
@@ -18,7 +19,7 @@ type State = { enabled: boolean; connections: GithubConnection[] };
 type Disconnect = { connection: GithubConnection; index: number; button: HTMLButtonElement };
 type Change =
   | { method: "POST"; body: { repository: string; rooms: GithubRoom[] } }
-  | { method: "PATCH"; id: string; body: { rooms: GithubRoom[] } }
+  | { method: "PATCH"; id: string; body: GithubRoomChanges }
   | { method: "DELETE"; id: string };
 
 function message(reason: unknown) {
@@ -44,7 +45,12 @@ export function useGithubConnections(base: string, token: string) {
       });
       const result = await response.json();
       if (!response.ok)
-        throw new Error(serverError(result) ?? t("请求失败 ({0})", { 0: response.status }));
+        throw Object.assign(
+          new Error(serverError(result) ?? t("请求失败 ({0})", { 0: response.status })),
+          {
+            status: response.status,
+          },
+        );
       return result;
     },
     [base, token],
@@ -93,7 +99,7 @@ export function useGithubConnections(base: string, token: string) {
             return {
               enabled,
               connections: connections.map((c) =>
-                c.id === update.id ? { ...c, rooms: update.body.rooms } : c,
+                c.id === update.id ? { ...c, rooms: result.rooms } : c,
               ),
             };
           case "DELETE":
@@ -102,6 +108,13 @@ export function useGithubConnections(base: string, token: string) {
       });
       void reload(true);
     } catch (reason) {
+      if (
+        update.method === "PATCH" &&
+        reason instanceof Error &&
+        "status" in reason &&
+        reason.status === 409
+      )
+        void reload();
       if (update.method !== "DELETE") throw reason;
       setDisconnectError({ id: update.id, message: message(reason) });
     } finally {
@@ -140,11 +153,12 @@ export function GithubConnector({
   const [editingId, setEditingId] = useState<string>();
   const editing = editingId === "new" ? "new" : github.connections.find((c) => c.id === editingId);
   const [repository, setRepository] = useState("");
-  // 重试加载时只保留用户在这次编辑中改过的选项，其余跟随最新授权。
-  const [changes, setChanges] = useState(new Map<string, GithubRoom | null>());
-  const selected =
-    editing && editing !== "new" ? editing.rooms.filter((r) => !changes.has(r.id)) : [];
-  for (const room of changes.values()) if (room) selected.push(room);
+  // 只提交这次编辑中明确改动的授权，不能把未触碰的旧勾选写回另一窗口。
+  const [changes, setChanges] = useState<GithubRoomChanges>({ add: [], remove: [] });
+  const granted = editing && editing !== "new" ? editing.rooms : [];
+  const add = changes.add.filter((r) => !granted.some((g) => g.id === r.id));
+  const remove = granted.filter((g) => changes.remove.some((r) => r.grantId === g.grantId));
+  const selected = [...granted.filter((g) => !remove.includes(g)), ...add];
   const [roomQuery, setRoomQuery] = useState("");
   const openers = useRef(new Map<string, HTMLButtonElement>());
   const openedFrom = useReturnFocusOnClose(
@@ -194,7 +208,7 @@ export function GithubConnector({
     setEditingId(connection?.id ?? "new");
     setRoomQuery("");
     setRepository(connection?.repository ?? "");
-    setChanges(new Map());
+    setChanges({ add: [], remove: [] });
     setError(undefined);
   };
   const save = async (disconnect?: Disconnect) => {
@@ -219,10 +233,10 @@ export function GithubConnector({
       else if (editing === "new")
         await github.change({
           method: "POST",
-          body: { repository: repository.trim(), rooms: selected },
+          body: { repository: repository.trim(), rooms: add },
         });
       else if (editing)
-        await github.change({ method: "PATCH", id: editing.id, body: { rooms: selected } });
+        await github.change({ method: "PATCH", id: editing.id, body: { add, remove } });
       setEditingId(undefined);
     } catch (reason) {
       setError(message(reason));
@@ -319,9 +333,14 @@ export function GithubConnector({
                     disabled={busy}
                     onChange={(event) => {
                       const { id, createdAt } = room;
-                      setChanges(
-                        new Map(changes).set(id, event.target.checked ? { id, createdAt } : null),
-                      );
+                      const grant = granted.find((g) => match(g, room));
+                      const next = {
+                        add: add.filter((r) => r.id !== id),
+                        remove: remove.filter((r) => r.id !== id),
+                      };
+                      if (event.target.checked && !grant) next.add.push({ id, createdAt });
+                      if (!event.target.checked && grant) next.remove.push(grant);
+                      setChanges(next);
                     }}
                   />
                   {room.name}
