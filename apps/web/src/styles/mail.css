@@ -403,10 +403,25 @@
 .im-channel-mark.github-mark {
   background: #24292f;
 }
+.github-room-picker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.github-room-picker .connectors-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  margin: 0;
+}
 .github-rooms {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
   gap: 8px;
+  max-height: min(240px, 32dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .github-rooms label {
   display: flex;

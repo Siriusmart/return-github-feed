@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   githubRepositorySchema,
   type GithubRoom,
@@ -8,6 +8,7 @@ import { Icon } from "./app-icons";
 import { Button } from "./button";
 import { Checkbox } from "./checkbox";
 import { confirmAction } from "./confirm-dialog";
+import { useReturnFocusOnClose } from "./focus-return";
 import { t } from "./i18n";
 import { Input } from "./input";
 import { serverError } from "./server-text";
@@ -82,12 +83,21 @@ export function GithubConnector({
   const [editing, setEditing] = useState<GithubConnection | "new" | undefined>();
   const [repository, setRepository] = useState("");
   const [selected, setSelected] = useState<GithubRoom[]>([]);
+  const [roomQuery, setRoomQuery] = useState("");
+  const openers = useRef(new Map<string, HTMLButtonElement>());
+  const openedFrom = useReturnFocusOnClose(!!editing, (key) => openers.current.get(key));
+  const opener = (key: string) => (button: HTMLButtonElement | null) => {
+    if (button) openers.current.set(key, button);
+    else openers.current.delete(key);
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const adding = editing === "new";
   const valid = githubRepositorySchema.safeParse(repository).success;
   const start = (connection?: GithubConnection) => {
+    openedFrom(connection?.id ?? "new");
     setEditing(connection ?? "new");
+    setRoomQuery("");
     setRepository(connection?.repository ?? "");
     setSelected(connection?.rooms ?? []);
     setError(undefined);
@@ -128,21 +138,29 @@ export function GithubConnector({
         roomOptions.push({ ...room, name: room.id + " · " + t("已归档") });
     }
   }
+  const searchable = roomOptions.length > 8;
+  const query = searchable ? roomQuery.trim().toLowerCase() : "";
+  const visibleRooms = query
+    ? roomOptions.filter(
+        (room) => room.name.toLowerCase().includes(query) || room.id.toLowerCase().includes(query),
+      )
+    : roomOptions;
+  const failure = error && (
+    <p role="alert" className="room-dialog-error">
+      {error}
+    </p>
+  );
   return (
     <div className="connector-accounts">
       {!connectedOnly && !editing && (
         <div className="connector-accounts-head">
           <h4 className="connectors-heading">{t("公开仓库")}</h4>
-          <Button size="sm" onClick={() => start()}>
+          <Button ref={opener("new")} size="sm" onClick={() => start()}>
             {t("添加公开仓库")}
           </Button>
         </div>
       )}
-      {error && (
-        <p role="alert" className="room-dialog-error">
-          {error}
-        </p>
-      )}
+      {!editing && failure}
       {editing ? (
         <form
           className="mail-form"
@@ -170,18 +188,49 @@ export function GithubConnector({
               <small className="im-failed">{t("请填写 owner/repo，不含网址或路径。")}</small>
             )}
           </div>
-          <div role="group" aria-label={t("可用房间")}>
-            <h4 className="connectors-heading">{t("可用房间")}</h4>
+          <div className="github-room-picker" role="group" aria-label={t("可用房间")}>
+            <h4 className="connectors-heading">
+              {t("可用房间")}
+              {searchable && (
+                <span className="connectors-count" aria-live="polite">
+                  {t("已选 {0} 个房间", { 0: selected.length })}
+                </span>
+              )}
+            </h4>
+            {searchable && (
+              <Input
+                type="search"
+                aria-label={t("筛选房间")}
+                placeholder={t("筛选房间")}
+                value={roomQuery}
+                disabled={busy}
+                onChange={(event) => setRoomQuery(event.target.value)}
+                onClear={() => setRoomQuery("")}
+                onKeyDown={(event) => {
+                  // 搜索框回车不能提交授权变更。
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                    event.preventDefault();
+                }}
+              />
+            )}
             <div className="github-rooms">
-              {roomOptions.map((room) => (
-                <label key={room.id}>
+              {visibleRooms.length === 0 && (
+                <span className="connectors-empty">
+                  {query ? t("没有匹配结果") : t("暂无可用房间")}
+                </span>
+              )}
+              {visibleRooms.map((room) => (
+                <label key={room.id + ":" + room.createdAt}>
                   <Checkbox
                     checked={selected.some((r) => match(r, room))}
                     disabled={busy}
                     onChange={(event) =>
                       setSelected(
                         event.target.checked
-                          ? [...selected, { id: room.id, createdAt: room.createdAt }]
+                          ? [
+                              ...selected.filter((r) => r.id !== room.id),
+                              { id: room.id, createdAt: room.createdAt },
+                            ]
                           : selected.filter((r) => !match(r, room)),
                       )
                     }
@@ -191,11 +240,15 @@ export function GithubConnector({
               ))}
             </div>
           </div>
-          <p className="connectors-empty">
-            {adding
-              ? t("请至少选择一个房间。新房间不会自动获得授权。")
-              : t("移除房间会停止该房间的跟踪，重新授权不会恢复。")}
-          </p>
+          {failure || (
+            <p className="connectors-empty">
+              {!adding
+                ? t("移除房间会停止该房间的跟踪，重新授权不会恢复。")
+                : selected.length
+                  ? t("新房间不会自动获得授权。")
+                  : t("请至少选择一个房间。新房间不会自动获得授权。")}
+            </p>
+          )}
           <div className="dialog-actions">
             <Button
               disabled={busy}
@@ -228,7 +281,12 @@ export function GithubConnector({
                     <small>GitHub Actions</small>
                   </div>
                   <div className="im-card-actions">
-                    <Button size="sm" disabled={busy} onClick={() => start(connection)}>
+                    <Button
+                      ref={opener(connection.id)}
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => start(connection)}
+                    >
                       {t("修改房间")}
                     </Button>
                     <Button
@@ -245,7 +303,9 @@ export function GithubConnector({
                   {connection.rooms.length ? (
                     connection.rooms.map((r) => (
                       <span key={r.id} className="mail-room-chip">
-                        # {rooms.find((room) => match(r, room))?.name ?? r.id}
+                        <span className="mail-room-name">
+                          # {rooms.find((room) => match(r, room))?.name ?? r.id}
+                        </span>
                       </span>
                     ))
                   ) : (

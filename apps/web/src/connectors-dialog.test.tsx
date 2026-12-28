@@ -119,6 +119,62 @@ describe("连接器", () => {
     expect(calls.find((c) => c.method === "DELETE")?.url).toBe(path + "/c");
   });
 
+  it.each([8, 9])("GitHub 授权有 %i 个房间，超过八个可筛选，隐藏的选择仍保留", async (count) => {
+    const rooms = Array.from({ length: count }, (_, i) => ({
+      id: "ops-" + i,
+      name: "构建组 " + i,
+      createdAt: "2026-01-01",
+    }));
+    const calls = mockServer((route) =>
+      route.url === "/api/mail"
+        ? { body: { enabled: true, mailboxes: [] } }
+        : { body: { enabled: true, connections: [] } },
+    );
+    render(
+      <ConnectorsDialog
+        base="http://hive"
+        adminToken="t"
+        roomId="ops-0"
+        ownerName="rd"
+        rooms={rooms}
+        onClose={() => undefined}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加公开仓库" }));
+    const filter = screen.queryByRole("searchbox", { name: "筛选房间" });
+    if (count === 8) {
+      expect(filter).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      await waitFor(() =>
+        expect(document.activeElement).toBe(screen.getByRole("button", { name: "添加公开仓库" })),
+      );
+      return;
+    }
+    expect(filter).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("公开仓库"), { target: { value: "Org/Repo" } });
+    fireEvent.click(screen.getByLabelText("构建组 0"));
+    fireEvent.change(filter!, { target: { value: "不存在" } });
+    expect(screen.getByText("没有匹配结果")).toBeTruthy();
+    fireEvent.change(filter!, { target: { value: "OPS-8" } });
+    expect(screen.queryByLabelText("构建组 0")).toBeNull();
+    expect(screen.getByText("已选 1 个房间")).toBeTruthy();
+    expect(fireEvent.keyDown(filter!, { key: "Enter" })).toBe(false);
+    fireEvent.click(screen.getByLabelText("构建组 8"));
+    expect(screen.getByText("已选 2 个房间")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "验证并连接" }));
+    await screen.findByRole("button", { name: "添加公开仓库" });
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([
+      {
+        repository: "Org/Repo",
+        rooms: [
+          { id: "ops-0", createdAt: "2026-01-01" },
+          { id: "ops-8", createdAt: "2026-01-01" },
+        ],
+      },
+    ]);
+  });
+
   it("目录里选一个邮箱进入详情页连接：填错家的地址当场提示，连上后列在详情和目录里；能搜索", async () => {
     let mailboxes: Mailbox[] = [];
     const calls = mockServer((route) => {
