@@ -9,20 +9,85 @@ import { EARLIER_AUTO_LOAD_PX } from "./use-earlier-messages";
 /** 自绘滚动动画单帧最多推进的时间：约两帧，主线程卡顿时动画放慢而不是跳跃 */
 const MAX_FRAME_STEP_MS = 32;
 
+type ReadingLine = { node: Node; offset: number; measure: () => DOMRect | null };
+
+// 有些浏览器无法在 Shadow DOM 内命中文字。只在切换分享时检查这条消息，
+// 用 Range 选中靠近视口中心的一个字，避免逐字测量长段落。
+function captureRangeLine(body: Element, view: DOMRect, height: number): ReadingLine | undefined {
+  const range = document.createRange();
+  if (typeof range.getBoundingClientRect !== "function") return;
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const { top } = view;
+  const middle = top + height / 2;
+  const x = view.left + view.width / 2;
+  let closest: ReadingLine | undefined;
+  let nearestY = Infinity;
+  let nearestX = Infinity;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!(node instanceof Text) || !node.data.trim()) continue;
+    range.selectNodeContents(node);
+    const bounds = range.getBoundingClientRect();
+    if (!bounds.width || bounds.bottom <= top || bounds.top >= top + height) continue;
+    if (bounds.bottom < middle - nearestY || bounds.top > middle + nearestY) continue;
+
+    // 一个节点可能跨好几屏，先二分找行。同一行可能有多个加粗或链接节点，
+    // 优先取靠近列表中央的字，以免重新换行时跟着行首跳到上一行。
+    let start = 0;
+    let end = node.length;
+    while (start < end) {
+      const index = Math.floor((start + end) / 2);
+      range.setStart(node, index);
+      range.setEnd(node, index + 1);
+      const line = range.getBoundingClientRect();
+      const dy = Math.abs((line.top + line.bottom) / 2 - middle);
+      const dx = Math.abs((line.left + line.right) / 2 - x);
+      const onLine = line.top <= middle && middle <= line.bottom;
+      if (
+        line.width &&
+        line.height &&
+        line.top >= top &&
+        line.bottom <= top + height &&
+        (dy < nearestY || (dy === nearestY && dx < nearestX))
+      ) {
+        const anchor = range.cloneRange();
+        closest = { node, offset: line.top - top, measure: () => anchor.getBoundingClientRect() };
+        nearestY = dy;
+        nearestX = dx;
+        if (onLine && line.left <= x && x <= line.right) return closest;
+      }
+      if (onLine ? line.right < x : line.bottom < middle) start = index + 1;
+      else end = index;
+    }
+  }
+  return closest;
+}
+
 // 读到一条跨屏消息的中间时，前后段落的换行数可能变化不同。
 // 记下视口中间的文字位置，不改变选区或焦点。
-function captureReadingLine(row: Element, top: number, height: number) {
+function captureReadingLine(row: Element, view: DOMRect, height: number): ReadingLine | undefined {
   const root = row.getRootNode();
   const body = row.querySelector(".message-body");
   if (!(root instanceof ShadowRoot) || !body) return;
+  const { top } = view;
   const box = body.getBoundingClientRect();
-  const caret = document.caretPositionFromPoint?.(box.left + box.width / 2, top + height / 2, {
-    shadowRoots: [root],
-  });
-  if (caret?.offsetNode.nodeType !== Node.TEXT_NODE || !body.contains(caret.offsetNode)) return;
-  const line = caret.getClientRect?.();
-  if (!line || line.top < top || line.bottom > top + height) return;
-  return { caret, offset: line.top - top };
+  try {
+    const caret = document.caretPositionFromPoint?.(box.left + box.width / 2, top + height / 2, {
+      shadowRoots: [root],
+    });
+    if (caret?.offsetNode.nodeType === Node.TEXT_NODE && body.contains(caret.offsetNode)) {
+      const line = caret.getClientRect?.();
+      if (line && line.height > 0 && line.top >= top && line.bottom <= top + height) {
+        return {
+          node: caret.offsetNode,
+          offset: line.top - top,
+          measure: () => caret.getClientRect(),
+        };
+      }
+    }
+  } catch {
+    // 部分实现不支持带 shadowRoots 的定位，继续用正文中的 Range。
+  }
+  return captureRangeLine(body, view, height);
 }
 
 /** 消息列表的滚动：贴底、新消息计数、「回到最新」，以及展开更早消息时保持阅读位置 */
@@ -245,7 +310,8 @@ export function useMessageScroll({
 
     // 即使只上翻了几行也保留正在读的那条，不能按新消息的 120px 阈值吸回底部。
     releaseBottomPin();
-    const top = list.getBoundingClientRect().top;
+    const view = list.getBoundingClientRect();
+    const { top } = view;
     const row = Array.from(messageScrollContentRef.current?.children ?? []).find(
       (child) => child.getBoundingClientRect().bottom > top,
     );
@@ -257,7 +323,7 @@ export function useMessageScroll({
     const viewportHeight = list.clientHeight;
     // 分享栏会缩短视口，现在看得到的末尾可能放不下。先记住屏中文字，
     // 等布局完成后再判断能否保留下沿。
-    const reading = offset < 0 ? captureReadingLine(row, top, viewportHeight) : undefined;
+    const reading = offset < 0 ? captureReadingLine(row, view, viewportHeight) : undefined;
     return () => {
       if (list !== messageListRef.current || !row.isConnected) return;
       const after = row.getBoundingClientRect();
@@ -279,12 +345,17 @@ export function useMessageScroll({
         const body = row.querySelector(".message-body") ?? row;
         const lineHeight = parseFloat(getComputedStyle(body).lineHeight) || 0;
         if (Math.abs(after.height - before.height) > lineHeight || offset + after.height <= 0) {
-          const line =
-            reading && body.contains(reading.caret.offsetNode) && reading.caret.getClientRect();
+          const line = reading && body.contains(reading.node) && reading.measure();
           // 浏览器量不到文字时，原本可见的下沿比整条消息的阅读比例更可靠。
           if (bottom <= viewportHeight && (bottom <= list.clientHeight || !line)) {
             target = Math.min(0, bottom - after.height);
-          } else if (reading && line && line.top >= after.top && line.bottom <= after.bottom) {
+          } else if (
+            reading &&
+            line &&
+            line.height > 0 &&
+            line.top >= after.top &&
+            line.bottom <= after.bottom
+          ) {
             target = reading.offset - (line.top - after.top);
           } else {
             target = (offset / before.height) * after.height;

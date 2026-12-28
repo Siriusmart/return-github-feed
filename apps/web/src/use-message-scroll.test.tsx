@@ -182,6 +182,91 @@ describe("进出分享模式", () => {
     }
   });
 
+  it.each(["缺失", "返回空", "命中正文外", "量不到行高", "抛错"])(
+    "分享中主动上翻后，原生文字定位%s也能保住跨屏段落中正在读的那一行",
+    (mode) => {
+      const { result, list, content, box, share } = setupShare();
+      const row = document.createElement("article");
+      row.dataset.messageId = "m8";
+      const body = document.createElement("div");
+      body.className = "message-body";
+      const paragraph = document.createTextNode("文".repeat(1024));
+      const bold = document.createElement("strong");
+      bold.textContent = "重点";
+      body.append("上文", paragraph, bold, "下文");
+      row.append(body);
+      content.append(row);
+      list.attachShadow({ mode: "open" }).append(content);
+      document.body.append(list);
+      result.current.messageScrollContentRef.current = content;
+      let shared = false;
+      Object.assign(box, { scrollTop: 800 + 1930 - 395, scrollHeight: 4000, clientHeight: 407 });
+      list.getBoundingClientRect = () => new DOMRect(0, 0, 320, box.clientHeight);
+      row.getBoundingClientRect = () =>
+        new DOMRect(0, 800 - box.scrollTop, 320, shared ? 3164 : 1930);
+      // 重排多出的行都在上文。主动上翻 48px 后，读到的行离列表顶部 138px。
+      const line = () => row.getBoundingClientRect().bottom - 305;
+      const measure = vi.fn(function (this: Range) {
+        // 同一行的行首在重排后挪到上一行，要跟住居中的加粗文字。
+        if (this.startContainer === bold.firstChild) return new DOMRect(145, line(), 30, 22);
+        if (this.startContainer !== paragraph) return new DOMRect();
+        const y = (i: number) => line() + (Math.floor(i / 16) - (shared ? 63 : 64)) * 25;
+        const top = y(this.startOffset);
+        return new DOMRect(0, top, 15, y(this.endOffset - 1) + 22 - top);
+      });
+      const measureDescriptor = Object.getOwnPropertyDescriptor(
+        Range.prototype,
+        "getBoundingClientRect",
+      );
+      const caretDescriptor = Object.getOwnPropertyDescriptor(document, "caretPositionFromPoint");
+      const locate = () => {
+        if (mode === "返回空") return null;
+        if (mode === "抛错") throw new TypeError("caretPositionFromPoint");
+        return {
+          offsetNode: mode === "命中正文外" ? document.createTextNode("正文外") : paragraph,
+          getClientRect: () => (mode === "量不到行高" ? new DOMRect() : new DOMRect(0, 138, 1, 22)),
+        };
+      };
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: mode === "缺失" ? undefined : locate,
+      });
+      Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+        configurable: true,
+        value: measure,
+      });
+      try {
+        act(() => {
+          share.current.setShareMode(true);
+          shared = true;
+          box.clientHeight = 278;
+          box.scrollHeight += 1234;
+        });
+        box.scrollTop -= 48;
+        act(() => result.current.handleMessageListScroll());
+        expect(line()).toBe(138);
+        measure.mockClear();
+        act(() => {
+          share.current.exitShareMode();
+          shared = false;
+          box.clientHeight = 407;
+          box.scrollHeight -= 1234;
+        });
+        expect(line()).toBe(138);
+        expect(measure.mock.calls.length).toBeLessThan(24);
+        expect(result.current.nearBottomRef.current).toBe(false);
+      } finally {
+        if (measureDescriptor)
+          Object.defineProperty(Range.prototype, "getBoundingClientRect", measureDescriptor);
+        else Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+        if (caretDescriptor)
+          Object.defineProperty(document, "caretPositionFromPoint", caretDescriptor);
+        else Reflect.deleteProperty(document, "caretPositionFromPoint");
+        list.remove();
+      }
+    },
+  );
+
   it.each([
     { name: "保留正在读的末行", top: -446, height: 541, next: 297, bottom: 95 },
     { name: "保留可见的末段", top: -380, height: 541, next: 297, bottom: 161 },
