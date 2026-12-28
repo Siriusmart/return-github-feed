@@ -196,6 +196,7 @@ function RuntimeConfigEditor({ api, provider, initialSection = "access" }: Runti
     modelReset,
     recheck,
     unconfirmed,
+    busy,
     // 只在「接入」里有能改的模型项时才拉：Codex 要起一次 app-server
     section === "access" &&
       Boolean(result?.config.fields.some((field) => field.kind === "model" && field.editable))
@@ -305,15 +306,12 @@ type RuntimeModels = {
   /** 还在读时 undefined */
   data: LocalAgentModelsResponse | undefined;
   refresh: () => void;
-  /** 来源或档位未能完整确认，只能按列表明确提供的逐模型档位选择。 */
-  partial: boolean;
   unconfirmed: boolean;
 };
 
 type LoadedModels = {
   key: string;
   data: LocalAgentModelsResponse;
-  partial: boolean;
   /** 这份列表确认来自 CLI 默认。其他页签的保存只能更新配置，不能替列表确认来源。 */
   defaultVerified: boolean;
 };
@@ -321,7 +319,7 @@ type LoadedModels = {
 /**
  * 决定模型列表从哪个网关拉的配置：地址、key、当前 provider（Codex 还有 model_provider）。这些变了就重新拉
  * （Server 那边这个运行时的缓存也已作废），切换供应商、改了 base URL 或 model_provider 后列表跟着新网关走；
- * 切换显式模型或只改推理强度时不再起一次 CLI。Codex 清除模型后要重新读取实际的默认模型。
+ * Codex 切换显式模型时可以复用已知的逐模型档位；缺少档位或清除模型后要重读。
  */
 function modelsRevision(config: RuntimeConfig, modelReset: number): string {
   const { credentials } = config;
@@ -343,6 +341,7 @@ function useRuntimeModels(
   modelReset: number,
   recheck: () => Promise<RuntimeConfig | undefined>,
   unconfirmed: boolean,
+  busy: boolean,
   config: RuntimeConfig | undefined,
 ): RuntimeModels {
   const { runtimeModels } = api;
@@ -355,11 +354,17 @@ function useRuntimeModels(
       mounted.current = false;
     };
   }, []);
-  const requested = useRef<{ key: string; cliDefault: boolean }>(undefined);
+  const requested = useRef<{ key: string; model: FieldValue }>(undefined);
   // 只有拉列表时没指定模型，Codex 的 isDefault 才能用来判断「CLI 默认」支持的强度。
   const model = config?.fields.find((f) => f.id === "model")?.value ?? null;
   const cliDefault = provider === "codex" && !model;
   const key = config && modelsRevision(config, modelReset);
+  const current = loaded?.key === key ? loaded : undefined;
+  const needsLevels =
+    provider === "codex" &&
+    typeof model === "string" &&
+    config?.fields.some((field) => field.id === "model_reasoning_effort" && field.editable) &&
+    !effortChoices(current?.data, model).perModel;
   const load = useCallback(
     (target: string, refresh: boolean, previous?: LoadedModels) => {
       const id = ++latest.current;
@@ -386,10 +391,10 @@ function useRuntimeModels(
           ) {
             target = modelsRevision(actual, modelReset);
             data = { ...data, models: [], efforts: [], configurationChanged: true };
-            requested.current = {
-              key: target,
-              cliDefault: !checkedModel,
-            };
+          }
+          // 列表本身已读到变更后的显式模型。即使没返回档位也不连续重拉，避免跨窗口切换触发循环。
+          if (actual && (data.configurationChanged || (changed && checkedModel))) {
+            requested.current = { key: target, model: checkedModel ?? null };
           }
         }
         // 刷新失败不能把明确不支持的档位重新放出来。仅沿用同一网关已知的显式模型列表。
@@ -401,8 +406,6 @@ function useRuntimeModels(
           key: target,
           defaultVerified,
           data: defaultVerified && !result.defaultModelUnknown ? result : withoutDefault(result),
-          partial:
-            checkedModel === undefined || (!!data.error && (data.source === "runtime" || refresh)),
         });
       };
       runtimeModels(provider, refresh).then(done, (reason: unknown) =>
@@ -412,14 +415,17 @@ function useRuntimeModels(
     [runtimeModels, provider, cliDefault, recheck, modelReset, model],
   );
   useLayoutEffect(() => {
-    if (!key) return;
+    // 首次打开仍可挑模型，已有列表时等队列写完，避免按中间结果再起一次 CLI。
+    if (!key || (busy && requested.current)) return;
     const previous = requested.current;
-    requested.current = { key, cliDefault };
-    if (previous?.key === key && (!cliDefault || previous.cliDefault)) return;
-    // 同一网关恢复 CLI 默认时，先撤掉原列表，以免仍按原模型选强度。
+    requested.current = { key, model };
+    // 保存、冲突回读或切回接入时，按最终生效的模型决定是否重读。
+    // 同一模型即使始终缺少档位也只自动请求一次。
+    if (previous?.key === key && (previous.model === model || (!cliDefault && !needsLevels)))
+      return;
     setLoaded(undefined);
     load(key, false);
-  }, [key, cliDefault, load]);
+  }, [key, model, cliDefault, needsLevels, load, busy]);
   const refresh = useCallback(() => {
     if (!key) return;
     setLoaded(undefined);
@@ -434,10 +440,8 @@ function useRuntimeModels(
     );
   }, [key, load, provider, cliDefault, loaded]);
   // 配置变了、新列表还没到：按还在读显示，不拿上一个网关的列表给人选
-  const current = loaded?.key === key ? loaded : undefined;
   return {
     data: current?.data,
-    partial: current?.partial ?? false,
     unconfirmed:
       unconfirmed ||
       !!(current && cliDefault && !current.defaultVerified && !current.data.configurationChanged),
@@ -666,6 +670,10 @@ function FieldsSection({
     model !== modelField?.value ||
     (hasPicker && !models.data);
   const levels = effortChoices(models.data, typeof model === "string" ? model.trim() : "");
+  const verifiedLevels =
+    levels.perModel &&
+    !models.data?.configurationChanged &&
+    (!!model || !models.data?.defaultModelUnknown);
   const text = (value: string) => (value.trim() ? value : null);
 
   return (
@@ -707,23 +715,13 @@ function FieldsSection({
         {fields.map((field) => {
           const value = valueOf(field);
           const codexEffort = provider === "codex" && field.id === "model_reasoning_effort";
-          // 只给出 Server 能保存、当前模型能用的档位。切模型不自动改写全局强度。
-          let choices = field.options;
-          if (codexEffort) {
-            if (models.data?.configurationChanged || (!model && models.data?.defaultModelUnknown))
-              choices = [];
-            else if (levels.perModel)
-              choices = choices?.filter((level) => levels.efforts.includes(level));
-            // 默认模型读取失败时仍可以清除原值，重新读取成功后再选具体档位。
-            else if (
-              models.partial ||
-              (!model && (models.data?.error || !models.data?.models.length))
-            )
-              choices = [];
-          }
+          // 运行时的通用档位不能证明当前模型可用。读取失败的预设也可能带有有效的逐模型档位。
+          const choices = codexEffort
+            ? field.options?.filter((level) => verifiedLevels && levels.efforts.includes(level))
+            : field.options;
           const unsupported =
             codexEffort &&
-            levels.perModel &&
+            verifiedLevels &&
             typeof value === "string" &&
             !levels.efforts.includes(value);
           const name = t(FIELD_LABELS[field.id] ?? field.id);
@@ -731,6 +729,15 @@ function FieldsSection({
           const notes = (
             <>
               {field.note && <small className="runtime-field-note">{field.note}</small>}
+              {codexEffort &&
+                hasPicker &&
+                !waitingForModel &&
+                !verifiedLevels &&
+                !models.data?.configurationChanged && (
+                  <small className="runtime-field-note warn" role="status">
+                    {t("暂时无法确认模型支持的档位，请刷新模型列表。")}
+                  </small>
+                )}
               {unsupported && (
                 <small className="runtime-field-note warn" role="status">
                   {t("当前模型不支持 {0}，可能跑不起来，请换一档。", { 0: value })}

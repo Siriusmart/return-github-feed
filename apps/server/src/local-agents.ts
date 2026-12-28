@@ -1239,6 +1239,7 @@ export class LocalAgentSupervisor {
       autoSteer?: boolean | undefined;
       model?: string | null | undefined;
       expectedModel?: string | null | undefined;
+      expectedDefaultModel?: string | null | undefined;
       expectedEffort?: string | null | undefined;
       effort?: string | null | undefined;
       compactWindow?: ClaudeCompactWindow | null | undefined;
@@ -1253,7 +1254,13 @@ export class LocalAgentSupervisor {
       (settings.expectedModel !== undefined &&
         settings.expectedModel !== (runtime.config.model ?? null)) ||
       (settings.expectedEffort !== undefined &&
-        settings.expectedEffort !== (runtime.config.effort ?? null))
+        settings.expectedEffort !== (runtime.config.effort ?? null)) ||
+      (settings.expectedDefaultModel !== undefined &&
+        runtime.config.provider === "codex" &&
+        !this.matchesCodexDefault(
+          this.modelsKey(runtime.config).cwd,
+          settings.expectedDefaultModel,
+        ))
     )
       throw new HiveError("LOCAL_AGENT_MODEL_CHANGED", serverText("error.localAgent.modelChanged"));
     // 权限和工作目录先整体核对：目录不对就整次不存，别的设置也不动
@@ -1596,16 +1603,7 @@ export class LocalAgentSupervisor {
       provider === "copilot" ||
       (provider === "gemini" && id !== "cli")
     ) {
-      // 本机 Bridge 即使只读也跟随房间工作区。与 resolveRoomWorkspace 一样，
-      // 已失效的房间目录不覆盖成员自己的工作目录，也不写回成员设置。
-      if (roomWorkspace) {
-        try {
-          cwd = resolveWorkspace(roomWorkspace);
-        } catch (error) {
-          if (!(error instanceof HiveError && error.code === "LOCAL_AGENT_CWD_INVALID"))
-            throw error;
-        }
-      }
+      cwd = previewWorkspace(roomWorkspace);
       if (!cwd && workspace) cwd = resolveWorkspace(workspace);
     }
     this.profileEnv(provider, profileId, cwd);
@@ -1718,6 +1716,20 @@ export class LocalAgentSupervisor {
     return result;
   }
 
+  private cliEffortAt(provider: LocalAgentProvider, cwd: string | undefined | null) {
+    const home = this.options.home?.();
+    return (this.options.readCliEffort ?? readCliEffort)(provider, {
+      ...(cwd ? { cwd } : {}),
+      ...(home ? { home } : {}),
+    });
+  }
+
+  // 只读配置，不启动 CLI。没有显式模型和无法读取配置不能视为同一种情况。
+  private matchesCodexDefault(cwd: string | null | undefined, expected: string | null): boolean {
+    const current = this.cliEffortAt("codex", cwd);
+    return current?.fallback === "model" && (current.defaultModel ?? null) === expected;
+  }
+
   /**
    * 补上「不指定强度时 CLI 自己会用哪一档」的依据：每次现读 CLI 配置（几个小文件），不跟列表一起缓存，
    * 改完配置重新打开就能看到。按 Agent 的工作目录读项目级配置，目录用不了就按主目录，和启动时一样
@@ -1729,16 +1741,14 @@ export class LocalAgentSupervisor {
   ): Promise<LocalAgentModelsResponse> {
     const { provider } = config;
     const target = this.modelsKey(config);
-    const home = this.options.home?.();
     // Copilot 的模型目录共用，但默认思考强度可以由项目覆盖。
     const cwd =
-      provider === "copilot" ? (checkCwd(config.cwd, home)?.to ?? config.cwd) : target.cwd;
+      provider === "copilot"
+        ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd)
+        : target.cwd;
     const readEffort = () =>
       provider === "codex" || (includeEffort && supportsReasoningEffort(provider))
-        ? (this.options.readCliEffort ?? readCliEffort)(provider, {
-            ...(cwd ? { cwd } : {}),
-            ...(home ? { home } : {}),
-          })
+        ? this.cliEffortAt(provider, cwd)
         : undefined;
     // CLI 子进程可能在另一个窗口保存配置之前或之后读到模型。等它返回后再读强度，
     // 默认模型变了或缓存已被替换时，跟随新请求，不能把旧配置和新列表拼在一起。
@@ -2237,7 +2247,7 @@ export class LocalAgentSupervisor {
     this.probeCache = undefined;
   }
 
-  create(request: CreateLocalAgentRequest): LocalAgent {
+  create(request: CreateLocalAgentRequest, roomWorkspace?: string): LocalAgent {
     checkAgentAccess(request.provider, request.access);
     checkAgentEffort(request.provider, request.effort);
     const name = request.name.trim();
@@ -2254,6 +2264,21 @@ export class LocalAgentSupervisor {
       (request.provider === "claude" && this.options.runtimeProfiles ? "default" : undefined);
     this.checkHiveTools(request.provider, request.hiveTools);
     this.profileEnv(request.provider, profileId, cwd);
+    // 预览完成后、批量创建期间都可能换默认模型。落库前同步检查，不再启动 CLI。
+    if (
+      request.provider === "codex" &&
+      !request.model &&
+      request.effort &&
+      request.expectedDefaultModel !== undefined &&
+      !this.matchesCodexDefault(
+        previewWorkspace(roomWorkspace) ?? cwd,
+        request.expectedDefaultModel,
+      )
+    )
+      throw new HiveError(
+        "LOCAL_AGENT_MODEL_CHANGED",
+        serverText("error.localAgent.previewChanged"),
+      );
     const config = this.options.database.createLocalAgent(
       {
         provider: request.provider,
@@ -3232,6 +3257,17 @@ export function adoptedLaunch(
     ? checkCwd(config.cwd, home) !== undefined || commandLine.includes(cliOption("cwd", config.cwd))
     : !commandLine.includes("--cwd=");
   return { access, cwd: cwdMatches ? config.cwd : undefined };
+}
+
+// 预览和创建都跟随房间工作区，只读成员同样适用。失效目录回退到成员目录。
+function previewWorkspace(roomWorkspace: string | undefined): string | null {
+  if (!roomWorkspace) return null;
+  try {
+    return resolveWorkspace(roomWorkspace);
+  } catch (error) {
+    if (error instanceof HiveError && error.code === "LOCAL_AGENT_CWD_INVALID") return null;
+    throw error;
+  }
 }
 
 /** workspace / full 的目录必须真实存在且是绝对路径；取 realpath 存储，拒绝文件系统根目录 */

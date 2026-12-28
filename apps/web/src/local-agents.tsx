@@ -301,6 +301,7 @@ export type LocalAgentsState = {
     id: string,
     settings: {
       expectedModel?: string | null;
+      expectedDefaultModel?: string | null;
       expectedEffort?: string | null;
       profileId?: string;
       profileRevision?: string;

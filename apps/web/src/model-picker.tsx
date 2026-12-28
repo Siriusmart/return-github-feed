@@ -329,7 +329,12 @@ export function preserveModelEfforts(
   )
     return { ...previous, error: next.error };
   const defaultModel = unknown ? "" : currentDefault || effortModelId(previous, "");
-  const cliEffort = next.cliEffort ?? previous.cliEffort;
+  // isDefault 可能仅来自模型目录。提交时要区分 CLI 未指定模型和显式配置了同名模型。
+  const cliEffort =
+    next.cliEffort ??
+    (previous.cliEffort?.defaultModel && previous.cliEffort.defaultModel !== defaultModel
+      ? { ...previous.cliEffort, defaultModel: undefined }
+      : previous.cliEffort);
   // 带错误的列表也可能有新数据。明确返回的空数组表示不能调档，不能拿旧值盖掉。
   const models = new Map(next.models.map((item) => [item.id, item]));
   for (const known of previous.models) {
@@ -352,7 +357,7 @@ export function preserveModelEfforts(
       isDefault: item.id === defaultModel,
     })),
     efforts: next.efforts.length ? next.efforts : previous.efforts,
-    ...(cliEffort && { cliEffort: { ...cliEffort, defaultModel: defaultModel || undefined } }),
+    ...(cliEffort && { cliEffort }),
   };
 }
 
@@ -377,15 +382,14 @@ export function effortChoices(
   return { efforts: [...data.efforts], perModel: false };
 }
 
-/** 网关只列出模型名时，接入和重试都不能把通用档位当成默认模型的档位。 */
+/** 网关或 CLI 出错时，两种来源都可能只知道默认模型的名称，缺少对应档位。 */
 export function missingDefaultLevels(data: LocalAgentModelsResponse | undefined, model: string) {
   if (!data || model.trim()) return false;
   return (
     data.defaultModelUnknown ||
     (data.error !== undefined &&
-      data.source === "runtime" &&
       data.cliEffort?.fallback === "model" &&
-      data.models.length > 0 &&
+      (data.models.length > 0 || !!data.cliEffort.defaultModel) &&
       !effortChoices(data, "").perModel)
   );
 }

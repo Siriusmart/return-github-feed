@@ -2030,6 +2030,10 @@ export const serverTexts = {
     zh: "成员的模型或思考强度已变更，请刷新成员设置后重试。",
     en: "The agent’s model or reasoning effort changed. Refresh the agent settings and try again.",
   },
+  "error.localAgent.previewChanged": {
+    zh: "默认模型已变更，请重新打开模型列表，核对思考强度后重试。",
+    en: "The default model changed. Reopen the model list and check the reasoning effort before retrying.",
+  },
   "error.localAgent.cwdAbsolute": {
     zh: "工作目录需要是绝对路径，例如 /Users/me/project。",
     en: "The working directory must be an absolute path, such as /Users/me/project.",

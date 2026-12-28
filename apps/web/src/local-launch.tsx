@@ -29,6 +29,7 @@ import {
   providerInfo,
   builtinBeeProblem,
   cliTooOldText,
+  LocalApiError,
   type LocalAgentsState,
 } from "./local-agents";
 import { AgentIdentityField } from "./agent-identity";
@@ -78,7 +79,7 @@ type ModelSnapshot = {
   levels: Map<string, number>;
 };
 
-type UndoEffort = { sequence: number; edit: number; effort: string };
+type UndoEffort = { edit: number; effort: string };
 
 type ModelRequest = {
   scope: string;
@@ -87,7 +88,7 @@ type ModelRequest = {
   snapshot?: ModelSnapshot | undefined;
   refreshOnOpen?: boolean;
   // 暂时移除本行时，其他行尚未校验完的选择。只跟随这一次请求，不写入启动参数。
-  undoEfforts?: Map<number, UndoEffort>;
+  undoEfforts?: { through: number; choices: Map<number, UndoEffort> };
 };
 type UpdateModelRequest = (
   id: number,
@@ -145,12 +146,13 @@ function refitDraft(row: Draft): Draft {
 // 移除期间只读到名称的行可以单独按「跟随 CLI」提交。撤销后仅允许原请求为
 // 同一次读取补齐缺少的档位；主动改选、重新读取或配置失效后均不再恢复。
 function effortToRecheck(row: Draft, request: ModelRequest) {
-  const saved = request.undoEfforts?.get(row.id);
+  const undo = request.undoEfforts;
   const prior = row.modelRequest?.snapshot;
+  // 同源行共享快照，返回它的可能是任一行。只补齐移除前已发出的读取。
+  if (!undo || !prior || prior.sequence > undo.through) return "";
+  const saved = undo.choices.get(row.id);
   if (
     !saved ||
-    !prior ||
-    saved.sequence !== prior.sequence ||
     saved.edit !== row.modelEdit ||
     row.effort ||
     row.model.trim() ||
@@ -160,6 +162,13 @@ function effortToRecheck(row: Draft, request: ModelRequest) {
   )
     return "";
   return saved.effort;
+}
+
+function pendingAfter(rows: Draft[], scope: string, sequence: number) {
+  return rows.some(
+    ({ modelRequest }) =>
+      modelRequest?.scope === scope && modelRequest.result && modelRequest.sequence > sequence,
+  );
 }
 
 function latestSnapshot(rows: Draft[], scope: string) {
@@ -287,6 +296,7 @@ function LaunchModels({
   disabled,
   onChange,
   updateModelRequest,
+  waitForRefresh,
 }: {
   scope: string;
   roomId: string | undefined;
@@ -298,6 +308,7 @@ function LaunchModels({
   disabled: boolean;
   onChange: (model: string, effort: string) => void;
   updateModelRequest: UpdateModelRequest;
+  waitForRefresh: boolean;
 }) {
   const id = useId();
   const effortId = useId();
@@ -307,7 +318,7 @@ function LaunchModels({
   const data = loading || request?.refreshOnOpen ? undefined : request?.snapshot?.data;
   // 列表未返回时复制、撤销删除或返回上一步，草稿仍能接着等同一次请求。
   useEffect(() => {
-    if (!request?.result) return;
+    if (!request?.result || waitForRefresh) return;
     let cancelled = false;
     void request.result.then((data) => {
       if (!cancelled) updateModelRequest(draft.id, request, data);
@@ -315,7 +326,7 @@ function LaunchModels({
     return () => {
       cancelled = true;
     };
-  }, [draft.id, request, updateModelRequest]);
+  }, [draft.id, request, updateModelRequest, waitForRefresh]);
   // 打开才列举，以免仅浏览向导就拉起 CLI 或访问网关。
   const load = () => {
     if (!local.launchModels || loading || (data && !data.error)) return;
@@ -488,6 +499,7 @@ function DraftFields({
   onOpenTerminalLogin,
   edit,
   updateModelRequest,
+  waitForRefresh,
   showIdentity,
   rejoin,
   problem,
@@ -507,6 +519,7 @@ function DraftFields({
   onOpenTerminalLogin: (profileId: string) => void;
   edit: (patch: Partial<Draft>) => void;
   updateModelRequest: UpdateModelRequest;
+  waitForRefresh: boolean;
   showIdentity: boolean;
   rejoin: boolean;
   problem: string | undefined;
@@ -600,6 +613,7 @@ function DraftFields({
           scope={scope}
           roomId={roomId}
           updateModelRequest={updateModelRequest}
+          waitForRefresh={waitForRefresh}
           disabled={busy || loading || !!error}
           cwd={workingDir}
           draft={draft}
@@ -1034,14 +1048,8 @@ function LaunchForm({
       const snapshot = mergePreview(latestSnapshot(rows, scope), source.sequence, data);
       // 只收到模型名时，较早的请求仍可能给出需要的限制。完整响应或明确失效的
       // 配置才可以立即取代旧请求，避免等待一个与所选模型无关的慢请求。
-      const newerPending = rows.some(
-        ({ modelRequest }) =>
-          modelRequest?.scope === scope &&
-          modelRequest.result &&
-          modelRequest.sequence > source.sequence,
-      );
       const definitive =
-        !newerPending &&
+        !pendingAfter(rows, scope, source.sequence) &&
         source.sequence === snapshot.sequence &&
         (data.configurationChanged ||
           !data.error ||
@@ -1220,17 +1228,13 @@ function LaunchForm({
     if (!at) syncFirst(next);
     const request = row.modelRequest;
     if (request?.result) {
-      const undoEfforts = new Map<number, UndoEffort>();
+      const choices = new Map<number, UndoEffort>();
       for (const other of remaining) {
         if (other.modelRequest?.scope !== request.scope || other.model.trim()) continue;
         const effort = other.effort || effortToRecheck(other, request);
-        if (effort)
-          undoEfforts.set(other.id, {
-            sequence: other.modelRequest.sequence,
-            edit: other.modelEdit,
-            effort,
-          });
+        if (effort) choices.set(other.id, { edit: other.modelEdit, effort });
       }
+      const undoEfforts = { through: sequence.current, choices };
       row = { ...row, modelRequest: { ...request, undoEfforts } };
     }
     setRemoved({ row: refreshOnOpen(row), at });
@@ -1319,10 +1323,13 @@ function LaunchForm({
     setRemoved(undefined);
     setError(undefined);
     const created: LocalAgent[] = [];
+    let changedScope: string | undefined;
     try {
       for (const row of drafts) {
         if (!row.access) throw new Error(t("请选择权限"));
         const role = row.identity.trim();
+        const cli = row.modelRequest?.snapshot?.data.cliEffort;
+        const previewRoomId = previewOf(row).roomId;
         const agent = await local.create({
           provider,
           name: row.name.trim(),
@@ -1343,6 +1350,12 @@ function LaunchForm({
           ...(row.access === "read-only" ? {} : { cwd: cwdOf(row).trim() }),
           ...(row.model.trim() ? { model: row.model.trim() } : {}),
           ...(row.effort ? { effort: row.effort } : {}),
+          ...(provider === "codex" && !row.model.trim() && row.effort && cli?.fallback === "model"
+            ? {
+                expectedDefaultModel: cli.defaultModel ?? null,
+                ...(previewRoomId && { previewRoomId }),
+              }
+            : {}),
           ...(profiles?.hiveDefault ? { profileId: row.profileId } : {}),
           ...(isGoogleAgent(provider) && profiles?.hiveDefault
             ? { hiveTools: row.hiveTools ?? "full" }
@@ -1354,6 +1367,8 @@ function LaunchForm({
       }
     } catch (reason) {
       const failed = drafts[created.length]!;
+      if (reason instanceof LocalApiError && reason.code === "LOCAL_AGENT_MODEL_CHANGED")
+        changedScope = failed.modelRequest?.scope;
       setError({
         id: failed.id,
         message: reason instanceof Error ? reason.message : String(reason),
@@ -1363,7 +1378,12 @@ function LaunchForm({
     } finally {
       setLaunched((old) => [...old, ...created]);
       setRows(
-        drafts.slice(created.length).map((d, i) => ({ ...d, manualName: true, open: i === 0 })),
+        drafts.slice(created.length).map((d, i) => {
+          // 只清除冲突来源的旧预览。明确指定的模型和档位不依赖默认模型。
+          if (changedScope !== undefined && d.modelRequest?.scope === changedScope)
+            d = { ...d, modelRequest: undefined, effort: d.model.trim() ? d.effort : "" };
+          return { ...d, manualName: true, open: i === 0 };
+        }),
       );
       setCreating(undefined);
       onBusy?.(false);
@@ -1574,6 +1594,15 @@ function LaunchForm({
                 draft={draft}
                 preview={previewOf(draft)}
                 updateModelRequest={updateModelRequest}
+                waitForRefresh={
+                  // 移除期间同源行又请求了列表，等刷新结束或移除刷新行后再补档。
+                  !!draft.modelRequest?.undoEfforts &&
+                  pendingAfter(
+                    drafts,
+                    draft.modelRequest.scope,
+                    draft.modelRequest.undoEfforts.through,
+                  )
+                }
                 local={local}
                 provider={provider}
                 profileState={profileState}

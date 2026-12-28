@@ -13,6 +13,20 @@ import {
 } from "./reasoning-effort.js";
 
 describe("reasoning effort support", () => {
+  it("accepts a CLI model precondition only with a member setting to update", () => {
+    for (const expectedDefaultModel of [null, "astra"]) {
+      const change = { expectedModel: null, expectedDefaultModel, effort: "persistent" };
+      expect(updateLocalAgentSettingsRequestSchema.parse(change)).toEqual(change);
+      expect(
+        updateLocalAgentSettingsRequestSchema.safeParse({ expectedDefaultModel }).success,
+      ).toBe(false);
+    }
+    expect(
+      updateLocalAgentSettingsRequestSchema.safeParse({ expectedDefaultModel: " ", effort: "high" })
+        .success,
+    ).toBe(false);
+  });
+
   it("validates the original member model as a precondition, not an update", () => {
     for (const expectedEffort of [null, "high"]) {
       const update = { expectedEffort, model: "small" };
@@ -58,6 +72,10 @@ describe("reasoning effort support", () => {
   it("keeps an optional launch effort and validates it like a settings change", () => {
     const request = { provider: "codex", name: "fixture", access: "read-only" };
     expect(createLocalAgentRequestSchema.parse(request)).toEqual(request);
+    for (const expectedDefaultModel of [null, "astra"]) {
+      const launch = { ...request, effort: "high", expectedDefaultModel, previewRoomId: "build" };
+      expect(createLocalAgentRequestSchema.parse(launch)).toEqual(launch);
+    }
     expect(createLocalAgentRequestSchema.parse({ ...request, effort: " ultra " })).toEqual({
       ...request,
       effort: "ultra",

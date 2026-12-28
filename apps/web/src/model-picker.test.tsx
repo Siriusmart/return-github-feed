@@ -394,9 +394,18 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("small", "high");
   });
 
-  it.each(["runtime", "preset", "names-only"] as const)(
-    "blocks effort-only retries after losing the default model or its levels on a %s error",
-    async (source) => {
+  const names = [{ id: "astra" }, { id: "gpt-5.5" }];
+  const cli = { layers: [], fallback: "model" as const };
+  const changed = { ...cli, defaultModel: "new" };
+  it.each([
+    { source: "runtime", models: names },
+    { source: "preset", models: names, cliEffort: cli },
+    { source: "runtime", models: names, cliEffort: changed },
+    { source: "preset", models: [{ id: "new", isDefault: true }], cliEffort: changed },
+    { source: "preset", models: [], cliEffort: changed },
+  ] satisfies Partial<LocalAgentModelsResponse>[])(
+    "blocks effort-only retries after losing the default model or its levels on a $source error (#$#)",
+    async (partial) => {
       const onRetry = vi.fn();
       const astra = { id: "astra", efforts: ["high", "ultra"] };
       const small = { id: "gpt-5.5", efforts: ["high"] };
@@ -411,14 +420,9 @@ describe("换个模型重试", () => {
         .mockResolvedValueOnce(stable)
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValueOnce({
-          source: source === "names-only" ? "runtime" : source,
+          ...partial,
           error: "model/list timeout",
-          models: [{ id: astra.id }, { id: small.id }],
-          ...(source === "names-only" && {
-            cliEffort: { layers: [], fallback: "model" as const, defaultModel: "new" },
-          }),
           efforts: stable.efforts,
-          ...(source === "preset" && { cliEffort: { layers: [], fallback: "model" as const } }),
         })
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValue({

@@ -2528,6 +2528,156 @@ describe("local agent routes", () => {
     rmSync(settingsDir, { recursive: true, force: true });
   });
 
+  it.each(["read-only", "workspace"] as const)(
+    "rechecks the preview room before creating a Codex agent following its default (%s)",
+    async (access) => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-preview-change-")));
+      const project = path.join(home, "project");
+      mkdirSync(project);
+      let model: string | undefined = "astra";
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [],
+        efforts: ["high", "ultra"],
+      }));
+      const { app, owner, spawner } = await setup({
+        home: () => home,
+        listModels,
+        readCliEffort: (_provider, options) => ({
+          fallback: "model",
+          layers: [],
+          defaultModel: options?.cwd === project ? model : "other",
+        }),
+      });
+      const room = await app.inject({
+        method: "POST",
+        url: "/api/rooms",
+        headers: { authorization: "Bearer join-token" },
+        payload: { id: "proj", workspace: project },
+      });
+      expect(room.statusCode).toBe(201);
+      const create = (expectedDefaultModel: string | null) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/agents",
+          headers: owner,
+          payload: {
+            name: "rd-codex",
+            provider: "codex",
+            access,
+            cwd: home,
+            effort: "high",
+            expectedDefaultModel,
+            previewRoomId: "proj",
+          },
+        });
+      const preview = await app.inject({
+        method: "POST",
+        url: "/api/local/launch-models",
+        headers: owner,
+        payload: { provider: "codex", roomId: "proj" },
+      });
+      expect(preview.json().cliEffort.defaultModel).toBe("astra");
+      model = undefined;
+      const stale = await create("astra");
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().code).toBe("LOCAL_AGENT_MODEL_CHANGED");
+      model = "small";
+      expect((await create(null)).statusCode).toBe(409);
+      expect(spawner.spawn).not.toHaveBeenCalled();
+      expect(
+        (await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })).json()
+          .agents,
+      ).toHaveLength(0);
+      const ok = await create("small");
+      expect(ok.statusCode).toBe(201);
+      expect(ok.json().agent).toMatchObject({
+        effort: "high",
+        model: null,
+        cwd: access === "read-only" ? null : home,
+      });
+      expect(listModels).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["implicit", "explicit", "project"])(
+    "checks the current Codex default before writing a member effort (%s)",
+    async (mode) => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-check-model-")));
+      const project = path.join(home, "project");
+      mkdirSync(path.join(project, ".git"), { recursive: true });
+      mkdirSync(path.join(home, ".codex"));
+      mkdirSync(path.join(project, ".codex"));
+      const projectFile = path.join(project, ".codex/config.toml");
+      const configure = (model?: string) =>
+        writeFileSync(
+          path.join(home, ".codex/config.toml"),
+          (model ? 'model="' + model + '"\n' : "") +
+            "[projects." +
+            JSON.stringify(project) +
+            ']\ntrust_level="trusted"\n',
+        );
+      configure(mode === "explicit" ? "astra" : undefined);
+      if (mode === "project") writeFileSync(projectFile, 'model="astra"');
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [{ id: "astra", isDefault: true, efforts: ["high", "persistent"] }],
+        efforts: ["high", "persistent"],
+      }));
+      const { app, owner } = await setup({
+        home: () => home,
+        listModels,
+        readCliEffort: (provider, options) =>
+          readCliEffort(provider, { ...options, env: {}, codexSystemDir: home }),
+      });
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: {
+          provider: "codex",
+          name: "rd-codex",
+          access: "workspace",
+          cwd: project,
+          effort: "high",
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const pathPrefix = "/api/local/agents/" + created.json().agent.id;
+      const read = async () =>
+        (await app.inject({ method: "GET", url: pathPrefix + "/models", headers: owner })).json()
+          .cliEffort.defaultModel ?? null;
+      const save = (expectedDefaultModel: string | null, effort: string) =>
+        app.inject({
+          method: "PUT",
+          url: pathPrefix + "/settings",
+          headers: owner,
+          payload: { expectedModel: null, expectedDefaultModel, effort },
+        });
+      const original = await read();
+      expect(original).toBe(mode === "implicit" ? null : "astra");
+      configure("small");
+      if (mode === "project") {
+        // 项目仍覆盖全局配置，不能仅因全局变更拒绝保存。
+        expect((await save(original, "high")).statusCode).toBe(200);
+        rmSync(projectFile);
+      }
+      const rejected = await save(original, "persistent");
+      expect(rejected.statusCode).toBe(409);
+      expect(rejected.json().code).toBe("LOCAL_AGENT_MODEL_CHANGED");
+      expect(
+        (await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })).json()
+          .agents[0].effort,
+      ).toBe("high");
+      expect(listModels).toHaveBeenCalledTimes(1);
+      expect(await read()).toBe("small");
+      expect((await save("small", "high")).statusCode).toBe(200);
+      configure();
+      expect((await save("small", "high")).statusCode).toBe(409);
+      expect((await save(null, "high")).statusCode).toBe(200);
+    },
+  );
+
   it("rejects a stale member model before writing the effort or any other setting", async () => {
     const { app, owner } = await setup();
     const agent = (

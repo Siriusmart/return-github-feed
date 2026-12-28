@@ -1492,7 +1492,13 @@ export function registerLocalAgentRoutes(
             roomIdentity.ownerName,
           );
       }
-      const agent = supervisor!.create(parsed.data);
+      const { previewRoomId, roomScope } = parsed.data;
+      if (previewRoomId && !agentJoinsRoom(roomScope, previewRoomId))
+        throw new HiveError("MEMBER_NOT_FOUND", serverText("error.member.notFound"));
+      const agent = supervisor!.create(
+        parsed.data,
+        previewRoomId ? rooms.roomWorkspace?.(previewRoomId) : undefined,
+      );
       if (roomIdentity) rooms.members?.agentAppearanceChanged?.(agent.name);
       audit(
         request,

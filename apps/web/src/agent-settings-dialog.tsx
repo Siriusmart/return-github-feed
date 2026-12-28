@@ -461,8 +461,9 @@ export function AgentSettingsDialog({
     } else if (savingModel.current) {
       // 轮询也可能先于 PUT 回执到达。不能把本地还排在后面的选择改回中间状态。
       const current = confirmed.current;
-      deferredMember.current =
-        current.model === next.model && current.effort === next.effort ? undefined : next;
+      // 看到过新值后又回到原值，也是一次更新，不能被迟到的 PUT 回执覆盖。
+      if (deferredMember.current || current.model !== next.model || current.effort !== next.effort)
+        deferredMember.current = next;
       return;
     }
     confirmed.current = { ...confirmed.current, ...next };
@@ -502,12 +503,29 @@ export function AgentSettingsDialog({
     if (!typingModel.current) setModel(current.model ?? "");
     setEffort(current.effort ?? "");
   });
+  function confirmModelWrite(
+    model: string | null,
+    effort: string | null,
+    source: "response" | "snapshot",
+  ) {
+    // 写入成功后也可能断网。回执丢失时，只用和本次提交完全一致的快照确认写入。
+    const pending = deferredMember.current;
+    if (pending && pending.model === model && pending.effort === effort)
+      deferredMember.current = undefined;
+    else if (source === "snapshot") return;
+    confirmed.current = { ...confirmed.current, model, effort };
+  }
   function saveModel(nextModel: string, nextEffort: string) {
     if (!local.canManage) return;
     const withEffort = effortSupported;
+    // 正在刷新时仍可提交手填的模型名。排队前记下当时读到的配置，不能把 isDefault 当作配置值。
+    const selectedCli = (models ?? latestModels.current)?.cliEffort;
     savingModel.current = true;
     modelSave.save(async () => {
       if (modelProfile.current !== profileSource) return false;
+      // 成员快照与上一笔保存的结果不同，不能再按旧选择发送排队的修改。
+      if (deferredMember.current)
+        throw new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
       const current = confirmed.current;
       const patch: Parameters<LocalAgentsState["updateSettings"]>[1] = {};
       const modelValue = nextModel.trim() || null;
@@ -517,11 +535,12 @@ export function AgentSettingsDialog({
       }
       if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
       if (Object.keys(patch).length === 0) return false;
-      // 只换模型时也要核对另一窗口是否改了将要沿用的强度，包括从「跟随」改成固定档。
-      if (patch.model !== undefined && patch.effort === undefined && withEffort)
-        patch.expectedEffort = current.effort;
+      // 换模型时，沿用、降档和清空都以原来的强度为依据，不能覆盖另一窗口刚改的档位。
+      if (patch.model !== undefined && withEffort) patch.expectedEffort = current.effort;
       // 切回运行时默认也可能保留上一个模型的档位。按真正发出请求时的列表和已确认设置核对。
       const savedEffort = patch.effort === undefined ? current.effort : patch.effort;
+      if (savedEffort || (patch.model !== undefined && patch.effort === null))
+        patch.expectedModel = current.model;
       if (savedEffort) {
         const source = latestModels.current;
         const levels = effortChoices(source, modelValue ?? "");
@@ -535,7 +554,8 @@ export function AgentSettingsDialog({
           throw new Error(
             t("暂时无法确认模型支持的档位，请刷新模型列表或先将思考强度设为「跟随 CLI」"),
           );
-        patch.expectedModel = current.model;
+        if (agent.provider === "codex" && !modelValue && selectedCli)
+          patch.expectedDefaultModel = selectedCli.defaultModel ?? null;
       }
       const updated = await local.updateSettings(agent.id, patch).catch((cause: unknown) => {
         if (
@@ -544,17 +564,12 @@ export function AgentSettingsDialog({
           cause.code === "LOCAL_AGENT_MODEL_CHANGED"
         )
           throw new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
+        if (modelProfile.current === profileSource)
+          confirmModelWrite(modelValue, savedEffort, "snapshot");
         throw cause;
       });
       if (modelProfile.current !== profileSource) return false;
-      const pending = deferredMember.current;
-      if (pending && pending.model === updated.model && pending.effort === updated.effort)
-        deferredMember.current = undefined;
-      confirmed.current = {
-        ...confirmed.current,
-        model: updated.model ?? null,
-        effort: updated.effort ?? null,
-      };
+      confirmModelWrite(updated.model ?? null, updated.effort ?? null, "response");
     });
   }
   function changeEffort(next: string) {

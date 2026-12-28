@@ -816,6 +816,254 @@ describe("RuntimeConfigPanel model pickers", () => {
     expect(client.runtimeModels).toHaveBeenCalledTimes(2);
   });
 
+  const astraOnly = (): LocalAgentModelsResponse => ({
+    ...codexModels("astra"),
+    configuredModel: "astra",
+    models: [{ id: "astra", isDefault: true, efforts: codexLevels }],
+  });
+  const tryPersistent = () => {
+    fireEvent.click(effortPicker());
+    const option = screen.queryByRole("option", { name: /persistent/ });
+    if (option) fireEvent.click(option);
+    else fireEvent.keyDown(effortPicker(), { key: "Escape" });
+  };
+
+  it.each([false, true])(
+    "does not chase an alternating model with no reported levels (legacy: %s)",
+    async (legacy) => {
+      const client = api("codex");
+      const empty = (name: string): LocalAgentModelsResponse => ({
+        source: "runtime",
+        efforts: codexLevels,
+        ...(!legacy && { configuredModel: name }),
+        models: ["astra", "small"].map((id) => ({ id, isDefault: id === name })),
+      });
+      client.runtimeConfig
+        .mockResolvedValueOnce(codexResult("astra"))
+        .mockResolvedValueOnce(codexResult("small"))
+        .mockResolvedValue(codexResult("astra"));
+      client.runtimeModels.mockResolvedValueOnce(empty("small")).mockResolvedValue(empty("astra"));
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await waitForPicker();
+      expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+      expect(modelLabel()).toContain("small");
+      refreshList();
+      await waitForPicker();
+      expect(modelLabel()).toContain("astra");
+      expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+      tryPersistent();
+      expect(client.updateRuntimeFields).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["conflict", "lost response", "failed reread", "other tab"])(
+    "reloads an unseen model before another effort save (%s)",
+    async (scenario) => {
+      const client = api("codex");
+      const updated = withSandbox("small", "read-only");
+      let finish!: (value: LocalAgentModelsResponse) => void;
+      client.runtimeConfig.mockResolvedValueOnce(withSandbox("astra", null));
+      if (scenario === "failed reread")
+        client.runtimeConfig.mockRejectedValueOnce(new Error("回读失败"));
+      client.runtimeConfig.mockResolvedValue(updated);
+      client.runtimeModels
+        .mockResolvedValueOnce(astraOnly())
+        .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+      client.updateRuntimeFields
+        .mockRejectedValueOnce(
+          scenario === "lost response"
+            ? new Error("响应丢失")
+            : new LocalApiError("模型有变化", 409, "RUNTIME_CONFIG_CHANGED", {}),
+        )
+        .mockResolvedValue(updated);
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await waitForPicker("推理强度");
+      tryPersistent();
+      if (scenario === "other tab") tab("行为");
+      await act(async () => {});
+      if (scenario === "failed reread") {
+        expect(effortPicker().disabled).toBe(true);
+        tab("行为");
+        fireEvent.click(screen.getByRole("combobox", { name: "沙箱" }));
+        fireEvent.click(screen.getByRole("option", { name: "read-only" }));
+        await act(async () => {});
+      }
+      if (scenario === "other tab" || scenario === "failed reread") {
+        expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+        tab("接入");
+      }
+      tryPersistent();
+      expect(client.updateRuntimeFields).toHaveBeenCalledTimes(
+        scenario === "failed reread" ? 2 : 1,
+      );
+      expect(client.updateRuntimeFields).toHaveBeenNthCalledWith(
+        1,
+        "codex",
+        { model_reasoning_effort: "persistent" },
+        "astra",
+      );
+      expect(effortPicker().disabled).toBe(true);
+      expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+      await act(async () => finish({ ...codexModels("small"), configuredModel: "small" }));
+      await expectSmallLevels();
+      expect(client.runtimeConfig).toHaveBeenCalledTimes(2);
+      expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["missing", "name only", "missing after refresh", "unavailable"])(
+    "does not trust generic levels when the new model's capabilities are %s",
+    async (mode) => {
+      const client = api("codex");
+      const old = astraOnly();
+      if (mode === "name only") old.models.push({ id: "small" });
+      client.runtimeConfig
+        .mockResolvedValueOnce(codexResult("astra"))
+        .mockResolvedValue(codexResult("small"));
+      client.runtimeModels.mockResolvedValueOnce(old);
+      if (mode === "unavailable") client.runtimeModels.mockRejectedValueOnce(new Error("断网"));
+      else if (mode === "missing after refresh")
+        client.runtimeModels.mockResolvedValueOnce({ ...old, configuredModel: "small" });
+      client.runtimeModels.mockResolvedValue({ ...codexModels("small"), configuredModel: "small" });
+      client.updateRuntimeFields.mockRejectedValueOnce(
+        new LocalApiError("模型有变化", 409, "RUNTIME_CONFIG_CHANGED", {}),
+      );
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await waitForPicker("推理强度");
+      tryPersistent();
+      await act(async () => {});
+      tryPersistent();
+      expect(client.updateRuntimeFields).toHaveBeenCalledTimes(1);
+      expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+      if (mode === "unavailable" || mode === "missing after refresh") refreshList();
+      await expectSmallLevels();
+    },
+  );
+
+  it.each([true, false])(
+    "uses only verified per-model efforts in an initial preset fallback (known: %s)",
+    async (known) => {
+      const client = api("codex");
+      client.runtimeConfig.mockResolvedValue(codexResult("small"));
+      client.runtimeModels
+        .mockResolvedValueOnce({
+          source: "preset",
+          error: "网关不可用",
+          configuredModel: "small",
+          efforts: codexLevels,
+          models: [{ id: "small", isDefault: true, ...(known && { efforts: ["high"] }) }],
+        })
+        .mockResolvedValue({ ...codexModels("small"), configuredModel: "small" });
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await waitForPicker("推理强度");
+      tryPersistent();
+      expect(client.updateRuntimeFields).not.toHaveBeenCalled();
+      fireEvent.click(effortPicker());
+      expect(!!screen.queryByRole("option", { name: /high/ })).toBe(known);
+      expect(screen.getByRole("option", { name: "（CLI 默认）" })).toBeTruthy();
+      fireEvent.keyDown(effortPicker(), { key: "Escape" });
+      expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+      refreshList();
+      await expectSmallLevels();
+    },
+  );
+
+  it.each(["reread", "model list"])(
+    "ignores the old panel's late %s when reopened after a conflict",
+    async (late) => {
+      const client = api("codex");
+      let release!: () => void;
+      client.runtimeConfig.mockResolvedValueOnce(codexResult("astra"));
+      client.runtimeModels.mockResolvedValueOnce(astraOnly());
+      if (late === "reread")
+        client.runtimeConfig.mockImplementationOnce(
+          () => new Promise((resolve) => (release = () => resolve(codexResult("astra")))),
+        );
+      else
+        client.runtimeModels.mockImplementationOnce(
+          () => new Promise((resolve) => (release = () => resolve(astraOnly()))),
+        );
+      client.runtimeConfig.mockResolvedValue(codexResult("small"));
+      client.runtimeModels.mockResolvedValue({ ...codexModels("small"), configuredModel: "small" });
+      client.updateRuntimeFields.mockRejectedValueOnce(
+        new LocalApiError("模型有变化", 409, "RUNTIME_CONFIG_CHANGED", {}),
+      );
+      const original = render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await waitForPicker("推理强度");
+      tryPersistent();
+      await act(async () => {});
+      original.unmount();
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      if (late === "model list") await expectSmallLevels();
+      await act(async () => release());
+      await expectSmallLevels();
+      expect(client.runtimeConfig).toHaveBeenCalledTimes(3);
+      expect(client.runtimeModels).toHaveBeenCalledTimes(late === "reread" ? 2 : 3);
+    },
+  );
+
+  it.each([true, false])(
+    "reuses explicit model capabilities on a conflict, including empty efforts (adjustable: %s)",
+    async (adjustable) => {
+      const client = api("codex");
+      const known = astraOnly();
+      known.models.push({ id: "small", efforts: adjustable ? ["high"] : [] });
+      client.runtimeConfig
+        .mockResolvedValueOnce(codexResult("astra"))
+        .mockResolvedValue(codexResult("small"));
+      client.runtimeModels.mockResolvedValue(known);
+      client.updateRuntimeFields.mockRejectedValueOnce(
+        new LocalApiError("模型有变化", 409, "RUNTIME_CONFIG_CHANGED", {}),
+      );
+      render(<RuntimeConfigPanel api={client} provider="codex" />);
+      await waitForPicker("推理强度");
+      tryPersistent();
+      await act(async () => {});
+      fireEvent.click(effortPicker());
+      expect(!!screen.queryByRole("option", { name: /high/ })).toBe(adjustable);
+      expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+      expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("allows custom names without probing an unfinished draft and waits for confirmed levels", async () => {
+    const client = api("codex");
+    const custom = codexResult("custom");
+    client.runtimeConfig.mockResolvedValueOnce(codexResult("astra")).mockResolvedValue(custom);
+    client.runtimeModels
+      .mockResolvedValueOnce(astraOnly())
+      .mockResolvedValueOnce({
+        ...astraOnly(),
+        configuredModel: "custom",
+        models: [{ id: "custom", isDefault: true }],
+      })
+      .mockResolvedValueOnce({
+        ...astraOnly(),
+        configuredModel: "custom",
+        models: [{ id: "custom", isDefault: true, efforts: ["high"] }],
+      });
+    client.updateRuntimeFields.mockResolvedValue(custom);
+    render(<RuntimeConfigPanel api={client} provider="codex" />);
+    fireEvent.click(await waitForPicker());
+    fireEvent.click(screen.getByRole("option", { name: /^手动输入/ }));
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "custom" } });
+    expect(effortPicker().disabled).toBe(true);
+    expect(client.updateRuntimeFields).not.toHaveBeenCalled();
+    expect(client.runtimeModels).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    expect(client.updateRuntimeFields).toHaveBeenCalledWith("codex", { model: "custom" });
+    expect(client.runtimeModels).toHaveBeenCalledTimes(2);
+    expect(screen.getByDisplayValue("custom")).toBeTruthy();
+    expect(screen.getByText(/暂时无法确认模型支持的档位/)).toBeTruthy();
+    tryPersistent();
+    expect(client.updateRuntimeFields).toHaveBeenCalledTimes(1);
+    refreshList();
+    await expectSmallLevels();
+    expect(client.runtimeModels).toHaveBeenCalledTimes(3);
+  });
+
   it("rereads the full configuration on refresh without overwriting a manual draft", async () => {
     const client = api("codex");
     client.runtimeConfig

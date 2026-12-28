@@ -2821,6 +2821,9 @@ export const createLocalAgentRequestSchema = z.object({
   model: z.string().trim().min(1).max(200).optional(),
   /** 从首次启动起生效，省略时跟随运行时配置。 */
   effort: reasoningEffortSchema.optional(),
+  /** 使用默认模型并指定强度时，创建前按预览的房间重新核对配置。仅用于校验。 */
+  expectedDefaultModel: z.string().trim().min(1).max(200).nullable().optional(),
+  previewRoomId: roomIdSchema.optional(),
   /** 接入时就关掉的本机 MCP（仅 Claude Code / Codex），之后可在 Agent 设置里改 */
   mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
   rejoinParticipantId: z.string().uuid().optional(),
@@ -2918,6 +2921,8 @@ export const updateLocalAgentSettingsRequestSchema = z
     profileRevision: z.string().min(1).max(128).optional(),
     /** 保存模型或强度前核对的成员原模型。null 表示跟随运行时，旧客户端可省略。 */
     expectedModel: z.string().trim().min(1).max(200).nullable().optional(),
+    /** 跟随 Codex 默认时，选择档位时读到的项目或全局模型。null 表示未配置模型。 */
+    expectedDefaultModel: z.string().trim().min(1).max(200).nullable().optional(),
     /** 只切模型时，保证沿用的仍是客户端校验过的档位。 */
     expectedEffort: reasoningEffortSchema.nullable().optional(),
     hiveTools: hiveToolsSchema.optional(),

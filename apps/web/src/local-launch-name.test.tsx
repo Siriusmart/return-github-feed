@@ -9,7 +9,7 @@ import {
   type LocalAgentModelsResponse,
   type RoomSummary,
 } from "@superhive/protocol";
-import { LocalLaunch, type LocalAgentsState } from "./local-agents";
+import { LocalApiError, LocalLaunch, type LocalAgentsState } from "./local-agents";
 import type { LaunchMemory } from "./local-launch";
 
 function makeLocal() {
@@ -314,7 +314,10 @@ describe("接入时选择思考强度", () => {
       expect(vi.mocked(local.launchModels).mock.calls.at(-1)?.[3]).toBe("docs");
       fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
       await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
-      expect(create.mock.calls).toMatchObject([[{ effort: "high" }], [{ effort: "ultra" }]]);
+      expect(create.mock.calls).toMatchObject([
+        [{ effort: "high", expectedDefaultModel: "small", previewRoomId: "build" }],
+        [{ effort: "ultra", expectedDefaultModel: null, previewRoomId: "docs" }],
+      ]);
       for (const call of create.mock.calls) {
         if (access === "workspace") expect(call).toMatchObject([{ cwd: "/own" }]);
         else expect(call.at(0)).not.toHaveProperty("cwd");
@@ -448,6 +451,11 @@ describe("接入时选择思考强度", () => {
     models: [{ id: "gpt-5.5" }],
     error: "model/list timed out",
   };
+  const failedPreset = {
+    ...namesOnly,
+    source: "preset" as const,
+    error: "gateway and model/list failed",
+  };
   type PreviewResult = LocalAgentModelsResponse | "offline";
   function delayedPreview(value: PreviewResult) {
     let finish!: () => void;
@@ -471,7 +479,7 @@ describe("接入时选择思考强度", () => {
   async function overlappingPreviews(
     earlier: PreviewResult,
     later: PreviewResult,
-    copyFirst = true,
+    { copyFirst = true, count = 2 } = {},
   ) {
     const { open, local, create } = launch();
     const older = delayedPreview(earlier);
@@ -483,13 +491,13 @@ describe("接入时选择思考强度", () => {
       .mockImplementationOnce(newer.load);
     open();
     await pick("思考强度", /Ultra/);
-    fireEvent.click(batchButton("添加同类 Agent"));
+    for (let i = 1; i < count; i++) fireEvent.click(batchButton("添加同类 Agent"));
     if (!copyFirst) fireEvent.click(batchButton(/^alpha /));
     refreshModels();
-    fireEvent.click(batchButton(copyFirst ? /^alpha / : /^alpha2 /));
+    fireEvent.click(batchButton(copyFirst && count === 2 ? /^alpha / : /^alpha2 /));
     refreshModels();
     expect(local.launchModels).toHaveBeenCalledTimes(3);
-    const start = () => batchButton("在本机启动 ×2");
+    const start = () => batchButton(`在本机启动 ×${count}`);
     const expectPending = () => {
       expect(start()).toHaveProperty("disabled", true);
       fireEvent.submit(start().closest("form")!);
@@ -497,9 +505,11 @@ describe("接入时选择思考强度", () => {
     };
     const submit = async (effort?: string) => {
       fireEvent.click(start());
-      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
-      if (effort) expect(create.mock.calls).toMatchObject([[{ effort }], [{ effort }]]);
-      else for (const call of create.mock.calls) expect(call.at(0)).not.toHaveProperty("effort");
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(count));
+      for (const call of create.mock.calls) {
+        if (effort) expect(call).toMatchObject([{ effort }]);
+        else expect(call.at(0)).not.toHaveProperty("effort");
+      }
     };
     return {
       older: older.release,
@@ -511,6 +521,26 @@ describe("接入时选择思考强度", () => {
       local,
     };
   }
+
+  it.each(
+    (["older", "newer"] as const).flatMap((first) =>
+      [true, false].flatMap((presetFirst) =>
+        [false, true].map((cliOnly) => ({ first, presetFirst, cliOnly })),
+      ),
+    ),
+  )(
+    "keeps CLI default through failed preset and names only ($first first, preset started first $presetFirst, CLI only $cliOnly)",
+    async ({ first, presetFirst, cliOnly }) => {
+      const failure = cliOnly ? { ...failedPreset, models: [] } : failedPreset;
+      const batch = presetFirst
+        ? await overlappingPreviews(failure, namesOnly)
+        : await overlappingPreviews(namesOnly, failure);
+      await batch[first]();
+      batch.expectPending();
+      await batch[first === "older" ? "newer" : "older"]();
+      await batch.submit();
+    },
+  );
 
   it.each(
     (["older", "newer"] as const).flatMap((first) =>
@@ -535,17 +565,19 @@ describe("接入时选择思考强度", () => {
   it.each(
     (["older", "newer"] as const).flatMap((first) =>
       (["before", "after"] as const).flatMap((undo) =>
-        (["preset", "names"] as const).map((copy) => ({ first, undo, copy })),
+        [{ count: 2, copy: "names" }, ...[2, 3, 4].map((count) => ({ count, copy: "preset" }))].map(
+          ({ count, copy }) => ({ first, undo, copy, count }),
+        ),
       ),
     ),
   )(
-    "fits both rows when restoring a pending $copy $undo delivery ($first first)",
-    async ({ first, undo, copy }) => {
+    "fits $count rows when restoring a pending $copy $undo delivery ($first first)",
+    async ({ first, undo, copy, count }) => {
       const batch =
         copy === "preset"
-          ? await overlappingPreviews(preset, namesOnly)
-          : await overlappingPreviews(namesOnly, preset, false);
-      fireEvent.click(batchButton("移除 alpha2"));
+          ? await overlappingPreviews(preset, namesOnly, { count })
+          : await overlappingPreviews(namesOnly, preset, { copyFirst: false });
+      fireEvent.click(batchButton(`移除 alpha${count}`));
       if (undo === "before") fireEvent.click(batchButton("撤销"));
       await batch[first]();
       await batch[first === "older" ? "newer" : "older"]();
@@ -568,22 +600,77 @@ describe("接入时选择思考强度", () => {
     await batch.older();
   });
 
-  it("respects a new choice made before undo even if reloading the list fails", async () => {
-    const batch = await overlappingPreviews(preset, namesOnly);
-    fireEvent.click(batchButton("移除 alpha2"));
+  it.each([
+    ["before", "small"],
+    ["after", "small"],
+    ["before", "offline"],
+    ["after", "offline"],
+    ["removed", "offline"],
+  ] as const)("respects a later refresh arriving %s undo (%s)", async (when, result) => {
+    const batch = await overlappingPreviews(preset, namesOnly, { count: 3 });
+    fireEvent.click(batchButton("移除 alpha3"));
     await batch.newer();
-    vi.mocked(batch.local.launchModels).mockRejectedValue(new Error("offline"));
-    await pick("模型", /^gpt-5.5$/);
-    await pick("思考强度", /跟随 CLI/);
-    await pick("模型", /^运行时默认/);
+    const refresh = delayedPreview(
+      result === "offline"
+        ? result
+        : {
+            ...namesOnly,
+            models: [{ id: "small" }],
+            cliEffort: { ...models.cliEffort, defaultModel: "small" },
+          },
+    );
+    vi.mocked(batch.local.launchModels).mockImplementationOnce(refresh.load);
+    refreshModels();
     await batch.older();
+    if (when === "before") await refresh.release();
     fireEvent.click(batchButton("撤销"));
     await act(async () => undefined);
+    if (when === "removed") {
+      batch.expectPending();
+      fireEvent.click(batchButton("移除 alpha2"));
+      await act(async () => undefined);
+      fireEvent.click(batchButton("在本机启动 ×2"));
+      await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(2));
+      for (const call of batch.create.mock.calls) expect(call).toMatchObject([{ effort: "xhigh" }]);
+      await refresh.release();
+      return;
+    }
+    if (when === "after") {
+      batch.expectPending();
+      await refresh.release();
+    }
+    if (result === "offline") {
+      await batch.submit("xhigh");
+      return;
+    }
     fireEvent.click(batch.start());
-    await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(2));
-    expect(batch.create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
-    expect(batch.create.mock.calls[1]).toMatchObject([{ effort: "xhigh" }]);
+    await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(3));
+    for (const call of batch.create.mock.calls.slice(0, 2))
+      expect(call.at(0)).not.toHaveProperty("effort");
+    expect(batch.create.mock.calls[2]).toMatchObject([{ effort: "high" }]);
   });
+
+  it.each([2, 4])(
+    "respects a new choice before undo even if reloading fails (%i rows)",
+    async (count) => {
+      const batch = await overlappingPreviews(preset, namesOnly, { count });
+      fireEvent.click(batchButton(`移除 alpha${count}`));
+      await batch.newer();
+      vi.mocked(batch.local.launchModels).mockRejectedValue(new Error("offline"));
+      if (count > 2) fireEvent.click(batchButton(/^alpha /));
+      await pick("模型", /^gpt-5.5$/);
+      await pick("思考强度", /跟随 CLI/);
+      await pick("模型", /^运行时默认/);
+      await batch.older();
+      fireEvent.click(batchButton("撤销"));
+      await act(async () => undefined);
+      fireEvent.click(batch.start());
+      await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(count));
+      expect(batch.create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+      for (const call of batch.create.mock.calls.slice(1))
+        expect(call).toMatchObject([{ effort: "xhigh" }]);
+    },
+  );
 
   it.each([
     ["configuration changed", changedModels],
@@ -796,7 +883,7 @@ describe("接入时选择思考强度", () => {
   );
 
   it("keeps the latest known levels when restoring a copy whose pending request fails", async () => {
-    const batch = await overlappingPreviews(projectModels, "offline", false);
+    const batch = await overlappingPreviews(projectModels, "offline", { copyFirst: false });
     fireEvent.click(batchButton("移除 alpha2"));
     await batch.older();
     expect(field("思考强度").textContent).toContain("xhigh");
@@ -974,7 +1061,13 @@ describe("接入时选择思考强度", () => {
       model: "astra",
       effort: "ultra",
     };
-    const second = { provider: "codex", access: "read-only", name: "alpha2", effort: "high" };
+    const second = {
+      provider: "codex",
+      access: "read-only",
+      name: "alpha2",
+      effort: "high",
+      expectedDefaultModel: null,
+    };
     expect(create.mock.calls).toEqual([[first], [second], [second]]);
   });
 
@@ -1049,6 +1142,36 @@ describe("接入时选择思考强度", () => {
     expect(create.mock.calls[1]).toMatchObject([{ effort: "high" }]);
   });
 
+  it("discards stale defaults for the remaining rows when the model changes during launch", async () => {
+    const { local, open, create } = launch();
+    create
+      .mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(
+        new LocalApiError("default changed", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+      );
+    open();
+    await pick("思考强度", /Ultra/);
+    for (let i = 0; i < 2; i++)
+      fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×3/ }));
+    expect((await screen.findByRole("alert")).textContent).toBe("default changed");
+    expect(field("思考强度").textContent).toContain("跟随");
+    vi.mocked(local.launchModels).mockResolvedValue({
+      ...models,
+      cliEffort: { ...models.cliEffort, defaultModel: "small" },
+    });
+    await pick("思考强度", /high/);
+    fireEvent.click(screen.getByRole("button", { name: "重试剩余 2 个" }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(4));
+    expect(create.mock.calls).toMatchObject([
+      [{ name: "alpha", effort: "ultra", expectedDefaultModel: null }],
+      [{ name: "alpha2", effort: "ultra", expectedDefaultModel: null }],
+      [{ name: "alpha2", effort: "high", expectedDefaultModel: "small" }],
+      [{ name: "alpha3" }],
+    ]);
+    expect(create.mock.calls.at(-1)?.at(0)).not.toHaveProperty("effort");
+  });
+
   it("keeps the model optional and drops the override when switching back to Follow CLI", async () => {
     const { open, create } = launch();
     create.mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent);
@@ -1059,7 +1182,15 @@ describe("接入时选择思考强度", () => {
     fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
     expect(create.mock.calls).toEqual([
-      [{ provider: "codex", name: "alpha", access: "read-only", effort: "persistent" }],
+      [
+        {
+          provider: "codex",
+          name: "alpha",
+          access: "read-only",
+          effort: "persistent",
+          expectedDefaultModel: null,
+        },
+      ],
       [{ provider: "codex", name: "alpha2", access: "read-only" }],
     ]);
   });
