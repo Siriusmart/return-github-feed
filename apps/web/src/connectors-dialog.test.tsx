@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Mailbox } from "@superhive/protocol";
@@ -9,8 +11,9 @@ import { TimeFormatContext } from "./message-time";
 import { hoverTooltip } from "./test-hover";
 
 type Route = { method: string; url: string; body?: unknown };
+type Reply = { status?: number; body: unknown };
 
-function mockServer(handler: (route: Route) => { status?: number; body: unknown }) {
+function mockServer(handler: (route: Route) => Reply | Promise<Reply>) {
   const calls: Route[] = [];
   vi.stubGlobal(
     "fetch",
@@ -21,7 +24,7 @@ function mockServer(handler: (route: Route) => { status?: number; body: unknown 
         ...(init.body ? { body: JSON.parse(String(init.body)) } : {}),
       };
       calls.push(route);
-      const result = handler(route);
+      const result = await handler(route);
       return new Response(JSON.stringify(result.body), { status: result.status ?? 200 });
     }),
   );
@@ -173,6 +176,169 @@ describe("连接器", () => {
         ],
       },
     ]);
+  });
+
+  it.each([200, 503])("GitHub 新增完成后忽略晚到的首次列表响应（%i）", async (status) => {
+    let release!: (reply: Reply) => void;
+    const first = new Promise<Reply>((resolve) => {
+      release = resolve;
+    });
+    let added = false;
+    const calls = mockServer((route) => {
+      if (route.url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
+      if (route.method === "POST") {
+        added = true;
+        return { body: { ok: true } };
+      }
+      if (!added) return first;
+      return {
+        body: { enabled: true, connections: [{ id: "c", repository: "Org/New", rooms: [] }] },
+      };
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加公开仓库" }));
+    fireEvent.change(screen.getByLabelText("公开仓库"), { target: { value: "Org/New" } });
+    fireEvent.click(screen.getByLabelText("build"));
+    fireEvent.click(screen.getByRole("button", { name: "验证并连接" }));
+    await screen.findByText("Org/New");
+    expect(calls.filter((c) => c.url === "/api/github/connections").map((c) => c.method)).toEqual([
+      "GET",
+      "POST",
+      "GET",
+    ]);
+    await act(async () => {
+      release({
+        status,
+        body: status === 200 ? { enabled: true, connections: [] } : { error: "旧错误" },
+      });
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Org/New")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /已连接/ }).textContent).toContain("1");
+  });
+
+  it("GitHub 长房名换行时撑开整行点击区，已连接卡片允许房名缩短", async () => {
+    const name = "International-Service-Coordination-Long-Room-Name-345678901234";
+    const rooms = Array.from({ length: 21 }, (_, i) => ({
+      id: "area" + i,
+      name: i === 1 ? name : "Project " + i,
+      createdAt: "2026-01-01",
+    }));
+    const connection = { id: "c", repository: "Org/Repo", rooms: [rooms[1]] };
+    mockServer(({ url }) => ({
+      body:
+        url === "/api/mail"
+          ? { enabled: true, mailboxes: [] }
+          : { enabled: true, connections: [connection] },
+    }));
+    render(
+      <style>{readFileSync(path.join(import.meta.dirname, "styles/mail.css"), "utf8")}</style>,
+    );
+    render(
+      <ConnectorsDialog
+        base="http://hive"
+        adminToken="t"
+        roomId="area0"
+        ownerName="rd"
+        rooms={rooms}
+        onClose={() => undefined}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+    const chip = await screen.findByText("# " + name);
+    // jsdom 不排版，直接核对限高、限宽实际生效的元素。
+    expect.soft(getComputedStyle(chip.closest('[role="group"]')!).minWidth).toMatch(/^0(?:px)?$/);
+    fireEvent.click(screen.getByRole("button", { name: "修改房间" }));
+    const list = screen.getByLabelText(name).closest("label")!.parentElement!;
+    expect(getComputedStyle(list).gridAutoRows).toBe("max-content");
+    expect(getComputedStyle(list).overflowY).toBe("auto");
+  });
+
+  it.each([
+    { count: 3, index: 1, connected: false, next: "Org/2" },
+    { count: 2, index: 1, connected: true, next: "Org/0" },
+    { count: 1, index: 0, connected: false, next: "添加公开仓库" },
+    { count: 1, index: 0, connected: true, next: "已连接" },
+  ])(
+    "GitHub 断开失败在原卡片提示并回焦，重试成功后回到 $next",
+    async ({ count, index, connected, next }) => {
+      let connections = Array.from({ length: count }, (_, i) => ({
+        id: String(i),
+        repository: "Org/" + i,
+        rooms: [],
+      }));
+      let fail = true;
+      mockServer(({ url, method }) => {
+        if (url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
+        if (method === "DELETE") {
+          if (fail) {
+            fail = false;
+            return { status: 503, body: { error: "暂时无法断开" } };
+          }
+          connections = connections.filter(({ id }) => !url.endsWith("/" + id));
+          return { body: { ok: true } };
+        }
+        return { body: { enabled: true, connections } };
+      });
+      renderDialog();
+      const tab = await screen.findByRole("tab", { name: /已连接/ });
+      fireEvent.click(connected ? tab : await screen.findByRole("button", { name: /GitHub/ }));
+      const removed = "Org/" + index;
+      const card = (await screen.findByText(removed)).closest("li")!;
+      const trigger = within(card).getByRole("button", { name: "断开" });
+      const disconnect = async () => {
+        trigger.focus();
+        fireEvent.click(trigger);
+        const dialog = await screen.findByRole("alertdialog");
+        fireEvent.click(within(dialog).getByRole("button", { name: "断开" }));
+        await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      };
+      await disconnect();
+      expect((await screen.findByRole("alert")).closest("li")).toBe(card);
+      expect(document.activeElement).toBe(trigger);
+      await disconnect();
+      await waitFor(() => expect(screen.queryByText(removed)).toBeNull());
+      expect(screen.queryByRole("alert")).toBeNull();
+      const target = next.startsWith("Org/")
+        ? within(screen.getByText(next).closest("li")!).getByRole("button", { name: "修改房间" })
+        : connected
+          ? tab
+          : screen.getByRole("button", { name: next });
+      expect(document.activeElement).toBe(target);
+    },
+  );
+
+  it("GitHub 断开等待期间不能重复操作，失败后不抢回已移走的焦点", async () => {
+    let release!: (reply: Reply) => void;
+    const pending = new Promise<Reply>((resolve) => {
+      release = resolve;
+    });
+    const calls = mockServer(({ url, method }) => {
+      if (url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
+      if (method === "DELETE") return pending;
+      return {
+        body: { enabled: true, connections: [{ id: "c", repository: "Org/Repo", rooms: [] }] },
+      };
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: /GitHub/ }));
+    const trigger = await screen.findByRole("button", { name: "断开" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "断开" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(trigger.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(trigger);
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    const search = screen.getByRole("searchbox", { name: "搜索连接器" });
+    search.focus();
+    await act(async () => release({ status: 503, body: { error: "暂时无法断开" } }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(document.activeElement).toBe(search);
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
   });
 
   it("目录里选一个邮箱进入详情页连接：填错家的地址当场提示，连上后列在详情和目录里；能搜索", async () => {

@@ -308,6 +308,7 @@ export function ConnectorsDialog({
   // 打开时焦点进搜索框，关上后回到打开它的按钮（侧栏「连接器」）；Esc 关闭，Tab 只在面板里转
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const connectedTab = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     searchRef.current?.focus({ preventScroll: true });
@@ -495,6 +496,7 @@ export function ConnectorsDialog({
               <Pressable
                 role="tab"
                 key={tab.id}
+                ref={tab.id === "connected" ? connectedTab : undefined}
                 aria-selected={section === tab.id}
                 aria-controls="connectors-panel"
                 tabIndex={section === tab.id ? 0 : -1}
@@ -628,9 +630,7 @@ export function ConnectorsDialog({
                 <h3 id="connectors-connected-title" className="connectors-title">
                   {t("已连接")}
                 </h3>
-                {github.connections.length > 0 && (
-                  <GithubConnector github={github} rooms={rooms} connectedOnly />
-                )}
+                <GithubConnector github={github} rooms={rooms} connectedTab={connectedTab} />
                 {connected.length ? (
                   <ul className="im-cards" aria-label={t("已连接的连接器")}>
                     {connected.map(card)}
