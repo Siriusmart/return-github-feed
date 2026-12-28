@@ -1597,6 +1597,7 @@ export class LocalAgentSupervisor {
   ) {
     const id = this.resolvedProfile(profileId);
     let cwd: string | null = null;
+    let roomWorkspaceUnavailable = false;
     if (
       provider === "claude" ||
       provider === "codex" ||
@@ -1604,10 +1605,14 @@ export class LocalAgentSupervisor {
       (provider === "gemini" && id !== "cli")
     ) {
       cwd = previewWorkspace(roomWorkspace);
+      roomWorkspaceUnavailable = !!roomWorkspace && !cwd;
       if (!cwd && workspace) cwd = resolveWorkspace(workspace);
     }
     this.profileEnv(provider, profileId, cwd);
-    if (id === "cli") return this.cliModels({ provider, cwd }, refresh);
+    if (id === "cli") {
+      const list = await this.cliModels({ provider, cwd }, refresh);
+      return roomWorkspaceUnavailable ? { ...list, roomWorkspaceUnavailable: true } : list;
+    }
     const target = this.modelsKey({ provider, profileId: id, cwd });
     return this.withCatalog(
       await this.cachedModels(provider, target.key, target.cwd, refresh, { profileId: id }),

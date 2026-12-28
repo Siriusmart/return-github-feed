@@ -1439,6 +1439,7 @@ describe("AgentSettingsDialog", () => {
       fireEvent.blur(input);
       expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
         model: "custom",
+        effort: null,
         expectedModel: "astra",
         expectedEffort: "high",
       });
@@ -1533,6 +1534,7 @@ describe("AgentSettingsDialog", () => {
     fireEvent.blur(input);
     expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
       model: "custom",
+      effort: null,
       expectedModel: "astra",
       expectedEffort: "ultra",
     });
@@ -1552,6 +1554,196 @@ describe("AgentSettingsDialog", () => {
       effort: "xhigh",
       expectedModel: "astra",
       expectedEffort: "ultra",
+    });
+  });
+
+  const omittedModel = { ...codexList, models: codexList.models.slice(0, 1) };
+  const namesOnly = {
+    ...codexList,
+    models: [{ id: "astra", isDefault: true }, { id: "gpt-5.5" }],
+  };
+
+  it.each(
+    ["blur", "enter"].flatMap((commit) =>
+      ["omitted", "names", "listed"].map((list) => ({ commit, list })),
+    ),
+  )(
+    "fits or clears the carried effort when typing a model ($list, $commit)",
+    async ({ commit, list }) => {
+      const { select, field, updateSettings } = await openCodexSettings(
+        codexMember,
+        list === "omitted" ? omittedModel : list === "names" ? namesOnly : codexList,
+      );
+      select("模型", /^手动输入/);
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: " gpt-5.5 " } });
+      if (commit === "enter") fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: "gpt-5.5",
+        effort: list === "listed" ? "xhigh" : null,
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      });
+      expect(field("思考强度").textContent).not.toContain("Ultra");
+      if (list === "listed") return;
+      select("思考强度", / · high$/);
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "high",
+        expectedModel: "gpt-5.5",
+        expectedEffort: null,
+      });
+      fireEvent.blur(input);
+      expect(updateSettings).toHaveBeenCalledTimes(2);
+      expect(field("思考强度").textContent).toContain(" · high");
+    },
+  );
+
+  it("does not reuse a restored member effort for an omitted model after a failed conflict reread", async () => {
+    const restored = { ...codexMember, effort: "persistent" };
+    const refreshAgent = vi.fn(async () => restored).mockRejectedValueOnce(new Error("offline"));
+    const { select, models, refresh, updateSettings, field } = await openCodexSettings(
+      codexMember,
+      codexList,
+      refreshAgent,
+    );
+    updateSettings.mockRejectedValueOnce(
+      new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+    );
+    select("模型", /^gpt-5.5/);
+    await screen.findByText(/暂时无法确认成员当前的模型/);
+    models.mockResolvedValueOnce(omittedModel);
+    await refresh();
+    expect(field("思考强度").textContent).toContain("persistent");
+    select("模型", /^手动输入/);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gpt-5.5" } });
+    fireEvent.blur(input);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "persistent",
+    });
+  });
+
+  it("rechecks an inherited level if the queued target disappeared during refresh", async () => {
+    const { select, models, refresh, updateSettings, delaySave } = await openCodexSettings();
+    const { finish } = delaySave();
+    select("思考强度", /persistent/);
+    select("模型", /^gpt-5.5/);
+    models.mockResolvedValueOnce(omittedModel);
+    await refresh();
+    await act(async () => finish({ ...codexMember, effort: "persistent" }));
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "persistent",
+    });
+  });
+
+  it("keeps an effort explicitly picked for a typed model while its first save is pending", async () => {
+    const { select, field, updateSettings, delaySave } = await openCodexSettings(
+      codexMember,
+      omittedModel,
+    );
+    const { finish } = delaySave();
+    select("模型", /^手动输入/);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gpt-5.5" } });
+    fireEvent.blur(input);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+    });
+    select("思考强度", / · high$/);
+    fireEvent.blur(input);
+    await act(async () => finish({ ...codexMember, model: "gpt-5.5", effort: null }));
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      effort: "high",
+      expectedModel: "gpt-5.5",
+      expectedEffort: null,
+    });
+    expect(field("思考强度").textContent).toContain(" · high");
+  });
+
+  it.each(["during", "after"])(
+    "does not transfer the old effort to an omitted model typed %s a refresh",
+    async (when) => {
+      const { select, models, updateSettings } = await openCodexSettings(codexMember, omittedModel);
+      let finish!: (result: LocalAgentModelsResponse) => void;
+      models.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      select("模型", /^手动输入/);
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      if (when === "after") await act(async () => finish(omittedModel));
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: "gpt-5.5" } });
+      fireEvent.blur(input);
+      if (when === "during") await act(async () => finish(omittedModel));
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: "gpt-5.5",
+        effort: null,
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      });
+    },
+  );
+
+  it("keeps a known per-model runtime distinct from shared levels after a names-only refresh", async () => {
+    const { select, models, refresh, updateSettings } = await openCodexSettings({
+      ...codexMember,
+      provider: "agy",
+      effort: "high",
+    });
+    models.mockResolvedValueOnce(namesOnly);
+    await refresh();
+    select("模型", /^gpt-5.5/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "high",
+    });
+  });
+
+  it.each([null, "ultra"])(
+    "guards a concurrent effort change even when the list has no levels at all (%s)",
+    async (effort) => {
+      const { select, updateSettings } = await openCodexSettings(
+        { ...codexMember, effort },
+        { ...namesOnly, efforts: [] },
+      );
+      select("模型", /^gpt-5.5/);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: "gpt-5.5",
+        ...(effort && { effort: null }),
+        expectedModel: "astra",
+        expectedEffort: effort,
+      });
+    },
+  );
+
+  it("keeps the shared effort when the provider has no model-specific levels", async () => {
+    const { select, updateSettings } = await openCodexSettings(
+      { ...agent, provider: "claude", model: "first", effort: "high" },
+      { ...modelList, efforts: ["low", "high"] },
+    );
+    select("模型", /^gpt-b/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-b",
+      expectedModel: "first",
+      expectedEffort: "high",
     });
   });
 
@@ -1689,6 +1881,7 @@ describe("AgentSettingsDialog", () => {
     fireEvent.blur(typed);
     expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
       model: "custom",
+      effort: null,
       expectedEffort: "xhigh",
       expectedModel: "gpt-5.5",
     });

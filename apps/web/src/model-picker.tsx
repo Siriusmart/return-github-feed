@@ -430,6 +430,18 @@ export function fitEffort(
   return below.at(-1) ?? efforts[0]!;
 }
 
+/** 仅用于从别的模型带过来的档位。缺少目标模型的档位时，不能用运行时的通用列表代替。 */
+export function fitEffortOnModelChange(
+  data: LocalAgentModelsResponse | undefined,
+  model: string,
+  effort: string,
+  perModel: boolean,
+): string {
+  if (!effort) return "";
+  if ((perModel || data?.error) && !effortChoices(data, model).perModel) return "";
+  return fitEffort(data, model, effort);
+}
+
 /** 不指定思考强度时实际会用的那一档：Agent 设置里选了的（「不换」时），否则按 CLI 自己的配置算 */
 export type EffortFollow =
   { from: "agent"; effort: string } | (CliEffortResolution & { problems?: string[] });
@@ -803,8 +815,7 @@ export function RetryModelDialog({
   // 刷新时仍可手填模型。等有列表再按目标模型校验，缺少档位时不能自动带入另一模型的选择。
   let effort = data?.efforts.length && selection ? selection.value : "";
   if (data && selection && selection.selectedFor !== effortModel) {
-    effort =
-      !levels.perModel && (listsLevels || data.error) ? "" : fitEffort(data, effortModel, effort);
+    effort = fitEffortOnModelChange(data, effortModel, effort, listsLevels);
   }
   const previousMemberModel = useRef(currentModel);
   useEffect(() => {

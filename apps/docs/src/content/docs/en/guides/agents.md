@@ -213,7 +213,7 @@ Hive creates the agents in order. If one fails, select the agent marked **Failed
 
 Choose **Reasoning effort** next to **Model** to apply it from the first reply. You can keep the default model and choose just the effort. Leave **Follow CLI config** selected to use the runtime settings. Opening either menu loads the model list. When the runtime lists levels for a model, the menu offers only those levels. If Hive is still checking a selected level, wait for the list to load and review each agent’s level before starting the batch.
 
-Agents in the same batch with the same project and configuration share the latest model list. Hive checks each agent’s effort against its own selected model. If the Codex default model changes repeatedly during a lookup or the gateway only returns model names and Hive can't verify the default model’s levels, affected agents return to **Follow CLI config**. Once the configuration is stable, reopen **Model** and choose the effort again.
+When you add several Codex agents, read-only and writable agents using the same room workspace and configuration share the latest model list. Before launch, Hive checks each agent’s effort against its selected model. If the room workspace is unavailable, Hive checks each agent using its own working directory. If the Codex default model changes repeatedly during a lookup or the gateway only returns model names and Hive can't verify the default model’s levels, affected agents return to **Follow CLI config**. Once the configuration is stable, reopen **Model** and choose the effort again.
 
 If the Codex default model changes between preview and launch, Hive pauses the remaining agents in the batch. Agents already running are unaffected. Even if you switch between read-only and workspace access, reopen **Model** to confirm the new default model’s levels before choosing an effort. If you lose the connection or only model names load, you can retry the remaining agents with **Follow CLI**. If Hive can’t read the configuration, check the file and make sure `model` is a string, then refresh the list.
 
@@ -349,6 +349,8 @@ The model and reasoning effort are set per agent and apply from the next reply, 
 | pi (your own)     | The session's thinking level                     | Same as Bee; "Follow CLI" reads pi's `defaultThinkingLevel`    |
 
 OpenCode, Gemini CLI, Qoder CLI, Qwen Code, CodeBuddy, Kiro CLI and OpenClaw don't support it, so their settings don't show reasoning effort. When you switch models and the new one doesn't support the current level, it drops to the highest level the new model supports that isn't above the old one. If the chosen level isn't supported by the current model, the settings say so; omp runs that turn at its previous effort and the run status explains why. The effort each turn actually used appears under "Usage this turn" in the task details.
+
+When you add or edit a local Codex agent and type a different model name, Hive won’t carry over the previous effort if the list doesn’t show levels for the new model. Once you know which levels it supports, you can choose one under **Reasoning effort**.
 
 If a change in another window conflicts with your edits to a local agent, Hive stops queued changes based on the old settings. If both model and effort are disabled, choose **Refresh** next to **Model** and check the current settings before editing again. If only the effort levels failed to load, you can also select **Follow CLI**.
 

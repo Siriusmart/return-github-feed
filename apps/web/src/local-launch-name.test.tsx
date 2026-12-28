@@ -1316,7 +1316,7 @@ describe("接入时选择思考强度", () => {
     },
   );
 
-  async function batchWithDefaultConflict(access: "read-only" | "workspace") {
+  async function launchInRoom(access: "read-only" | "workspace") {
     const { local, create } = makeLocal();
     local.directories = vi.fn(async () => ({
       defaults: { launch: "/own" },
@@ -1325,11 +1325,6 @@ describe("接入时选择思考强度", () => {
       async (_provider, _profile, _cwd, roomId) => (roomId === "docs" ? projectModels : models),
     );
     local.launchModels = lookup;
-    create
-      .mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent)
-      .mockRejectedValueOnce(
-        new LocalApiError("default changed", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
-      );
     render(
       <LocalLaunch
         local={local}
@@ -1349,6 +1344,273 @@ describe("接入时选择思考强度", () => {
       </LocalLaunch>,
     );
     if (access === "workspace") await screen.findByText("/own");
+    return { create, lookup };
+  }
+
+  async function switchAccessFrom(access: "read-only" | "workspace") {
+    await pick("权限", access === "read-only" ? /^工作区/ : /^只读/);
+    if (access === "read-only") await screen.findAllByText("/own");
+  }
+
+  async function mixedBatch(access: "read-only" | "workspace") {
+    const { create, lookup } = await launchInRoom(access);
+    lookup.mockRejectedValueOnce(new Error("offline"));
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    await switchAccessFrom(access);
+    expect(field("思考强度").textContent).toContain("跟随");
+    return { create, lookup };
+  }
+
+  it.each(
+    (["read-only", "workspace"] as const).flatMap((access) => [
+      { access, kind: "levels", result: projectModels },
+      { access, kind: "names", result: namesOnly },
+      { access, kind: "invalidated", result: changedModels },
+    ]),
+  )(
+    "checks the first $access row against a mixed-access room preview before launch ($kind)",
+    async ({ access, kind, result }) => {
+      const { create, lookup } = await mixedBatch(access);
+      const next = delayedPreview(result);
+      lookup.mockImplementationOnce(next.load);
+      refreshModels();
+      expect(lookup.mock.calls.map((call) => call[3])).toEqual(["build", "build"]);
+      const start = batchButton("在本机启动 ×2");
+      expect.soft(start).toHaveProperty("disabled", true);
+      await next.release();
+      fireEvent.click(start);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      if (kind === "levels")
+        expect(create.mock.calls[0]).toMatchObject([
+          { access, effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "build" },
+        ]);
+      else expect(create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+      expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  it.each(["older", "newer"])(
+    "uses a mixed-access room preset to complete a names-only result (%s first)",
+    async (first) => {
+      const { create, lookup } = await mixedBatch("workspace");
+      const older = delayedPreview(preset);
+      const newer = delayedPreview(namesOnly);
+      lookup.mockImplementationOnce(older.load).mockImplementationOnce(newer.load);
+      refreshModels();
+      fireEvent.click(batchButton(/^alpha /));
+      refreshModels();
+      expect(lookup).toHaveBeenCalledTimes(3);
+      await (first === "older" ? older : newer).release();
+      const start = batchButton("在本机启动 ×2");
+      expect.soft(start).toHaveProperty("disabled", true);
+      await (first === "older" ? newer : older).release();
+      fireEvent.click(start);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      expect(create.mock.calls[0]).toMatchObject([
+        { effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "build" },
+      ]);
+      expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  it("keeps mixed-access previews isolated across different room workspaces", async () => {
+    const { create } = await launchInRoom("workspace");
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    await pick("权限", /^只读/);
+    fireEvent.click(screen.getByRole("radio", { name: "指定房间" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "docs" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "build" }));
+    await pick("思考强度", /xhigh/);
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls).toMatchObject([
+      [{ effort: "ultra", expectedDefaultModel: null, previewRoomId: "build" }],
+      [{ effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "docs" }],
+    ]);
+  });
+
+  it.each(["read-only", "workspace"] as const)(
+    "keeps the first %s row's fallback preview when the room workspace is unavailable",
+    async (access) => {
+      const { create, lookup } = await launchInRoom(access);
+      const first = {
+        ...models,
+        cliEffort: { ...models.cliEffort, defaultModel: "astra" },
+        roomWorkspaceUnavailable: true,
+      };
+      const second = { ...projectModels, roomWorkspaceUnavailable: true };
+      lookup.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      await pick("思考强度", /Ultra/);
+      fireEvent.click(batchButton("添加同类 Agent"));
+      await switchAccessFrom(access);
+      await pick("思考强度", /xhigh/);
+      expect(lookup.mock.calls.map((call) => call[2])).toEqual(
+        access === "read-only" ? [undefined, "/own"] : ["/own", undefined],
+      );
+      fireEvent.click(batchButton("在本机启动 ×2"));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      expect(create.mock.calls).toMatchObject([
+        [{ effort: "ultra", expectedDefaultModel: "astra", previewRoomId: "build" }],
+        [{ effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "build" }],
+      ]);
+    },
+  );
+
+  it.each(
+    (["read-only", "workspace"] as const).flatMap((access) =>
+      ["solo", "older", "newer"].map((first) => ({ access, first })),
+    ),
+  )(
+    "keeps an in-flight room preview when the copy switches from $access ($first first)",
+    async ({ access, first }) => {
+      const { create, lookup } = await launchInRoom(access);
+      const older = delayedPreview(projectModels);
+      const newer = delayedPreview(namesOnly);
+      lookup.mockRejectedValueOnce(new Error("offline")).mockImplementationOnce(older.load);
+      await pick("思考强度", /Ultra/);
+      fireEvent.click(batchButton("添加同类 Agent"));
+      refreshModels();
+      await switchAccessFrom(access);
+      const start = batchButton("在本机启动 ×2");
+      expect.soft(start).toHaveProperty("disabled", true);
+      if (first === "solo") await older.release();
+      else {
+        lookup.mockImplementationOnce(newer.load);
+        fireEvent.click(batchButton(/^alpha /));
+        refreshModels();
+        await (first === "older" ? older : newer).release();
+        expect.soft(start).toHaveProperty("disabled", true);
+        await (first === "older" ? newer : older).release();
+      }
+      fireEvent.click(start);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      expect(create.mock.calls[0]).toMatchObject([
+        { effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "build" },
+      ]);
+      expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  it.each(["read-only", "workspace"] as const)(
+    "keeps the first %s row's known fallback after an offline lookup on the other permission",
+    async (access) => {
+      const { create, lookup } = await launchInRoom(access);
+      const first = { ...projectModels, roomWorkspaceUnavailable: true };
+      lookup.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error("offline"));
+      await pick("思考强度", /xhigh/);
+      fireEvent.click(batchButton("添加同类 Agent"));
+      await switchAccessFrom(access);
+      refreshModels();
+      await act(async () => undefined);
+      expect(lookup).toHaveBeenCalledTimes(2);
+      fireEvent.click(batchButton("在本机启动 ×2"));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      expect(create.mock.calls[0]).toMatchObject([
+        { effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "build" },
+      ]);
+      expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  function typeModel(name: string) {
+    fireEvent.click(field("模型"));
+    fireEvent.change(field("过滤模型"), { target: { value: name } });
+    fireEvent.click(screen.getByRole("option", { name: `使用「${name}」` }));
+  }
+
+  it.each(["listed", "omitted", "reselect"])(
+    "checks a launch model change before carrying over the previous level (%s)",
+    async (kind) => {
+      const { local, open, create } = launch();
+      if (kind === "listed") vi.mocked(local.launchModels).mockResolvedValue(projectModels);
+      open();
+      await pick("模型", /^astra$/);
+      await pick("思考强度", /Ultra/);
+      if (kind === "listed") await pick("模型", /^gpt-5.5$/);
+      else {
+        typeModel("gpt-5.5");
+        expect.soft(field("思考强度").textContent).toContain("跟随");
+        if (kind === "reselect") await pick("思考强度", /· high/);
+      }
+      fireEvent.click(batchButton("在本机启动"));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+      expect(create.mock.calls[0]).toMatchObject([{ model: "gpt-5.5" }]);
+      if (kind === "omitted") expect(create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+      else
+        expect(create.mock.calls[0]).toMatchObject([
+          { effort: kind === "listed" ? "xhigh" : "high" },
+        ]);
+    },
+  );
+
+  it("does not revive a carried level when a pending refresh omits the typed launch model", async () => {
+    const { open, local, create } = launch();
+    const pending = delayedPreview(models);
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(pending.load);
+    open();
+    await pick("思考强度", /Ultra/);
+    typeModel("gpt-5.5");
+    await pending.release();
+    fireEvent.click(batchButton("在本机启动"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]).toMatchObject([{ model: "gpt-5.5" }]);
+    expect(create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+  });
+
+  it("keeps an effort chosen for a typed launch model when a refresh omits it again", async () => {
+    const { open, local, create } = launch();
+    const lookup = vi.mocked(local.launchModels);
+    lookup.mockResolvedValue({ ...models, error: "partial" });
+    open();
+    await pick("思考强度", /Ultra/);
+    typeModel("gpt-5.5");
+    await act(async () => undefined);
+    await pick("思考强度", /· high/);
+    lookup.mockResolvedValue(models);
+    refreshModels();
+    await act(async () => undefined);
+    fireEvent.click(batchButton("在本机启动"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]).toMatchObject([{ model: "gpt-5.5", effort: "high" }]);
+  });
+
+  it("retains a runtime-wide level when typing a different launch model", async () => {
+    const { local, create } = makeLocal();
+    local.launchModels = vi.fn<LocalAgentsState["launchModels"]>(async () => ({
+      source: "runtime",
+      efforts: [...runtimeReasoningEfforts("claude")],
+      models: [{ id: "sonnet" }],
+    }));
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude"
+      >
+        {null}
+      </LocalLaunch>,
+    );
+    await pick("思考强度", /· high/);
+    typeModel("another");
+    fireEvent.click(batchButton("在本机启动"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]).toMatchObject([{ model: "another", effort: "high" }]);
+  });
+
+  async function batchWithDefaultConflict(access: "read-only" | "workspace") {
+    const { create, lookup } = await launchInRoom(access);
+    create
+      .mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(
+        new LocalApiError("default changed", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+      );
     await pick("思考强度", /Ultra/);
     fireEvent.click(batchButton("添加同类 Agent"));
     fireEvent.click(batchButton("添加同类 Agent"));
@@ -1363,18 +1625,14 @@ describe("接入时选择思考强度", () => {
     "keeps a batch conflict after switching from $access in the same room project (mixed $mixed)",
     async ({ access, mixed }) => {
       const { create, lookup } = await batchWithDefaultConflict(access);
-      const changeAccess = async () => {
-        await pick("权限", access === "read-only" ? /^工作区/ : /^只读/);
-        if (access === "read-only") await screen.findAllByText("/own");
-      };
       if (mixed) {
-        await changeAccess();
+        await switchAccessFrom(access);
         await pick("思考强度", /Ultra/);
       }
       fireEvent.click(batchButton("在本机启动 ×3"));
       await screen.findByText("default changed");
       lookup.mockRejectedValue(new Error("offline"));
-      await changeAccess();
+      await switchAccessFrom(access);
       fireEvent.click(field("思考强度"));
       await act(async () => undefined);
       expect(lookup.mock.calls.at(-1)?.[3]).toBe("build");
@@ -1430,6 +1688,20 @@ describe("接入时选择思考强度", () => {
       ]);
     },
   );
+
+  it("does not carry the explicit launch model's effort to a names-only model after a conflict", async () => {
+    const { create, lookup } = await batchWithDefaultConflict("read-only");
+    await pick("模型", /^astra$/);
+    fireEvent.click(batchButton("在本机启动 ×3"));
+    await screen.findByText("default changed");
+    lookup.mockResolvedValue(namesOnly);
+    fireEvent.click(batchButton(/^alpha3 /));
+    await pick("模型", /^gpt-5.5$/);
+    fireEvent.click(batchButton("重试剩余 2 个"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(4));
+    expect(create.mock.calls[3]).toMatchObject([{ model: "gpt-5.5", name: "alpha3" }]);
+    expect(create.mock.calls[3]?.at(0)).not.toHaveProperty("effort");
+  });
 
   it("requires a new CLI configuration and effort levels together after a default conflict", async () => {
     const { local, open, create } = launch();

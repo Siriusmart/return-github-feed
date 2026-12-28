@@ -29,7 +29,7 @@ import {
   ModelPicker,
   effortChoices,
   effortLabel,
-  fitEffort,
+  fitEffortOnModelChange,
   preserveModelEfforts,
 } from "./model-picker";
 import { modelDisplayName } from "./agent-models";
@@ -419,6 +419,7 @@ export function AgentSettingsDialog({
 
   const modelRequest = useRef(0);
   const latestModels = useRef<LocalAgentModelsResponse | undefined>(undefined);
+  const listsLevels = useRef(false);
   const loadModels = useCallback(
     async (refresh: boolean) => {
       const request = ++modelRequest.current;
@@ -437,6 +438,8 @@ export function AgentSettingsDialog({
       if (request !== modelRequest.current) return;
       // 只在同一配置下刷新时沿用已知档位，后续断网也不能解除默认模型未确认的限制。
       if (refresh) result = preserveModelEfforts(latestModels.current, result);
+      if (result.cliEffort?.fallback === "model" || result.models.some((item) => item.efforts))
+        listsLevels.current = true;
       latestModels.current = result;
       setModels(result);
     },
@@ -450,6 +453,8 @@ export function AgentSettingsDialog({
   ]);
   const modelProfile = useRef(profileSource);
   const typingModel = useRef(false);
+  // 当前输入框在打字时就会变化；已保存或手选的档位只属于当时的模型。
+  const effortFor = useRef<string | undefined>(agent.model ?? "");
   const savingModel = useRef(false);
   const modelFailure = useRef<Error | undefined>(undefined);
   const deferredMember = useRef<Pick<LocalAgent, "model" | "effort"> | undefined>(undefined);
@@ -460,6 +465,7 @@ export function AgentSettingsDialog({
   const unconfirmed = memberCheck === "unknown" || memberCheck === "checking";
   const syncMember = useCallback((next: Pick<LocalAgent, "model" | "effort">) => {
     confirmed.current = { ...confirmed.current, ...next };
+    effortFor.current = next.model ?? "";
     if (!typingModel.current) setModel(next.model ?? "");
     setEffort(next.effort ?? "");
   }, []);
@@ -470,6 +476,7 @@ export function AgentSettingsDialog({
     if (modelProfile.current !== profileSource) {
       modelProfile.current = profileSource;
       latestModels.current = undefined;
+      listsLevels.current = false;
       deferredMember.current = undefined;
       typingModel.current = false;
     } else if (savingModel.current) {
@@ -542,7 +549,19 @@ export function AgentSettingsDialog({
   function saveModel(nextModel: string, nextEffort: string) {
     if (!local.canManage || unconfirmed) return;
     setMemberCheck("ready");
-    const withEffort = effortSupported;
+    const target = nextModel.trim();
+    const inherited = effortFor.current !== target;
+    if (inherited) effortFor.current = undefined;
+    const perModel = () => agent.provider === "codex" || listsLevels.current;
+    // 失效的列表仍走下面的拒绝与提示流程。完整列表漏列模型时，随模型一起清除旧档位。
+    const fit = (value: string) => {
+      const source = latestModels.current;
+      if (!inherited || !source || !perModel() || unverifiedLevels(source, target)) return value;
+      return fitEffortOnModelChange(source, target, value, true);
+    };
+    const requested = fit(nextEffort);
+    setEffort(requested);
+    const withEffort = effortSupported || perModel();
     // 正在刷新时仍可提交手填的模型名。排队前记下当时读到的配置，不能把 isDefault 当作配置值。
     const selectedCli = (models ?? latestModels.current)?.cliEffort;
     const queued = savingModel.current;
@@ -555,12 +574,14 @@ export function AgentSettingsDialog({
         throw new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
       const current = confirmed.current;
       const patch: Parameters<LocalAgentsState["updateSettings"]>[1] = {};
-      const modelValue = nextModel.trim() || null;
+      const modelValue = target || null;
       if (modelValue !== current.model) {
         patch.model = modelValue;
         if (agent.profileRevision) patch.profileRevision = agent.profileRevision;
       }
-      if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
+      // 保存排队期间模型列表可能刷新过，不能再沿用上次自动降出的档位。
+      const validated = fit(requested) || null;
+      if (withEffort && validated !== current.effort) patch.effort = validated;
       if (Object.keys(patch).length === 0) return false;
       // 单独清除或切换强度也要校验原模型和档位，防止覆盖另一窗口在同一模型上的改选。
       if (withEffort) patch.expectedEffort = current.effort;
@@ -612,7 +633,7 @@ export function AgentSettingsDialog({
     });
   }
   function changeEffort(next: string) {
-    setEffort(next);
+    effortFor.current = model.trim();
     saveModel(model, next);
   }
 
@@ -890,10 +911,7 @@ export function AgentSettingsDialog({
                   }}
                   onCommit={(next) => {
                     typingModel.current = false;
-                    // 新模型不支持原来那档（例如 gemini 没有 max）就一起降到它支持的档，不留一个跑不起来的组合
-                    const fitted = fitEffort(models, next, effort);
-                    if (fitted !== effort) setEffort(fitted);
-                    saveModel(next, fitted);
+                    saveModel(next, effort);
                   }}
                   {...(!unconfirmed && { onRefresh: () => void loadModels(true) })}
                 />

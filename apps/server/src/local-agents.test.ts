@@ -1758,7 +1758,7 @@ describe("local agent routes", () => {
         payload: { id: "proj", workspace: project },
       });
       expect(room.statusCode).toBe(201);
-      const preview = async (cwd?: string, roomId?: string) => {
+      const preview = async (cwd?: string, roomId?: string, fallback = false) => {
         const result = await app.inject({
           method: "POST",
           url: "/api/local/launch-models",
@@ -1766,7 +1766,8 @@ describe("local agent routes", () => {
           payload: { provider: "codex", cwd, roomId },
         });
         expect(result.statusCode).toBe(200);
-        const { models, cliEffort } = result.json();
+        const { models, cliEffort, roomWorkspaceUnavailable } = result.json();
+        expect(roomWorkspaceUnavailable).toBe(fallback || undefined);
         expect(models[0].id).toBe(cliEffort.defaultModel);
         return cliEffort.defaultModel;
       };
@@ -1806,8 +1807,8 @@ describe("local agent routes", () => {
       expect(listModels).toHaveBeenLastCalledWith("codex", { cwd: project });
       // 工作区目录消失时和 Bridge 一样留在原目录。
       rmSync(project, { recursive: true });
-      expect(await preview(other, "proj")).toBe("astra");
-      expect(await preview(undefined, "proj")).toBe("astra");
+      expect(await preview(other, "proj", true)).toBe("astra");
+      expect(await preview(undefined, "proj", true)).toBe("astra");
       expect(await read("?roomId=proj")).toBe("astra");
     } finally {
       rmSync(home, { recursive: true, force: true });

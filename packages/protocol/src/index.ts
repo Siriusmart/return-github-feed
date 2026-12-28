@@ -3050,6 +3050,8 @@ export const localAgentModelsResponseSchema = z.object({
   configurationChanged: z.boolean().optional(),
   /** 当前配置没有指定模型，目录读取不完整，不能沿用上一次的默认模型。 */
   defaultModelUnknown: z.boolean().optional(),
+  /** 接入时房间工作区不可用，改按成员目录读取，不与其他回退目录共享。 */
+  roomWorkspaceUnavailable: z.boolean().optional(),
   /** 全局 Codex 列表读完时的 model 字段。null 表示沿用 CLI 默认，和列表中 isDefault 的模型名不同。 */
   configuredModel: z.string().nullable().optional(),
   /**

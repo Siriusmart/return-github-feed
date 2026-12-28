@@ -42,6 +42,7 @@ import {
   effortLabel,
   effortModelId,
   fitEffort,
+  fitEffortOnModelChange,
   missingDefaultLevels,
   preserveModelEfforts,
 } from "./model-picker";
@@ -81,8 +82,12 @@ type ModelSnapshot = {
 
 type UndoEffort = { edit: number; effort: string };
 
-type ModelRequest = {
+type ModelSource = {
+  // 同一项目共用校验结果。origin 还区分项目目录不可用时各行的回退目录。
   scope: string;
+  origin: string;
+};
+type ModelRequest = ModelSource & {
   sequence: number;
   result?: Promise<LocalAgentModelsResponse>;
   snapshot?: ModelSnapshot | undefined;
@@ -92,7 +97,7 @@ type ModelRequest = {
 };
 type UpdateModelRequest = (
   id: number,
-  request: Pick<ModelRequest, "scope" | "result">,
+  request: ModelSource & Pick<ModelRequest, "result">,
   response?: { sequence: number; data: LocalAgentModelsResponse },
 ) => void;
 
@@ -106,9 +111,11 @@ type Draft = {
   identity: string;
   model: string;
   effort: string;
+  // 为当前模型手选的档位与从另一个模型自动带入的档位分别处理。
+  carriedEffort?: boolean;
   modelEdit: number;
   modelRequest?: ModelRequest | undefined;
-  modelScope?: string;
+  modelOrigin?: string;
   modelReset?: boolean;
   profileId: string;
   hiveTools?: "full" | "compact";
@@ -144,9 +151,11 @@ function refitDraft(row: Draft): Draft {
   const data = row.modelRequest?.snapshot?.data;
   if (!data || !row.effort || row.modelRequest?.result) return row;
   const effort =
-    data.efforts.length && !missingDefaultLevels(data, row.model)
-      ? fitEffort(data, row.model, row.effort)
-      : "";
+    !data.efforts.length || missingDefaultLevels(data, row.model)
+      ? ""
+      : row.carriedEffort
+        ? fitEffortOnModelChange(data, row.model, row.effort, true)
+        : fitEffort(data, row.model, row.effort);
   return effort === row.effort ? row : { ...row, effort };
 }
 
@@ -178,11 +187,12 @@ function pendingAfter(rows: Draft[], scope: string, sequence: number) {
   );
 }
 
-function latestSnapshot(rows: Draft[], scope: string) {
+function latestSnapshot(rows: Draft[], { scope, origin }: ModelSource) {
   let latest: ModelSnapshot | undefined;
   for (const { modelRequest } of rows) {
     if (modelRequest?.scope !== scope) continue;
     const { snapshot } = modelRequest;
+    if (snapshot?.data.roomWorkspaceUnavailable && modelRequest.origin !== origin) continue;
     if (snapshot && (!latest || snapshot.sequence > latest.sequence)) latest = snapshot;
   }
   return latest;
@@ -198,12 +208,30 @@ function confirmedDefault(data: LocalAgentModelsResponse | undefined) {
   );
 }
 
+function offlinePreview(data: LocalAgentModelsResponse) {
+  return (
+    !!data.error &&
+    !data.configurationChanged &&
+    !data.defaultModelUnknown &&
+    !data.cliEffort &&
+    !data.models.length
+  );
+}
+
 function mergePreview(
   previous: ModelSnapshot | undefined,
   sequence: number,
   data: LocalAgentModelsResponse,
   lastConflict: number,
 ): ModelSnapshot {
+  // 纯断网继续沿用上次的实际目录。房间目录消失或恢复后则不能拼接两个目录的预设。
+  const offline = offlinePreview(data);
+  if (offline && previous?.data.roomWorkspaceUnavailable)
+    data = { ...data, roomWorkspaceUnavailable: true };
+  if (previous && !!previous.data.roomWorkspaceUnavailable !== !!data.roomWorkspaceUnavailable) {
+    if (sequence < previous.sequence) return previous;
+    previous = undefined;
+  }
   if (previous && sequence < previous.sequence) {
     // 迟到的结果只能补同一模型缺少的档位，不能换掉较新列表的默认标记和 CLI 配置。
     if (!previous.data.error || previous.data.configurationChanged) return previous;
@@ -228,13 +256,6 @@ function mergePreview(
     }
     return { ...previous, data: { ...previous.data, models: [...models.values()] }, levels };
   }
-  // 彻底断网时没有读到新配置，不应使仍在等待的有效请求失效。
-  const offline =
-    data.error &&
-    !data.configurationChanged &&
-    !data.defaultModelUnknown &&
-    !data.cliEffort &&
-    !data.models.length;
   let merged = preserveModelEfforts(previous?.data, data);
   // 创建时已确认配置变动。直到同一次读取给出当前 CLI 配置和默认档位，不能把
   // 断网时的通用档位、迟到的目录和另一次读到的模型名拼成有效预览。
@@ -291,9 +312,15 @@ function modelContext(
       ? current
       : undefined);
   const fallback = project && draft.access !== "read-only" ? cwd.trim() : "";
-  const scope = JSON.stringify([provider, source, revision, fallback, roomId, room?.workspace]);
+  const origin = JSON.stringify([provider, source, revision, fallback, roomId, room?.workspace]);
+  // 房间项目优先于成员目录。权限变化要重置这一行，但不应隔离同项目其他行的档位校验。
+  const scope =
+    provider === "codex" && room?.workspace
+      ? JSON.stringify([provider, source, revision, room.workspace])
+      : origin;
   return {
     scope,
+    origin,
     roomId,
     // 正常预览要区分目录不可用时的回退路径。冲突则要清掉同一房间项目下所有权限的旧预览。
     projectKey: room?.workspace || (roomId && !room ? roomId : scope),
@@ -328,6 +355,7 @@ function launchModelError(
 
 function LaunchModels({
   scope,
+  origin,
   roomId,
   local,
   provider,
@@ -340,6 +368,7 @@ function LaunchModels({
   waitForRefresh,
 }: {
   scope: string;
+  origin: string;
   roomId: string | undefined;
   local: LocalAgentsState;
   provider: LocalAgentProvider;
@@ -347,7 +376,7 @@ function LaunchModels({
   profileId?: string;
   cwd: string | undefined;
   disabled: boolean;
-  onChange: (model: string, effort: string) => void;
+  onChange: (model: string, effort: string, carried: boolean) => void;
   updateModelRequest: UpdateModelRequest;
   waitForRefresh: boolean;
 }) {
@@ -382,7 +411,7 @@ function LaunchModels({
       source: "preset" as const,
       error: t("无法读取列表，可手动输入模型。"),
     }));
-    updateModelRequest(draft.id, { scope, result });
+    updateModelRequest(draft.id, { scope, origin, result });
   };
   return (
     <>
@@ -392,7 +421,13 @@ function LaunchModels({
           aria-labelledby={id}
           value={draft.model}
           disabled={disabled}
-          onChange={(model) => onChange(model, draft.effort)}
+          onChange={(model) => {
+            if (model.trim() === draft.model.trim()) return;
+            const previous = request?.snapshot?.data;
+            const perModel =
+              provider === "codex" || !!previous?.models.some((item) => item.efforts);
+            onChange(model, draft.effort, !!draft.effort && perModel);
+          }}
           onOpen={load}
           loading={loading}
           filter
@@ -431,13 +466,13 @@ function LaunchModels({
         <div className="launch-field launch-effort" role="group" aria-labelledby={effortId}>
           <span id={effortId}>{t("思考强度")}</span>
           <EffortPicker
-            key={missingLevels ? scope + ":unconfirmed" : scope}
+            key={missingLevels ? origin + ":unconfirmed" : origin}
             model={draft.model}
             data={data}
             value={draft.effort}
             onOpen={load}
             disabled={disabled || missingLevels}
-            onChange={(effort) => onChange(draft.model, effort)}
+            onChange={(effort) => onChange(draft.model, effort, false)}
           />
         </div>
       )}
@@ -577,7 +612,7 @@ function DraftFields({
   const choices = agentAccessOptions.filter((item) => !writableOnly || item.id !== "read-only");
   const access = draft.access;
   const workingDir = !access || access === "read-only" ? undefined : cwd.trim() || undefined;
-  const { scope, roomId, previewName } = preview;
+  const { scope, origin, roomId, previewName } = preview;
   const profileId = profiles?.hiveDefault ? draft.profileId : undefined;
   const currentNeedsLogin = Boolean(
     profiles?.hiveDefault && needsClaudeLogin(profiles, draft.profileId),
@@ -653,6 +688,7 @@ function DraftFields({
         )}
         <LaunchModels
           scope={scope}
+          origin={origin}
           roomId={roomId}
           updateModelRequest={updateModelRequest}
           waitForRefresh={waitForRefresh}
@@ -662,11 +698,12 @@ function DraftFields({
           provider={provider}
           local={local}
           {...(profileId ? { profileId } : {})}
-          onChange={(model, effort) =>
+          onChange={(model, effort, carriedEffort) =>
             edit({
               model,
               effort,
-              modelScope: scope,
+              carriedEffort,
+              modelOrigin: origin,
               modelReset: false,
             })
           }
@@ -1064,9 +1101,12 @@ function LaunchForm({
   const checkModel = (d: Draft): Draft => {
     if (profileLoading || profileError) return d;
     if (d.access !== "read-only" && d.cwd === undefined && !defaultDir) return d;
-    const { scope } = previewOf(d);
-    if (d.modelRequest && d.modelRequest.scope !== scope) d = { ...d, modelRequest: undefined };
-    if ((d.model || d.effort) && d.modelScope && d.modelScope !== scope)
+    const { scope, origin } = previewOf(d);
+    // 切权限时这一行重选，原请求仍要为同一项目的其他行完成校验。
+    const request = d.modelRequest;
+    if (request && request.origin !== origin && !(request.result && request.scope === scope))
+      d = { ...d, modelRequest: undefined };
+    if ((d.model || d.effort) && d.modelOrigin && d.modelOrigin !== origin)
       return { ...d, model: "", effort: "", modelReset: true };
     return rows.some((other) => other.modelRequest?.scope === scope && other.modelRequest.result)
       ? d
@@ -1075,11 +1115,11 @@ function LaunchForm({
   // 同一项目和配置的列表适用于整批，按各自选的模型校验。用请求顺序挡住迟到的旧结果。
   const updateModelRequest = useCallback<UpdateModelRequest>(
     (id, request, response) => {
-      const { scope } = request;
+      const { scope, origin } = request;
       if (!response) {
         const order = ++checks.current.sequence;
         setRows((rows) => {
-          const snapshot = latestSnapshot(rows, scope);
+          const snapshot = latestSnapshot(rows, request);
           return rows.map((row) =>
             row.id === id
               ? { ...row, modelRequest: { ...request, sequence: order, snapshot } }
@@ -1090,14 +1130,14 @@ function LaunchForm({
       }
       const { data, sequence } = response;
       const { invalidated, lastConflict } = checks.current;
+      const key = data.roomWorkspaceUnavailable ? origin : scope;
       if (data.configurationChanged)
-        invalidated.set(scope, Math.max(invalidated.get(scope) ?? 0, sequence));
-      const invalidatedAt = invalidated.get(scope) ?? 0;
+        invalidated.set(key, Math.max(invalidated.get(key) ?? 0, sequence));
       setRows((rows) => {
         const source = rows.find((row) => row.id === id)?.modelRequest;
         if (!source || source.result !== request.result) return rows;
         const snapshot = mergePreview(
-          latestSnapshot(rows, scope),
+          latestSnapshot(rows, request),
           source.sequence,
           data,
           lastConflict,
@@ -1117,6 +1157,20 @@ function LaunchForm({
         const next = rows.map((row) => {
           const current = row.modelRequest;
           if (current?.scope !== scope) return row;
+          if (current.origin !== origin) {
+            // 回退目录只能校验自己的选择。另一行断网或返回旧结果也不能抹掉已经确认的回退配置。
+            if (snapshot.data.roomWorkspaceUnavailable) return row;
+            const prior = current.snapshot;
+            if (
+              prior?.data.roomWorkspaceUnavailable &&
+              (offlinePreview(data) || prior.sequence > sequence)
+            )
+              return row;
+          }
+          const invalidatedAt = Math.max(
+            invalidated.get(scope) ?? 0,
+            invalidated.get(current.origin) ?? 0,
+          );
           const pending =
             current.result &&
             current.result !== source.result &&
@@ -1133,7 +1187,7 @@ function LaunchForm({
                   : row.effort,
             modelRequest: pending
               ? { ...current, snapshot }
-              : { scope, sequence: snapshot.sequence, snapshot },
+              : { scope, origin: current.origin, sequence: snapshot.sequence, snapshot },
           };
         });
         if (next.some((row) => row.modelRequest?.scope === scope && row.modelRequest.result))
@@ -1309,7 +1363,7 @@ function LaunchForm({
     if (!removed) return;
     const rows = drafts.map((d) => ({ ...d, open: false }));
     const old = removed.row.modelRequest;
-    const latest = old && latestSnapshot(rows, old.scope);
+    const latest = old && latestSnapshot(rows, old);
     // 即使移除期间已经返回，恢复后也要接收原请求。其他行的请求可能仍在等待或只读到了模型名。
     const modelRequest =
       old && latest && latest.sequence >= (old.snapshot?.sequence ?? 0)
@@ -1321,7 +1375,12 @@ function LaunchForm({
       open: true,
       effort:
         modelRequest?.snapshot?.data.configurationChanged ||
-        (old && removed.row.modelEdit < (checks.current.invalidated.get(old.scope) ?? 0))
+        (old &&
+          removed.row.modelEdit <
+            Math.max(
+              checks.current.invalidated.get(old.scope) ?? 0,
+              checks.current.invalidated.get(old.origin) ?? 0,
+            ))
           ? ""
           : removed.row.effort,
     });
@@ -1373,7 +1432,7 @@ function LaunchForm({
         modelRequest?.result &&
         drafts.some(
           (other) =>
-            other.modelScope === modelRequest.scope &&
+            previewOf(other).scope === modelRequest.scope &&
             (other.effort || effortToRecheck(other, modelRequest)),
         ),
     )
