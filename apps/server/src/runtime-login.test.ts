@@ -39,6 +39,27 @@ describe("RuntimeLoginManager concurrency and lifecycle", () => {
     vi.useRealTimers();
   });
 
+  it("never accepts stale credentials when explicit reauthentication fails", async () => {
+    const child = new FakeChild();
+    const onSucceeded = vi.fn();
+    const manager = new RuntimeLoginManager({
+      prepare: async () => SPEC,
+      checkLogin: async () => "yes",
+      spawn: () => child,
+      graceMs: 0,
+      onSucceeded,
+    });
+    try {
+      expect((await manager.start("claude", { reauthenticate: true })).state).toBe("pending");
+      for (let i = 0; i < 2; i++) expect((await manager.status("claude")).state).toBe("pending");
+      child.emit("exit", 1, null);
+      expect((await manager.status("claude")).state).toBe("failed");
+      expect(onSucceeded).not.toHaveBeenCalled();
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it("shares a single in-flight start across concurrent calls without leaking processes", async () => {
     const prep = deferred<RuntimeLoginLaunchSpec>();
     const children: FakeChild[] = [];

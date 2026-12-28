@@ -1,6 +1,6 @@
 import type { AgentRoomScope } from "@superhive/protocol";
 import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
-import { PLUGIN_ACCEPT } from "@superhive/protocol";
+import { PLUGIN_ACCEPT, runtimeLoginRecoverySchema } from "@superhive/protocol";
 import type { PluginApproval, PluginRoomOption } from "./plugin-access";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeServerPayload, serverError } from "./server-text";
@@ -85,6 +85,7 @@ import type {
   UpdateRuntimeCredentialsRequest,
   CreateRuntimeProfileRequest,
   RuntimeLoginResponse,
+  RuntimeLoginRecovery,
   RuntimeProfiles,
   SwitchRuntimeProfileRequest,
   UpdateRuntimeProfileRequest,
@@ -484,12 +485,16 @@ export type LocalAgentsState = {
     provider: RuntimeCredentialProvider,
     ids: string[],
   ): Promise<RuntimeProfilesResult>;
+  runtimeLoginRecovery(
+    provider: "claude" | "codex",
+    agentId: string,
+  ): Promise<RuntimeLoginRecovery>;
   /** 在这台电脑上开终端运行登录命令 */
   openRuntimeLogin(provider: RuntimeCredentialProvider): Promise<void>;
   /** 在这台电脑上后台启动浏览器登录（目前仅 Claude Code 官方订阅） */
   startRuntimeLogin(
     provider: RuntimeCredentialProvider,
-    options?: { reopen?: boolean },
+    options?: { reopen?: boolean; reauthenticate?: boolean },
   ): Promise<RuntimeLoginResponse>;
   /** 查询后台浏览器登录进度 */
   runtimeLoginStatus(provider: RuntimeCredentialProvider): Promise<RuntimeLoginResponse>;
@@ -1904,6 +1909,18 @@ export function useLocalAgents(
       }),
     [profilesRequest],
   );
+  const runtimeLoginRecovery = useCallback(
+    async (provider: "claude" | "codex", agentId: string) => {
+      const response = await request(
+        `/api/local/runtime-config/${provider}/login-recovery/${encodeURIComponent(agentId)}`,
+        {
+          cache: "no-store",
+        },
+      );
+      return runtimeLoginRecoverySchema.parse(await response.json());
+    },
+    [request],
+  );
   const openRuntimeLogin = useCallback(
     async (provider: RuntimeCredentialProvider) => {
       await request(`/api/local/runtime-config/${provider}/login`, { method: "POST" });
@@ -1911,7 +1928,10 @@ export function useLocalAgents(
     [request],
   );
   const startRuntimeLogin = useCallback(
-    async (provider: RuntimeCredentialProvider, options?: { reopen?: boolean }) => {
+    async (
+      provider: RuntimeCredentialProvider,
+      options?: { reopen?: boolean; reauthenticate?: boolean },
+    ) => {
       const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
         method: "POST",
         cache: "no-store",
@@ -2232,6 +2252,7 @@ export function useLocalAgents(
     deleteRuntimeProfile,
     switchRuntimeProfile,
     importCcSwitchProviders,
+    runtimeLoginRecovery,
     openRuntimeLogin,
     startRuntimeLogin,
     runtimeLoginStatus,

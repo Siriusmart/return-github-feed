@@ -55,6 +55,7 @@ type Entry = {
   session: RuntimeLoginSession;
   child?: RuntimeLoginChild | undefined;
   timer?: ReturnType<typeof setTimeout> | undefined;
+  waitForExit?: boolean;
   loggedInSeenAt?: number | undefined;
   inFlight?: Promise<RuntimeLoginSession> | undefined;
 };
@@ -175,7 +176,7 @@ export class RuntimeLoginManager {
 
   start(
     provider: "claude",
-    options: { reopen?: boolean | undefined } = {},
+    options: { reopen?: boolean | undefined; reauthenticate?: boolean | undefined } = {},
   ): Promise<RuntimeLoginSession> {
     if (this.disposed) {
       return Promise.resolve({ provider, state: "cancelled", finishedAt: this.stamp() });
@@ -217,7 +218,9 @@ export class RuntimeLoginManager {
       const logged = await this.checkLogin(provider).catch(() => "no" as const);
       if (!isActive()) return currentSnapshot();
 
-      if (logged === "yes") {
+      // 旧凭据可能仍在磁盘上。强制重新登录时等 CLI 确认成功退出，不能用这份记录提前结束它。
+      entry.waitForExit = Boolean(options.reauthenticate && logged !== "no");
+      if (logged === "yes" && !options.reauthenticate) {
         entry.inFlight = undefined;
         entry.session = {
           provider,
@@ -341,7 +344,7 @@ export class RuntimeLoginManager {
   async status(provider: "claude"): Promise<RuntimeLoginSession> {
     const entry = this.entries.get(provider);
     if (!entry) return { provider, state: "idle" };
-    if (entry.session.state === "pending" && !entry.inFlight) {
+    if (entry.session.state === "pending" && !entry.inFlight && !entry.waitForExit) {
       const gen = entry.gen;
       const login = await this.checkLogin(provider).catch(() => "no" as const);
       if (

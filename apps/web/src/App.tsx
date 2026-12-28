@@ -4110,6 +4110,19 @@ export function App({
   const diagnosticsActions: DiagnosticsActions = {
     report: (target) => setFeedbackView({ target }),
     ...(local.enabled ? { openProxySettings } : {}),
+    ...(isOwner && !guest && local.enabled && local.canManage
+      ? {
+          managedAgentFor: (invocation: Invocation) => {
+            const member = participants.find((item) => item.id === invocation.agentId);
+            const agent = localAgentFor(invocation.agentName);
+            return invocation.roomId === currentRoomId &&
+              agent &&
+              matchesLocalMember(member, agent, currentRoomId)
+              ? agent
+              : undefined;
+          },
+        }
+      : {}),
     ...(local.enabled && local.canManage
       ? {
           local: { ...local, agents: roomLocalAgents },

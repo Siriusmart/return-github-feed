@@ -398,6 +398,7 @@ export function InvocationDetails({
             provider={provider}
             agentName={invocation.agentName}
             invocation={invocation}
+            onSource={onSource && navigate(onSource)}
             leave={onClose}
           />
         )}
