@@ -1,5 +1,5 @@
 import { GithubMark, GithubConnector, useGithubConnections } from "./github-connector";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   MAIL_CHANNELS,
   MAIL_PRESETS,
@@ -31,7 +31,7 @@ import { Button, IconButton } from "./button";
 import { confirmAction } from "./confirm-dialog";
 import { messageTimeLabel, useTimeOptions, type TimeOptions } from "./message-time";
 import { ActivityFacts } from "./activity-facts";
-import { returnFocus } from "./focus-return";
+import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import { Pressable } from "./pressable";
 
 function BackGlyph() {
@@ -308,7 +308,13 @@ export function ConnectorsDialog({
   // 打开时焦点进搜索框，关上后回到打开它的按钮（侧栏「连接器」）；Esc 关闭，Tab 只在面板里转
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const connectedTab = useRef<HTMLButtonElement>(null);
+  const activeTab = useRef<HTMLButtonElement>(null);
+  const githubTile = useRef<HTMLButtonElement>(null);
+  const retryFocus = useReturnFocusOnClose(!!github.error, () => activeTab.current);
+  const backToTile = useReturnFocusOnClose(
+    detail?.item.kind === "github",
+    () => githubTile.current,
+  );
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     searchRef.current?.focus({ preventScroll: true });
@@ -352,6 +358,11 @@ export function ConnectorsDialog({
   function openDetail(item: CatalogItem) {
     if (item.kind === "mail" && accountsOf(item).length === 0) startForm({ item, form: "connect" });
     else {
+      if (item.kind === "github") {
+        // 入口即将卸载。切回正在断开的仓库时，也要把键盘焦点留在弹窗里。
+        backToTile(item.id);
+        returnFocus(activeTab.current);
+      }
       setError(undefined);
       setDetail({ item });
     }
@@ -496,7 +507,7 @@ export function ConnectorsDialog({
               <Pressable
                 role="tab"
                 key={tab.id}
-                ref={tab.id === "connected" ? connectedTab : undefined}
+                ref={section === tab.id ? activeTab : undefined}
                 aria-selected={section === tab.id}
                 aria-controls="connectors-panel"
                 tabIndex={section === tab.id ? 0 : -1}
@@ -525,18 +536,15 @@ export function ConnectorsDialog({
             ))}
           </nav>
 
-          <div
+          <ConnectorsPanel
             ref={panelRef}
-            id="connectors-panel"
-            className="settings-dialog-content connectors-content"
-            role="tabpanel"
-            aria-label={tabs.find((tab) => tab.id === section)?.label}
+            label={tabs.find((tab) => tab.id === section)?.label}
+            error={github.error}
+            retry={() => {
+              retryFocus("github");
+              void github.reload();
+            }}
           >
-            {github.error && (
-              <p role="alert" className="room-dialog-error">
-                {github.error} <Button onClick={() => void github.reload()}>{t("重试")}</Button>
-              </p>
-            )}
             {error && (
               <p className="room-dialog-error" role="alert">
                 {error}
@@ -630,7 +638,7 @@ export function ConnectorsDialog({
                 <h3 id="connectors-connected-title" className="connectors-title">
                   {t("已连接")}
                 </h3>
-                <GithubConnector github={github} rooms={rooms} connectedTab={connectedTab} />
+                <GithubConnector github={github} rooms={rooms} connectedTab={activeTab} />
                 {connected.length ? (
                   <ul className="im-cards" aria-label={t("已连接的连接器")}>
                     {connected.map(card)}
@@ -658,6 +666,7 @@ export function ConnectorsDialog({
                           return (
                             <li key={item.id}>
                               <Pressable
+                                ref={item.kind === "github" ? githubTile : undefined}
                                 className="connector-tile"
                                 disabled={!available(item)}
                                 onClick={() => openDetail(item)}
@@ -696,8 +705,37 @@ export function ConnectorsDialog({
                 )}
               </>
             )}
-          </div>
+          </ConnectorsPanel>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** 将重试入口留在滚动区上方，不遮住卡片，也不用把用户从列表末尾带回顶部。 */
+function ConnectorsPanel({
+  ref,
+  label,
+  error,
+  retry,
+  children,
+}: {
+  ref: Ref<HTMLDivElement>;
+  label?: string;
+  error?: string;
+  retry: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div id="connectors-panel" className="connectors-panel" role="tabpanel" aria-label={label}>
+      {error && (
+        <div role="alert" className="room-dialog-error github-load-error">
+          <span>{error}</span>
+          <Button onClick={retry}>{t("重试")}</Button>
+        </div>
+      )}
+      <div ref={ref} className="settings-dialog-content connectors-content">
+        {children}
       </div>
     </div>
   );

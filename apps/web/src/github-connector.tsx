@@ -16,10 +16,21 @@ import { serverError } from "./server-text";
 type Room = GithubRoom & { name: string };
 type State = { enabled: boolean; connections: GithubConnection[] };
 type Disconnect = { connection: GithubConnection; index: number; button: HTMLButtonElement };
+type Change =
+  | { method: "POST"; body: { repository: string; rooms: GithubRoom[] } }
+  | { method: "PATCH"; id: string; body: { rooms: GithubRoom[] } }
+  | { method: "DELETE"; id: string };
+
+function message(reason: unknown) {
+  return reason instanceof Error ? reason.message : String(reason);
+}
 
 export function useGithubConnections(base: string, token: string) {
   const [state, setState] = useState<State>();
   const [error, setError] = useState<string>();
+  // 详情和「已连接」共用同一份写入状态。切换页签会卸载原卡片。
+  const [pending, setPending] = useState<Change>();
+  const [disconnectError, setDisconnectError] = useState<{ id: string; message: string }>();
   const request = useCallback(
     async (method: string, id?: string, body?: unknown) => {
       const url = base + "/api/github/connections" + (id ? "/" + encodeURIComponent(id) : "");
@@ -41,29 +52,68 @@ export function useGithubConnections(base: string, token: string) {
 
   // 首次加载可能比保存后的刷新更晚返回，旧列表和旧错误都不能覆盖新结果。
   const latestLoad = useRef(0);
-  const reload = useCallback(async () => {
-    const load = ++latestLoad.current;
-    try {
-      const next = await request("GET");
-      if (load !== latestLoad.current) return;
-      setState(next);
-      setError(undefined);
-    } catch (reason) {
-      if (load === latestLoad.current) setError(String(reason));
-    }
-  }, [request]);
+  const reload = useCallback(
+    async (saved = false) => {
+      const load = ++latestLoad.current;
+      try {
+        const next = await request("GET");
+        if (load !== latestLoad.current) return;
+        setState(next);
+        setError(undefined);
+      } catch (reason) {
+        if (load === latestLoad.current)
+          setError(saved ? t("更改已保存，GitHub 仓库列表刷新失败。") : message(reason));
+      }
+    },
+    [request],
+  );
   useEffect(() => {
     void reload();
   }, [reload]);
 
-  const change = async (method: "POST" | "PATCH" | "DELETE", id?: string, body?: unknown) => {
-    await request(method, id, body);
-    await reload();
+  const change = async (update: Change) => {
+    setPending(update);
+    if (update.method === "DELETE") setDisconnectError(undefined);
+    try {
+      const result = await request(
+        update.method,
+        update.method === "POST" ? undefined : update.id,
+        update.method === "DELETE" ? undefined : update.body,
+      );
+      // 已确认的写入不依赖后续 GET。刷新失败也不能再用撤销前的授权打开表单。
+      setState((current) => {
+        const connections = current?.connections ?? [];
+        const enabled = current?.enabled ?? true;
+        switch (update.method) {
+          case "POST":
+            // 先前的列表请求可能已读到这条新连接。
+            if (!result?.id || connections.some((c) => c.id === result.id)) return current;
+            return { enabled, connections: [...connections, result] };
+          case "PATCH":
+            return {
+              enabled,
+              connections: connections.map((c) =>
+                c.id === update.id ? { ...c, rooms: update.body.rooms } : c,
+              ),
+            };
+          case "DELETE":
+            return { enabled, connections: connections.filter((c) => c.id !== update.id) };
+        }
+      });
+      void reload(true);
+    } catch (reason) {
+      if (update.method !== "DELETE") throw reason;
+      setDisconnectError({ id: update.id, message: message(reason) });
+    } finally {
+      setPending(undefined);
+    }
   };
   return {
     connections: state?.connections ?? [],
     enabled: state?.enabled !== false,
     error,
+    pending,
+    disconnectError,
     change,
     reload,
   };
@@ -87,22 +137,42 @@ export function GithubConnector({
   /** 已连接页没有添加入口，最后一张卡片移除后回到页签。 */
   connectedTab?: RefObject<HTMLButtonElement | null>;
 }) {
-  const [editing, setEditing] = useState<GithubConnection | "new" | undefined>();
+  const [editingId, setEditingId] = useState<string>();
+  const editing = editingId === "new" ? "new" : github.connections.find((c) => c.id === editingId);
   const [repository, setRepository] = useState("");
-  const [selected, setSelected] = useState<GithubRoom[]>([]);
+  // 重试加载时只保留用户在这次编辑中改过的选项，其余跟随最新授权。
+  const [changes, setChanges] = useState(new Map<string, GithubRoom | null>());
+  const selected =
+    editing && editing !== "new" ? editing.rooms.filter((r) => !changes.has(r.id)) : [];
+  for (const room of changes.values()) if (room) selected.push(room);
   const [roomQuery, setRoomQuery] = useState("");
   const openers = useRef(new Map<string, HTMLButtonElement>());
-  const openedFrom = useReturnFocusOnClose(!!editing, (key) => openers.current.get(key));
+  const openedFrom = useReturnFocusOnClose(
+    !!editing,
+    (key) => openers.current.get(key) ?? openers.current.get("new") ?? connectedTab?.current,
+  );
   const opener = (key: string) => (button: HTMLButtonElement | null) => {
     if (button) openers.current.set(key, button);
     else openers.current.delete(key);
   };
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ message: string; connectionId?: string }>();
+  const busy = !!github.pending;
+  const disconnectingId = github.pending?.method === "DELETE" ? github.pending.id : undefined;
+  const [error, setError] = useState<string>();
+  const submitRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    // 请求期间表单控件被禁用。若用户没有主动移走焦点，失败后可直接重试。
+    if (error && !busy && document.activeElement === document.body) returnFocus(submitRef.current);
+  }, [busy, error]);
   const alertRef = useRef<HTMLParagraphElement>(null);
   const afterDisconnect = useRef<Disconnect | null>(null);
   useLayoutEffect(() => {
-    if (busy || !afterDisconnect.current) return;
+    if (busy) return;
+    if (!afterDisconnect.current) {
+      // 从另一页进入时，原按钮已被卸载。只在焦点仍留在页签时滚到出错的卡片。
+      if (document.activeElement?.getAttribute("role") === "tab")
+        alertRef.current?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
     const { button, index } = afterDisconnect.current;
     afterDisconnect.current = null;
     // 等待期间用户已移到别处时，保留新焦点和滚动位置。
@@ -114,20 +184,21 @@ export function GithubConnector({
       const next = github.connections[Math.min(index, github.connections.length - 1)];
       returnFocus(openers.current.get(next?.id ?? "new") ?? connectedTab?.current);
     }
-  }, [busy, error, github.connections, connectedTab]);
+  }, [busy, github.disconnectError, github.connections, connectedTab]);
 
   if (connectedTab && github.connections.length === 0) return null;
   const adding = editing === "new";
   const valid = githubRepositorySchema.safeParse(repository).success;
   const start = (connection?: GithubConnection) => {
     openedFrom(connection?.id ?? "new");
-    setEditing(connection ?? "new");
+    setEditingId(connection?.id ?? "new");
     setRoomQuery("");
     setRepository(connection?.repository ?? "");
-    setSelected(connection?.rooms ?? []);
+    setChanges(new Map());
     setError(undefined);
   };
   const save = async (disconnect?: Disconnect) => {
+    if (busy) return;
     if (
       disconnect &&
       !(await confirmAction({
@@ -142,21 +213,19 @@ export function GithubConnector({
     )
       return;
     if (disconnect) afterDisconnect.current = disconnect;
-    setBusy(true);
     setError(undefined);
     try {
-      if (disconnect) await github.change("DELETE", disconnect.connection.id);
+      if (disconnect) await github.change({ method: "DELETE", id: disconnect.connection.id });
       else if (editing === "new")
-        await github.change("POST", undefined, { repository: repository.trim(), rooms: selected });
-      else if (editing) await github.change("PATCH", editing.id, { rooms: selected });
-      setEditing(undefined);
+        await github.change({
+          method: "POST",
+          body: { repository: repository.trim(), rooms: selected },
+        });
+      else if (editing)
+        await github.change({ method: "PATCH", id: editing.id, body: { rooms: selected } });
+      setEditingId(undefined);
     } catch (reason) {
-      setError({
-        message: reason instanceof Error ? reason.message : String(reason),
-        connectionId: disconnect?.connection.id,
-      });
-    } finally {
-      setBusy(false);
+      setError(message(reason));
     }
   };
   const match = (r: GithubRoom, room: GithubRoom) =>
@@ -175,11 +244,6 @@ export function GithubConnector({
         (room) => room.name.toLowerCase().includes(query) || room.id.toLowerCase().includes(query),
       )
     : roomOptions;
-  const failure = error && (
-    <p ref={alertRef} role="alert" className="room-dialog-error">
-      {error.message}
-    </p>
-  );
   return (
     <div className="connector-accounts">
       {!connectedTab && !editing && (
@@ -202,7 +266,7 @@ export function GithubConnector({
             <label>
               <span>{t("公开仓库")}</span>
               <Input
-                autoFocus={adding}
+                autoFocus
                 readOnly={!adding}
                 autoComplete="off"
                 spellCheck={false}
@@ -253,23 +317,23 @@ export function GithubConnector({
                   <Checkbox
                     checked={selected.some((r) => match(r, room))}
                     disabled={busy}
-                    onChange={(event) =>
-                      setSelected(
-                        event.target.checked
-                          ? [
-                              ...selected.filter((r) => r.id !== room.id),
-                              { id: room.id, createdAt: room.createdAt },
-                            ]
-                          : selected.filter((r) => !match(r, room)),
-                      )
-                    }
+                    onChange={(event) => {
+                      const { id, createdAt } = room;
+                      setChanges(
+                        new Map(changes).set(id, event.target.checked ? { id, createdAt } : null),
+                      );
+                    }}
                   />
                   {room.name}
                 </label>
               ))}
             </div>
           </div>
-          {failure || (
+          {error ? (
+            <p role="alert" className="room-dialog-error">
+              {error}
+            </p>
+          ) : (
             <p className="connectors-empty">
               {!adding
                 ? t("移除房间会停止该房间的跟踪，重新授权不会恢复。")
@@ -282,13 +346,14 @@ export function GithubConnector({
             <Button
               disabled={busy}
               onClick={() => {
-                setEditing(undefined);
+                setEditingId(undefined);
                 setError(undefined);
               }}
             >
               {t("取消")}
             </Button>
             <Button
+              ref={submitRef}
               type="submit"
               variant="primary"
               loading={busy}
@@ -323,15 +388,29 @@ export function GithubConnector({
                       size="sm"
                       tone="danger"
                       aria-disabled={busy}
+                      aria-label={t("断开")}
+                      onFocus={(event) => {
+                        // 切换页签后用户仍可以用键盘聚焦正在断开的卡片。
+                        if (disconnectingId === connection.id)
+                          afterDisconnect.current = {
+                            connection,
+                            index,
+                            button: event.currentTarget,
+                          };
+                      }}
                       onClick={(event) => {
                         if (!busy) void save({ connection, index, button: event.currentTarget });
                       }}
                     >
-                      {t("断开")}
+                      {disconnectingId === connection.id ? t("断开中…") : t("断开")}
                     </Button>
                   </div>
                 </div>
-                {error?.connectionId === connection.id && failure}
+                {github.disconnectError?.id === connection.id && (
+                  <p ref={alertRef} role="alert" className="room-dialog-error">
+                    {github.disconnectError.message}
+                  </p>
+                )}
                 <div className="mail-rooms" role="group" aria-label={t("可用房间")}>
                   {connection.rooms.length ? (
                     connection.rooms.map((r) => (

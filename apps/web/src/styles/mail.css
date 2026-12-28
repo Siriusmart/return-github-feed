@@ -247,7 +247,24 @@
   font-size: var(--text-xs);
 }
 
+.connectors-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.github-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 16px 0;
+  overflow-wrap: anywhere;
+}
+
 .connectors-content {
+  flex: 1;
   display: grid;
   align-content: start;
   gap: 22px;

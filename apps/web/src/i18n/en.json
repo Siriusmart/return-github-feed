@@ -730,6 +730,8 @@
   "文件": "Files",
   "文件太大或空间已满": "File too large or storage full",
   "断开": "Disconnect",
+  "断开中…": "Disconnecting…",
+  "更改已保存，GitHub 仓库列表刷新失败。": "Changes saved. Couldn't refresh the GitHub repository list.",
   "新建房间": "New room",
   "新消息提示音": "New message sound",
   "新话题": "New topic",
