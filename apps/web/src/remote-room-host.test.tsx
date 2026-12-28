@@ -445,6 +445,57 @@ describe("用本机界面看别人的房间", () => {
     delete (Element.prototype as Partial<Element>).scrollIntoView;
   });
 
+  it("3D 房间的远端工位和讨论桌都遵守未知消息类型的展示限制", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const start = message("general", 1, "开始讨论");
+      const agents = ["Bee", "Pollen"].map((username, i) => ({
+        ...person("general", username),
+        id: "bee-" + i,
+        type: "agent",
+      }));
+      const unknown = message("general", 2, "新版正文", {
+        senderId: agents[0]!.id,
+        senderName: "Bee",
+        senderType: "agent",
+        kind: "hologram",
+        traceId: start.traceId,
+      });
+      const { socket, container } = await open({}, [start, unknown]);
+      act(() => {
+        for (const agent of agents) {
+          socket.receive({ type: "presence.changed", participant: agent });
+          socket.receive({
+            type: "invocation.updated",
+            invocation: {
+              id: "task-" + agent.id,
+              agentId: agent.id,
+              agentName: agent.username,
+              roomId: "general",
+              messageId: start.id,
+              status: "running",
+              requesterName: "小明",
+              requesterType: "human",
+              attempts: 1,
+              createdAt: start.createdAt,
+              updatedAt: start.createdAt,
+            },
+          });
+        }
+      });
+      expect(timeline().getByText("这条消息要新版 SuperHive 才能看")).toBeTruthy();
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      const station = await screen.findByRole("button", { name: /查看 Bee 的输出/ });
+      expect(container.querySelectorAll(".office-meeting .office-screen")).toHaveLength(2);
+      expect(container.querySelector(".office-speech")).toBeNull();
+      fireEvent.click(station);
+      expect(screen.getByRole("dialog").textContent).not.toContain("新版正文");
+      expect(screen.getByText("（暂无输出）")).toBeTruthy();
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
   it("切到 3D 房间不把遮住的新消息记已读，返回对话流再更新", async () => {
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {

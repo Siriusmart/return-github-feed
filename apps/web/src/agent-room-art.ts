@@ -2,7 +2,7 @@ import type { Seat } from "./agent-room-state";
 
 // 一把椅子一个局部坐标系。x 跨过桌面，y 朝座位前方，z 是距地高度。
 // 正交相机下平行线不汇聚，三面用各自的基向量画，照明、遮挡顺序在建模时确定。
-// 这样显示器、键盘和机器人的大小不受房间人数影响，也不需要常驻 WebGL 上下文。
+// 这样显示器、键盘和蜜蜂的大小不受房间人数影响，也不需要常驻 WebGL 上下文。
 type Brush = CanvasRenderingContext2D;
 type Ink = string | CanvasGradient;
 
@@ -78,43 +78,247 @@ function model(c: Brush, yaw: number) {
   return { face, box };
 }
 
-const accents = ["#ef824f", "#38bbaf", "#6d99fc", "#aa87eb", "#e99a27", "#e77895", "#6aba6d"];
+const accents = ["#ec6546", "#14ac9f", "#548af5", "#915cec", "#10acbb", "#f95b89", "#55b749"];
 function seedOf(name: string) {
   let seed = 0;
   for (const ch of name) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
   return seed;
 }
 
-function plant(c: Brush, x: number, y: number, scale: number) {
+const ink = "#36241c";
+
+function hex(c: Brush, x: number, y: number, w: number, h: number, color: Ink) {
+  c.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const a = (Math.PI * i) / 3;
+    c.lineTo(x + w * Math.cos(a), y + h * Math.sin(a));
+  }
+  c.closePath();
+  c.fillStyle = color;
+  c.fill();
+}
+
+function flower(c: Brush, x: number, y: number, r: number, color: string) {
+  for (let i = 0; i < 6; i++) {
+    const a = (Math.PI * i) / 3;
+    oval(c, x + r * Math.cos(a), y + r * Math.sin(a), r * 0.86, r * 0.61, color, a);
+  }
+  oval(c, x, y, r * 0.78, r * 0.78, "#e9890a");
+  oval(c, x, y - 1, r * 0.6, r * 0.6, "#ffdc53");
+}
+
+function jar(c: Brush, x: number, y: number) {
+  oval(c, x, y, 12, 3, "#6a351d4d");
+  tile(c, x - 9, y - 17, 18, 17, shade(c, y - 17, 17, "#ffee89", "#b95211"), 5);
+  tile(c, x - 8, y - 19, 16, 5, "#8d4524", 2);
+  oval(c, x, y - 19, 8, 2, "#ffcc88");
+  tile(c, x - 7, y - 13, 2, 9, "#fffbdabf", 1);
+  hex(c, x + 1, y - 8, 5, 5, "#fff0b4");
+}
+
+// 翅膀以胸部为轴，脸随身体倾斜，触角、护目镜和耳机跟随头部。
+function bee(
+  c: Brush,
+  seed: number,
+  mode: Seat["mode"],
+  speaker: boolean,
+  time: number,
+  flight: number,
+) {
+  const idle = mode === "lounge";
+  const asleep = mode === "offline";
+  const accent = accents[Math.floor(seed / 7) % accents.length]!;
+  const phase = time + (seed % 59);
+  const lift = idle
+    ? 1.75 - flight * (1.36 + Math.sin(phase * 2.75))
+    : speaker
+      ? Math.sin(phase * 6) * 0.5
+      : 0;
+  const beat = Math.sin(phase * 18);
   c.save();
-  c.translate(x, y);
-  c.scale(scale, scale);
-  shadow(c, 2, 0, 30, 8);
-  tile(c, -13, -24, 26, 24, shade(c, -24, 24, "#acb6b5", "#fdf6e9"), 6);
-  oval(c, 0, -23, 14, 5, "#fff9ed");
-  oval(c, 0, -23, 11, 3.5, "#624736");
-  for (let i = -2; i <= 2; i++) {
+  c.translate(idle ? Math.sin(phase * 1.45) * 8 * flight : 0, lift * 5);
+  c.rotate(asleep ? -0.2 : idle ? -0.11 + 0.065 * Math.sin(phase * 3) : speaker ? lift * 0.13 : 0);
+  for (const side of [-1, 1]) {
     c.save();
-    c.translate(0, -24);
-    c.rotate(i * 0.54);
-    const h = 24 - Math.abs(i) * 4;
-    oval(c, 0, -h, 8, h, i % 2 ? "#197967" : "#37a979");
-    oval(c, 2, -h - 3, 4.5, h - 3, i % 2 ? "#48ba82" : "#7ccf84");
+    c.translate(0, 11);
+    c.scale(side, 1);
+    c.rotate(asleep ? 0.52 : idle ? 0.12 + flight * (beat * 0.42 - 0.23) : -0.12);
+    oval(c, 26, -6, 22, 10, "#4b7e9c", -0.55);
+    oval(c, 26, -7, 21, 9, shade(c, -19, 21, "#ffffff", "#a6f2ff"), -0.55);
+    oval(c, 27, -5, 18, 5, "#89d7f4aa", -0.55);
+    oval(c, 34, -14, 7, 1.5, "#fff", -0.45);
+    oval(c, 25, 5, 16, 7, "#4b7e9c", 0.3);
+    oval(c, 25, 4, 15, 6, "#d0f7ff", 0.3);
     c.restore();
+    oval(c, side * 10, 34, 5, 7, ink, -side * 0.5);
+  }
+  oval(c, 0, 15, 21, 22, ink);
+  c.save();
+  c.clip();
+  for (const y of [27, 14]) {
+    oval(c, 2, y, 24, 9, "#d37c06");
+    oval(c, 2, y - 2, 24, 8, "#ffd638");
+    oval(c, 2, y - 8, 24, 8, ink);
+  }
+  const body = c.createRadialGradient(-5, 21, 6, 0, 17, 22);
+  body.addColorStop(0, "#fff2c122");
+  body.addColorStop(0.6, "#f5b40000");
+  body.addColorStop(1, "#802400b3");
+  oval(c, 0, 15, 21, 22, body);
+  c.restore();
+  if (mode !== "desk") {
+    oval(c, -20, 13, 5, 9, ink, -0.45);
+    oval(c, 21, speaker ? 2 : 13, 5, 9, ink, 0.6);
+  }
+  for (const side of [-1, 1]) {
+    c.beginPath();
+    c.moveTo(side * 10, -27);
+    c.quadraticCurveTo(side * 10, -40, side * 19, -43);
+    c.strokeStyle = ink;
+    c.lineWidth = 3;
+    c.stroke();
+    oval(c, 19 * side, -43, 4, 4, ink);
+    oval(c, 19 * side, -44, 1.7, 1.4, "#ffe7a19c");
+  }
+  const skin = c.createRadialGradient(-6, -26, 3, 0, -14, 29);
+  skin.addColorStop(0, "#fff395");
+  skin.addColorStop(0.58, "#ffcb2b");
+  skin.addColorStop(0.89, "#e57d11");
+  skin.addColorStop(1, "#ffbf34");
+  oval(c, 1, -11, 29, 25, "#763915");
+  oval(c, 1, -12, 28, 24, skin);
+  oval(c, -8, -30, 9, 2, "#fff9c9a8", -0.23);
+  const gaze = idle ? 1 : 6;
+  const blink = asleep || (time > 0 && flight > 0 && phase % 4.1 < 0.16);
+  for (const side of [-1, 1]) {
+    const x = gaze + 10 * side;
+    oval(c, x + side * 5, -5, 4.4, 2.6, "#ff8559");
+    if (blink) tile(c, x - 4, -11, 8, 2.4, ink, 1.2);
+    else {
+      oval(c, x, -12, 4.4, 6, shade(c, -18, 12, "#1a1416", "#653323"));
+      oval(c, x - 1, -9, 1, 0.75, "#ffdb9b");
+      oval(c, x + 1, -14, 1.55, 1.9, "white");
+    }
+    if (seed % 4 === 1) {
+      c.lineWidth = 2;
+      c.strokeStyle = "#4a3123";
+      c.beginPath();
+      c.arc(x, -12, 8.5, 0, Math.PI * 2);
+      c.stroke();
+      tile(c, gaze - 2, -13, 4, 2, ink);
+    }
+  }
+  if (speaker || asleep) oval(c, gaze, -3, 3.3, asleep ? 2 : 3 + 1.6 * beat, ink);
+  else {
+    c.beginPath();
+    c.arc(gaze, -6, 4, 0.35, Math.PI - 0.35);
+    c.lineWidth = 2;
+    c.strokeStyle = ink;
+    c.stroke();
+  }
+  switch (seed % 4) {
+    case 0:
+      flower(c, -19, -29, 6, "#fffaf0");
+      break;
+    case 2:
+      oval(c, 0, -31, 24, 9, shade(c, -41, 17, accent, "#573126"));
+      oval(c, -4, -34, 18, 5, accent);
+      oval(c, -10, -36, 5, 1.2, "#ffffff6c");
+      oval(c, 13, -28, 21, 4, "#773617");
+      oval(c, 13, -29, 21, 3.7, accent);
+      break;
+    case 3:
+      oval(c, -25, -11, 8, 11, ink);
+      oval(c, -27, -12, 6, 9, shade(c, -20, 18, accent, "#46223a"));
+      oval(c, -28, -13, 4, 6, accent);
+      c.beginPath();
+      c.moveTo(-27, -11);
+      c.quadraticCurveTo(-23, 3, -9, 0);
+      c.strokeStyle = ink;
+      c.stroke();
+      oval(c, -8, 0, 4, 3, ink);
+      break;
   }
   c.restore();
 }
 
-function cup(c: Brush, x: number, y: number) {
-  oval(c, x, y, 8, 3, "#55342a44");
-  oval(c, x + 5, y - 6, 4.5, 4, "#f6f4ea");
-  oval(c, x + 5, y - 6, 2.6, 2, "#a68269");
-  tile(c, x - 5, y - 11, 11, 11, shade(c, y - 11, 11, "#ffffff", "#d7dbe1"), 3);
-  oval(c, x + 0.5, y - 10, 5.5, 2.3, "#fff");
-  oval(c, x + 0.5, y - 10, 4, 1.6, "#764a38");
+// 屏幕表示工作状态。行宽随输入变化，不把真实消息画在缩略图上。
+function monitor(c: Brush, time: number, working: boolean, attention: boolean, error: boolean) {
+  tile(c, 0, 0, 53, 38, "#152237", 3);
+  for (let i = 0; i < 3; i++)
+    oval(c, 6 + i * 5, 5, 1.5, 1.5, ["#ff8462", "#ffd964", "#57deb6"][i]!);
+  if (!working) {
+    const color = error ? "#ff988b" : attention ? "#ffd55a" : "#95b2c6";
+    oval(c, 26, 22, 11, 11, color);
+    c.font = "900 18px sans-serif";
+    c.fillStyle = ink;
+    c.fillText(error ? "×" : attention ? "?" : "Ⅱ", 20, 28);
+    return;
+  }
+  const pos = time * 1.7;
+  for (let i = 0; i < 5; i++) {
+    const row = (Math.floor(pos) + i) % 5;
+    const indent = row % 2 ? 6 : 0;
+    const width = (11 + row * 3) * (i === 4 ? pos % 1 : 1);
+    const y = 10 + i * 5.5;
+    tile(c, 5 + indent, y, 7, 2.6, "#ca9bff", 1);
+    tile(c, 14 + indent, y, width, 2.6, row % 2 ? "#78e7d4" : "#ffcb52", 1);
+    if (i === 4) tile(c, 16 + indent + width, y - 1, 2.2, 4.5, "white");
+  }
 }
 
-/** 164 × 136。相机绕角色的偏转角按座位变化。 */
+function workbench(
+  c: Brush,
+  working: boolean,
+  attention: boolean,
+  error: boolean,
+  seed: number,
+  mirror: boolean,
+) {
+  const { box, face } = model(c, 0.41);
+  c.save();
+  c.translate(90, 113);
+  for (const x of [-54, 42]) box(x, -14, -3, 12, 35, 27, "#cc8350", "#a55b31", "#783c27");
+  box(-60, -24, 20, 120, 51, 9, "#ffdf8c", "#c37536", "#9d552e");
+  box(-60, -24, 27, 120, 51, 4, "#ffdf93", "#ffb748", "#ec8e27");
+  box(16, -11, 31, 32, 16, 3, "#617481", "#374255", "#242d44");
+  box(27, -9, 33, 9, 5, 13, "#5e6876", "#445666", "#24354d");
+  box(2, -12, 41, 60, 6, 45, "#51627a", "#39465e", "#202c43");
+  face("front", -60, 27, 31, () => {
+    tile(c, 0, 0, 120, 1.5, "#fff3b6");
+    tile(c, 0, 8, 120, 2, "#7e421a66");
+    for (const x of [7, 113]) hex(c, x, 5, 2.3, 2.3, "#ffd476");
+  });
+  c.restore();
+  const draw = (t: number) => {
+    const time = t + (seed % 57);
+    c.save();
+    c.translate(90, 113);
+    face("front", 5, -6, 83, () => {
+      if (mirror) {
+        c.translate(53, 0);
+        c.scale(-1, 1);
+      }
+      monitor(c, time, working, attention, error);
+    });
+    face("top", -49, -2, 32, () => {
+      tile(c, 0, -5, 58, 32, "#483227", 3);
+      for (let j = 0; j < 3; j++)
+        for (let i = 0; i < 10; i++)
+          tile(c, 3 + i * 5.3, 3 + j * 7, 4, 5, j === 2 ? "#ffc157" : "#fff8d6", 0.8);
+      for (const i of [0, 1]) {
+        const lift = working ? Math.sin(time * 16 + i * Math.PI) * 5 : 0;
+        oval(c, 14 + 27 * i, 7 + lift * 0.5, 6, 11 + lift * 0.5, ink, -0.18);
+        oval(c, 16 + 27 * i, 14 + lift, 7, 6, "#7e4d28");
+        oval(c, 16 + 27 * i, 12 + lift, 7, 6, ink);
+      }
+    });
+    c.restore();
+  };
+  return draw;
+}
+
+// 每个座位 164 × 136，返回局部更新函数。大多数帧只需要更新显示器和键盘。
 export function drawSeat(
   c: Brush,
   name: string,
@@ -124,249 +328,317 @@ export function drawSeat(
   error: boolean,
   dark: boolean,
   mirror: boolean,
-  arrival = 0,
+  working: boolean,
 ) {
   const seed = seedOf(name);
-  const offline = mode === "offline",
-    desk = mode === "desk",
-    meeting = mode === "meeting";
-  const accent = offline ? "#95a4af" : accents[seed % accents.length]!;
-  const light = attention ? "#ffbd3d" : error ? "#ff8065" : "#7cfff2";
-  const yaw = meeting ? 0.63 : desk ? 0.43 : 0.32;
-  const { face, box } = model(c, yaw);
-  c.translate(82, 105);
-  if (mirror) c.scale(-1, 1);
-  shadow(c, 0, 6, 78, 23);
-  if (attention || speaker) {
-    const glow = c.createRadialGradient(0, -52, 0, 0, -52, 62);
-    glow.addColorStop(0, attention ? "#ffb23599" : "#46c9ff88");
-    glow.addColorStop(1, "#fff0");
-    oval(c, 0, -52, 62, 62, glow);
+  const desk = mode === "desk",
+    idle = mode === "lounge",
+    offline = mode === "offline";
+  if (mirror && !offline) {
+    c.translate(164, 0);
+    c.scale(-1, 1);
   }
-  if (desk) c.translate(-22, 0);
-  // 转椅 / 休息区软座 / 离线充电座
-  if (offline) {
-    oval(c, 0, 0, 35, 15, "#46566d");
-    oval(c, 0, -5, 35, 15, dark ? "#728194" : "#e6ebef");
-    tile(c, -6, 11, 12, 2, "#8493a7", 1);
-    c.translate(0, 12);
-  } else if (desk || meeting) {
-    box(-14, -14, 1, 31, 26, 4, "#586779", "#374457", "#303c51");
-    box(-4, -7, 4, 8, 8, 16, "#93a5ae", "#617187", "#405068");
-    box(-20, -23, 17, 40, 39, 7, "#62728b", "#475571", "#344559");
-    box(-22, -26, 20, 44, 9, 42, "#72849d", "#465570", "#303e54");
-  } else {
-    box(-31, -25, 1, 62, 47, 16, "#83b5af", "#418987", "#306b71");
-    box(-32, -27, 14, 64, 14, 26, "#95ccc1", "#549996", "#3c7a7c");
-    box(-32, -16, 16, 64, 40, 6, "#8fc8bb", "#6baeaa", "#4a9190");
-  }
-  // 工作时坐下，发言时转向同桌。只移动机器人，桌椅和屏幕仍在原位。
-  c.save();
-  c.translate(-12 * arrival, -6 * arrival);
-  const robot = model(c, yaw - 0.2 * arrival);
-  // 身体、鞋子和手臂
-  robot.box(-15, -14, 23, 30, 26, 29, accent, accent, "#4c607f");
-  robot.face("front", -15, 13, 49, () => {
-    tile(c, 4, 5, 22, 19, "#f7f9fa", 6);
-    tile(c, 10, 10, 10, 4, "#344661", 2);
-    tile(c, 12, 11, 4, 2, light, 1);
-  });
-  for (const x of [-14, 4]) {
-    robot.box(x, 9, 9, 12, 12, 16, "#8092ac", "#50627d", "#394862");
-    robot.box(x - 2, 11, 5, 16, 17, 9, "#f1f5fa", "#c7d1dd", "#9ca9be");
-  }
-  // 带圆角的陶瓷外壳，前后两层之间留出厚度和高光。
-  c.save();
-  if (offline) c.translate(0, 6);
-  const shell = offline ? "#c3cdd4" : "#f9fbff";
-  robot.face("front", -24, 15, 88, () => {
-    const inset = meeting ? 19 : desk ? 12 : 9;
-    tile(c, -inset, -7, 48, 38, "#a4b4ca", 11);
-    tile(c, -inset, -7, 48 + inset, 39, shade(c, -7, 39, shell, "#95a6bc"), 12);
-    tile(c, -inset - 3, 6, 10, 21, "#435776", 5);
-    tile(c, -inset - 4, 7, 8, 17, accent, 4);
-    tile(c, 0, 0, 48, 36, shade(c, 0, 36, "#ffffff", "#c8d3df"), 11);
-    tile(c, 5, 5, 40, 25, shade(c, 5, 25, "#101e35", "#314765"), 9);
-    tile(c, 8, 6, 30, 2, "#ffffff33", 1);
-    for (const x of [16, 33]) {
-      if (offline) tile(c, x - 4, 18, 8, 2, "#778aa4", 1);
-      else {
-        tile(c, x - 2, 12, 5, 10, light, 2.5);
-        tile(c, x - 1, 12, 3, 3, "#fff", 1.5);
+  const base = () => {
+    shadow(c, 82, 111, 78, 21);
+    if (idle || offline) {
+      hex(c, 82, 112, 67, 21, "#794529");
+      hex(c, 82, 108, 67, 21, offline ? "#d99431" : "#508c50");
+      hex(
+        c,
+        82,
+        104,
+        67,
+        21,
+        offline
+          ? "#ffd05f"
+          : shade(c, 85, 38, dark ? "#abdb77" : "#eaff8f", dark ? "#308c60" : "#72c158"),
+      );
+      if (idle) {
+        for (const side of [-1, 1]) {
+          const x = 82 + side * 48;
+          oval(c, x - 6, 95, 6, 14, "#277a55", -0.65);
+          oval(c, x + 5, 98, 5, 12, "#389661", 0.82);
+          flower(c, x, 89, 6, side === 1 ? "#fffcef" : accents[seed % accents.length]!);
+          flower(c, x - side * 19, 109, 4, "#fffbe4");
+          oval(c, x - side * 11, 100, 6, 2.5, "#389661", -0.6 * side);
+          oval(c, x - side * 30, 112, 2, 1.6, "#ffffaf");
+        }
+      } else {
+        c.fillStyle = dark ? "#d0daf8" : "#6a462e";
+        c.font = "bold 16px sans-serif";
+        c.fillText("z", 116, 42);
+        c.font = "bold 21px sans-serif";
+        c.fillText("z", 127, 29);
       }
+    } else {
+      hex(c, desk ? 51 : 82, 104, 34, 15, "#76391c");
+      hex(c, desk ? 51 : 82, 98, 34, 14, "#cf731c");
+      hex(c, desk ? 51 : 82, 95, 34, 14, "#ffe59d");
     }
-    if (speaker) oval(c, 25, 23, 3, 2.5, light);
-    else if (!offline) tile(c, 22, 22, 6, 1.6, light, 1);
-    // 不同成员保留稳定的配件和配色。
-    if (seed % 3 === 0) tile(c, 0, -4, 39, 5, accent, 2);
-    else if (seed % 3 === 1) {
-      for (const x of [5, 32]) tile(c, x, -5, 8, 5, accent, 2);
+  };
+  base();
+  const character = (time: number, flight = 1, lean = 0) => {
+    c.save();
+    c.translate(desk ? 50 : 82, idle ? 55 : offline ? 73 : desk ? 50 : 56);
+    if (lean) {
+      c.translate(4 * lean, 4 * lean);
+      c.rotate(0.15 * lean);
     }
-    tile(c, 13, -15, 3, 10, "#435672", 1);
-    oval(c, 14.5, -16, 5, 5, accent);
-    oval(c, 13.5, -17.5, 2, 1.6, "#ffffff9c");
-    if (speaker)
-      for (let i = 0; i < 3; i++) {
-        tile(c, 51 + i * 5, 12 - i * 3, 3, 8 + i * 4, "#3ba7ff", 1.5);
-      }
-  });
-  c.restore();
-  c.restore();
+    if (attention || speaker) {
+      const glow = c.createRadialGradient(0, 0, 14, 0, 0, 51);
+      glow.addColorStop(0, attention ? "#ffae13" : "#4ad3ff");
+      glow.addColorStop(1, "#fff0");
+      oval(c, 0, 0, 51, 51, glow);
+    }
+    bee(c, seed, mode, speaker, time, flight);
+    c.restore();
+  };
+  character(0);
   if (desk) {
-    // 工位、显示器和键盘，屏幕在角色侧前方，面朝看房间的人。
-    for (const x of [-21, 58]) box(x, 5, 0, 6, 33, 30, "#fff", "#8291a8", "#536377");
-    box(-24, 1, 29, 94, 40, 6, dark ? "#be8f68" : "#ffdb9c", "#ca8954", "#af6c47");
-    box(36, 8, 35, 23, 16, 2, "#62738a", "#33415b", "#182434");
-    box(44, 11, 37, 6, 6, 13, "#526484", "#516378", "#34445d");
-    box(23, 6, 45, 49, 5, 34, "#66778a", "#263448", "#111f36");
-    face("front", 23, 11, 79, () => {
-      tile(c, 2, 2, 45, 29, "#101e35", 2);
-      tile(c, 3, 3, 43, 5, "#2b4561", 1);
-      for (let i = 0; i < 3; i++)
-        oval(c, 6 + 4 * i, 5.5, 1, 1, ["#ff9475", "#ffe196", "#64dbb5"][i]!);
-      for (let i = 0; i < 5; i++) {
-        const w = 7 + ((seed >> (i * 2)) & 7);
-        const x = i % 3 === 0 ? 6 : 10;
-        tile(c, x, 10 + i * 4, w, 2, i % 2 ? "#b997ff" : light, 1);
-        tile(c, x + w + 2, 10 + i * 4, 12, 2, "#749dc6", 1);
+    const deskArt = () => workbench(c, working, attention, error, seed, mirror);
+    const update = deskArt();
+    update(0);
+    if (!working) return;
+    // 偶尔探身看屏幕。其它帧只重画屏幕和两只手，桌椅和角色不动。
+    let leaning = false;
+    return (time: number, visible: number) => {
+      const phase = (time + (seed % 59) * 0.23) % 4.6;
+      const lean = visible <= 24 && phase < 1 ? Math.sin(phase * Math.PI) : 0;
+      if (lean || leaning) {
+        c.clearRect(0, 0, 164, 136);
+        base();
+        character(lean ? time : 0, 1, lean);
+        deskArt();
+        leaning = Boolean(lean);
       }
-      if (attention || error) tile(c, 0, 31, 49, 3, light, 1);
-    });
-    box(-8, 20, 35, 39, 15, 2, "#526178", "#37445c", "#293753");
-    face("top", -8, 20, 37, () => {
-      for (let i = 0; i < 3; i++)
-        for (let j = 0; j < 8; j++) tile(c, 2 + j * 4.6, 2 + i * 4, 3.6, 3, "#cdd6e4", 0.5);
-    });
-    cup(c, 64, -28);
-  } else if (!meeting && !offline) {
-    if (seed % 2 === 0) plant(c, 50, 6, 0.69);
-    else {
-      box(39, -1, 0, 25, 22, 19, "#ffcc91", "#d78d63", "#a56847");
-      cup(c, 54, -23);
-    }
+      update(time);
+    };
   }
-  for (const x of [-18, 14]) {
-    robot.face("front", x - 12 * arrival, 20, 43 + arrival * 5, () => {
-      tile(c, -5, 0, 12, 15, shade(c, 0, 15, "#ffffff", "#bdcad9"), 6);
-      tile(c, -4, 9, 10, 5, accent, 2.5);
-    });
-  }
+  if (!idle && !speaker) return;
+  // 人多时错开采蜜和停歇，落在花上的蜂不参与重绘。
+  let resting = false;
+  return (time: number, visible: number) => {
+    let flight = 1;
+    if (idle && visible > 12) {
+      const phase = (time + (seed % 97) * 0.31) % 6;
+      flight = Math.max(0, Math.min(1, (3.25 - phase) * 2, phase * 2));
+      if (resting && !flight) return;
+      resting = !flight;
+    } else resting = false;
+    c.clearRect(0, 0, 164, 136);
+    base();
+    character(time, flight);
+  };
 }
 
-/** 一张贯穿整组的会议桌，左右座位朝中间。 */
 export function drawTable(c: Brush, w: number, dark: boolean) {
-  shadow(c, w / 2, 46, w * 0.47, 16);
-  for (const x of [w * 0.26, w * 0.74]) tile(c, x - 9, 26, 18, 23, "#53667a", 4);
-  tile(c, 19, 10, w - 38, 33, "#ac6e47", 17);
-  tile(
-    c,
-    19,
-    4,
-    w - 38,
-    33,
-    shade(c, 4, 33, dark ? "#bd8a66" : "#ffdfa4", dark ? "#e9b17b" : "#f6bd80"),
-    17,
-  );
-  tile(c, 39, 5, w - 78, 1.5, "#ffffff99", 1);
-  for (let x = 74; x < w - 50; x += 140) {
-    if (Math.abs(x - w / 2) < 40) continue;
+  const width = w - 24;
+  c.translate(w / 2, 0);
+  shadow(c, 0, 50, width / 2, 12);
+  const top = (y: number, fill: Ink) => {
+    c.beginPath();
+    for (const side of [-1, 1]) {
+      c.lineTo(side * (width / 2 - 18), y + 17 - side * 17);
+      c.lineTo((side * width) / 2, y + 17);
+      c.lineTo(side * (width / 2 - 18), y + 17 + side * 17);
+    }
+    c.fillStyle = fill;
+    c.fill();
+  };
+  top(24, "#743813");
+  top(21, "#ffb838");
+  top(20, "#925025");
+  top(17, "#cf7827");
+  top(15, "#fff3ab");
+  top(14, shade(c, 14, 34, dark ? "#e08a38" : "#eba23b", "#ffe7a2"));
+  for (const side of [-1, 1]) {
     c.save();
-    c.translate(x, 19);
-    c.transform(1, 0.1, -0.35, 0.55, 0, 0);
-    tile(c, -11, -14, 22, 28, "#fff", 1);
-    for (let n = 0; n < 3; n++) tile(c, -8, -9 + n * 5, 14, 2, "#81aacd", 1);
-    tile(c, 14, -11, 3, 23, "#31556d", 1);
+    c.translate(side * width * 0.31, 30);
+    c.transform(1, side * 0.08, -0.48, 0.66, 0, 0);
+    tile(c, -13, -16, 25, 32, "#cf9147", 2);
+    tile(c, -13, -18, 25, 32, "#fffbec", 2);
+    for (let i = 0; i < 4; i++) tile(c, -9, -12 + i * 6, i === 3 ? 11 : 17, 2, "#87a1be");
+    tile(c, 15, -15, 4, 28, "#257892", 2);
     c.restore();
-    cup(c, x - 24, 23);
   }
-  plant(c, w / 2, 24, 0.42);
+  if (w > 240) {
+    blossom(c, -28, 34, 0.58, "#fff5df");
+    jar(c, 0, 30);
+    jar(c, 20, 33);
+  } else jar(c, 0, 30);
 }
 
-/** 后墙和窗外街景，按整间房的宽度绘制一次。 */
-export function drawWall(c: Brush, w: number, dark: boolean) {
-  const mid = w / 2;
-  const pad = Math.min(38, w * 0.06);
-  const bay = Math.min(108, w * 0.17);
-  const frame = dark ? "#52637e" : "#faf7ed";
-  tile(
-    c,
-    0,
-    0,
-    w,
-    104,
-    shade(c, 0, 100, dark ? "#253048" : "#afd4d6", dark ? "#43566e" : "#d9e9dd"),
-  );
-  tile(c, 0, 92, w, 12, dark ? "#263343" : "#8b9b95");
-  tile(c, 0, 92, w, 4, frame);
-  tile(c, 0, 104, w, 14, shade(c, 104, 14, "#16274133", "#16274100"));
-  for (const x of [pad, mid + bay]) {
-    const width = mid - bay - pad;
-    tile(c, x - 5, -12, width + 10, 92, dark ? "#18263d" : "#91acb4", 4);
-    tile(
-      c,
-      x,
-      -10,
-      width,
-      82,
-      shade(c, 0, 68, dark ? "#182553" : "#87d1fb", dark ? "#947b99" : "#fff5ce"),
-    );
-    c.save();
-    c.beginPath();
-    c.rect(x, 0, width, 71);
-    c.clip();
-    if (x < mid) {
-      oval(c, x + width * 0.29, 22, 12, 12, dark ? "#fff9d9" : "#fffbe5");
-      if (dark) oval(c, x + width * 0.29 + 5, 18, 11, 11, "#3f4470");
+// 窗外按远近叠放天空、云、山坡和花田。夜间改用月光与琥珀吊灯。
+function meadow(c: Brush, w: number, dark: boolean) {
+  tile(c, 0, 0, w, 93, shade(c, 0, 84, dark ? "#171939" : "#43b6e5", dark ? "#ed8b93" : "#ffefaf"));
+  const x = w < 495 ? w * 0.165 : Math.min(w * 0.29, w / 2 - 148);
+  glow(c, x, 38, 72, dark ? "#e5c1ff9c" : "#fffad7");
+  oval(c, x, 38, 17, 17, dark ? "#fff3c5" : "#fffde5");
+  if (dark) {
+    oval(c, x + 7, 32, 15, 15, "#443666");
+    for (let i = 0; i < w / 14; i++) oval(c, i * 14, (i * 43) % 57, i % 2 ? 1 : 0.6, 1, "#fff6d1");
+  } else {
+    for (let x = -30; x < w; x += 149) {
+      const y = 26 + ((x + 91) % 23);
+      const whites = shade(c, y - 11, 22, "#fff", "#ffefdb91");
+      for (let i = -1; i <= 1; i++)
+        oval(c, x + 18 * i, y + Math.abs(i) * 4, 22, 13 - Math.abs(i) * 6, whites);
     }
-    for (let i = 0; i < width; i += 19) {
-      const h = 12 + Math.abs(Math.round(Math.cos(i) * 22));
-      tile(c, x + i, 73 - h, 17, h, dark ? "#314267" : "#abc9d5");
-      for (let r = 0; r < h - 5; r += 6) {
-        tile(c, x + i + 3, 76 - h + r, 4, 3, dark && r % 4 ? "#ffcc77" : "#ffffff55");
-        tile(c, x + i + 10, 76 - h + r, 4, 3, "#ffffff44");
-      }
-      oval(c, x + i, 73, 20, 9 + (h % 10), dark ? "#1e3650" : "#70b8a5");
+  }
+  for (let i = 0; i < 3; i++) {
+    const y = 48 + i * 12;
+    const paint = dark ? ["#535085", "#3b416f", "#213254"] : ["#76bdba", "#489995", "#548c49"];
+    const hills = shade(c, y, 28, paint[i]!, dark ? "#cc7e8d" : "#d9e88d");
+    for (let x = 0; x < w + 190; x += 167) {
+      oval(c, x - i * 65, y + 27, 120, 20 + ((x * 5) % 12), hills);
+    }
+  }
+  for (let i = 0; i < w / 7; i++) {
+    const x = 7 * i,
+      y = 74 + ((i * 23) % 15);
+    if (dark) {
+      if (i % 5) continue;
+      glow(c, x, y - 5, 7, "#ffb939");
+      oval(c, x, y - 5, 1.4, 1.4, "#fff8a9");
+    } else oval(c, x, y, 1.8, 1.5, i % 3 ? "#ffe698" : "#fff8f3");
+  }
+}
+
+function glow(c: Brush, x: number, y: number, r: number, color: string) {
+  const g = c.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, color.slice(0, 7) + "00");
+  oval(c, x, y, r, r, g);
+}
+
+function blossom(c: Brush, x: number, y: number, scale: number, hue: string) {
+  c.save();
+  c.translate(x, y);
+  c.scale(scale, scale);
+  shadow(c, 0, 0, 26, 6);
+  for (let i = -2; i <= 2; i++) {
+    const h = 17 - Math.abs(i) * 3;
+    oval(
+      c,
+      i * 8,
+      -h,
+      6,
+      h + 3,
+      shade(c, -28, 25, i % 2 ? "#d1ed77" : "#83df9a", "#14724f"),
+      0.45 * i,
+    );
+  }
+  flower(c, -5, -22, 6, hue);
+  flower(c, 10, -11, 4, "#fffde8");
+  c.restore();
+}
+
+function emblem(c: Brush, x: number, y: number, r: number) {
+  c.save();
+  c.translate(x, y);
+  c.rotate(Math.PI / 2);
+  for (const size of [1, 0.8, 0.56, 0.35, 0.16])
+    hex(c, 0, 0, r * size, r * size, size === 0.8 || size === 0.35 ? ink : "#ffc638");
+  c.restore();
+}
+
+export function drawWall(c: Brush, w: number, dark: boolean) {
+  const trim = dark ? "#a55b36" : "#eaaa52";
+  const wood = dark ? "#4c2a30" : "#935023";
+  c.save();
+  c.beginPath();
+  c.rect(0, 0, w, 94);
+  c.clip();
+  meadow(c, w, dark);
+  // 六边形窗棂和蜂房连为一体。
+  for (const side of [-1, 1]) {
+    c.save();
+    c.translate(w / 2, 0);
+    c.scale(side, 1);
+    for (let x = 84; x < w / 2 - 12; x += 193) {
+      c.beginPath();
+      c.moveTo(x, 0);
+      c.lineTo(x + 27, 44);
+      c.lineTo(x, 92);
+      c.moveTo(x + 27, 44);
+      c.lineTo(x + 84, 44);
+      c.lineTo(x + 111, 0);
+      c.moveTo(x + 84, 44);
+      c.lineTo(x + 111, 92);
+      c.strokeStyle = wood;
+      c.lineWidth = 6;
+      c.stroke();
+      c.strokeStyle = trim;
+      c.lineWidth = 3.5;
+      c.stroke();
     }
     c.restore();
-    for (let i = 0; i < width - 16; i += 78) tile(c, x + i, 0, 5, 72, frame);
-    tile(c, x + width - 5, 0, 5, 72, frame);
-    tile(c, x, 32, width, 3, frame);
-    tile(c, x - 9, 75, width + 18, 6, dark ? "#263854" : "#afb7ac", 1);
-    tile(c, x - 9, 70, width + 18, 6, frame, 2);
-    if (width > 112) plant(c, x + width - 26, 71, 0.48);
   }
-  // 立体蜂巢灯牌与木质矮柜
-  tile(c, mid - bay + 6, 0, bay * 2 - 12, 98, dark ? "#26354e" : "#436370");
-  for (let x = mid - bay + 12; x < mid + bay - 8; x += 9) tile(c, x, 0, 2, 96, "#101c3626");
-  c.save();
-  c.translate(mid, 33);
-  c.lineWidth = 3;
-  c.lineJoin = "round";
-  c.strokeStyle = "#ffd06a";
-  for (const r of [19, 10]) {
-    c.beginPath();
-    for (let i = 0; i < 6; i++)
-      c.lineTo(r * Math.sin((i * Math.PI) / 3), r * Math.cos((i * Math.PI) / 3));
-    c.closePath();
-    c.stroke();
+  tile(c, 0, 0, w, 17, shade(c, 0, 17, "#5420004d", "#54200000"));
+  const rim = shade(c, 0, 88, dark ? "#925134" : "#ffd87c", trim);
+  for (const edge of [0, w]) {
+    const side = edge === 0 ? 1 : -1;
+    const count = w < 465 ? 1 : w < 650 ? 2 : 3;
+    for (let i = 0; i < count; i++)
+      for (let j = -1; j < 3; j++) {
+        const x = edge + side * (i * 36 + 5),
+          y = 17 + j * 41.6 + (i % 2) * 20.8;
+        hex(c, x, y, 24.5, 24.5, rim);
+        hex(c, x, y, 21, 21, wood);
+        hex(
+          c,
+          x,
+          y + 2,
+          19.5,
+          18.5,
+          shade(c, y - 16, 34, (i + j) % 2 ? "#833e1c" : "#b25008", dark ? "#e78716" : "#ffbd33"),
+        );
+        if (j === 0 && i === 1) jar(c, x, y + 12);
+        else oval(c, x + 2, y + 12, 9, 1.1, "#ffec9a73");
+      }
+    if (w > 535) {
+      const x = edge + side * (w < 650 ? 100 : 133);
+      tile(c, x - 1, 0, 2, 22, wood);
+      hex(c, x, 29, 13, 13, wood);
+      hex(c, x, 29, 11, 10, "#ffb928");
+      glow(c, x, 30, 38, dark ? "#ff9911d1" : "#ffd3698c");
+      oval(c, x, 30, 6, 7, "#fff7b7");
+    }
   }
-  oval(c, 0, 0, 3, 3, "#fff6c5");
   c.restore();
-  const left = mid - bay + 13;
-  const span = 2 * (bay - 13);
-  shadow(c, mid, 105, bay, 12);
-  tile(c, left + 6, 87, span - 12, 19, "#715848", 2);
-  tile(c, left, 78, span, 23, "#ac754e", 2);
-  for (let i = 0; i < 3; i++) {
-    const x = left + (i * span) / 3;
-    tile(c, x + 1, 78, span / 3 - 2, 22, "#d69c6a", 2);
-    tile(c, x + span / 6 - 5, 83, 10, 2, "#785d44", 1);
+  tile(c, 0, 85, w, 15, wood);
+  tile(c, 0, 86, w, 9, shade(c, 86, 9, trim, "#ffe1a1"));
+  tile(c, 0, 100, w, 17, shade(c, 100, 17, "#5827185c", "#58271800"));
+  tile(c, 0, 0, w, 5, trim);
+  const center = w / 2;
+  for (const side of [-1, 1]) {
+    const x = side * (w / 2 - 31) + center;
+    blossom(c, x, 97, 1.2, "#fffbed");
+    if (w > 545) blossom(c, x - side * 46, 96, 0.85, "#ff9490");
+    if (w > 360) {
+      jar(c, center + side * 106, 94);
+      blossom(c, center + side * 132, 96, 0.78, "#fff2b8");
+    }
+    tile(c, center + side * 70 - 3, 0, 6, 27, "#553523");
+    tile(c, center + side * 70 - 1.5, 0, 2, 27, "#eabb79");
   }
-  tile(c, left - 2, 72, span + 4, 7, "#ffe0ac", 2);
-  plant(c, mid + span * 0.33, 73, 0.54);
-  for (let i = 0; i < 4; i++) tile(c, left + 5 + i * 5, 56 + i, 4, 17 - i, accents[i]!);
-  if (w > 460) {
-    plant(c, pad, 105, 1);
-    plant(c, w - pad, 105, 1.12);
+  // 屋檐下挂一块有厚度的木招牌，使用客户端的双层蜂巢印记。
+  shadow(c, center, 90, 115, 12);
+  c.save();
+  c.translate(center, 44);
+  if (w < 420) c.scale(0.82, 0.82);
+  tile(c, -102, -27, 204, 64, "#6c2f16", 17);
+  tile(c, -102, -30, 204, 62, shade(c, -30, 62, "#ffed99", "#ed942b"), 16);
+  tile(c, -98, -26, 196, 54, shade(c, -26, 54, "#3c1e17", "#673821"), 13);
+  for (let i = 0; i < 8; i++) oval(c, i % 2 ? 22 : -16, 20 - i * 6, 71, 0.6, "#f8b64511");
+  emblem(c, -71, 0, 19);
+  c.font = "800 25px system-ui, sans-serif";
+  c.fillStyle = "#fff4ca";
+  c.fillText("SuperHive", -45, 9, 130);
+  for (const i of [-91, -78, 54, 65, 83]) {
+    const h = 9 + ((i * i) % 9);
+    tile(c, i, -28, 9, h, shade(c, -28, h, "#ffdb44", "#f09800"), 5);
+    oval(c, i + 3, -33 + h, 1, 2, "#fff5ac");
   }
+  c.restore();
 }

@@ -279,6 +279,114 @@ describe("3D 房间操作与绘制", () => {
     view.update(data());
     expect(screen.getByText("没有匹配的 Agent")).toBeTruthy();
   });
+  it("花圃排在前面，筛选空闲只看休息中的蜂，开工和离线时自动移出", () => {
+    const participants = [bot("A"), bot("B"), bot("C"), bot("D", { status: "offline" })];
+    const initial = data([job("A")], [], { participants });
+    const view = renderRoom(initial);
+    const visible = () =>
+      [...view.container.querySelectorAll<HTMLElement>(".office-screen")].map(
+        (el) => el.dataset.agentId,
+      );
+    expect(visible()).toEqual(["B", "A", "C", "D"]);
+    fireEvent.click(screen.getByText("2 个空闲"));
+    expect(visible()).toEqual(["B", "C"]);
+    view.update(data([job("A"), job("B", { messageId: "2" })], [], { participants }));
+    expect(visible()).toEqual(["C"]);
+    view.update({ ...initial, participants: [bot("A"), bot("B", { status: "offline" })] });
+    expect(visible()).toEqual(["A", "B"]);
+  });
+
+  it("同桌筛选只显示匹配成员，不展示其他人的发言", () => {
+    const participants = Array.from({ length: 10 }, (_, i) => bot("A" + i));
+    renderRoom(data([job("A4"), job("A8")], [msg(1, "Alice"), msg(2, "A8")], { participants }));
+    expect(screen.getByText(/发言 2/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "A4" } });
+    expect(screen.getAllByRole("button", { name: /的输出/ })).toHaveLength(1);
+    expect(screen.queryByText(/发言 2/)).toBeNull();
+  });
+
+  it("提问撤回移除当前按钮时留在弹窗里，工位退出筛选后回到筛选按钮", () => {
+    const participants = [bot("Bot"), bot("Z")];
+    const task = job("Bot", { status: "waiting_human" });
+    const second = job("Z", { status: "waiting_human", messageId: "2" });
+    const output = msg(3, "Bot", { kind: "question" });
+    const view = renderRoom(data([task, second], [output], { participants }));
+    fireEvent.click(screen.getByText("2 个待处理"));
+    const station = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    station.focus();
+    fireEvent.click(station);
+    const action = screen.getByRole("button", { name: /查看消息/ });
+    action.focus();
+    expect(document.activeElement).toBe(action);
+    view.update(
+      data([second], [{ ...output, withdrawn: { reason: "解决", at: stamp } }], { participants }),
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "1 个待处理" }));
+  });
+
+  it("可见席位共用时钟，减动、滚出、打开输出、切走都停止更新", async () => {
+    const listeners = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(public notify: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe(target: Element) {
+          listeners.set(target, (visible) => this.notify([{ isIntersecting: visible }]));
+        }
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const draw = vi.fn();
+    vi.mocked(drawSeat).mockImplementation(() => (time) => draw(time));
+    vi.useFakeTimers();
+    try {
+      const view = renderRoom(data([job("Bot")], [], { participants: [bot("Bot"), bot("Z")] }));
+      const show = (visible: boolean) => listeners.forEach((notify) => notify(visible));
+      const step = () => vi.advanceTimersByTime(70);
+      show(true);
+      step();
+      expect(draw).toHaveBeenCalledTimes(2);
+      show(false);
+      step();
+      expect(draw).toHaveBeenCalledTimes(2);
+      show(true);
+      fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+      show(true);
+      step();
+      expect(draw).toHaveBeenCalledTimes(2);
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      show(true);
+      step();
+      expect(draw).toHaveBeenCalledTimes(4);
+      await act(async () => {
+        document.documentElement.dataset.reduceMotion = "true";
+      });
+      show(true);
+      step();
+      expect(draw).toHaveBeenCalledTimes(4);
+      await act(async () => {
+        delete document.documentElement.dataset.reduceMotion;
+      });
+      show(true);
+      step();
+      expect(draw).toHaveBeenCalledTimes(6);
+      view.unmount();
+      step();
+      expect(draw).toHaveBeenCalledTimes(6);
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+      vi.mocked(drawSeat).mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it("进度文字、静止和后台不重新绘制，前台仅补画发生变化的工位，卸载时释放位图", () => {
     const visible = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
     const initial = data([job("Bot")], [], { participants: [bot("Bot"), bot("Z")] });

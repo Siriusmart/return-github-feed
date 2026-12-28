@@ -199,17 +199,23 @@ export function useRoomWorkspace({
   const showConversation = useCallback(() => setRoomView(undefined), []);
   // 按需下载，首次进入不等 Suspense 的占位界面停留时间。切走后迟到的结果不能打开房间。
   const [AgentRoom, setAgentRoom] = useState<typeof import("./agent-room").default>();
+  const roomLoadError = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!roomViewOpen || AgentRoom) return;
     let cancelled = false;
     import("./agent-room").then(
       (module) => {
-        if (!cancelled) setAgentRoom(() => module.default);
+        if (cancelled) return;
+        const previous = roomLoadError.current;
+        if (previous) setError((error) => (error === previous ? undefined : error));
+        roomLoadError.current = undefined;
+        setAgentRoom(() => module.default);
       },
       () => {
         if (cancelled) return;
         showConversation();
-        setError(t("3D 房间加载失败，请重试"));
+        roomLoadError.current = t("3D 房间加载失败，请重试");
+        setError(roomLoadError.current);
       },
     );
     return () => {
@@ -919,7 +925,9 @@ export function useRoomWorkspace({
     roomViewOpen,
     // 隐藏输入框上方的忙碌名单时保留原阅读高度，否则浏览器会把接近底部的正文吸到底。
     coveredHeight: roomViewOpen ? roomView.chatHeight : undefined,
-    setRoomViewOpen: (open: boolean) =>
+    setRoomViewOpen: (open: boolean) => {
+      // 阅读历史时也固定首条消息，避免在房间里收信后上方的消息被滑动窗口裁掉。
+      if (open && !nearBottomRef.current) messageWindow.holdWindow();
       setRoomView(
         open
           ? {
@@ -927,7 +935,8 @@ export function useRoomWorkspace({
               chatHeight: scroll.messageListRef.current?.getBoundingClientRect().height ?? 0,
             }
           : undefined,
-      ),
+      );
+    },
     canShowRoomTrace: currentGuest?.showTrace !== false && guestSelfAccess?.showTrace !== false,
     agentTasksByName,
     otherSessionActiveAgents,

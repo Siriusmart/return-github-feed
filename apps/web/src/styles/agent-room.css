@@ -4,6 +4,7 @@
   display: flex;
   flex-direction: column;
   background: var(--chat-paper);
+  container: hive / size;
 }
 
 /* 被遮住的过程卡和成员栏重复的呼吸灯也会唤醒合成器。工位可见时保持忙碌实心点。 */
@@ -24,6 +25,7 @@
 }
 
 .office-tools .control {
+  min-width: 0;
   width: 170px;
   margin-left: auto;
 }
@@ -34,8 +36,10 @@
 
 /* 舞台铺满对话流的位置，滚动只发生在这一层。 */
 .office-floor {
-  --plank: #f0d6ad;
-  --seam: #9f6c4826;
+  --wax: #ffedbe;
+  --shade: #d28b483b;
+  --shine: #fffbdacd;
+  --light: #fffef34a;
   --name: #fffdf8;
   --desk-label: #20589c;
   --rim: #7653323b;
@@ -51,37 +55,35 @@
   contain: layout paint;
   background:
     linear-gradient(
-      110deg,
-      transparent 18%,
-      #ffffff2e 18% 30%,
-      transparent 30% 34%,
-      #ffffff24 34% 50%,
-      transparent 50%
+      116deg,
+      transparent 21%,
+      var(--light) 21% 31%,
+      transparent 31% 34%,
+      var(--light) 34% 37%,
+      transparent 37%
     ),
-    linear-gradient(90deg, #402b2721, transparent 6% 94%, #402b2721),
-    repeating-linear-gradient(0deg, var(--seam) 0 1px, transparent 1px 27px, #ffffff24 27px 28px),
-    repeating-linear-gradient(118deg, transparent 0 163px, var(--seam) 163px 164px), var(--plank);
+    radial-gradient(ellipse at 50% 0%, var(--shine), transparent 80%),
+    linear-gradient(90deg, var(--shade), transparent 14% 86%, var(--shade)),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='70' viewBox='0 0 120 70'%3E%3Cpath d='M0 35H20L40 0H80L100 35H120M20 35L40 70H80L100 35' fill='none' stroke='%23b87d32' stroke-opacity='.14'/%3E%3C/svg%3E"),
+    var(--wax);
 }
 
 :root[data-theme="dark"] .office-floor {
-  --plank: #363848;
-  --seam: #13182544;
+  --wax: #27283a;
+  --shade: #181327a1;
+  --shine: #9356465c;
+  --light: #ffc2570a;
   --name: #20293c;
   --desk-label: #91c6ff;
-  --rim: #7788a75e;
+  --rim: #8899c466;
   --meeting: #84dfc6;
-  background:
-    linear-gradient(
-      110deg,
-      transparent 18%,
-      #6c9af119 18% 30%,
-      transparent 30% 34%,
-      #578ed319 34% 50%,
-      transparent 50%
-    ),
-    linear-gradient(90deg, #0c102432, transparent 8% 92%, #0c102432),
-    repeating-linear-gradient(0deg, var(--seam) 0 1px, transparent 1px 27px, #ffffff09 27px 28px),
-    repeating-linear-gradient(118deg, transparent 0 163px, var(--seam) 163px 164px), var(--plank);
+}
+
+@container hive (max-width: 380px) {
+  .office-tools {
+    gap: 4px;
+    padding: 5px 6px;
+  }
 }
 
 .office-art {
@@ -139,8 +141,10 @@
   color: var(--chat-ink);
   background: var(--name);
   border: 1px solid var(--rim);
-  border-radius: 9px;
-  box-shadow: 0 2px 0 var(--rim);
+  border-radius: 10px;
+  box-shadow:
+    0 2px 0 var(--rim),
+    0 5px 8px #4826130b;
 }
 
 .office-tag b {
@@ -166,12 +170,16 @@
   color: var(--text-secondary);
 }
 
+.office-station[data-mode="lounge"] .office-state {
+  color: var(--meeting);
+}
+
 .office-station[data-mode="desk"] .office-state {
   color: var(--desk-label);
 }
 
 .office-station[data-mode="offline"] .office-art {
-  filter: grayscale(0.8);
+  filter: grayscale(0.6);
   opacity: 0.78;
 }
 
@@ -183,7 +191,7 @@
   padding-bottom: 4px;
   justify-items: center;
   border-radius: 38px;
-  background: linear-gradient(transparent 10%, var(--rim) 70%, transparent);
+  background: radial-gradient(ellipse at 50% 64%, var(--rim), transparent 72%);
 }
 
 .office-meeting-row {
@@ -314,5 +322,41 @@
   to {
     transform: translateY(0);
     opacity: 1;
+  }
+}
+
+@container hive (max-width: 510px) {
+  .office-art.wall {
+    height: 88px;
+  }
+}
+
+@container hive (max-height: 390px) {
+  .office-art.wall {
+    display: none;
+  }
+  .office-layout {
+    padding-top: 4px;
+  }
+  .agent-room .office-screen .office-art {
+    max-width: clamp(60px, calc(120cqh - 87px), 145px);
+  }
+  .office-meeting-row .office-art.table {
+    height: 44px;
+  }
+  .office-meeting-row {
+    padding-bottom: 3px;
+  }
+}
+
+@container hive (max-height: 170px) {
+  .office-meeting-row .office-art.table {
+    height: 26px;
+  }
+  .office-meeting-row {
+    padding-bottom: 4px;
+  }
+  .office-layout {
+    align-items: start;
   }
 }

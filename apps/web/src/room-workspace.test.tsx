@@ -353,6 +353,36 @@ describe("RoomWorkspace", () => {
     return socket;
   }
 
+  it("在 3D 房间来信时，保留正在阅读的历史首行，返回后仍读得到原句", async () => {
+    const { out, container } = mount(LOCAL);
+    const history = Array.from({ length: 65 }, (_, i) =>
+      message("general", i + 1, "历史消息 " + i),
+    );
+    const socket = connect("general", history);
+    const log = container.querySelector<HTMLElement>(".message-list")!;
+    Object.defineProperties(log, { scrollHeight: { value: 1760 }, clientHeight: { value: 640 } });
+    log.scrollTop = 600;
+    act(() => {
+      log.dispatchEvent(new Event("scroll"));
+    });
+    const first = () => out.current!.workspace.messageWindow.timeline[0]?.message.id;
+    const anchor = first();
+    expect(anchor).toBeTruthy();
+    expect(anchor).not.toBe(history[0]?.id);
+    act(() => out.current!.workspace.setRoomViewOpen(true));
+    for (let i = 66; i < 69; i++) {
+      act(() =>
+        socket.receive({
+          type: "message.created",
+          message: message("general", i, "来信"),
+        }),
+      );
+    }
+    act(() => out.current!.workspace.setRoomViewOpen(false));
+    expect(first()).toBe(anchor);
+    expect(out.current!.workspace.messageWindow.timeline.at(-1)?.message.seq).toBe(68);
+  });
+
   it("按需打开 3D 房间，保留原对话 DOM，定位消息或切换来源时卸载场景", async () => {
     Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);

@@ -33,28 +33,72 @@ type RoomProps = RoomSceneData & {
 const darkTheme = () => document.documentElement.dataset.theme === "dark";
 const visibleText = (message: ChatMessage) => stripLeadingQuote(messageBodyContent(message));
 
-function useRoomLighting() {
+// 每个房间一只时钟，用可见的动态席位数限频。进度事件和打字不经过动画循环。
+type DrawFrame = (seconds: number, visible: number) => void;
+function createClock() {
+  const active = new Set<DrawFrame>();
+  let timer: number;
+  function next() {
+    timer = window.setTimeout(
+      () => {
+        if (!document.hidden) {
+          const seconds = performance.now() / 1000;
+          for (const draw of active) draw(seconds, active.size);
+        }
+        if (active.size) next();
+      },
+      active.size > 24 ? 125 : active.size > 12 ? 90 : 65,
+    );
+  }
+  return (draw: DrawFrame) => {
+    if (!active.size) next();
+    active.add(draw);
+    return () => {
+      active.delete(draw);
+      if (!active.size) window.clearTimeout(timer);
+    };
+  };
+}
+
+const allowMotion = () =>
+  document.documentElement.dataset.reduceMotion !== "true" &&
+  window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
+
+function useRoomLighting(covered: boolean) {
+  const [clock] = useState(createClock);
   const [dark, setDark] = useState(darkTheme);
+  const [motion, setMotion] = useState(allowMotion);
   const [hidden, setHidden] = useState(document.hidden);
   useEffect(() => {
-    const theme = new MutationObserver(() => setDark(darkTheme()));
-    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    const update = () => setHidden(document.hidden);
+    const update = () => {
+      setDark(darkTheme());
+      setMotion(allowMotion());
+      setHidden(document.hidden);
+    };
+    const theme = new MutationObserver(update);
+    theme.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-reduce-motion"],
+    });
+    const media = window.matchMedia?.("(prefers-reduced-motion: no-preference)");
+    media?.addEventListener?.("change", update);
     document.addEventListener("visibilitychange", update);
+    update();
     return () => {
       theme.disconnect();
+      media?.removeEventListener?.("change", update);
       document.removeEventListener("visibilitychange", update);
     };
   }, []);
-  return { dark, hidden };
+  return { dark, hidden, animate: !covered && motion ? clock : undefined };
 }
 
-// 画布只收影响外观的标量。输入草稿、心跳、进度文字和过程步骤均不触发重绘。
-// 只在画布出现或形状变化时绘制，后台积累的变更回到前台再一次画完。
 const Artwork = memo(function Artwork({
   part,
   dark,
   hidden,
+  animate,
+  working = false,
   name = "",
   attention = false,
   speaker = false,
@@ -62,16 +106,15 @@ const Artwork = memo(function Artwork({
   mirror = false,
 }: {
   part: Seat["mode"] | "wall" | "table";
-  dark: boolean;
-  hidden: boolean;
+  working?: boolean;
   name?: string;
   attention?: boolean;
   speaker?: boolean;
   error?: boolean;
   mirror?: boolean;
-}) {
+} & ReturnType<typeof useRoomLighting>) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const painted = useRef<{ key: string; part: string; speaker: boolean } | undefined>(undefined);
+  const painted = useRef<{ key: string; draw?: DrawFrame } | undefined>(undefined);
   useLayoutEffect(() => {
     const canvas = ref.current;
     return () => {
@@ -84,14 +127,14 @@ const Artwork = memo(function Artwork({
     const canvas = ref.current;
     if (!canvas || hidden) return;
     const wide = part === "wall" || part === "table";
-    let frame: number | undefined;
+    let stop: (() => void) | undefined;
     let disposed = false;
     let observer: IntersectionObserver | ResizeObserver | undefined;
     const paint = () => {
       if (disposed || document.hidden) return;
       const w = wide ? canvas.clientWidth : 164;
       const h = part === "wall" ? 118 : part === "table" ? 62 : 136;
-      const key = [part, dark, attention, speaker, error, mirror, w, name].join("/");
+      const key = [part, dark, attention, speaker, error, mirror, working, w, name].join("/");
       const last = painted.current;
       if (!w || last?.key === key) return;
       const c = canvas.getContext("2d");
@@ -100,59 +143,39 @@ const Artwork = memo(function Artwork({
       canvas.width = Math.round(w * ratio);
       canvas.height = Math.round(h * ratio);
       c.scale(ratio, ratio);
-      const commit = () => {
-        painted.current = { key, part, speaker };
-      };
       if (part === "wall") drawWall(c, w, dark);
       else if (part === "table") drawTable(c, w, dark);
       else {
-        const moving =
-          last &&
-          ((part === "desk" && last.part !== part) || (speaker && !last.speaker)) &&
-          document.documentElement.dataset.reduceMotion !== "true" &&
-          window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
-        if (moving) {
-          // 仅状态切换的这个座位短暂重绘。首次打开、静止及减弱动态效果时没有帧循环。
-          painted.current = undefined;
-          const start = performance.now();
-          const step = (now: number) => {
-            if (disposed || document.hidden) return;
-            const remain = Math.max(0, 1 - (now - start) / 240);
-            c.clearRect(0, 0, w, h);
-            c.save();
-            drawSeat(c, name, part, attention, speaker, error, dark, mirror, remain * remain);
-            c.restore();
-            if (remain > 0) frame = requestAnimationFrame(step);
-            else commit();
-          };
-          step(start);
-          return;
-        }
-        drawSeat(c, name, part, attention, speaker, error, dark, mirror);
+        const draw = drawSeat(c, name, part, attention, speaker, error, dark, mirror, working);
+        painted.current = { key, draw };
+        return;
       }
-      commit();
+      painted.current = { key };
     };
-    // 只为可见座位及即将滑入的一排分配像素。滚动不需要逐帧更新相机。
+    const show = (visible: boolean) => {
+      stop?.();
+      stop = undefined;
+      if (!visible || disposed || document.hidden) return;
+      paint();
+      const draw = painted.current?.draw;
+      if (draw && animate) stop = animate(draw);
+    };
+    // 第一次进视口才分配像素，滚出视口就从时钟取消订阅。
     if (!wide && typeof IntersectionObserver !== "undefined") {
-      observer = new IntersectionObserver(
-        ([entry]) => {
-          if (!entry?.isIntersecting) return;
-          observer?.disconnect();
-          paint();
-        },
-        { root: canvas.closest(".office-floor"), rootMargin: "140px 0px" },
-      );
+      observer = new IntersectionObserver(([entry]) => show(Boolean(entry?.isIntersecting)), {
+        root: canvas.closest(".office-floor"),
+      });
       observer.observe(canvas);
     } else if (wide && typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(paint);
       observer.observe(canvas);
-    } else paint();
+    } else show(true);
     return () => {
       disposed = true;
       observer?.disconnect();
-      if (frame !== undefined) cancelAnimationFrame(frame);
+      stop?.();
     };
-  }, [part, dark, hidden, name, attention, speaker, error, mirror]);
+  }, [part, dark, hidden, animate, name, attention, speaker, error, mirror, working]);
   return (
     <canvas ref={ref} width={1} height={1} className={`office-art ${part}`} aria-hidden="true" />
   );
@@ -220,6 +243,7 @@ function Station({
           <Artwork
             {...lighting}
             part={mode}
+            working={seat.working}
             name={agent.username}
             attention={attention}
             speaker={speaker}
@@ -246,8 +270,15 @@ function Output({
 }) {
   const { agent, output, task, request, attention } = seat;
   const steps = task && !task.messageRecalled && traces?.get(task.id);
+  const dialog = useRef<HTMLDivElement>(null);
+  // 消息撤回、任务结束会移除当前聚焦的按钮。别让下一次 Tab 落进背景输入框。
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) dialog.current?.focus({ preventScroll: true });
+  }, [output, task, request, attention]);
   return createPortal(
     <AppDialog
+      dialogRef={dialog}
+      tabThroughButtons
       size="sm"
       title={t("{0} 的输出", { 0: agent.username })}
       onClose={close}
@@ -310,7 +341,7 @@ export default function AgentRoom(props: RoomProps) {
     onTask,
     traces,
   } = props;
-  const lighting = useRoomLighting();
+
   const [epoch, refresh] = useState(0);
   const locale = getLocale();
   const index = useMemo(
@@ -359,6 +390,7 @@ export default function AgentRoom(props: RoomProps) {
 
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
+  const lighting = useRoomLighting(Boolean(id));
   const floor = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   useLayoutEffect(() => {
@@ -371,24 +403,47 @@ export default function AgentRoom(props: RoomProps) {
     return () => observer.disconnect();
   }, []);
   const waiting = seats.filter((seat) => seat.attention);
-  const [pendingOnly, setPendingOnly] = useState(false);
-  useEffect(() => {
-    if (waiting.length === 0) setPendingOnly(false);
-  }, [waiting.length]);
+  const idle = singles.filter((seat) => seat.mode === "lounge");
+  const [filter, setFilter] = useState<"all" | "waiting" | "idle">("all");
+  const pendingOnly = filter === "waiting";
+  const idleOnly = filter === "idle";
+  if ((pendingOnly && !waiting.length) || (idleOnly && !idle.length)) setFilter("all");
   const key = query.trim().toLocaleLowerCase();
+  useLayoutEffect(() => {
+    if (floor.current) floor.current.scrollTop = 0;
+  }, [filter, key]);
   const matches = (seat: Seat) =>
-    (!pendingOnly || seat.attention) && seat.agent.username.toLocaleLowerCase().includes(key);
+    (!pendingOnly || seat.attention) &&
+    (!idleOnly || seat.mode === "lounge") &&
+    seat.agent.username.toLocaleLowerCase().includes(key);
   const filtered = singles.filter(matches);
-  const visibleTables = tables.filter((table) => table.seats.some(matches));
+  const visibleTables = tables.flatMap((table) => {
+    const seats = table.seats.filter(matches);
+    return seats.length
+      ? [{ ...table, seats, speech: seats.some((seat) => seat.speaker) ? table.speech : undefined }]
+      : [];
+  });
   const count = visibleTables.reduce((total, table) => total + table.seats.length, filtered.length);
-  const limit = Math.min(8, Math.max(width < 268 ? 1 : 2, Math.floor((width - 18) / 146)));
+  const limit = Math.min(
+    8,
+    Math.max(width < 268 ? 1 : width >= 316 && count > 4 ? 3 : 2, Math.floor((width - 18) / 146)),
+  );
+  // 保留前排的花圃，在大量工作席和离线成员前也能看到空闲蜂。
+  const garden = filtered.findIndex((seat) => seat.mode === "lounge");
+  if (garden > 0 && count > 2) filtered.unshift(...filtered.splice(garden, 1));
   // 少量成员在最后一排落单时，把每排人数摊匀。
   const cols = count ? Math.ceil(count / Math.ceil(count / limit)) : 1;
   const selected = seats.find((seat) => seat.agent.id === id);
-  const openedFrom = useReturnFocusOnClose(Boolean(selected), (agent) =>
-    [...(floor.current?.querySelectorAll<HTMLElement>(".office-screen") ?? [])].find(
-      (el) => el.dataset.agentId === agent,
-    ),
+  const openedFrom = useReturnFocusOnClose(
+    Boolean(selected),
+    (agent) =>
+      [...(floor.current?.querySelectorAll<HTMLElement>(".office-screen") ?? [])].find(
+        (el) => el.dataset.agentId === agent,
+      ) ??
+      floor.current?.parentElement?.querySelector<HTMLElement>(
+        '.office-tools [aria-pressed="true"], .office-screen',
+      ) ??
+      floor.current?.closest(".chat-panel")?.querySelector<HTMLElement>(".room-view-toggle"),
   );
   useEffect(() => {
     if (id && !selected) setId(undefined);
@@ -441,7 +496,10 @@ export default function AgentRoom(props: RoomProps) {
   };
   return (
     <section aria-label={t("3D 房间")} className="agent-room">
-      {(seats.length > SELECT_FILTER_THRESHOLD || query || waiting.length > 0) && (
+      {(seats.length > SELECT_FILTER_THRESHOLD ||
+        query ||
+        waiting.length > 0 ||
+        idle.length > 0) && (
         <div className="office-tools">
           {waiting.length > 0 && (
             <Button
@@ -449,12 +507,25 @@ export default function AgentRoom(props: RoomProps) {
               variant={pendingOnly ? "primary" : "secondary"}
               aria-pressed={pendingOnly}
               onClick={() => {
-                setPendingOnly(!pendingOnly);
+                setFilter(pendingOnly ? "all" : "waiting");
                 setQuery("");
               }}
             >
               <Icon name="bell" size={14} />
               {t("{0} 个待处理", { 0: waiting.length })}
+            </Button>
+          )}
+          {idle.length > 0 && (
+            <Button
+              size="sm"
+              aria-pressed={idleOnly}
+              variant={idleOnly ? "primary" : "secondary"}
+              onClick={() => {
+                setFilter(idleOnly ? "all" : "idle");
+                setQuery("");
+              }}
+            >
+              {t("{0} 个空闲", { 0: idle.length })}
             </Button>
           )}
           {(seats.length > SELECT_FILTER_THRESHOLD || query) && (
@@ -467,7 +538,7 @@ export default function AgentRoom(props: RoomProps) {
               placeholder={t("筛选 Agent")}
               onClear={() => setQuery("")}
               onChange={(event) => {
-                setPendingOnly(false);
+                setFilter("all");
                 setQuery(event.target.value);
               }}
             />

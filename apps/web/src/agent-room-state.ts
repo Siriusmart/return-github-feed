@@ -3,6 +3,7 @@ import { isAgentLatestCandidate } from "./agent-latest-message";
 import { agentTaskAttention, isRunningTask } from "./agent-tasks";
 import { answerAwaits, attentionKind, attentionLabels } from "./attention";
 import { t } from "./i18n";
+import { isUnknownMessageKind } from "./remote-content";
 
 export type RoomSceneData = {
   roomId: string;
@@ -27,6 +28,7 @@ export type Seat = {
   attention: boolean;
   error: boolean;
   speaker: boolean;
+  working: boolean;
   output?: ChatMessage;
 };
 
@@ -39,7 +41,7 @@ function stateOf(
   task: Invocation | undefined,
   request: ChatMessage | undefined,
   data: RoomSceneData,
-): Pick<Seat, "mode" | "attention" | "error" | "label"> {
+): Pick<Seat, "mode" | "attention" | "error" | "label" | "working"> {
   const offline = agent.status === "offline";
   const attention = task && agentTaskAttention(task, data);
   const awaitingOther = attention === "question" && task && !answerAwaits(task, data).me;
@@ -67,6 +69,8 @@ function stateOf(
     mode,
     label: label(),
     attention: Boolean(request || (attention && !awaitingOther)),
+    working:
+      mode === "desk" && !request && !attention && !error && (!task || task.status === "running"),
     error,
   };
 }
@@ -85,6 +89,7 @@ export function indexSceneMessages({
   for (const message of messages) {
     if (message.roomId !== roomId || message.sessionId !== sessionId) continue;
     byId.set(message.id, message);
+    if (isUnknownMessageKind(message)) continue;
     if (message.kind === "topic") topic = Math.max(topic, message.seq);
     if (!isAgentLatestCandidate(message) || message.withdrawn || message.kind === "delegation")
       continue;
@@ -118,7 +123,8 @@ export function roomScene(data: RoomSceneData, now: number, index = indexSceneMe
     const active = tasks?.find((item) => item.agentId === agent.id && here(item));
     const current = active ?? latest.get(agent.id);
     const source = current && byId.get(current.messageId);
-    const recalled = current?.messageRecalled || source?.deletedAt;
+    const recalled =
+      current?.messageRecalled || source?.deletedAt || (source && isUnknownMessageKind(source));
     const task = recalled
       ? current?.status === "waiting_human"
         ? { ...current, messageRecalled: true }
