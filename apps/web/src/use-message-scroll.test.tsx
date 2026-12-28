@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useShareSelection } from "./share-bar";
 import { useMessageScroll } from "./use-message-scroll";
 
 let resize: ResizeObserverCallback;
@@ -48,6 +49,77 @@ function setup() {
   act(() => result.current.setScrollContentElement(content));
   return { result, list, box, scrollTo, content };
 }
+
+describe("进出分享模式", () => {
+  function setupShare() {
+    const scroll = setup();
+    const { result: share } = renderHook(() =>
+      useShareSelection({
+        messages: [],
+        currentRoomId: "general",
+        currentRoomName: "general",
+        captureShareScroll: scroll.result.current.captureShareScroll,
+      }),
+    );
+    return { ...scroll, share };
+  }
+
+  it("贴底时消息换行和操作条同时改变高度，先收到 scroll 也不丢末条", () => {
+    const { result, box, share } = setupShare();
+    box.scrollTop -= 0.25;
+    act(() => {
+      share.current.setShareMode(true);
+      box.clientHeight -= 129;
+      box.scrollHeight += 82;
+      box.scrollTop += 48;
+      result.current.handleMessageListScroll();
+    });
+    expect(box.scrollTop).toBe(811);
+    act(() => {
+      share.current.exitShareMode();
+      box.clientHeight = 400;
+      box.scrollHeight = 1000;
+      box.scrollTop = 551;
+    });
+    expect(box.scrollTop).toBe(600);
+    expect(result.current.nearBottomRef.current).toBe(true);
+  });
+
+  it("上翻不到 120px 也保留首条可见消息，退出时以分享期间的新位置为准", () => {
+    const { result, list, content, box, share } = setupShare();
+    const row = document.createElement("article");
+    content.append(row);
+    list.attachShadow({ mode: "open" }).append(content);
+    document.body.append(list);
+    result.current.messageScrollContentRef.current = content;
+    let rowTop = 520;
+    row.getBoundingClientRect = () => new DOMRect(0, rowTop - box.scrollTop, 320, 100);
+    try {
+      box.scrollTop = 545;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.setShareMode(true);
+        box.clientHeight -= 129;
+        rowTop += 50;
+        box.scrollHeight += 50;
+      });
+      act(() => resize([], {} as ResizeObserver));
+      expect(row.getBoundingClientRect().top).toBe(-25);
+      box.scrollTop -= 40;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.exitShareMode();
+        box.clientHeight += 129;
+        rowTop -= 50;
+        box.scrollHeight -= 50;
+      });
+      act(() => resize([], {} as ResizeObserver));
+      expect(row.getBoundingClientRect().top).toBe(15);
+    } finally {
+      list.remove();
+    }
+  });
+});
 
 describe("展开和收起过程", () => {
   it("收起时 scrollTop 不变也能恢复贴底，继续跟随新回复", () => {

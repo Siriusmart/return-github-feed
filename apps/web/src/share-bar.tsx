@@ -1,4 +1,4 @@
-import { Suspense, useMemo, useRef, useState } from "react";
+import { Suspense, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage } from "@superhive/protocol";
 import { buildShareMarkdown, downloadFile, formatShareTimestamp, shareFilename } from "./share";
 import { copyTextToClipboard } from "./clipboard";
@@ -25,12 +25,15 @@ export function useShareSelection({
   messages,
   currentRoomId,
   currentRoomName,
+  captureShareScroll,
 }: {
   messages: ChatMessage[];
   currentRoomId: string;
   currentRoomName: string;
+  captureShareScroll: () => (() => void) | undefined;
 }) {
-  const [shareMode, setShareMode] = useState(false);
+  const [shareMode, setSharing] = useState(false);
+  const restoreScroll = useRef<(() => void) | undefined>(undefined);
   const [selectedMessageIds, setSelectedMessageIds] = useState<ReadonlySet<string>>(new Set());
   const [shareBusy, setShareBusy] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string>();
@@ -39,6 +42,17 @@ export function useShareSelection({
     () => messages.filter((message) => selectedMessageIds.has(message.id) && !message.deletedAt),
     [messages, selectedMessageIds],
   );
+
+  function setShareMode(next: boolean) {
+    if (next === shareMode) return;
+    restoreScroll.current = captureShareScroll();
+    setSharing(next);
+  }
+
+  useLayoutEffect(() => {
+    restoreScroll.current?.();
+    restoreScroll.current = undefined;
+  }, [shareMode]);
 
   function toggleMessageSelected(messageId: string) {
     setSelectedMessageIds((previous) => {

@@ -39,8 +39,9 @@
 }
 
 .message.selectable.own {
-  /* 右边距 10px、勾选圈 20px，窄屏连发日期最多伸出头像栏 10px，再留 4px 间隔。 */
-  padding-right: 44px;
+  /* 给勾选圈单留一列，保持气泡和图片所用的容器宽度不变。
+     窄屏日期会向右伸出 10px，刚好占满列间距，圈前再留 4px。 */
+  grid-template-columns: minmax(0, 1fr) var(--avatar-column) 24px;
 }
 
 /* 操作条：安静的浅底胶囊条，按钮为幽灵胶囊 */

@@ -206,6 +206,32 @@ export function useMessageScroll({
     nearBottomRef.current = false;
   }, []);
 
+  // 进出分享会同时改变列表高度和消息换行。浏览器的滚动锚定可能先于
+  // ResizeObserver 触发 scroll，所以在切换前判断是否贴底，布局完成后再恢复。
+  function captureShareScroll() {
+    const list = messageListRef.current;
+    if (!list) return;
+    if (!loadNewer && list.scrollHeight - list.clientHeight - list.scrollTop <= 1) {
+      return () => {
+        if (list === messageListRef.current) scrollToBottom(false);
+      };
+    }
+
+    // 即使只上翻了几行也保留正在读的那条，不能按新消息的 120px 阈值吸回底部。
+    releaseBottomPin();
+    const top = list.getBoundingClientRect().top;
+    const row = Array.from(messageScrollContentRef.current?.children ?? []).find(
+      (child) => child.getBoundingClientRect().bottom > top,
+    );
+    if (!row) return;
+    const offset = row.getBoundingClientRect().top - top;
+    return () => {
+      if (list !== messageListRef.current || !row.isConnected) return;
+      const delta = row.getBoundingClientRect().top - list.getBoundingClientRect().top - offset;
+      if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
+    };
+  }
+
   const jumpToLatest = useCallback(() => {
     setPendingNewMessages(0);
     releaseWindow?.();
@@ -258,6 +284,7 @@ export function useMessageScroll({
     nearBottomRef,
     messageCountRef,
     captureScrollAnchor,
+    captureShareScroll,
     scrollToBottom,
     handleMessageListScroll,
     releaseBottomPin,

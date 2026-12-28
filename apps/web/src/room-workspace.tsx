@@ -249,7 +249,6 @@ export function useRoomWorkspace({
   // 同轮 Agent 过程与紧邻紧凑回执默认收拢；点开或跳转展开的记下其中消息 id
   const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
   const pendingRef = useRef<PendingMessages | undefined>(undefined);
-  const share = useShareSelection({ messages, currentRoomId, currentRoomName });
   /** 访客在这个房间自己那一行（成员列表里的）：期限、能不能看工作区文件以它为准，房主改了马上跟着变 */
   const guestSelfAccess = currentGuest
     ? participants.find(
@@ -424,6 +423,12 @@ export function useRoomWorkspace({
     loadNewer: messageWindow.loadNewer,
   });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
+  const share = useShareSelection({
+    messages,
+    currentRoomId,
+    currentRoomName,
+    captureShareScroll: scroll.captureShareScroll,
+  });
   const earlierMessages = useEarlierMessages({
     sessionId: session?.id ?? sessionId,
     roomId: currentRoomId,
