@@ -177,6 +177,10 @@ export const serverTexts = {
     zh: "任务目录 {path} 被换成了链接或别的路径，和登记的不是同一个目录：不能在里面开工。",
     en: "Task workspace {path} was replaced by a link or another path and is not the registered directory, so no work can start in it.",
   },
+  "error.worktree.unverifiedMarker": {
+    zh: "无法核实任务目录 {path} 的工作树标记，已暂停使用和清理。请房主在顶栏分支下拉菜单的「管理任务目录」中核对。",
+    en: 'Hive could not verify the worktree marker for {path}. Work and cleanup are paused for this directory. The owner can check it under "Manage task directories" in the branch dropdown in the top bar.',
+  },
   "error.worktree.notCheckout": {
     zh: "任务目录 {path} 已不在仓库的 git worktree 列表里：不能在里面开工。",
     en: "Task workspace {path} is no longer listed by git worktree in the repository, so no work can start in it.",

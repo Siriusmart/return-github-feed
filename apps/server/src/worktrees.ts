@@ -21,6 +21,7 @@ import {
 } from "@superhive/protocol";
 import { HiveDatabase, HiveError } from "./database.js";
 import { gitOperationName, slowOps } from "./slow-ops.js";
+import { removalBranchState } from "./worktree-refs.js";
 import {
   dependencyPlan,
   planCommand,
@@ -28,9 +29,12 @@ import {
   type DependencyOutcome,
 } from "./worktree-deps.js";
 
-const { lstat, mkdir, readdir, readFile, realpath } = userFsPromises;
+const { lstat, mkdir, readFile, realpath } = userFsPromises;
 
 type GitResult = { code: number; stdout: string; stderr: string };
+
+/** 仅在后台自动批次尚未执行删除时使用，保留当前项等待下一次扫描。 */
+class CleanupDeferred extends Error {}
 
 /**
  * 任务目录和登记的对不上。switched：同一个 checkout，只是被人切到了另一条（有名字的）分支，
@@ -573,16 +577,22 @@ export function screenshotArtifact(name: string): boolean {
  * 截图目录里挡住清理的条目（相对仓库根，目录带 `/`）；空数组表示整个目录都能删。
  * 只在 git 已经判定 `output/` 整个被忽略时调用，所以里面不会有被跟踪的文件。
  */
-export async function screenshotBlockers(checkout: string): Promise<string[]> {
+export async function screenshotBlockers(
+  checkout: string,
+  inspected?: Set<string>,
+): Promise<string[]> {
   const blockers: string[] = [];
   let scanned = 0;
   const walk = async (relative: string): Promise<boolean> => {
-    for (const entry of await readdir(path.join(checkout, relative), { withFileTypes: true })) {
+    for (const entry of await userFsPromises.readdir(path.join(checkout, relative), {
+      withFileTypes: true,
+    })) {
       if (++scanned > SCREENSHOT_SCAN_LIMIT) return false;
       const child = `${relative}${entry.name}`;
       if (entry.isDirectory()) {
         if (!(await walk(`${child}/`))) return false;
       } else if (!entry.isFile() || !screenshotArtifact(entry.name)) blockers.push(child);
+      else inspected?.add(child);
     }
     return true;
   };
@@ -1124,9 +1134,24 @@ export class WorktreeManager {
     }
     // 本轮因占用、开关或 Git 锁未能续清的项目仍由续清逻辑接管，原批次不能再次删除或提前报失败。
     const recovering = new Map<string, string>();
+    const unverified = new Map(
+      statuses.filter((status) => status.error).map((status) => [status.worktree.id, status]),
+    );
     for (const record of this.allRecords()) {
       const batch = this.pendingBatch(record);
-      if (batch) recovering.set(record.id, batch.id);
+      if (!batch) continue;
+      // 重建或缺少标记的目录不能续删，报告本项无法核实，避免其他完成项一直等不到回执。
+      const status = unverified.get(record.id);
+      if (
+        status?.error &&
+        !status.activeInvocationIds.length &&
+        !this.dependencyJobs.has(record.id) &&
+        isDeepStrictEqual(status.worktree, record)
+      ) {
+        batch.results ??= [];
+        batch.results.push({ path: record.path, removed: false, error: status.error });
+        this.saveBatch(batch);
+      } else recovering.set(record.id, batch.id);
     }
     const pending = this.options.database
       .connection()
@@ -1141,7 +1166,7 @@ export class WorktreeManager {
       batch.state = "running";
       this.saveBatch(batch);
       batch.results ??= [];
-      const waiting = batch.items.some((item) => recovering.get(item.id) === batch.id);
+      let waiting = batch.items.some((item) => recovering.get(item.id) === batch.id);
       for (const item of batch.items) {
         if (this.closed) return;
         if (recovering.get(item.id) === batch.id) continue;
@@ -1164,8 +1189,23 @@ export class WorktreeManager {
           batch.results.push(successfulRemoval(item.path, result));
         } catch (error) {
           if (!this.cleanupBatch(batch.id)) continue batches;
-          // 扫描后临时被占用或关闭了开关。下次符合条件时按房间当时的设置重新处理。
-          if (batch.automatic && error instanceof HiveError && error.code === "WORKTREE_UNSAFE")
+          // 重启后同一批里可能既有续清项又有尚未开始的项。临时占用或 Git 读取失败时，
+          // 仍留在原批次重查，避免把同一次自动清理拆成多次通知。手动请求不自动重发。
+          if (error instanceof CleanupDeferred) {
+            waiting = true;
+            continue;
+          }
+          // 清理前发生其他变化。下次符合条件时按房间当时的设置重新处理。
+          if (
+            batch.automatic &&
+            this.records(item.repo).some(
+              (r) =>
+                r.id === item.id &&
+                r.roomId === batch.roomId &&
+                r.branch === item.branch &&
+                r.phase === "ready",
+            )
+          )
             this.options.database
               .connection()
               .prepare(
@@ -1206,12 +1246,17 @@ export class WorktreeManager {
           repository.target !== record.target
         )
           return false;
-        const { checkouts, tips } = await this.buildSnapshot(repository);
-        if (checkouts.some((entry) => entry.path === record.path || entry.branch === record.branch))
+        const listed = await checkouts(record.repo);
+        if (listed.some((entry) => entry.path === record.path || entry.branch === record.branch))
           return false;
-        const tip = tips.get(`refs/heads/${record.branch}`);
-        if (tip !== undefined && tip !== pending.headCommit) return false;
-        branchDeleted = tip === undefined;
+        const state = await removalBranchState(
+          record.repo,
+          record.branch,
+          pending.headCommit,
+          worktreeGit,
+        );
+        if (state === "unknown") return false;
+        branchDeleted = state === "absent";
         if (!(await pathMissing(record.path))) return false;
       } catch {
         // 无法核实实际状态，保留原登记，等后续扫描再处理。
@@ -2109,7 +2154,8 @@ export class WorktreeManager {
         }
         return this.writing(existing.id, async () => {
           try {
-            await this.identity(existing);
+            const { gitDir } = await this.identity(existing);
+            if (!existing.checkoutMarked) await this.checkoutMarker(existing, gitDir, true);
           } catch (error) {
             if (!(error instanceof WorktreeIdentityError) || !error.switched) throw error;
             this.markSwitched(existing, error.switched.current);
@@ -2124,6 +2170,7 @@ export class WorktreeManager {
             );
           }
           this.assertRegistered(existing);
+          existing.checkoutMarked = true;
           existing.phase = "ready";
           delete existing.pendingRemoval;
           existing.invocationIds = [...new Set([...existing.invocationIds, ...invocationIds])];
@@ -2236,8 +2283,10 @@ export class WorktreeManager {
             worktreePath,
             baseCommit,
           ]);
-          await this.identity(record);
+          const { gitDir } = await this.identity(record);
+          await this.checkoutMarker(record, gitDir, true);
           this.assertRegistered(record);
+          record.checkoutMarked = true;
           record.phase = "ready";
           this.focus(record, sessionScope);
           this.bind(record, invocationIds);
@@ -2254,16 +2303,54 @@ export class WorktreeManager {
     });
   }
 
+  /** 标记跟随 linked worktree 的私有 gitdir 一起消失。同路径、同分支、同提交重建也不能沿用旧清理请求。 */
+  private async checkoutMarker(
+    record: ManagedWorktree,
+    gitDir: string,
+    install = false,
+  ): Promise<void> {
+    const unverified = () =>
+      new WorktreeIdentityError(
+        serverText("error.worktree.unverifiedMarker", { path: record.path }),
+      );
+    if (!record.checkoutMarked && (!install || record.pendingRemoval)) throw unverified();
+    try {
+      const own = await realpath(gitDir);
+      if (path.dirname(own) !== path.join(record.commonDir, "worktrees")) throw unverified();
+      const link = await readFile(path.join(own, "gitdir"), "utf8");
+      if (path.resolve(own, link.replace(/\r?\n$/, "")) !== path.join(record.path, ".git"))
+        throw unverified();
+      const marker = path.join(own, "superhive-id");
+      if (install) {
+        // 旧版正常登记第一次移除前补标记。即使写标记后服务退出，也只认同一登记。
+        await userFsPromises
+          .writeFile(marker, record.id, { flag: "wx", mode: 0o600 })
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+          });
+      }
+      const info = await lstat(marker);
+      if (
+        !info.isFile() ||
+        info.size !== record.id.length ||
+        (await readFile(marker, "utf8")) !== record.id
+      )
+        throw unverified();
+    } catch {
+      throw unverified();
+    }
+  }
+
   /**
    * 任务目录还是登记的那一个：路径、仓库、分支都对得上。对不上时说清楚是哪一种。
-   * 返回目录里进行到一半的变基、git am、二分查找（没有为 undefined）。变基、二分进行中 HEAD 是
+   * 返回私有 gitDir 和进行到一半的变基、git am、二分查找（没有为 undefined）。变基、二分进行中 HEAD 是
    * detached 的，但只要是登记的分支在变基、二分，就照常算在分支上，Agent 被打断后能回来接着做；
    * 清理和丢弃由调用方据此拒绝
    */
   private async identity(
     record: ManagedWorktree,
     listed?: Checkout[],
-  ): Promise<GitOperation | undefined> {
+  ): Promise<{ gitDir: string; operation: GitOperation | undefined }> {
     const params = { path: record.path, branch: record.branch };
     const stat = await lstat(record.path).catch(() => undefined);
     if (!stat?.isDirectory() && !stat?.isSymbolicLink())
@@ -2295,6 +2382,7 @@ export class WorktreeManager {
       throw new WorktreeIdentityError(serverText("error.worktree.otherRepository", params));
     if (checkout.locked)
       throw new WorktreeIdentityError(serverText("error.worktree.locked", params));
+    if (record.checkoutMarked || record.pendingRemoval) await this.checkoutMarker(record, gitDir);
     const operation = await gitOperation(gitDir);
     if (!checkout.branch) {
       // 登记的分支正在变基、二分：git 把 HEAD 分离了，但这不是有人切走了分支
@@ -2306,7 +2394,7 @@ export class WorktreeManager {
         serverText("error.worktree.branchChanged", { ...params, current: checkout.branch }),
         { registered: record.branch, current: checkout.branch },
       );
-    return operation?.kind;
+    return { gitDir, operation: operation?.kind };
   }
 
   private async missingCheckout(
@@ -2333,10 +2421,11 @@ export class WorktreeManager {
       ? snapshot.checkouts.some((checkout) => checkout.path === record.path)
       : (await checkouts(record.repo)).some((checkout) => checkout.path === record.path);
     if (hasCheckout) return false;
-    const hasBranch = snapshot
-      ? snapshot.tips.has(`refs/heads/${record.branch}`)
-      : await branchExists(record.repo, record.branch);
-    return !hasBranch;
+    if (snapshot?.tips.has(`refs/heads/${record.branch}`)) return false;
+    return (
+      (await removalBranchState(record.repo, record.branch, record.baseCommit, worktreeGit)) ===
+      "absent"
+    );
   }
 
   private async merged(
@@ -2679,7 +2768,7 @@ export class WorktreeManager {
           activeInvocationIds,
           removable: activeInvocationIds.length === 0,
         };
-      const operation = await this.identity(record, snapshot?.checkouts);
+      const { operation } = await this.identity(record, snapshot?.checkouts);
       const tip = snapshot?.tips.get(`refs/heads/${record.branch}`);
       const target = snapshot?.tips.get(`refs/heads/${record.target}`);
       const headCommit = tip ?? (await commit(record.repo, `refs/heads/${record.branch}`));
@@ -2726,10 +2815,10 @@ export class WorktreeManager {
     }
   }
 
-  /** 一次读取当前提交、分支、普通文件和忽略文件，避免先后两次扫描漏掉中途出现的文件。 */
-  private async changes(directory: string, leftoverDeletions = false) {
-    const entries = (
-      await git(directory, [
+  /** 同时读取提交、分支、普通文件和忽略文件。删除前若须遍历截图目录，遍历结束再核对一次。 */
+  private async changes(directory: string, leftoverDeletions = false, beforeRemoval = false) {
+    const status = () =>
+      git(directory, [
         "status",
         "--porcelain=v2",
         "-z",
@@ -2738,29 +2827,42 @@ export class WorktreeManager {
         // matching 只列出直接匹配规则的目录，不逐个列出 node_modules 里的文件。
         "--untracked-files=all",
         "--ignored=matching",
-      ])
-    )
-      .split("\0")
-      .filter(Boolean);
+      ]);
+    const snapshot = await status();
+    const entries = snapshot.split("\0").filter(Boolean);
     const blocking = blockingIgnored(
       entries.filter((entry) => entry.startsWith("! ")).map((entry) => entry.slice(2)),
     );
     // 根目录的截图目录单独看里面是什么：全是图片就不挡，混了别的文件就只列那些文件
-    const ignoredFiles = blocking.includes(SCREENSHOT_DIRECTORY)
-      ? [
-          ...blocking.filter((entry) => entry !== SCREENSHOT_DIRECTORY),
-          ...(await screenshotBlockers(directory)),
-        ]
-      : blocking;
+    const ignoredFiles = blocking.filter((entry) => entry !== SCREENSHOT_DIRECTORY);
+    let changedDuringScan = false;
+    if (blocking.includes(SCREENSHOT_DIRECTORY)) {
+      const inspected = beforeRemoval ? new Set<string>() : undefined;
+      ignoredFiles.push(...(await screenshotBlockers(directory, inspected)));
+      if (inspected && !ignoredFiles.length) {
+        // --ignored=matching 只报整个 output/，还要检查走过的子目录里有没有后来写入的文件。
+        const files = await git(directory, [
+          "ls-files",
+          "--others",
+          "-z",
+          "--",
+          SCREENSHOT_DIRECTORY,
+        ]);
+        changedDuringScan =
+          files.split("\0").some((file) => file && !inspected.has(file)) ||
+          (await status()) !== snapshot;
+      }
+    }
 
     // 只有清理记录匹配，才允许缺少已跟踪文件。暂存删除（D.）仍然挡住清理。
-    const missing = (entry: string) => entry.startsWith("1 .D ");
+    const missing = (entry: string) => entry.startsWith("1 .D N... ");
     return {
-      dirty: entries.some(
-        (entry) => !/^[#!?] /.test(entry) && !(leftoverDeletions && missing(entry)),
-      ),
+      dirty:
+        changedDuringScan ||
+        entries.some((entry) => !/^[#!?] /.test(entry) && !(leftoverDeletions && missing(entry))),
       untracked: entries.some((entry) => entry.startsWith("? ")),
-      missingTracked: entries.some(missing),
+      // porcelain v2 的普通条目在路径前有八个字段。保留路径中的空格、换行和前导短横线。
+      missingTracked: entries.filter(missing).map((entry) => entry.split(" ").slice(8).join(" ")),
       ignoredFiles,
       matches: (branch: string, tip: string) =>
         entries.includes(`# branch.head ${branch}`) && entries.includes(`# branch.oid ${tip}`),
@@ -3096,6 +3198,12 @@ export class WorktreeManager {
       return this.writing(record.id, async () => {
         const status = await this.status(record, repository.target);
         if (status.operation) throw operationInProgress(record.path, status.operation);
+        const automaticBatch = input.automatic && input.batchId && record.phase === "ready";
+        if (
+          automaticBatch &&
+          (status.activeInvocationIds.length || this.dependencyJobs.has(record.id))
+        )
+          throw new CleanupDeferred();
         if (!status.removable || this.dependencyJobs.has(record.id)) throw unsafe();
         if (status.missing) {
           if (
@@ -3118,15 +3226,31 @@ export class WorktreeManager {
             : input.batchId && record.phase !== "ready"
         )
           throw unsafe();
-        const operation = await this.identity(record);
+        const { operation, gitDir } = await this.identity(record);
         if (operation) throw operationInProgress(record.path, operation);
         const target = await commit(record.repo, `refs/heads/${record.target}`);
         if (!(await this.merged(record, { tip, target })).merged) throw unsafe();
+        if (!record.checkoutMarked) {
+          await this.checkoutMarker(record, gitDir, true);
+          this.assertRegistered(record);
+          record.checkoutMarked = true;
+          this.save(record);
+        }
         const paths = input.automatic ? await this.workspacePaths() : undefined;
         // 在申请目标锁前先确认文件状态，避免让耗时的合入计算、工作区解析阻塞主仓写入。
         // 申请期间也可能出现 .env 等 Git 默认可删的文件，拿到锁后连同当前登记再查一遍。
-        const recheck = async () => {
-          const changes = await this.changes(record.path, !!pending);
+        const recheck = async (final = false) => {
+          const changes = await this.changes(record.path, !!pending, final).catch(
+            (error: unknown) => {
+              if (automaticBatch) throw new CleanupDeferred();
+              throw error;
+            },
+          );
+          await this.checkoutMarker(record, gitDir);
+          const occupied =
+            this.dependencyJobs.has(record.id) ||
+            this.options.activeInvocations(record).length !== 0;
+          if (occupied && automaticBatch) throw new CleanupDeferred();
           if (
             changes.dirty ||
             changes.untracked ||
@@ -3134,8 +3258,7 @@ export class WorktreeManager {
             changes.ignoredFiles.length ||
             !this.stillRegistered(record) ||
             (input.batchId && !this.cleanupBatch(input.batchId)) ||
-            this.dependencyJobs.has(record.id) ||
-            this.options.activeInvocations(record).length !== 0 ||
+            occupied ||
             (paths && !this.canAutoRemove(record, tip, paths))
           )
             throw unsafe();
@@ -3143,8 +3266,20 @@ export class WorktreeManager {
         };
         await recheck();
         const result = await withVerifiedTarget(record, target, async (held) => {
-          const changes = await recheck();
+          const changes = await recheck(true);
           if (!held()) throw unsafe();
+          if (pending && changes.missingTracked.length) {
+            // 只补回已核实缺失的路径。checkout-index 默认拒绝覆盖后来写入的文件。
+            // 补回后重新检查，始终由普通 worktree remove 对改动再作最后把关。
+            if (changes.missingTracked.some((file) => !file || file.includes("\uFFFD")))
+              throw unsafe();
+            await git(
+              record.path,
+              ["checkout-index", "--stdin", "-z"],
+              changes.missingTracked.join("\0") + "\0",
+            );
+            if ((await recheck(true)).missingTracked.length || !held()) throw unsafe();
+          }
           // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
           record.pendingRemoval =
             input.resume && pending
@@ -3159,14 +3294,7 @@ export class WorktreeManager {
           record.phase = "removing";
           this.save(record);
           try {
-            // 上次没删完的目录里缺的文件会被 git 当成改动而拒绝；上面已确认只缺了已跟踪的文件，可以强制删
-            await git(record.repo, [
-              "worktree",
-              "remove",
-              ...(pending && changes.missingTracked ? ["--force"] : []),
-              "--",
-              record.path,
-            ]);
+            await git(record.repo, ["worktree", "remove", "--", record.path]);
           } catch (error) {
             if (this.stillRegistered(record)) {
               record.phase = "error";
@@ -3287,9 +3415,10 @@ export class WorktreeManager {
         const tip = input.expectedCommit;
         const { commits } = await this.unmergedCommits(record, tip);
         const discarded = commits.map((item) => item.hash);
-        const operation = await this.identity(record);
+        const { operation, gitDir } = await this.identity(record);
         if (operation) throw operationInProgress(record.path, operation);
-        const changes = await this.changes(record.path);
+        const changes = await this.changes(record.path, false, true);
+        if (record.checkoutMarked) await this.checkoutMarker(record, gitDir);
         if (
           changes.dirty ||
           changes.untracked ||

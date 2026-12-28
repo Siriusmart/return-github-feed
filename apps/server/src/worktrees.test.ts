@@ -17,6 +17,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ManagedWorktree, Participant } from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
+import { userFsPromises } from "./user-fs.js";
 import {
   WorktreeManager,
   blockingIgnored,
@@ -1086,6 +1087,162 @@ describe("managed worktrees", () => {
         .run(JSON.stringify({ ...w, phase: "removing", pendingRemoval }), w.id);
     }
 
+    it.each(["keep", "delete", "keep partial", "delete partial"])(
+      "does not resume removal on a recreated checkout at the same path and commit (%s)",
+      async (mode) => {
+        const w = await merged();
+        const head = await git(w.path, "rev-parse", "HEAD");
+        const removeBranch = mode.startsWith("delete");
+        interrupt(w, head, removeBranch);
+        await git(repo, "worktree", "remove", w.path);
+        if (removeBranch) {
+          await git(repo, "branch", "-d", w.branch);
+          await git(repo, "branch", w.branch, head);
+        }
+        await git(repo, "worktree", "add", w.path, w.branch);
+        const file = path.join(w.path, "first.txt");
+        if (mode.endsWith("partial")) rmSync(file);
+        manager = new WorktreeManager({ database, activeInvocations: () => [] });
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(true);
+        expect(existsSync(file)).toBe(!mode.endsWith("partial"));
+        expect(await git(repo, "rev-parse", w.branch)).toBe(head);
+        expect(await manager.status(manager.allRecords()[0]!)).toMatchObject({
+          removable: false,
+          error: expect.stringContaining("工作树标记"),
+        });
+      },
+    );
+
+    it.each(["bad", "", "ref: refs/heads/missing\n"])(
+      "does not release a registration on a broken branch ref %j",
+      async (contents) => {
+        const w = await merged();
+        interrupt(w, await git(w.path, "rev-parse", "HEAD"), true);
+        await git(repo, "worktree", "remove", w.path);
+        writeFileSync(path.join(w.commonDir, "refs/heads", w.branch), contents);
+        await manager.scan();
+        expect(manager.allRecords()[0]?.id).toBe(w.id);
+        expect((await manager.status(w)).missing).not.toBe(true);
+        expect(manager.confirmedRemoval(agent, w.invocationIds)).toBeUndefined();
+      },
+    );
+
+    it.each([3, 4, "spawn"])(
+      "retries automatic cleanup after git status fails on check %s",
+      async (failAt) => {
+        const w = await merged();
+        const internals = manager as unknown as {
+          changes: (dir: string, ...args: unknown[]) => Promise<unknown>;
+        };
+        const original = internals.changes.bind(manager);
+        let calls = 0;
+        vi.spyOn(internals, "changes").mockImplementation((dir, ...args) => {
+          calls++;
+          if (failAt === "spawn" && calls === 4)
+            return Promise.reject(Object.assign(new Error("spawn git EAGAIN"), { code: "EAGAIN" }));
+          return original(calls === failAt ? root : dir, ...args);
+        });
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(true);
+        expect(existsSync(path.join(w.commonDir, "refs/heads/main.lock"))).toBe(false);
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(false);
+      },
+    );
+
+    it.each([".env", "resume.env", "note.txt", "second.txt", "output/early/data.txt"])(
+      "keeps changes made during the final screenshot traversal (%s)",
+      async (name) => {
+        const w = await merged();
+        const resume = name !== ".env";
+        if (resume) {
+          interrupt(w, await git(w.path, "rev-parse", "HEAD"), true);
+          rmSync(path.join(w.path, "first.txt"));
+        }
+        writeFileSync(path.join(w.commonDir, "info", "exclude"), "output/\n*.env\n");
+        for (const dir of ["early", "late"]) {
+          mkdirSync(path.join(w.path, "output", dir), { recursive: true });
+          writeFileSync(path.join(w.path, "output", dir, "a.png"), "sample");
+        }
+        const file = path.join(w.path, name);
+        let walks = 0;
+        const original = userFsPromises.readdir;
+        const spy = vi.spyOn(userFsPromises, "readdir").mockImplementation((async (
+          dir,
+          options,
+        ) => {
+          const entries = await Reflect.apply(original, userFsPromises, [dir, options]);
+          if (path.basename(String(dir)) === "late" && ++walks === 4) writeFileSync(file, "keep");
+          return entries;
+        }) as typeof original);
+        try {
+          await manager.scan();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(walks).toBeGreaterThanOrEqual(4);
+        expect(readFileSync(file, "utf8")).toBe("keep");
+        expect(manager.allRecords()[0]?.id).toBe(w.id);
+      },
+    );
+
+    it.each(["legacy", "missing", "mismatch", "legacy ready"])(
+      "only installs a new checkout marker before the first removal (%s)",
+      async (mode) => {
+        const w = await merged();
+        const gitDir = await git(w.path, "rev-parse", "--absolute-git-dir");
+        const marker = path.join(gitDir, "superhive-id");
+        expect(readFileSync(marker, "utf8")).toBe(w.id);
+        if (mode === "mismatch") writeFileSync(marker, randomUUID());
+        else rmSync(marker);
+        if (mode.startsWith("legacy")) delete w.checkoutMarked;
+        if (mode === "legacy ready") {
+          database
+            .connection()
+            .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
+            .run(JSON.stringify(w), w.id);
+        } else interrupt(w, await git(w.path, "rev-parse", "HEAD"), true);
+        await manager.scan();
+        expect(existsSync(w.path)).toBe(mode !== "legacy ready");
+        expect(manager.allRecords()).toHaveLength(mode === "legacy ready" ? 0 : 1);
+        expect(existsSync(marker)).toBe(mode === "mismatch");
+      },
+    );
+
+    it.each(["restore", "recreated file", "late edit"])(
+      "recovers only missing tracked paths without overwriting edits (%s)",
+      async (mode) => {
+        const { worktree: w } = await create();
+        const name = "-file with spaces.txt";
+        await change(w, "./" + name);
+        await git(repo, "merge", "--ff-only", w.branch);
+        interrupt(w, await git(w.path, "rev-parse", "HEAD"), false);
+        const missing = path.join(w.path, name);
+        rmSync(missing);
+        const internals = manager as unknown as {
+          changes: (...args: unknown[]) => Promise<unknown>;
+        };
+        const original = internals.changes.bind(manager);
+        let calls = 0;
+        vi.spyOn(internals, "changes").mockImplementation(async (...args) => {
+          const result = await original(...args);
+          calls++;
+          if (calls === 4 && mode === "recreated file") writeFileSync(missing, "keep");
+          if (calls === 5 && mode === "late edit")
+            writeFileSync(path.join(w.path, "second.txt"), "keep");
+          return result;
+        });
+        await manager.scan();
+        if (mode === "restore") expect(existsSync(w.path)).toBe(false);
+        else
+          expect(
+            readFileSync(mode === "late edit" ? path.join(w.path, "second.txt") : missing, "utf8"),
+          ).toBe("keep");
+        expect(await git(repo, "branch", "--list", w.branch)).toContain(w.branch);
+      },
+    );
+
     it.each(["automatic", "upstream", "manual", "resume", "keep"])(
       "stops %s cleanup if the target moves during the final status read",
       async (kind) => {
@@ -1178,11 +1335,21 @@ describe("managed worktrees", () => {
       expect(existsSync(w.path)).toBe(false);
     });
 
-    it.each(["single", "multiple", "removed", "branch gone", "disabled", "occupied"])(
+    const recoveryStages = [
+      "single",
+      "multiple",
+      "removed",
+      "branch gone",
+      "disabled",
+      "occupied",
+      "both occupied",
+      "second occupied",
+    ];
+    it.each(recoveryStages)(
       "records one successful result per recovered batch item (%s)",
       async (stage) => {
         const w = await merged();
-        if (stage === "multiple") {
+        if (stage === "multiple" || stage.endsWith(" occupied")) {
           const { worktree: second } = await manager.create(repo, agent, "Alice", [], {
             slug: "two",
           });
@@ -1211,15 +1378,16 @@ describe("managed worktrees", () => {
         const notify = vi.fn();
         manager = new WorktreeManager({
           database,
-          activeInvocations: () => active,
+          activeInvocations: (record) =>
+            stage === "second occupied" && record.id === w.id ? [] : active,
           onCleanup: notify,
         });
-        if (stage === "disabled" || stage === "occupied") {
+        if (stage === "disabled" || stage.endsWith("occupied")) {
           if (stage === "disabled") manager.setAutoCleanup("general", false);
           else active = [randomUUID()];
           await manager.scan();
           expect(notify).not.toHaveBeenCalled();
-          expect(manager.allRecords()).toHaveLength(1);
+          expect(manager.allRecords()).toHaveLength(stage === "both occupied" ? 2 : 1);
           expect(manager.cleanupBatch(running.id)?.state).toBe("running");
           active = [];
           manager.setAutoCleanup("general", true);
