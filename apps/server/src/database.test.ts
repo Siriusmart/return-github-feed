@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LIMITS, serverText, type Participant } from "@superhive/protocol";
 import Database from "better-sqlite3";
-import { HiveDatabase, HiveError } from "./database.js";
+import { type CreateMessageInput, HiveDatabase, HiveError } from "./database.js";
 
 describe("HiveDatabase", () => {
   let db: HiveDatabase;
@@ -20,6 +20,47 @@ describe("HiveDatabase", () => {
   });
 
   afterEach(() => db.close());
+
+  it("提问只核对本会话当前话题中派给自己的排队人类消息", () => {
+    const queue = (
+      content: string,
+      input: Partial<CreateMessageInput> = {},
+      sender = human,
+      agent = agentA,
+    ) => {
+      const message = db.createMessage(sender, {
+        clientMessageId: content,
+        content,
+        ...input,
+      }).message;
+      const { invocation } = db.createInvocation({ message, agent, status: "queued" });
+      return { message, invocation };
+    };
+    const sessionId = db.createSession(human.roomId, "讨论");
+    queue("上一话题");
+    const sub = queue("子会话", { sessionId });
+    db.createMessage(human, { content: "新话题", clientMessageId: "topic", kind: "topic" });
+    queue("通知", { kind: "notice" });
+    queue("定时任务", { kind: "schedule" });
+    queue("邮件", { kind: "mail" });
+    queue("飞书机器人", { via: { channel: "feishu", bot: true } });
+    queue("群闲聊", { via: { channel: "feishu", passive: true } });
+    queue("其他 Agent 的消息", {}, agentB);
+    queue("其他 Agent 的任务", {}, human, agentB);
+    db.deleteMessage(human, queue("已撤回").message.id);
+    for (const status of ["running", "cancelled", "blocked", "completed"] as const)
+      db.updateInvocation(queue(status).invocation.id, { status });
+    const direct = queue("主 Agent 接话");
+    const im = queue("飞书补充", { via: { channel: "feishu" } });
+    expect(db.queuedHumanMessages(agentA, 0).map((m) => m.id)).toEqual([
+      direct.message.id,
+      im.message.id,
+    ]);
+    expect(db.queuedHumanMessages(agentA, direct.message.seq).map((m) => m.id)).toEqual([
+      im.message.id,
+    ]);
+    expect(db.queuedHumanMessages(agentA, 0, sessionId).map((m) => m.id)).toEqual([sub.message.id]);
+  });
 
   it("keeps sparse histories, source references and inbox positions scoped through archive and clear", () => {
     const source = db.createMessage(human, {

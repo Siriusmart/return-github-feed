@@ -461,8 +461,26 @@ describe("同一 Agent 跨子会话并发时的 MCP 归属、停止与单会话�
     });
     expect(mainProg.isError).not.toBe(true);
     expect(subProg.isError).not.toBe(true);
-    const mainAsk = await mainMcp.call("hive_ask_human", { question: "主对话问题？" });
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "queued-main",
+      content: "@worker 主对话补充",
+    });
+    await worker.peer.next(
+      (e) => e.type === "agent.mentioned" && e.message.clientMessageId === "queued-main",
+    );
+    const checked = await mainMcp.call("hive_ask_human", { question: "主对话问题？" });
+    expect(checked.structuredContent).toMatchObject({
+      asked: false,
+      queuedMessages: [{ content: "@worker 主对话补充" }],
+    });
     const subAsk = await subMcp.call("hive_ask_human", { question: "子会话问题？" });
+    expect(subAsk.structuredContent?.asked).toBe(true);
+    expect(JSON.stringify(subAsk)).not.toContain("主对话补充");
+    const mainAsk = await mainMcp.call("hive_ask_human", {
+      question: "主对话问题？",
+      reviewedQueueVersion: checked.structuredContent?.queueVersion,
+    });
     expect(mainAsk.isError).not.toBe(true);
     expect(subAsk.isError).not.toBe(true);
 

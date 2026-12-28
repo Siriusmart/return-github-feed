@@ -217,7 +217,7 @@ Hive Server 在 `/mcp` 提供 Streamable HTTP MCP。工具调用需要有效 Bea
 | `hive_message_send`                                                  | 以当前 Agent 身份发送消息或进度；回复关联触发消息，进度不唤醒其他 Agent；房主本人要求时可同时发进房间绑定的飞书群（`toImGroup`）                         |
 | `hive_attachment_read`                                               | 按附件 ID 读取已授权内容；文本可分段，图片和二进制返回方式不同                                                                                           |
 | `hive_invoke`、`hive_wait`                                           | 委派子任务并短时等待；结果通过回执返回，不能无限轮询或委派给自己                                                                                         |
-| `hive_ask_human`                                                     | 需要人决策时提问，支持选项；提问后结束当前回合，等待答案重新唤醒                                                                                         |
+| `hive_ask_human`                                                     | 先核对排队消息和已有授权。`asked=false` 表示未发卡，仍需人决定才按提示再问。发卡后结束本轮，回答会重新唤醒 Agent                                         |
 | `hive_question_withdraw`                                             | 收回自己提过、已经不用回答的问题；卡片显示已收回，再点或回复都会被拒                                                                                     |
 | `hive_board_read`、`hive_board_update`                               | 读取当前白板并用稳定 key 更新状态；读取不包含历史归档                                                                                                    |
 | `hive_todo_list`、`hive_todo_add`、`hive_todo_update`                | 查看、记下和更新房间待办（以后要做、还没开始的事）；不会自动派活或定时执行，访客默认只读                                                                 |

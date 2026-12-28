@@ -157,6 +157,7 @@ import { adaptGeminiToolList } from "./gemini-tool-schema.js";
 import {
   createHiveMcpServer,
   observeMcpToolList,
+  type AskHumanInput,
   type AttachmentReadResult,
   type CreateSessionResult,
   type InboxDigest,
@@ -4485,11 +4486,18 @@ async function configureApp(
     batch?: Invocation[],
     sessionScope?: string,
   ): ChatMessage | undefined {
+    return executingTriggers(agent, batch, sessionScope).parent;
+  }
+
+  /** 合批或引导后，回复挂靠的消息可能晚于本轮首次触发。 */
+  function executingTriggers(agent: Participant, batch?: Invocation[], sessionScope?: string) {
     const resolved = batch ?? executingBatch(agent, sessionScope);
     let best: ChatMessage | undefined;
+    let firstSeq = Infinity;
     for (const invocation of resolved ?? []) {
       const trigger = database.getMessage(invocation.messageId);
       if (!trigger || trigger.roomId !== agent.roomId) continue;
+      firstSeq = Math.min(firstSeq, trigger.seq);
       if (
         !best ||
         trigger.hopCount > best.hopCount ||
@@ -4498,7 +4506,7 @@ async function configureApp(
         best = trigger;
       }
     }
-    return best;
+    return { parent: best, firstSeq };
   }
 
   /**
@@ -5155,11 +5163,7 @@ async function configureApp(
    * hive_ask_human：Agent 在执行中需要人拍板时，发一条提问并把当前调用转为等人回答。
    * 这一轮照常结束、不占进程；人回复提问后由服务端以回答重新唤醒它，等待期间不算卡住。
    */
-  function askHuman(
-    agent: Participant,
-    input: { question: string; clientMessageId: string; options?: string[]; multiple?: boolean },
-    sessionScope?: string,
-  ) {
+  function askHuman(agent: Participant, input: AskHumanInput, sessionScope?: string) {
     const labels = (input.options ?? []).map((label) => label.replace(/\s+/g, " ").trim());
     if (labels.length > 0) {
       if (labels.length < 2 || labels.length > LIMITS.maxQuestionOptions) {
@@ -5187,10 +5191,25 @@ async function configureApp(
           multiple: input.multiple === true,
         }
       : undefined;
-    const parent = inferExecutingParent(agent, undefined, sessionScope);
+    const { parent, firstSeq } = executingTriggers(agent, undefined, sessionScope);
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.agent.askOutsideTask"));
+    }
+    // 已发出的请求沿用下方的幂等和旧卡校验。新问题在写入、广播、推送前同步核对，
+    // 版本只表示 Agent 核对过哪批消息，不授予权限，也不把排队任务并入当前轮。
+    if (!database.findMessageByClientId(agent.id, input.clientMessageId)) {
+      // 旧 Bridge 不上报 turn，手上几条 running 未必属于同一轮，按实际挂靠的触发消息划界。
+      const afterSeq = onlineAgent(agent.roomId, agent.username)?.turn ? firstSeq : parent.seq;
+      const queued = database.queuedHumanMessages(agent, afterSeq, parent.sessionId);
+      const queueVersion = queued.length
+        ? createHash("sha256")
+            .update(JSON.stringify([invocation.id, invocation.attempts, queued]))
+            .digest("hex")
+        : undefined;
+      if (input.reviewedQueueVersion !== queueVersion) {
+        return { invocation, queued, queueVersion };
+      }
     }
     const asker =
       invocation.requesterType === "human"
