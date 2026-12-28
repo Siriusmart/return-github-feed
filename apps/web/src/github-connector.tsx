@@ -17,7 +17,7 @@ import { serverError } from "./server-text";
 import { Tooltip } from "./tooltip";
 
 type Room = GithubRoom & { name: string };
-type State = { enabled: boolean; connections: GithubConnection[] };
+type State = { enabled: boolean; supportsRoomChanges?: boolean; connections: GithubConnection[] };
 type PanelIssue =
   | { kind: "refresh" | "changed"; message: string }
   | { kind: "verify"; id: string; message: string };
@@ -121,22 +121,22 @@ export function useGithubConnections(base: string, token: string) {
         throw new Error(t("网络错误"));
       // 已确认的写入不依赖后续 GET。刷新失败也不能再用撤销前的授权打开表单。
       setState((current) => {
-        const connections = current?.connections ?? [];
-        const enabled = current?.enabled ?? true;
+        const previous = current ?? { enabled: true, connections: [] };
+        const { connections } = previous;
         switch (update.method) {
           case "POST":
             // 先前的列表请求可能已读到这条新连接。
             if (!result?.id || connections.some((c) => c.id === result.id)) return current;
-            return { enabled, connections: [...connections, result] };
+            return { ...previous, connections: [...connections, result] };
           case "PATCH":
             return {
-              enabled,
+              ...previous,
               connections: connections.map((c) =>
                 c.id === update.id ? { ...c, rooms: result.rooms } : c,
               ),
             };
           case "DELETE":
-            return { enabled, connections: connections.filter((c) => c.id !== update.id) };
+            return { ...previous, connections: connections.filter((c) => c.id !== update.id) };
         }
       });
       void reload(true);
@@ -159,6 +159,7 @@ export function useGithubConnections(base: string, token: string) {
   return {
     connections: state?.connections ?? [],
     enabled: state?.enabled !== false,
+    supportsRoomChanges: state?.supportsRoomChanges,
     issue,
     issueAction,
     pending,
@@ -214,7 +215,7 @@ export function GithubConnector({
   const disconnectingId = github.pending?.method === "DELETE" ? github.pending.id : undefined;
   const [error, setError] = useState<string>();
   const submitRef = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => {
+  useEffect(() => {
     // 请求期间表单控件被禁用。若用户没有主动移走焦点，失败后可直接重试。
     if (error && !busy && document.activeElement === document.body) returnFocus(submitRef.current);
   }, [busy, error]);
@@ -244,7 +245,9 @@ export function GithubConnector({
   if (connectedTab && github.connections.length === 0) return null;
   const adding = editing === "new";
   const valid = githubRepositorySchema.safeParse(repository).success;
-  const legacy = granted.some((g) => !g.grantId);
+  // 零授权时没有 grantId 可用来判断服务端是否支持按增删修改。
+  const supportsChanges = github.supportsRoomChanges ?? granted.length > 0;
+  const legacy = !!editing && !adding && (!supportsChanges || granted.some((g) => !g.grantId));
   const limitExceeded = selected.length > GITHUB_ROOM_LIMIT;
   const blocked = legacy
     ? t("请更新 SuperHive 服务端后再修改房间授权。")
@@ -356,7 +359,9 @@ export function GithubConnector({
               {t("可用房间")}
               {searchable && (
                 <span className="connectors-count" aria-live="polite">
-                  {t("已选 {0} 个房间", { 0: selected.length })}
+                  {selected.length >= GITHUB_ROOM_LIMIT
+                    ? t("已选 {0} / {1} 个房间", { 0: selected.length, 1: GITHUB_ROOM_LIMIT })
+                    : t("已选 {0} 个房间", { 0: selected.length })}
                 </span>
               )}
             </h4>

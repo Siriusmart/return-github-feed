@@ -9009,7 +9009,11 @@ async function configureApp(
 
   app.get("/api/github/connections", async (request, reply) => {
     if (!adminOnly(request, reply)) return reply;
-    return { enabled: !sandbox, connections: sandbox ? [] : github.list() };
+    return {
+      enabled: !sandbox,
+      supportsRoomChanges: !sandbox,
+      connections: sandbox ? [] : github.list(),
+    };
   });
 
   app.post("/api/github/connections", async (request, reply) => {

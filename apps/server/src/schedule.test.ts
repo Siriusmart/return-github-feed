@@ -562,6 +562,7 @@ describe("hive_actions_watch", () => {
     const { app, client } = await executingRoom({ sandbox: true, actionsFetch });
     expect((await app.inject({ url: githubPath, headers: githubHeaders })).json()).toEqual({
       enabled: false,
+      supportsRoomChanges: false,
       connections: [],
     });
     expect(
@@ -591,6 +592,11 @@ describe("hive_actions_watch", () => {
     const removed = await patch(remove);
     expect(removed.statusCode).toBe(200);
     expect(removed.json().rooms).toEqual([]);
+    const empty = await app.inject({ url: githubPath, headers: githubHeaders });
+    expect(empty.json()).toMatchObject({
+      supportsRoomChanges: true,
+      connections: [{ id: connection.id, rooms: [] }],
+    });
     const restored = await patch({ add: [{ id, createdAt }], remove: [] });
     expect(restored.statusCode).toBe(200);
     expect(restored.json().rooms[0].grantId).not.toBe(connection.rooms[0].grantId);

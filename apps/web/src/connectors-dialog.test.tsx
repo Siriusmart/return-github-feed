@@ -465,6 +465,7 @@ describe("连接器", () => {
         return {
           body: {
             enabled: true,
+            supportsRoomChanges: true,
             connections: [{ id: "c", repository: "Org/Repo", rooms: rooms.map(grant) }],
           },
         };
@@ -669,6 +670,70 @@ describe("连接器", () => {
     const box = (name: string) => screen.getByLabelText(name) as HTMLInputElement;
     const save = () => screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
 
+    it.each(["保存", "回读"])("慢%s期间焦点留在弹窗，主动移焦后不被抢回", async (phase) => {
+      let release!: (reply: Reply) => void;
+      const pending = new Promise<Reply>((resolve) => {
+        release = resolve;
+      });
+      let sent = false;
+      const writes = await open(({ method }) => {
+        if (method === "GET") return sent && phase === "回读" ? pending : list([build]);
+        sent = true;
+        if (phase === "回读") throw new TypeError("NetworkError");
+        return pending;
+      });
+      fireEvent.click(box("ops"));
+      save().focus();
+      await act(async () => fireEvent.click(save()));
+      const dialog = screen.getByRole("dialog");
+      expect(document.activeElement).toBe(dialog);
+      expect(save().disabled).toBe(true);
+      fireEvent.submit(save().form!);
+      expect(writes()).toHaveLength(1);
+      fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "返回连接器" }));
+      const search = screen.getByRole("searchbox", { name: "搜索连接器" });
+      search.focus();
+      await act(async () =>
+        release(phase === "回读" ? list([build, grant(ops)]) : { status: 503, body: {} }),
+      );
+      expect(screen.getByRole("alert").textContent).toContain("未收到保存确认");
+      expect(document.activeElement).toBe(search);
+    });
+
+    it("旧服务的空授权列表也只读，不能发起修改", async () => {
+      const writes = await open(() => list([]));
+      expect(box("ops").disabled).toBe(true);
+      expect(screen.getByRole("alert").textContent).toContain("更新 SuperHive 服务端");
+      expect(save().disabled).toBe(true);
+      fireEvent.submit(save().form!);
+      expect(writes()).toHaveLength(0);
+    });
+
+    it("新服务清空授权后刷新失败，仍能重新添加房间", async () => {
+      let saved = false;
+      const writes = await open(({ method }) => {
+        if (method === "GET")
+          return saved
+            ? { status: 503, body: {} }
+            : { body: { ...list([build]).body, supportsRoomChanges: true } };
+        const rooms = saved ? [grant(ops)] : [];
+        saved = true;
+        return { body: { ok: true, rooms } };
+      });
+      fireEvent.click(box("build"));
+      fireEvent.click(save());
+      fireEvent.click(await screen.findByRole("button", { name: "修改房间" }));
+      expect(box("ops").disabled).toBe(false);
+      fireEvent.click(box("ops"));
+      fireEvent.click(save());
+      await screen.findByRole("button", { name: "修改房间" });
+      expect(writes()).toEqual([
+        { add: [], remove: [build] },
+        { add: [ops], remove: [] },
+      ]);
+    });
+
     it.each(["断网", "网关错误", "取消再打开", "响应缺少授权"])(
       "新增已落库但%s，再次取消时撤销实际授权",
       async (mode) => {
@@ -800,7 +865,9 @@ describe("连接器", () => {
     it("第 501 个房间显示上限，移除一个后可以保存", async () => {
       const grants = Array.from({ length: 499 }, (_, i) => grant({ ...ops, id: "extra-" + i }));
       const writes = await open(() => list([build, ...grants]));
+      expect(screen.getByText("已选 500 / 500 个房间")).toBeTruthy();
       fireEvent.click(box("ops"));
+      expect(screen.getByText("已选 501 / 500 个房间")).toBeTruthy();
       expect(screen.getByRole("alert").textContent).toContain("500 个房间");
       expect(save().disabled).toBe(true);
       fireEvent.submit(save().form!);
@@ -820,7 +887,11 @@ describe("连接器", () => {
       if (url === "/api/mail") return { body: { enabled: true, mailboxes: [] } };
       if (method === "PATCH") return pending;
       return {
-        body: { enabled: true, connections: [{ id: "c", repository: "Org/Repo", rooms: [] }] },
+        body: {
+          enabled: true,
+          supportsRoomChanges: true,
+          connections: [{ id: "c", repository: "Org/Repo", rooms: [] }],
+        },
       };
     });
     renderDialog();

@@ -1,5 +1,13 @@
 import { GithubMark, GithubConnector, useGithubConnections } from "./github-connector";
-import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
 import {
   MAIL_CHANNELS,
   MAIL_PRESETS,
@@ -315,6 +323,20 @@ export function ConnectorsDialog({
     detail?.item.kind === "github",
     () => githubTile.current,
   );
+  const savingGithub = github.pending?.method === "POST" || github.pending?.method === "PATCH";
+  useLayoutEffect(() => {
+    // 保存、回读期间表单控件都被禁用，先把键盘焦点留在弹窗内，避免 Tab 进入背景草稿。
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const active = document.activeElement;
+    if (savingGithub) {
+      if (active === document.body || (dialog.contains(active) && active?.matches(":disabled")))
+        dialog.focus({ preventScroll: true });
+    } else if (active === dialog) {
+      // 提交结束后让原来的回焦逻辑选择保存、重试或入口。用户已移焦时不打断。
+      dialog.blur();
+    }
+  }, [savingGithub]);
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     searchRef.current?.focus({ preventScroll: true });
@@ -484,6 +506,7 @@ export function ConnectorsDialog({
         ref={dialogRef}
         className="settings-dialog connectors-dialog"
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby="connectors-dialog-title"
         onKeyDown={(event) => {

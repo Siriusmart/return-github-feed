@@ -7,6 +7,7 @@
   "添加公开仓库": "Add public repository",
   "筛选房间": "Filter rooms",
   "已选 {0} 个房间": "{0} selected",
+  "已选 {0} / {1} 个房间": "{0} / {1} selected",
   "新房间不会自动获得授权。": "New rooms won’t get access automatically.",
   "暂无可用房间": "No rooms available",
   "请填写 owner/repo，不含网址或路径。": "Enter owner/repo without a URL or extra path.",
