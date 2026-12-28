@@ -25,6 +25,8 @@ The **Installed** tab highlights the plugin. Only import plugins you trust. Inst
 
 Review permissions and guest access again after a reimport or a replacement on another device. If the list fails to load, approval stays disabled. Click **Installed → Refresh** and review the latest manifest before approving. If the manifest still can't be verified, update the Server and client and reload the page.
 
+If someone approves, revokes, or reinstalls the same plugin before your approval reaches the Server, the Server rejects your request. Refresh and review the plugin again, even if the permissions stayed the same. Restarting the Server also invalidates pending requests and keeps saved approvals.
+
 1. Review the requested permissions. For v2, choose a room. Only the owner has access by default. Grant access to guests and agents as needed, then click **Approve and enable**. Clicking **Approve** for a v1 plugin enables it in all rooms.
 2. For a plugin with a panel, click **Open in room** to go to the selected room. A v1 plugin opens in the current room. Save any edits to permissions first.
 3. A pinned panel opens in its own sidebar tab. Other panels open under **Plugins**. If the only panel is pinned, **Plugins** still offers a button to open that tab.

@@ -134,6 +134,7 @@ async function start({
     const plugin = (await list()).plugins.find((p) => p.id === id)!;
     const payload = {
       revision: plugin.revision,
+      approvalVersion: plugin.approvalVersion,
       previous: plugin.grant?.grantedAt ?? null,
       rooms: [{ ...scope, ...patch }],
     };
@@ -366,6 +367,7 @@ describe("shared records in an isolated Hive", () => {
     const payload = {
       previous: before.grant!.grantedAt,
       revision: before.revision,
+      approvalVersion: before.approvalVersion,
       rooms: before.grant!.rooms,
     };
     expect((await app.inject({ url, method: "POST", headers, payload })).statusCode).toBe(409);
@@ -402,8 +404,10 @@ describe("shared records in an isolated Hive", () => {
     writeFileSync(file, JSON.stringify(manifest));
     const { rooms, plugins } = await list();
     const otherRoom = rooms.find((r) => r.id === "other")!;
+    const plugin = plugins.find((p) => p.id === "testing")!;
     const payload = {
-      revision: plugins.find((p) => p.id === "testing")!.revision,
+      revision: plugin.revision,
+      approvalVersion: plugin.approvalVersion,
       previous: null,
       rooms: [scope, { ...scope, roomId: otherRoom.id, createdAt: otherRoom.createdAt }],
     };
@@ -422,14 +426,26 @@ describe("shared records in an isolated Hive", () => {
     const b = await other.call("actions.run", args);
     const c = await user.call("actions.run", args, "general", "testing-copy");
     expect(new Set([a.record.id, b.record.id, c.record.id]).size).toBe(3);
+    expect((await app.inject({ url, method: "DELETE", headers })).json()).toEqual({
+      revoked: true,
+    });
+    expect((await app.inject({ url, method: "POST", headers, payload })).statusCode).toBe(409);
+    const revoked = (await list()).plugins.find((p) => p.id === "testing")!;
+    expect(revoked.grant).toBeUndefined();
+    const renewed = { ...payload, approvalVersion: revoked.approvalVersion };
+    expect((await app.inject({ url, method: "POST", headers, payload: renewed })).statusCode).toBe(
+      200,
+    );
   });
   it("does not restore old data or approval when the same room ID is reused", async () => {
     const { app, join, list, headers, scope } = await start();
     const old = await join("Rosa", "human", "test-token", "reused");
     const { plugins, rooms } = await list();
     const room = rooms.find((r) => r.id === "reused")!;
+    const plugin = plugins.find((p) => p.id === "testing")!;
     const payload = {
-      revision: plugins.find((p) => p.id === "testing")!.revision,
+      revision: plugin.revision,
+      approvalVersion: plugin.approvalVersion,
       previous: null,
       rooms: [{ ...scope, roomId: room.id, createdAt: room.createdAt }],
     };
@@ -447,9 +463,11 @@ describe("shared records in an isolated Hive", () => {
       "PERMISSION_DENIED",
     );
     const current = await list();
+    const updated = current.plugins.find((p) => p.id === "testing")!;
     const renewed = {
       ...payload,
-      previous: current.plugins.find((p) => p.id === "testing")!.grant!.grantedAt,
+      approvalVersion: updated.approvalVersion,
+      previous: updated.grant!.grantedAt,
       rooms: [
         {
           ...scope,

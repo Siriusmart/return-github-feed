@@ -49,13 +49,15 @@ describe("pluginManifestSchema", () => {
   });
 });
 
-it("审批必须携带清单摘要和上次授权时间，不能自行附加权限", () => {
-  const approval = { revision: "current", previous: null };
+it("审批必须携带清单摘要、审批版本和上次授权时间，不能自行附加权限", () => {
+  const approval = { revision: "current", approvalVersion: "reviewed", previous: null };
   expect(pluginApprovalSchema.parse(approval)).toEqual(approval);
   for (const invalid of [
     undefined,
-    { previous: null },
-    { revision: "current" },
+    { approvalVersion: "reviewed", previous: null },
+    { revision: "current", approvalVersion: "reviewed" },
+    { revision: "current", previous: null },
+    { ...approval, approvalVersion: "" },
     { ...approval, revision: "" },
     { ...approval, permissions: ["room:read"] },
     { ...approval, rooms: null },

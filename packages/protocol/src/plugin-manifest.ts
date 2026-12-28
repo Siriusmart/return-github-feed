@@ -176,10 +176,11 @@ export const pluginMcpGrantSchema = z.object({
 });
 export type PluginMcpGrant = z.infer<typeof pluginMcpGrantSchema>;
 
-/** 房主提交的是卡片上看到的清单摘要和上次授权时间。仅 v2 按房间授权。 */
+/** 房主提交卡片上的清单摘要、审批版本和上次授权时间。仅 v2 按房间授权。 */
 export const pluginApprovalSchema = z
   .object({
     revision: z.string().min(1),
+    approvalVersion: z.string().min(1),
     previous: z.string().nullable(),
     rooms: pluginRoomsSchema.optional(),
   })
@@ -264,6 +265,8 @@ export type PluginInstallSource = z.infer<typeof pluginInstallSourceSchema>;
 
 export const localPluginSchema = z.object({
   revision: z.string().optional(),
+  /** 只用于提交审批。撤销或重装后，即使清单未变也需要重新读取。 */
+  approvalVersion: z.string().min(1).optional(),
   apiVersion: z.number().optional(),
   ...englishMetadata,
   resources: pluginResourcesSchema.optional(),

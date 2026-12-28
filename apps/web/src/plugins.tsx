@@ -29,6 +29,7 @@ import {
   PluginAccessEditor,
   panelTitle,
   pluginDisplayName,
+  reviewedApproval,
   type PluginRoomOption,
 } from "./plugin-access";
 import { PluginImport, PluginMarketBrowser, marketItemName } from "./plugin-market";
@@ -943,6 +944,7 @@ function PluginRow({
     ? plugin.requested.filter((permission) => !plugin.grant!.permissions.includes(permission))
     : [];
   const headingId = `plugin-${plugin.id}`;
+  const approval = reviewedApproval(plugin);
   return (
     <li
       id={`plugin-row-${plugin.id}`}
@@ -1067,7 +1069,7 @@ function PluginRow({
                 : t("旧版插件批准后在所有房间生效。请先核对权限和访客可见范围。")}
             </p>
           )}
-          {plugin.apiVersion === 2 && plugin.revision && (
+          {plugin.apiVersion === 2 && approval && (
             <PluginAccessEditor
               plugin={plugin}
               rooms={rooms}
@@ -1086,12 +1088,11 @@ function PluginRow({
             )}
             {plugin.apiVersion !== 2 && plugin.state === "needs-approval" && (
               <Button
+                key={approval?.approvalVersion}
                 size="sm"
                 variant="primary"
-                disabled={busy || !plugin.revision}
-                onClick={() =>
-                  onGrant({ revision: plugin.revision!, previous: plugin.grant?.grantedAt ?? null })
-                }
+                disabled={busy || !approval}
+                onClick={() => approval && onGrant(approval)}
               >
                 {plugin.grant ? t("重新批准") : t("批准")}
               </Button>
@@ -1107,7 +1108,7 @@ function PluginRow({
               </Button>
             )}
           </div>
-          {(plugin.state === "needs-approval" || plugin.apiVersion === 2) && !plugin.revision && (
+          {(plugin.state === "needs-approval" || plugin.apiVersion === 2) && !approval && (
             <p className="settings-note error">
               {t("无法核对插件清单。请更新 Server 和客户端后再批准。")}
             </p>

@@ -61,7 +61,11 @@ const grantUrl = "/api/local/plugins/dice/grant";
 
 function diceApproval() {
   const plugin = registry.list().find((item) => item.id === "dice")!;
-  return { revision: plugin.revision!, previous: plugin.grant?.grantedAt ?? null };
+  return {
+    revision: plugin.revision!,
+    approvalVersion: plugin.approvalVersion!,
+    previous: plugin.grant?.grantedAt ?? null,
+  };
 }
 
 function approveDice(payload = diceApproval()) {
@@ -99,6 +103,14 @@ describe("插件原型", () => {
     const missing = await app.inject({ method: "POST", url: grantUrl, headers: local });
     expect(missing.statusCode).toBe(409);
     expect(missing.json().text.key).toBe("error.plugin.approvalMissing");
+    const unversioned = await app.inject({
+      method: "POST",
+      url: grantUrl,
+      headers: local,
+      payload: { revision: diceApproval().revision, previous: null },
+    });
+    expect(unversioned.statusCode).toBe(409);
+    expect(unversioned.json().text.key).toBe("error.plugin.approvalMissing");
     const scoped = await app.inject({
       method: "POST",
       url: grantUrl,
@@ -135,6 +147,35 @@ describe("插件原型", () => {
     await registry.revoke("dice");
     expect((await approveDice(beforeRevoke)).statusCode).toBe(409);
     expect(registry.enabled("owner")).toEqual([]);
+  });
+
+  it("重启后首次审批必须重新取列表，已落盘的授权仍可用", async () => {
+    const pending = diceApproval();
+    const restarted = new PluginRegistry({ dir, hostVersion: "0.4.8" });
+    await expect(restarted.grant("dice", new Date(), pending)).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
+    expect(restarted.enabled("owner")).toEqual([]);
+    const current = restarted.list()[0]!;
+    await restarted.grant("dice", new Date(), {
+      ...pending,
+      approvalVersion: current.approvalVersion!,
+    });
+    expect(new PluginRegistry({ dir, hostVersion: "0.4.8" }).enabled("owner")).toHaveLength(1);
+  });
+
+  it("两个批准落在同一毫秒时，旧的重审请求也不能覆盖撤销后的新授权", async () => {
+    const now = new Date();
+    const initial = diceApproval();
+    await registry.grant("dice", now, initial);
+    const stale = diceApproval();
+    expect(stale.approvalVersion).not.toBe(initial.approvalVersion);
+    await registry.revoke("dice");
+    await registry.grant("dice", now, diceApproval());
+    expect(diceApproval().previous).toBe(stale.previous);
+    await expect(registry.grant("dice", now, stale)).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
   });
 
   it("批准后面板带无同源沙箱和禁止联网的 CSP；撤销后已发的地址立即失效", async () => {

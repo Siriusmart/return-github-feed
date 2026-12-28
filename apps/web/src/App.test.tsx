@@ -871,6 +871,7 @@ describe("App mention autocomplete", () => {
             plugins: [
               {
                 ...plugin,
+                approvalVersion: "s1",
                 requested: [],
                 guests: false,
                 state: "enabled",
@@ -921,7 +922,7 @@ describe("App mention autocomplete", () => {
     return { socket, plugin, open: await settings.findByRole("button", { name: "去房间打开" }) };
   }
 
-  it("另一台设备替换插件时设置同步刷新，审批提交卡片上的清单和授权时间", async () => {
+  it("另一台设备替换插件时设置同步刷新，审批提交卡片上的清单、审批版本和授权时间", async () => {
     const { socket, open } = await showPluginSettings("general", false);
     const previousFetch = fetch;
     const post = vi.fn();
@@ -930,6 +931,7 @@ describe("App mention autocomplete", () => {
       name: "替换后的看板",
       version: "1.0.0",
       revision: "new",
+      approvalVersion: "s2",
       state: "needs-approval",
       requested: ["room:read"],
       guests: true,
@@ -962,7 +964,11 @@ describe("App mention autocomplete", () => {
     await act(async () => {
       fireEvent.click(settings.getByRole("button", { name: "重新批准" }));
     });
-    expect(post).toHaveBeenCalledExactlyOnceWith("POST", { revision: "new", previous: "previous" });
+    expect(post).toHaveBeenCalledExactlyOnceWith("POST", {
+      revision: "new",
+      approvalVersion: "s2",
+      previous: "previous",
+    });
     expect(settings.getByRole("status").textContent).toContain("重新核对权限");
   });
 

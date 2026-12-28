@@ -25,6 +25,12 @@ export function panelTitle(panel: PluginSummary["panels"][number]) {
   return getLocale() === "en" ? (panel.titleEn ?? panel.title) : panel.title;
 }
 
+export function reviewedApproval(plugin: LocalPlugin): PluginApproval | undefined {
+  const { revision, approvalVersion } = plugin;
+  if (!revision || !approvalVersion) return;
+  return { revision, approvalVersion, previous: plugin.grant?.grantedAt ?? null };
+}
+
 type AccessProps = {
   plugin: LocalPlugin;
   rooms: PluginRoomOption[];
@@ -42,12 +48,15 @@ export function PluginAccessEditor(props: AccessProps) {
   );
   const [selected, setSelected] = useState(previous[0]?.roomId ?? rooms[0]?.id);
   const current = rooms.find((room) => room.id === selected) ?? rooms[0];
-  if (!current || !plugin.revision) return <p className="settings-note">{t("请先创建房间。")}</p>;
-  // 保存会改变授权的顺序和时间。只重置权限草稿，保留正在编辑的房间。
+  if (!current) return <p className="settings-note">{t("请先创建房间。")}</p>;
+  const approval = reviewedApproval(plugin);
+  if (!approval) return null;
+  // 同清单重装也要清空旧权限草稿，保留正在编辑的房间。
   return (
     <RoomPermissions
-      key={plugin.grant?.grantedAt}
+      key={approval.approvalVersion}
       {...props}
+      approval={approval}
       previous={previous}
       current={current}
       onSelect={setSelected}
@@ -57,6 +66,7 @@ export function PluginAccessEditor(props: AccessProps) {
 
 function RoomPermissions({
   plugin,
+  approval,
   rooms,
   others,
   openRoom,
@@ -67,6 +77,7 @@ function RoomPermissions({
   current,
   onSelect,
 }: AccessProps & {
+  approval: PluginApproval;
   previous: PluginRoom[];
   current: PluginRoomOption;
   onSelect: (id: string) => void;
@@ -113,8 +124,7 @@ function RoomPermissions({
       : [...new Set<PluginOperation>(["read", ...previous, op])];
     update({ ...active, [group]: next });
   };
-  const commit = (next: PluginRoom[]) =>
-    save({ revision: plugin.revision!, previous: plugin.grant?.grantedAt ?? null, rooms: next });
+  const commit = (next: PluginRoom[]) => save({ ...approval, rooms: next });
   const remaining = approved.filter((r) => r.roomId !== current.id);
   const apply = () => {
     const next = [...remaining, active].map((r) => {

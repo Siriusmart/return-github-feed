@@ -127,6 +127,7 @@ function localPlugin(patch: Partial<LocalPlugin> = {}): LocalPlugin {
     name: "骰子",
     version: "0.2.0",
     revision: "dice-r1",
+    approvalVersion: "s1",
     description: "掷骰子",
     dir: "/data/plugins/dice",
     requested: ["members:read", "composer:write"],
@@ -384,6 +385,7 @@ describe("设置 · 插件", () => {
       grantPlugin: async (_, approval) => {
         plugin = {
           ...plugin,
+          approvalVersion: `saved-${version}`,
           state: "enabled",
           grant: {
             rooms: approval!.rooms,
@@ -430,7 +432,11 @@ describe("设置 · 插件", () => {
     // 整组放在 disabled 的 fieldset 里
     expect(screen.getByRole("checkbox", { name: "Claude Code" }).matches(":disabled")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "批准" }));
-    expect(api.grantPlugin).toHaveBeenCalledWith("dice", { revision: "dice-r1", previous: null });
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "dice-r1",
+      approvalVersion: "s1",
+      previous: null,
+    });
     await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(2));
   });
 
@@ -445,7 +451,11 @@ describe("设置 · 插件", () => {
     expect(await screen.findByText("新增")).toBeTruthy();
     expect(screen.getByText("新版本多申请了权限，重新批准前整个插件停用。")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "重新批准" }));
-    expect(api.grantPlugin).toHaveBeenCalledWith("dice", { revision: "dice-r1", previous: "x" });
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "dice-r1",
+      approvalVersion: "s1",
+      previous: "x",
+    });
     await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(2));
   });
 
@@ -697,7 +707,12 @@ it("limits default access to the owner and drops write permissions when read acc
     guest: [],
     guestAgent: [],
   };
-  expect(save).toHaveBeenCalledWith({ revision: "r1", previous: null, rooms: [scope] });
+  expect(save).toHaveBeenCalledWith({
+    revision: "r1",
+    approvalVersion: "s1",
+    previous: null,
+    rooms: [scope],
+  });
   fireEvent.click(screen.getByLabelText("房主的 Agent · 新建"));
   apply();
   expect(save.mock.calls[1]![0].rooms).toEqual([{ ...scope, agent: ["read", "create"] }]);
@@ -740,6 +755,7 @@ it("requires a fresh decision per room on upgrade without carrying over guest gr
   fireEvent.click(screen.getByText("重新批准"));
   expect(save).toHaveBeenCalledWith({
     revision: "after",
+    approvalVersion: "s1",
     previous: grant.grantedAt,
     rooms: [{ ...grant.rooms[0], guest: [] }],
   });
@@ -774,7 +790,12 @@ describe("从插件管理页导入和打开", () => {
 
   it("同 ID 重导入期间不能审批，列表返回前已显示新权限，核对后只批准新清单", async () => {
     const api = settingsApi([localPlugin({ requested: [] })]);
-    const plugin = localPlugin({ revision: "new", guests: true, requested: ["room:read"] });
+    const plugin = localPlugin({
+      revision: "new",
+      approvalVersion: "s2",
+      guests: true,
+      requested: ["room:read"],
+    });
     const refreshed = { dir: "/plugins", mcpProviders: [], plugins: [plugin] };
     render(<PluginsSettingsPanel api={api} />);
     fireEvent.click(await screen.findByRole("button", { name: "导入插件" }));
@@ -805,7 +826,11 @@ describe("从插件管理页导入和打开", () => {
     expect(api.grantPlugin).not.toHaveBeenCalled();
     await act(async () => finish());
     fireEvent.click(approve());
-    expect(api.grantPlugin).toHaveBeenCalledWith("dice", { revision: "new", previous: null });
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "new",
+      approvalVersion: "s2",
+      previous: null,
+    });
     await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(3));
   });
 
@@ -833,11 +858,41 @@ describe("从插件管理页导入和打开", () => {
     expect(screen.queryByText(/列表刷新失败/)).toBeNull();
   });
 
-  it("没有清单摘要时不回退到按 ID 批准", async () => {
-    const api = settingsApi([localPlugin({ revision: undefined })]);
-    render(<PluginsSettingsPanel api={api} />);
-    fireEvent.click(await screen.findByRole("button", { name: "批准" }));
-    expect(api.grantPlugin).not.toHaveBeenCalled();
+  it.each([{ revision: undefined }, { approvalVersion: undefined }])(
+    "缺少审批依据时不回退到按 ID 批准 %o",
+    async (missing) => {
+      const api = settingsApi([
+        localPlugin(missing),
+        localPlugin({ ...missing, id: "board", apiVersion: 2 }),
+      ]);
+      render(<PluginsSettingsPanel api={api} />);
+      fireEvent.click(await screen.findByRole("button", { name: "批准" }));
+      expect(screen.getAllByText(/无法核对插件清单/)).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: "批准并启用" })).toBeNull();
+      expect(api.grantPlugin).not.toHaveBeenCalled();
+    },
+  );
+
+  it("另一台设备重装同清单插件后清空未保存的访客权限，批准时使用新审批版本", async () => {
+    const plugin = localPlugin({ apiVersion: 2, guests: true });
+    const api = settingsApi([plugin]);
+    const current = { dir: "/plugins", mcpProviders: [], plugins: [plugin], rooms };
+    api.plugins.mockResolvedValue(current);
+    const { rerender } = render(<PluginsSettingsPanel api={api} version={0} />);
+    const guest = () => screen.getByLabelText("访客 · 查看") as HTMLInputElement;
+    fireEvent.click(await screen.findByLabelText("访客 · 查看"));
+    expect(guest().checked).toBe(true);
+    api.plugins.mockResolvedValue({ ...current, plugins: [{ ...plugin, approvalVersion: "s2" }] });
+    rerender(<PluginsSettingsPanel api={api} version={1} />);
+    await waitFor(() => expect(guest().checked).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "批准并启用" }));
+    expect(api.grantPlugin).toHaveBeenCalledWith("dice", {
+      revision: "dice-r1",
+      approvalVersion: "s2",
+      previous: null,
+      rooms: [expect.objectContaining({ roomId: "general", guest: [] })],
+    });
+    await waitFor(() => expect(api.plugins).toHaveBeenCalledTimes(3));
   });
 
   it("跨设备刷新失败时也锁住 v2 审批，保留草稿，清单更新后重置草稿", async () => {
@@ -911,9 +966,11 @@ describe("从插件管理页导入和打开", () => {
       grantPlugin: vi.fn(async (_, approval) => {
         plugin = {
           ...plugin,
+          approvalVersion: plugin.grant ? "s3" : "s2",
           state: "enabled",
           grant: {
-            ...approval!,
+            revision: approval.revision,
+            rooms: approval.rooms,
             version: "0.2.0",
             grantedAt: plugin.grant ? "later" : "now",
             permissions: plugin.requested,

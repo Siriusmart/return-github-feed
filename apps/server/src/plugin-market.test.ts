@@ -313,11 +313,90 @@ function grantDice() {
   const plugin = registry.list().find((item) => item.id === "dice")!;
   return registry.grant("dice", new Date(), {
     revision: plugin.revision!,
+    approvalVersion: plugin.approvalVersion!,
     previous: plugin.grant?.grantedAt ?? null,
   });
 }
 
 describe("插件市场（Phase 1）", () => {
+  for (const id of ["dice", "kanban"]) {
+    it.each(["批准后撤销", "同清单重新导入", "卸载后重装"])(
+      id + " 在%s后迟到的首次审批不能启用插件",
+      async (operation) => {
+        const { plugin } = await market.install(id);
+        const url = "/api/local/plugins/" + id + "/grant";
+        const post = (reviewed: typeof plugin) =>
+          app.inject({
+            method: "POST",
+            url,
+            headers: localHeaders,
+            payload: {
+              revision: reviewed.revision,
+              approvalVersion: reviewed.approvalVersion,
+              previous: null,
+              ...(id === "kanban" && {
+                rooms: [
+                  {
+                    roomId: "general",
+                    createdAt: "2026-01-01T00:00:00.000Z",
+                    owner: ["read"],
+                    guest: [],
+                    agent: [],
+                    guestAgent: [],
+                    pin: false,
+                  },
+                ],
+              }),
+            },
+          });
+        if (operation === "批准后撤销") {
+          const first = await post(plugin);
+          expect(first.statusCode).toBe(200);
+          expect(
+            (await app.inject({ method: "DELETE", url, headers: localHeaders })).json(),
+          ).toEqual({ revoked: true });
+        } else if (operation === "同清单重新导入") {
+          const { files } = id === "dice" ? buildDiceFixture() : buildKanbanFixture();
+          const zip = buildZip(
+            files.map(({ path: name, data }) => ({
+              name,
+              data: name === "panel.html" ? Buffer.from("<p>new content</p>") : data,
+            })),
+          );
+          await market.installFromZip(zip, id + ".zip");
+        } else {
+          await registry.uninstall(id);
+          await market.install(id);
+        }
+        const current = registry.list().find((item) => item.id === id)!;
+        expect(current.revision).toBe(plugin.revision);
+        expect(current.grant).toBeUndefined();
+        const before = changes;
+        expect((await post(plugin)).statusCode).toBe(409);
+        expect(changes).toBe(before);
+        expect(registry.enabled("owner", "general")).toEqual([]);
+        expect(current.approvalVersion).not.toBe(plugin.approvalVersion);
+        expect((await post(current)).json().plugin.state).toBe("enabled");
+      },
+    );
+  }
+
+  it("读取列表和变更其它插件不使当前审批过期", async () => {
+    const { plugin } = await market.install("dice");
+    await market.install("kanban");
+    expect(registry.list().find((p) => p.id === "dice")!.approvalVersion).toBe(
+      plugin.approvalVersion,
+    );
+    await registry.uninstall("kanban");
+    const granted = await registry.grant("dice", new Date(), {
+      revision: plugin.revision!,
+      approvalVersion: plugin.approvalVersion!,
+      previous: null,
+    });
+    expect(granted?.state).toBe("enabled");
+    expect(granted?.approvalVersion).not.toBe(plugin.approvalVersion);
+  });
+
   it("拉取并短时缓存市场索引，支持 ?refresh=1 强制刷新，非本机房主 403", async () => {
     expect((await app.inject({ url: "/api/local/plugins/market" })).statusCode).toBe(403);
 
@@ -375,6 +454,7 @@ describe("插件市场（Phase 1）", () => {
       headers: localHeaders,
       payload: {
         revision: localPlugin.revision,
+        approvalVersion: localPlugin.approvalVersion,
         previous: null,
         rooms: [
           {
@@ -1089,6 +1169,7 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
     const kanbanInstalled = await market.install("kanban");
     await registry.grant("kanban", new Date(), {
       revision: kanbanInstalled.plugin.revision!,
+      approvalVersion: kanbanInstalled.plugin.approvalVersion!,
       previous: null,
       rooms: [
         {

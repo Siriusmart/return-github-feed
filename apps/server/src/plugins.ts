@@ -192,6 +192,9 @@ export function resolvePluginMcpCommand(
 export class PluginRegistry {
   readonly dir: string;
   readonly hostVersion: string;
+  // 同清单重装和批准后撤销都会回到「没有授权」。每次变更使之前的卡片失效。
+  // 版本仅供在途请求比对，重启后重新生成，不改变已落盘的授权和清单摘要。
+  private readonly approvalVersions = new Map<string, string>();
   /** 批准记录的缓存：文件的修改时间和大小没变就不重读；房主手动删改 .grants.json 也随即生效 */
   private grantsCache: { stamp: string; value: Record<string, PluginGrant> } | undefined;
   private readonly onChange: (() => void) | undefined;
@@ -228,8 +231,18 @@ export class PluginRegistry {
     return !!this.mcpWriter && this.mcpWriter.canInstall !== false;
   }
 
-  /** 插件目录内容变化（安装/更新/卸载）后触发，通知网页刷新 */
-  notifyChanged(): void {
+  private approvalVersion(id: string): string {
+    let version = this.approvalVersions.get(id);
+    if (!version) {
+      version = randomBytes(16).toString("hex");
+      this.approvalVersions.set(id, version);
+    }
+    return version;
+  }
+
+  /** 先作废旧审批，再通知网页获取新版本。 */
+  notifyChanged(id: string): void {
+    this.approvalVersions.delete(id);
     this.onChange?.();
   }
 
@@ -261,6 +274,8 @@ export class PluginRegistry {
   private get grants(): Record<string, PluginGrant> {
     const stamp = this.grantsStamp();
     if (this.grantsCache?.stamp === stamp) return this.grantsCache.value;
+    // 授权文件被外部改写或删除，无法确认哪些插件经历过撤销。
+    if (this.grantsCache) this.approvalVersions.clear();
     let value: Record<string, PluginGrant> = {};
     try {
       const parsed = grantsFileSchema.safeParse(
@@ -407,6 +422,7 @@ export class PluginRegistry {
       requested: manifest.permissions,
       apiVersion: manifest.apiVersion,
       revision: revision(manifest),
+      approvalVersion: this.approvalVersion(item.id),
       resources: manifest.contributes.resources,
       guests: manifest.guests,
       panels: manifest.contributes.panels,
@@ -472,6 +488,7 @@ export class PluginRegistry {
     const manifest = item.manifest;
     if (
       approval.revision !== revision(manifest) ||
+      approval.approvalVersion !== this.approvalVersion(id) ||
       approval.previous !== (previous?.grantedAt ?? null) ||
       (manifest.apiVersion === 2) !== (approval.rooms !== undefined)
     )
@@ -528,20 +545,23 @@ export class PluginRegistry {
       ...(previous?.mcp ? { mcp: previous.mcp } : {}),
     };
     this.writeGrants({ ...this.grants, [id]: grant });
-    this.onChange?.();
+    this.notifyChanged(id);
     return this.describe(item);
   }
 
   /** 撤销：面板、命令立即失效，写进运行时的 MCP 一并删掉 */
-  async revoke(id: string): Promise<boolean> {
+  revoke(id: string): boolean {
     const grant = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
-    if (!grant) return false;
+    if (!grant) {
+      this.approvalVersions.delete(id);
+      return false;
+    }
     for (const approved of Object.values(grant.mcp ?? {}))
       for (const provider of approved.providers) this.removeEntry(provider, approved.entry);
     const next = { ...this.grants };
     delete next[id];
     this.writeGrants(next);
-    this.onChange?.();
+    this.notifyChanged(id);
     return true;
   }
 
@@ -562,10 +582,10 @@ export class PluginRegistry {
         throw new PluginError("PLUGIN_BUILTIN", "内置插件不能卸载");
       throw new PluginError("PLUGIN_NOT_FOUND", `找不到插件 ${id}`);
     }
-    const revoked = await this.revoke(id);
+    const revoked = this.revoke(id);
     if (stat.isSymbolicLink()) unlinkSync(target);
     else rmSync(target, { recursive: true, force: true });
-    if (!revoked) this.onChange?.();
+    if (!revoked) this.notifyChanged(id);
     return true;
   }
 
@@ -869,7 +889,12 @@ export function registerPluginLocalRoutes(
   });
   app.post<{ Params: { id: string } }>("/api/local/plugins/:id/grant", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
-    if (request.body === undefined)
+    if (
+      request.body === undefined ||
+      (request.body &&
+        typeof request.body === "object" &&
+        !Object.hasOwn(request.body, "approvalVersion"))
+    )
       return fail(
         reply,
         new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalMissing")),
@@ -893,7 +918,7 @@ export function registerPluginLocalRoutes(
   });
   app.delete<{ Params: { id: string } }>("/api/local/plugins/:id/grant", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
-    const revoked = await registry.revoke(request.params.id);
+    const revoked = registry.revoke(request.params.id);
     if (revoked) options.audit?.("revoke", request.params.id, []);
     return { revoked };
   });
