@@ -1611,19 +1611,26 @@ export class LocalAgentSupervisor {
    * 这个 Agent 的运行时能用的模型（按 provider 缓存 10 分钟，refresh 时重新拉）。
    * 拉不到不报错：返回空列表和原因，网页上照样可以手填。
    */
-  async models(id: string, refresh = false): Promise<LocalAgentModelsResponse> {
+  async models(
+    id: string,
+    refresh = false,
+    roomWorkspace?: string,
+  ): Promise<LocalAgentModelsResponse> {
     const { config } = this.require(id);
     const { provider } = config;
-    if (this.resolvedProfile(config.profileId) !== "cli")
-      return this.launchModels(
-        provider,
-        config.profileId,
-        refresh,
-        provider === "gemini"
-          ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
-          : undefined,
-      );
-    return this.cliModels(config, refresh);
+    const cli = this.resolvedProfile(config.profileId) === "cli";
+    if (cli && !roomWorkspace) return this.cliModels(config, refresh);
+    // 重试和接入用相同的房间目录解析及缓存。独立的 Claude 配置不跟随项目。
+    const project = cli || provider === "gemini";
+    return this.launchModels(
+      provider,
+      config.profileId,
+      refresh,
+      project
+        ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
+        : undefined,
+      project ? roomWorkspace : undefined,
+    );
   }
 
   /**
@@ -1748,6 +1755,7 @@ export class LocalAgentSupervisor {
       source: "preset",
       models: [],
       efforts: [],
+      configurationChanged: true,
       error: "Codex configuration changed while listing models.",
     };
   }

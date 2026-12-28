@@ -1779,13 +1779,56 @@ describe("local agent routes", () => {
         other,
         undefined,
       ]);
+      // 只读成员在该房间重试时也读项目配置。普通设置仍读成员目录，各自复用列表。
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider: "codex", name: "rd-codex", access: "read-only" },
+      });
+      expect(created.statusCode).toBe(201);
+      const url = `/api/local/agents/${created.json().agent.id}/models`;
+      const read = async (query: string) => {
+        const result = await app.inject({ method: "GET", url: url + query, headers: owner });
+        expect(result.statusCode).toBe(200);
+        const { models, cliEffort } = result.json();
+        expect(models[0].id).toBe(cliEffort.defaultModel);
+        return cliEffort.defaultModel;
+      };
+      expect(await read("")).toBe("astra");
+      expect(await read("?roomId=proj")).toBe("small");
+      expect(await read("?roomId=general")).toBe("astra");
+      expect(await read("?roomId=general&cwd=" + encodeURIComponent(project))).toBe("astra");
+      expect(listModels).toHaveBeenCalledTimes(3);
+      expect(await read("?refresh=1&roomId=proj")).toBe("small");
+      expect(await read("")).toBe("astra");
+      expect(listModels).toHaveBeenCalledTimes(4);
+      expect(listModels).toHaveBeenLastCalledWith("codex", { cwd: project });
       // 工作区目录消失时和 Bridge 一样留在原目录。
       rmSync(project, { recursive: true });
       expect(await preview(other, "proj")).toBe("astra");
       expect(await preview(undefined, "proj")).toBe("astra");
+      expect(await read("?roomId=proj")).toBe("astra");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it("checks the owner and the agent's room scope before looking up retry models", async () => {
+    const { app, create, listModels, call } = await profileFixture();
+    const id = await create("rd-claude", "cli");
+    const url = id + "/models?roomId=";
+    const anonymous = await app.inject({ method: "GET", url: "/api/local/" + url + "general" });
+    expect(anonymous.statusCode).toBeGreaterThanOrEqual(400);
+    expect((await call(url + "../project", "GET")).statusCode).toBe(400);
+    expect((await call(url + "general&roomId=other", "GET")).statusCode).toBe(400);
+    expect((await call(url + "missing", "GET")).statusCode).toBe(404);
+    expect((await call(id + "/rooms", "PUT", { mode: "selected", rooms: [] })).statusCode).toBe(
+      200,
+    );
+    expect((await call(url + "general", "GET")).statusCode).toBe(404);
+    expect(listModels).not.toHaveBeenCalled();
+    expect((await call(id + "/models", "GET")).statusCode).toBe(200);
   });
 
   it("discards the cached Codex default when the trusted project stops overriding the model", async () => {
@@ -1877,6 +1920,45 @@ describe("local agent routes", () => {
       expect(listModels).toHaveBeenCalledTimes(change === "effort only" ? 1 : 2);
     },
   );
+
+  it("invalidates a preview after repeated default changes and recovers on a stable read", async () => {
+    let model = "astra";
+    let changing = true;
+    const listModels = vi.fn(async () => {
+      const id = model;
+      if (changing) model = model === "astra" ? "small" : "astra";
+      return {
+        source: "runtime" as const,
+        models: [{ id, isDefault: true, efforts: id === "astra" ? ["ultra"] : ["high"] }],
+        efforts: ["high", "ultra"],
+      };
+    });
+    const { app, owner } = await setup({
+      listModels,
+      readCliEffort: () => ({ fallback: "model", layers: [], defaultModel: model }),
+    });
+    const preview = async () =>
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex" },
+        })
+      ).json();
+    expect(await preview()).toMatchObject({
+      configurationChanged: true,
+      error: expect.any(String),
+      models: [],
+      efforts: [],
+    });
+    expect(listModels).toHaveBeenCalledTimes(3);
+    changing = false;
+    const result = await preview();
+    expect(result.configurationChanged).toBeUndefined();
+    expect(result.cliEffort.defaultModel).toBe("small");
+    expect(result.models).toEqual([{ id: "small", isDefault: true, efforts: ["high"] }]);
+  });
 
   it("previews fresh CLI effort defaults in the launch form without a working directory", async () => {
     const listModels = vi.fn(async () => ({

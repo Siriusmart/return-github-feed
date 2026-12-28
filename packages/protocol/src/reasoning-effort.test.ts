@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createLocalAgentRequestSchema } from "./index.js";
+import { createLocalAgentRequestSchema, localAgentModelsResponseSchema } from "./index.js";
 import {
   RUNTIME_REASONING_EFFORTS,
   runtimeReasoningEfforts,
@@ -8,6 +8,13 @@ import {
 } from "./reasoning-effort.js";
 
 describe("reasoning effort support", () => {
+  it("distinguishes an invalidated model list from an ordinary fetch failure", () => {
+    const failed = { source: "preset", models: [], efforts: [], error: "unavailable" };
+    expect(localAgentModelsResponseSchema.parse(failed)).toEqual(failed);
+    const invalidated = { ...failed, configurationChanged: true };
+    expect(localAgentModelsResponseSchema.parse(invalidated)).toEqual(invalidated);
+  });
+
   it("keeps an optional launch effort and validates it like a settings change", () => {
     const request = { provider: "codex", name: "fixture", access: "read-only" };
     expect(createLocalAgentRequestSchema.parse(request)).toEqual(request);

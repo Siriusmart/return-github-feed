@@ -4826,12 +4826,24 @@ export function App({
       )}
       {retryModelFor && (
         <RetryModelDialog
-          key={retryModelFor.id}
+          key={
+            retryModelAgent
+              ? JSON.stringify([
+                  retryModelFor.id,
+                  retryModelAgent.id,
+                  retryModelAgent.profileRevision,
+                  retryModelAgent.cwd,
+                  rooms.find((room) => room.id === retryModelFor.roomId)?.workspace,
+                ])
+              : retryModelFor.id
+          }
           agentName={retryModelFor.agentName}
           currentModel={retryModelAgent?.model}
           currentEffort={retryModelAgent?.effort}
           load={
-            retryModelAgent ? (refresh) => local.models(retryModelAgent.id, refresh) : undefined
+            retryModelAgent
+              ? (refresh) => local.models(retryModelAgent.id, refresh, retryModelFor.roomId)
+              : undefined
           }
           onRetry={(model, effort) => {
             retryInvocation(retryModelFor, model || undefined, effort || undefined);

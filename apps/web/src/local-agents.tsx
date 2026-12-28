@@ -316,8 +316,8 @@ export type LocalAgentsState = {
   ): Promise<LocalAgent>;
   /** 改名：它手上有任务时 Server 拒绝；改好后用新名字重启 */
   rename(id: string, name: string): Promise<LocalAgent>;
-  /** 这个 Agent 的运行时能用的模型；refresh 时让 Server 重新拉 */
-  models(id: string, refresh?: boolean): Promise<LocalAgentModelsResponse>;
+  /** 成员设置按自己的目录列模型；重试时传原调用的房间，由 Server 解析工作区。 */
+  models(id: string, refresh?: boolean, roomId?: string): Promise<LocalAgentModelsResponse>;
   /** 房主自己用 hive join 接进来的 Agent：网页上设的模型、思考强度，它在不在线、Bridge 认不认 */
   remoteAgent(roomId: string, name: string): Promise<RemoteAgentState>;
   /** 改它的模型、思考强度：Server 存下、推给它的 Bridge，下一轮起生效 */
@@ -1207,9 +1207,12 @@ export function useLocalAgents(
   );
 
   const models = useCallback(
-    async (id: string, refresh = false) => {
+    async (id: string, refresh = false, roomId?: string) => {
+      const query = new URLSearchParams();
+      if (refresh) query.set("refresh", "1");
+      if (roomId) query.set("roomId", roomId);
       const response = await request(
-        `/api/local/agents/${id}/models${refresh ? "?refresh=1" : ""}`,
+        `/api/local/agents/${id}/models${refresh || roomId ? "?" + query : ""}`,
       );
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },

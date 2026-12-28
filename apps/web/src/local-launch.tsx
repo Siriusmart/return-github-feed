@@ -62,13 +62,16 @@ import { Tooltip } from "./tooltip";
 
 const MAX_BATCH = 5;
 
-type ModelRequest = { scope: string } & (
-  | { result: Promise<LocalAgentModelsResponse>; data?: never }
-  | { data: LocalAgentModelsResponse; result?: never; refreshOnOpen?: boolean }
-);
+type ModelRequest = {
+  scope: string;
+  sequence: number;
+  result?: Promise<LocalAgentModelsResponse>;
+  data?: LocalAgentModelsResponse | undefined;
+  refreshOnOpen?: boolean;
+};
 type UpdateModelRequest = (
   id: number,
-  request: ModelRequest,
+  request: Pick<ModelRequest, "scope" | "result">,
   data?: LocalAgentModelsResponse,
 ) => void;
 
@@ -103,14 +106,25 @@ export type LaunchMemory = {
 // 复制和返回上一步时共用未完成的请求；旧列表只在同一来源重新读取失败时兜底。
 function refreshOnOpen(row: Draft): Draft {
   const request = row.modelRequest;
-  return request?.data ? { ...row, modelRequest: { ...request, refreshOnOpen: true } } : row;
+  return request?.data && !request.result && !request.data.configurationChanged
+    ? { ...row, modelRequest: { ...request, refreshOnOpen: true } }
+    : row;
 }
 
 function refitDraft(row: Draft): Draft {
   const data = row.modelRequest?.data;
-  if (!data || !row.effort) return row;
+  if (!data || !row.effort || row.modelRequest?.result) return row;
   const effort = data.efforts.length ? fitEffort(data, row.model, row.effort) : "";
   return effort === row.effort ? row : { ...row, effort };
+}
+
+function latestRequest(rows: Draft[], scope: string) {
+  let latest: ModelRequest | undefined;
+  for (const { modelRequest } of rows) {
+    if (modelRequest?.scope === scope && (!latest || modelRequest.sequence > latest.sequence))
+      latest = modelRequest;
+  }
+  return latest;
 }
 
 // 与 Server 的 launchModels 一致：模型或 CLI 思考强度按项目读取时，换目录要重选。
@@ -155,6 +169,22 @@ function launchModelLabel(model: string) {
   return /^(opus|sonnet|haiku)$/.test(model) ? model[0]!.toUpperCase() + model.slice(1) : model;
 }
 
+function launchModelError(
+  data: LocalAgentModelsResponse,
+  provider: LocalAgentProvider,
+  profileId?: string,
+) {
+  if (data.configurationChanged)
+    return t("模型配置已变更，思考强度已恢复为跟随 CLI。请重新打开模型列表。");
+  if (data.source === "runtime")
+    return t("已读取网关模型，但未能更新每个模型的思考强度。请刷新列表。");
+  if (isGoogleAgent(provider) && profileId && profileId !== "cli")
+    return profileId === "official"
+      ? t("未能读取模型，请检查当前 Google 登录。")
+      : t("未能读取模型，请检查所选 API 配置。");
+  return t("无法读取列表，可手动输入模型。");
+}
+
 function LaunchModels({
   scope,
   roomId,
@@ -183,7 +213,7 @@ function LaunchModels({
   const supportsEffort = supportsReasoningEffort(provider);
   const request = draft.modelRequest?.scope === scope ? draft.modelRequest : undefined;
   const loading = !!request?.result;
-  const data = request?.data && !request.refreshOnOpen ? request.data : undefined;
+  const data = loading || request?.refreshOnOpen ? undefined : request?.data;
   // 列表未返回时复制、撤销删除或返回上一步，草稿仍能接着等同一次请求。
   useEffect(() => {
     if (!request?.result) return;
@@ -202,14 +232,12 @@ function LaunchModels({
       roomId
         ? local.launchModels(provider, profileId, cwd, roomId)
         : local.launchModels(provider, profileId, cwd)
-    )
-      .catch(() => ({
-        models: [],
-        efforts: request?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
-        source: "preset" as const,
-        error: t("无法读取列表，可手动输入模型。"),
-      }))
-      .then((next) => preserveModelEfforts(request?.data, next));
+    ).catch(() => ({
+      models: [],
+      efforts: request?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
+      source: "preset" as const,
+      error: t("无法读取列表，可手动输入模型。"),
+    }));
     updateModelRequest(draft.id, { scope, result });
   };
   return (
@@ -249,11 +277,7 @@ function LaunchModels({
         )}
         {data?.error && (
           <small className="local-agent-error" role="status">
-            {isGoogleAgent(provider) && profileId && profileId !== "cli"
-              ? profileId === "official"
-                ? t("未能读取模型，请检查当前 Google 登录。")
-                : t("未能读取模型，请检查所选 API 配置。")
-              : t("无法读取列表，可手动输入模型。")}
+            {launchModelError(data, provider, profileId)}
           </small>
         )}
       </div>
@@ -888,16 +912,61 @@ function LaunchForm({
       return { ...d, model: "", effort: "", modelReset: true };
     return refitDraft(d);
   };
-  // 用最新草稿校验并同时解除提交限制。自动校正不算用户编辑，不能清掉接入失败的提示。
+  // 同一项目和配置的列表适用于整批，按各自选的模型校验。用请求顺序挡住迟到的旧结果。
+  const sequence = useRef(Math.max(0, ...rows.map((row) => row.modelRequest?.sequence ?? 0)));
   const updateModelRequest = useCallback<UpdateModelRequest>((id, request, data) => {
-    setRows((rows) =>
-      rows.map((row) => {
-        if (row.id !== id) return row;
-        if (!data) return { ...row, modelRequest: request };
-        if (row.modelRequest !== request) return row;
-        return refitDraft({ ...row, modelRequest: { scope: request.scope, data } });
-      }),
-    );
+    const { scope } = request;
+    if (!data) {
+      const order = ++sequence.current;
+      setRows((rows) => {
+        const previous = latestRequest(rows, scope)?.data;
+        return rows.map((row) =>
+          row.id === id
+            ? { ...row, modelRequest: { ...request, sequence: order, data: previous } }
+            : row,
+        );
+      });
+      return;
+    }
+    setRows((rows) => {
+      const source = rows.find((row) => row.id === id)?.modelRequest;
+      if (!source || source !== request) return rows;
+      // 仅在完全没读到新信息时，继续等同来源的另一个请求。带错误的预设可能已给出
+      // 新的默认模型或档位，这时仍按返回的列表校验，不能等旧请求来覆盖它。
+      if (
+        data.error &&
+        !data.configurationChanged &&
+        !data.models.length &&
+        !data.cliEffort?.defaultModel
+      ) {
+        const pending = latestRequest(
+          rows.filter(
+            (row) => row.modelRequest?.result && row.modelRequest.result !== source.result,
+          ),
+          scope,
+        );
+        if (pending)
+          return rows.map((row) =>
+            row.modelRequest === source ? { ...row, modelRequest: pending } : row,
+          );
+      }
+      const list = preserveModelEfforts(source.data, data);
+      const resolved = { scope, sequence: source.sequence, data: list };
+      return rows.map((row) => {
+        const current = row.modelRequest;
+        if (!current || current.scope !== scope) return row;
+        // 新请求仍在读时只补充后备列表，已明确失效的强度立即清除。
+        if (current.sequence > source.sequence) {
+          if (!current.result) return row;
+          return {
+            ...row,
+            effort: list.configurationChanged ? "" : row.effort,
+            modelRequest: { ...current, data: list },
+          };
+        }
+        return refitDraft({ ...row, modelRequest: resolved });
+      });
+    });
   }, []);
   const claudeLogin = useClaudeOfficialLogin({
     api: local,
@@ -1051,7 +1120,25 @@ function LaunchForm({
   const undo = () => {
     if (!removed) return;
     const rows = drafts.map((d) => ({ ...d, open: false }));
-    rows.splice(removed.at, 0, { ...removed.row, open: true });
+    const old = removed.row.modelRequest;
+    const latest = old && latestRequest(rows, old.scope);
+    // 移除期间同来源的其他行可能已读到新档位。即使恢复的是更晚发出的请求，
+    // 它在失败时也应以当前列表为准。
+    let modelRequest = old;
+    if (old && latest) {
+      if (latest.sequence >= old.sequence) modelRequest = latest;
+      else if (old.result && latest.data) modelRequest = { ...old, data: latest.data };
+    }
+    rows.splice(
+      removed.at,
+      0,
+      refitDraft({
+        ...removed.row,
+        modelRequest,
+        open: true,
+        effort: modelRequest?.data?.configurationChanged ? "" : removed.row.effort,
+      }),
+    );
     if (!removed.at) syncFirst(removed.row);
     focusRow.current = removed.row.id;
     setRemoved(undefined);
@@ -1095,7 +1182,11 @@ function LaunchForm({
     problems.find(Boolean) ??
     profileError ??
     (profileLoading ? t("加载中…") : undefined) ??
-    (drafts.some((row) => row.effort && row.modelRequest?.result)
+    (drafts.some(
+      (row) =>
+        row.modelRequest?.result &&
+        drafts.some((other) => other.effort && other.modelScope === row.modelRequest?.scope),
+    )
       ? t("正在读取模型列表…")
       : undefined) ??
     (!canManage

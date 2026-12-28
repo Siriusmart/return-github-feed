@@ -321,6 +321,108 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("manual", "");
   });
 
+  it("requires a refresh when offline and a saved effort cannot be checked or changed", async () => {
+    const onRetry = vi.fn();
+    render(
+      <RetryModelDialog
+        agentName="local"
+        currentEffort="ultra"
+        load={async () => {
+          throw new Error("offline");
+        }}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.change(await screen.findByRole("textbox", { name: "模型名" }), {
+      target: { value: "manual" },
+    });
+    expect(screen.getByText(/请刷新模型列表后再重试/)).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "思考强度" })).toBeNull();
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it("requires a fresh list after configuration churn, even if the next refresh is offline", async () => {
+    const onRetry = vi.fn();
+    const changed: LocalAgentModelsResponse = {
+      source: "preset",
+      error: "changed",
+      configurationChanged: true,
+      models: [],
+      efforts: [],
+    };
+    const stable: LocalAgentModelsResponse = {
+      source: "runtime",
+      models: [{ id: "small", efforts: ["high"] }],
+      efforts: ["high", "ultra"],
+    };
+    const preset = { ...stable, source: "preset" as const, error: "gateway unavailable" };
+    expect(preserveModelEfforts(changed, preset)).toBe(changed);
+    const verified = { ...preset, models: [{ id: "small", isDefault: true, efforts: ["high"] }] };
+    expect(preserveModelEfforts(changed, verified)).toBe(verified);
+    const load = vi
+      .fn<() => Promise<LocalAgentModelsResponse>>()
+      .mockResolvedValueOnce(stable)
+      .mockResolvedValueOnce(changed)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(stable);
+    render(
+      <RetryModelDialog
+        agentName="rd-codex"
+        currentEffort="ultra"
+        load={load}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    await screen.findByRole("combobox", { name: "思考强度" });
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: "small" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "思考强度" }));
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await screen.findByText(/模型配置已变更/);
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(onRetry).not.toHaveBeenCalled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await screen.findByRole("combobox", { name: "思考强度" });
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).toHaveBeenCalledWith("small", "high");
+  });
+
+  it("does not silently inherit an unverified effort when only the gateway list loads", async () => {
+    const onRetry = vi.fn();
+    const load = async (refresh: boolean): Promise<LocalAgentModelsResponse> => ({
+      source: "runtime",
+      models: [{ id: "small", ...(refresh && { efforts: ["high"] }) }],
+      efforts: ["high", "ultra"],
+      ...(!refresh && { error: "Codex model/list failed" }),
+    });
+    render(
+      <RetryModelDialog
+        agentName="rd-codex"
+        currentEffort="ultra"
+        load={load}
+        onRetry={onRetry}
+        onClose={vi.fn()}
+      />,
+    );
+    await screen.findByRole("combobox", { name: "思考强度" });
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: "small" }));
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    fireEvent.click(await screen.findByRole("combobox", { name: "思考强度" }));
+    expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    fireEvent.submit(screen.getByRole("dialog"));
+    expect(onRetry).toHaveBeenCalledWith("small", "high");
+  });
+
   it("ignores an old local list after switching to manual entry and back", async () => {
     let finish!: (result: LocalAgentModelsResponse) => void;
     const pending = new Promise<LocalAgentModelsResponse>((resolve) => {

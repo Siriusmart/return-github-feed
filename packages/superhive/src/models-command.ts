@@ -110,7 +110,7 @@ export type ModelList = {
   models: ModelEntry[];
   /** 运行时接受的全部思考强度；空数组表示不支持按 Agent 切换（与 @superhive/protocol 的 RUNTIME_REASONING_EFFORTS 一致） */
   efforts: string[];
-  /** 拉取失败的原因（这时 models 是常用选项） */
+  /** 拉取失败的原因；Codex 网关能列模型但 model/list 不可用时仍保留网关列表。 */
   error?: string;
   /**
    * 为什么只给常用选项（不算失败）：oauth=Claude 用账号登录、没有 API key；cloud=走 Bedrock / Vertex 等云平台；
@@ -1150,11 +1150,16 @@ async function listCodex(
     const models = fetched.value
       .map((id) => byId.get(id) ?? entry(id))
       .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+    // 网关没列出配置里的默认模型时，也要带上 CLI 已知的档位。
+    if (model && !models.some((item) => item.id === model) && byId.has(model))
+      models.unshift(byId.get(model)!);
     return {
       provider: "codex",
       source: "runtime",
       models: withCodexDefault(unique(models), model),
       efforts,
+      // 列表可用，但不能缓存为完整结果或丢掉上次已知的模型限制。
+      ...(listed.status === "rejected" ? { error: "Codex model/list failed" } : {}),
     };
   }
   if (fetched.status === "rejected") gatewayError = errorText(fetched.reason);
@@ -1341,7 +1346,12 @@ export async function modelsCommand(argv: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  if (result.error) console.log(`拉取模型列表失败：${result.error}`);
+  if (result.error)
+    console.log(
+      result.source === "runtime"
+        ? `未能读取模型的思考强度：${result.error}`
+        : `拉取模型列表失败：${result.error}`,
+    );
   if (result.presetReason === "oauth")
     console.log("（Claude 用账号登录、没有 API key，列不出完整列表，以下是常用选项，也可以手填）");
   else if (result.presetReason === "cloud")

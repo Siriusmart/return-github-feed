@@ -7171,6 +7171,77 @@ describe("App mention autocomplete", () => {
     }
   });
 
+  it("loads and refreshes retry efforts for the failed invocation's room in a child session", async () => {
+    localApi.enabled = true;
+    const agent = localAgent({ provider: "codex", name: "rd-codex", status: "running" });
+    localApi.agents = [agent];
+    const original = globalThis.fetch;
+    const requests: URLSearchParams[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), location.href);
+      if (url.pathname !== `/api/local/agents/${agent.id}/models`) return original(input, init);
+      requests.push(url.searchParams);
+      const project = url.searchParams.get("roomId") === "general";
+      return jsonResponse({
+        source: "runtime",
+        models: [
+          {
+            id: project ? "small" : "astra",
+            isDefault: true,
+            efforts: project ? ["high"] : ["high", "ultra"],
+          },
+        ],
+        efforts: ["high", "ultra"],
+      });
+    });
+    const { socket, row, list, a, message, sessions } = await renderRoomSessions(true);
+    fireEvent.click(row("设计稿"));
+    const trigger = message(2, "设计正文", a);
+    const invocation: Invocation = {
+      id: "00000000-0000-4000-8000-0000000000a2",
+      roomId: trigger.roomId,
+      sessionId: a,
+      messageId: trigger.id,
+      agentId: agent.id,
+      agentName: agent.name,
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "failed",
+      attempts: 1,
+      createdAt: trigger.createdAt,
+      updatedAt: trigger.createdAt,
+    };
+    act(() => socket.serverEvent({ type: "invocation.updated", invocation }));
+    const actions = within(list() as unknown as HTMLElement);
+    fireEvent.click(await actions.findByRole("button", { name: "换个模型重试 @rd-codex" }));
+    const dialog = () => within(screen.getByRole("dialog", { name: "换个模型重试 @rd-codex" }));
+    const effort = () => dialog().findByRole("combobox", { name: "思考强度" });
+    await effort();
+    expect(requests.at(-1)?.get("roomId")).toBe(trigger.roomId);
+    // 别的窗口切换了房间工作区，再次确认前不能沿用旧列表。
+    const count = requests.length;
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: { ...roomSummary("general"), latestSeq: 3, sessions, workspace: "/new-project" },
+      }),
+    );
+    await effort();
+    expect(requests).toHaveLength(count + 1);
+    fireEvent.click(dialog().getByRole("button", { name: "刷新" }));
+    fireEvent.click(await effort());
+    expect(requests.at(-1)?.get("roomId")).toBe(trigger.roomId);
+    expect(requests.at(-1)?.get("refresh")).toBe("1");
+    expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    fireEvent.click(dialog().getByRole("button", { name: /思考强度重试/ }));
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
+      type: "invocation.retry",
+      invocationId: invocation.id,
+      effort: "high",
+    });
+  });
+
   it("shows per-message invocation chips and sends retry, cancel, and budget actions", async () => {
     const user = userEvent.setup();
     localStorage.setItem("superhive.username", "Alice");

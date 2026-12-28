@@ -274,7 +274,25 @@ describe("listModels codex", () => {
       listCodex: async () => catalog,
       fetch: async () => json({ data: [{ id: "gpt-a" }] }),
     });
-    expect(result.models).toEqual([{ id: "gpt-6.1-sol", isDefault: true }, { id: "gpt-a" }]);
+    expect(result.models).toEqual([
+      expect.objectContaining({ id: "gpt-6.1-sol", isDefault: true, efforts: ["low", "high"] }),
+      { id: "gpt-a" },
+    ]);
+  });
+
+  it("keeps gateway models but reports unavailable effort metadata when model/list times out", async () => {
+    const result = await listModels({
+      provider: "codex",
+      codexConfig: gatewayConfig,
+      listCodex: async () => {
+        throw new Error("model/list timed out");
+      },
+      fetch: async () => json({ data: [{ id: "gpt-6.1-sol" }, { id: "custom" }] }),
+    });
+    expect(result.source).toBe("runtime");
+    expect(result.models).toEqual([{ id: "custom" }, { id: "gpt-6.1-sol", isDefault: true }]);
+    expect(result.error).toContain("model/list");
+    expect(JSON.stringify(result)).not.toContain(KEY);
   });
 
   it("falls back to model/list with the reason when the gateway fails, still showing the configured model", async () => {

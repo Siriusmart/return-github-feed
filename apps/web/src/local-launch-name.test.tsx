@@ -427,6 +427,263 @@ describe("接入时选择思考强度", () => {
     ]);
   });
 
+  const projectModels = {
+    ...models,
+    cliEffort: { ...models.cliEffort, defaultModel: "gpt-5.5" },
+    models: [...models.models, { id: "gpt-5.5", efforts: ["low", "high", "xhigh"] }],
+  };
+  const changedModels = {
+    source: "preset" as const,
+    error: "changed",
+    configurationChanged: true,
+    models: [],
+    efforts: [],
+  };
+  const batchButton = (name: RegExp | string) => screen.getByRole("button", { name });
+
+  it("rechecks the original offline row when a copy loads the same source", async () => {
+    const { open, local, create } = launch();
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(projectModels);
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    fireEvent.click(field("模型"));
+    await screen.findByRole("option", { name: "gpt-5.5" });
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    expect(field("思考强度").textContent).toContain("xhigh");
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls).toMatchObject([[{ effort: "xhigh" }], [{ effort: "xhigh" }]]);
+  });
+
+  it("uses a newer same-source list even if an earlier lookup fails late", async () => {
+    const { open, local, create } = launch();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async () => {
+        await pending;
+        throw new Error("late failure");
+      })
+      .mockResolvedValue(projectModels);
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    fireEvent.click(field("模型"));
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    fireEvent.click(batchButton(/^alpha /));
+    await pick("思考强度", /· low/);
+    await act(async () => release());
+    expect(local.launchModels).toHaveBeenCalledTimes(3);
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls).toMatchObject([[{ effort: "low" }], [{ effort: "xhigh" }]]);
+  });
+
+  it.each(["offline", "changed", "preset", "two presets"])(
+    "handles an earlier response after a later error (%s)",
+    async (scenario) => {
+      const { open, local, create } = launch();
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      local.launchModels = vi
+        .fn<LocalAgentsState["launchModels"]>()
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockImplementationOnce(async () => {
+          await pending;
+          if (scenario === "preset") return models;
+          if (scenario === "two presets") return { ...models, error: "fallback", source: "preset" };
+          return projectModels;
+        })
+        .mockImplementationOnce(async () => {
+          if (scenario === "changed") return changedModels;
+          if (scenario !== "offline")
+            return { ...projectModels, error: "fallback", source: "preset" };
+          throw new Error("offline");
+        });
+      open();
+      await pick("思考强度", /Ultra/);
+      fireEvent.click(batchButton("添加同类 Agent"));
+      const refresh = () => {
+        fireEvent.click(field("模型"));
+        fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+      };
+      refresh();
+      fireEvent.click(batchButton(/^alpha /));
+      refresh();
+      await act(async () => undefined);
+      expect(local.launchModels).toHaveBeenCalledTimes(3);
+      const start = batchButton("在本机启动 ×2");
+      expect(start).toHaveProperty("disabled", scenario === "offline");
+      await act(async () => release());
+      fireEvent.click(start);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      if (scenario === "changed") {
+        for (const call of create.mock.calls) expect(call.at(0)).not.toHaveProperty("effort");
+      } else {
+        expect(create.mock.calls).toMatchObject([[{ effort: "xhigh" }], [{ effort: "xhigh" }]]);
+      }
+    },
+  );
+
+  it("keeps the latest known levels when restoring a copy whose pending request fails", async () => {
+    const { open, local, create } = launch();
+    let first!: () => void;
+    let second!: () => void;
+    const pending = new Promise<void>((resolve) => (first = resolve));
+    const offline = new Promise<void>((resolve) => (second = resolve));
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async () => {
+        await pending;
+        return projectModels;
+      })
+      .mockImplementationOnce(async () => {
+        await offline;
+        throw new Error("offline");
+      });
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    for (const name of [/^alpha /, /^alpha2 /]) {
+      fireEvent.click(batchButton(name));
+      fireEvent.click(field("模型"));
+      fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    }
+    fireEvent.click(batchButton("移除 alpha2"));
+    await act(async () => first());
+    expect(field("思考强度").textContent).toContain("xhigh");
+    fireEvent.click(batchButton("撤销"));
+    await act(async () => second());
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls).toMatchObject([[{ effort: "xhigh" }], [{ effort: "xhigh" }]]);
+  });
+
+  it("shows a partial model-list warning when the gateway responded without effort metadata", async () => {
+    const { open, local } = launch();
+    local.launchModels = vi.fn(async () => ({
+      ...models,
+      models: [{ id: "astra" }],
+      error: "timeout",
+    }));
+    open();
+    await pick("模型", /^astra$/);
+    expect(screen.getByText(/已读取网关模型/)).toBeTruthy();
+    expect(screen.queryByText("无法读取列表，可手动输入模型。")).toBeNull();
+  });
+
+  it("clears invalidated choices even on a row still waiting for a new list", async () => {
+    const { open, local, create } = launch();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async () => {
+        await pending;
+        return changedModels;
+      })
+      .mockImplementationOnce(async () => {
+        await pending;
+        return models;
+      });
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    fireEvent.click(field("模型"));
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    fireEvent.click(batchButton(/^alpha /));
+    fireEvent.click(field("模型"));
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    await act(async () => release());
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    for (const call of create.mock.calls) expect(call.at(0)).not.toHaveProperty("effort");
+  });
+
+  it("waits for a sibling reading the shared source even when that sibling follows the CLI", async () => {
+    const { open, local, create } = launch();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async () => {
+        await pending;
+        return projectModels;
+      });
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    await pick("思考强度", /跟随 CLI/);
+    fireEvent.click(field("模型"));
+    fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+    const start = batchButton("在本机启动 ×2");
+    expect(start).toHaveProperty("disabled", true);
+    fireEvent.submit(start.closest("form")!);
+    expect(create).not.toHaveBeenCalled();
+    await act(async () => release());
+    fireEvent.click(start);
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0]).toMatchObject([{ effort: "xhigh" }]);
+    expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+  });
+
+  it("rechecks an undone copy against a later source list without changing explicit models", async () => {
+    const { open, local, create } = launch();
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(projectModels);
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    fireEvent.click(batchButton("移除 alpha2"));
+    await pick("模型", /^astra$/);
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("撤销"));
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls).toMatchObject([
+      [{ model: "astra", effort: "ultra" }],
+      [{ effort: "xhigh" }],
+    ]);
+  });
+
+  it("clears same-source efforts after configuration changes and keeps them cleared while offline", async () => {
+    const { open, local, create } = launch();
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockResolvedValueOnce(models)
+      .mockResolvedValueOnce(changedModels)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(projectModels);
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(field("模型"));
+      await act(async () => undefined);
+      fireEvent.keyDown(field("过滤模型"), { key: "Escape" });
+      expect(screen.queryByRole("combobox", { name: "思考强度" })).toBeNull();
+      expect(screen.getAllByText(/模型配置已变更/).length).toBeGreaterThan(0);
+    }
+    await pick("模型", /^gpt-5.5$/);
+    await pick("思考强度", /· high/);
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+    expect(create.mock.calls[1]).toMatchObject([{ model: "gpt-5.5", effort: "high" }]);
+  });
+
   async function pendingCopy() {
     const { open, local, create } = launch();
     let finish!: () => void;

@@ -3037,6 +3037,8 @@ export const localAgentModelsResponseSchema = z.object({
   efforts: z.array(z.string()).default([]),
   /** 拉取失败的原因 */
   error: z.string().optional(),
+  /** 读取期间模型配置持续变化，旧列表及其档位已失效，不能按普通网络错误回退。 */
+  configurationChanged: z.boolean().optional(),
   /**
    * 为什么只给常用选项（不算失败）：oauth=Claude 用账号登录、没有 API key；cloud=走 Bedrock / Vertex 等云平台；
    * login=Copilot 没登录 GitHub

@@ -239,7 +239,10 @@ function currentDefaultName(id: string, data: LocalAgentModelsResponse | undefin
 /** 列表从哪来：拉取失败的原因，或者为什么只有常用选项；从运行时拉到的完整列表不提示 */
 export function ModelListHint({ data }: { data: LocalAgentModelsResponse }) {
   let text: string | undefined;
-  if (data.error)
+  if (data.configurationChanged) text = t("模型配置已变更，请刷新模型列表后再选择思考强度。");
+  else if (data.error && data.source === "runtime")
+    text = t("已读取网关模型，但未能更新每个模型的思考强度。请刷新列表。");
+  else if (data.error)
     text =
       data.models.length > 0
         ? t("没能拉到完整的模型列表（{0}），下面是常用选项，也可以手动输入。", { 0: data.error })
@@ -301,7 +304,9 @@ export function preserveModelEfforts(
   previous: LocalAgentModelsResponse | undefined,
   next: LocalAgentModelsResponse,
 ): LocalAgentModelsResponse {
-  if (!previous || next.error === undefined) return next;
+  if (!previous || next.error === undefined || next.configurationChanged) return next;
+  // 服务端已确认配置变动。后续断网也不能重新启用失效的默认模型和通用档位。
+  if (previous.configurationChanged) return effortChoices(next, "").perModel ? next : previous;
   const defaultModel = effortModelId(next, "") || effortModelId(previous, "");
   const cliEffort = next.cliEffort ?? previous.cliEffort;
   // 带错误的列表也可能有新数据。明确返回的空数组表示不能调档，不能拿旧值盖掉。
@@ -749,7 +754,10 @@ export function RetryModelDialog({
   const levels = effortChoices(data, effortModel);
   const effective = effort || currentEffort;
   const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
-  const ready = !!data && !!(picked || effort) && !incompatible;
+  // 部分列表只包含网关模型名。没有上次校验过的档位时，不能默默沿用成员的设置。
+  const unverified = !!data?.error && !levels.perModel && !!currentEffort && !effort;
+  const ready =
+    !!data && !data.configurationChanged && !!(picked || effort) && !incompatible && !unverified;
   const submitLabel =
     picked && effort
       ? t("用 {0}（{1}）重试", { 0: picked, 1: effortLabel(effort) })
@@ -799,6 +807,13 @@ export function RetryModelDialog({
           {!load && (
             <p className="agent-mcp-hint">
               {t("这个 Agent 不在这台电脑上，拿不到它的模型列表，请手动输入模型名。")}
+            </p>
+          )}
+          {unverified && data && !data.configurationChanged && (
+            <p className="agent-mcp-hint" role="status">
+              {data.efforts.length
+                ? t("无法确认当前模型是否支持成员的思考强度，请刷新列表或明确选择这次重试的档位。")
+                : t("无法确认当前模型是否支持成员的思考强度，请刷新模型列表后再重试。")}
             </p>
           )}
           {data && data.efforts.length > 0 && (
