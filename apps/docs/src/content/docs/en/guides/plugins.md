@@ -37,6 +37,10 @@ Place the plugin folder under `plugins/` in the data directory next to `hive.sql
 
 On the Server computer or a paired owner device, open **Settings → Plugins**, click **Refresh** and review the permissions. Approve a legacy plugin directly or enable a v2 plugin room by room. Guests and agents cannot approve plugins. Panel and record management also work with local agents disabled. Adding local MCP tools requires local agents and separate confirmation for each runtime.
 
+To replace an enabled plugin, use **Settings → Plugins → Installed → Import plugin**. If you need to replace the folder manually, click **Revoke** on the plugin card and confirm first. Swapping folders by hand leaves saved grants and MCP settings in place.
+
+If the Server detects a missing plugin, an invalid manifest, or a rebuilt or replaced folder, it rejects pending approval requests even if the ID and manifest are unchanged. Click **Installed → Refresh** and review the plugin again before approving. The folder check cannot detect every edit to files inside the original folder.
+
 Disabling a plugin in one room affects only that room. Revoking it closes its panels, commands and data access across rooms and removes the MCP entries it installed. Existing records remain available for a later authorized installation.
 
 ## Create and check a plugin

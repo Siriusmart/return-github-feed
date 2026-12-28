@@ -75,6 +75,19 @@ function revision(manifest: PluginManifest): string {
   return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
 }
 
+// 手工替换不会触发 notifyChanged。即使沿用清单和修改时间，也要区分不同的目录。
+// 文件系统可能复用 inode，额外比对创建和状态变更时间。读取目录引起的 atime 变化不算。
+function directoryStamp(dir: string): string | undefined {
+  try {
+    const stat = lstatSync(dir, { bigint: true });
+    if (stat.isDirectory())
+      return [dir, stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs].join(":");
+  } catch {
+    // 枚举后目录可能已被移走或无法访问，不能继续使用旧审批。
+  }
+  return undefined;
+}
+
 /** 面板里允许的静态文件；其它扩展名一律 404，不按内容猜类型 */
 const ASSET_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -97,6 +110,7 @@ type Loaded =
       builtin?: boolean;
       source?: PluginInstallSource;
       manifest: PluginManifest;
+      directoryStamp: string;
       problem?: undefined;
     }
   | {
@@ -192,9 +206,9 @@ export function resolvePluginMcpCommand(
 export class PluginRegistry {
   readonly dir: string;
   readonly hostVersion: string;
-  // 同清单重装和批准后撤销都会回到「没有授权」。每次变更使之前的卡片失效。
+  // 同清单重装和批准后撤销都会回到「没有授权」。审批版本还要绑定本次扫描到的目录。
   // 版本仅供在途请求比对，重启后重新生成，不改变已落盘的授权和清单摘要。
-  private readonly approvalVersions = new Map<string, string>();
+  private readonly approvalVersions = new Map<string, { stamp: string; version: string }>();
   /** 批准记录的缓存：文件的修改时间和大小没变就不重读；房主手动删改 .grants.json 也随即生效 */
   private grantsCache: { stamp: string; value: Record<string, PluginGrant> } | undefined;
   private readonly onChange: (() => void) | undefined;
@@ -231,13 +245,13 @@ export class PluginRegistry {
     return !!this.mcpWriter && this.mcpWriter.canInstall !== false;
   }
 
-  private approvalVersion(id: string): string {
-    let version = this.approvalVersions.get(id);
-    if (!version) {
-      version = randomBytes(16).toString("hex");
-      this.approvalVersions.set(id, version);
+  private approvalVersion(id: string, stamp: string): string {
+    let approval = this.approvalVersions.get(id);
+    if (approval?.stamp !== stamp) {
+      approval = { stamp, version: randomBytes(16).toString("hex") };
+      this.approvalVersions.set(id, approval);
     }
-    return version;
+    return approval.version;
   }
 
   /** 先作废旧审批，再通知网页获取新版本。 */
@@ -302,6 +316,7 @@ export class PluginRegistry {
   /** 每次现扫目录：插件不多，装上、删掉、改清单都不用重启 */
   private scan(): Loaded[] {
     const result: Loaded[] = [];
+    const expired = new Set(this.approvalVersions.keys());
     const entries: Array<{ name: string; dir: string; builtin?: boolean }> = existsSync(this.dir)
       ? readdirSync(this.dir, { withFileTypes: true })
           .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
@@ -314,6 +329,8 @@ export class PluginRegistry {
     }
     for (const entry of entries) {
       const { dir, builtin } = entry;
+      const stamp = directoryStamp(dir);
+      if (!stamp) continue;
       const source = builtin ? undefined : this.readSource(dir);
       let raw: unknown;
       try {
@@ -360,14 +377,18 @@ export class PluginRegistry {
         });
         continue;
       }
+      if (this.approvalVersions.get(entry.name)?.stamp === stamp) expired.delete(entry.name);
       result.push({
         id: entry.name,
         dir,
+        directoryStamp: stamp,
         ...(builtin ? { builtin } : {}),
         ...(source ? { source } : {}),
         manifest: parsed.data,
       });
     }
+    // 任何一次扫描看到目录消失、替换或清单失效，就不能再接受之前发出的请求。
+    for (const id of expired) this.approvalVersions.delete(id);
     return result.sort((a, b) => a.id.localeCompare(b.id));
   }
 
@@ -422,7 +443,7 @@ export class PluginRegistry {
       requested: manifest.permissions,
       apiVersion: manifest.apiVersion,
       revision: revision(manifest),
-      approvalVersion: this.approvalVersion(item.id),
+      approvalVersion: this.approvalVersion(item.id, item.directoryStamp),
       resources: manifest.contributes.resources,
       guests: manifest.guests,
       panels: manifest.contributes.panels,
@@ -486,9 +507,11 @@ export class PluginRegistry {
     if (!item?.manifest) return item ? this.describe(item) : undefined;
     const previous = Object.hasOwn(this.grants, id) ? this.grants[id] : undefined;
     const manifest = item.manifest;
+    const reviewed = this.approvalVersions.get(id);
     if (
+      !reviewed ||
       approval.revision !== revision(manifest) ||
-      approval.approvalVersion !== this.approvalVersion(id) ||
+      approval.approvalVersion !== reviewed.version ||
       approval.previous !== (previous?.grantedAt ?? null) ||
       (manifest.apiVersion === 2) !== (approval.rooms !== undefined)
     )
@@ -544,7 +567,14 @@ export class PluginRegistry {
           : now.toISOString(),
       ...(previous?.mcp ? { mcp: previous.mcp } : {}),
     };
-    this.writeGrants({ ...this.grants, [id]: grant });
+    // 校验房间和数据结构期间，磁盘上的目录仍可能被其它进程替换。
+    const grants = this.grants;
+    const latest = this.approvalVersions.get(id);
+    if (latest !== reviewed || directoryStamp(item.dir) !== reviewed.stamp) {
+      if (latest === reviewed) this.approvalVersions.delete(id);
+      throw new PluginError("PLUGIN_INVALID", serverText("error.plugin.approvalChanged"));
+    }
+    this.writeGrants({ ...grants, [id]: grant });
     this.notifyChanged(id);
     return this.describe(item);
   }

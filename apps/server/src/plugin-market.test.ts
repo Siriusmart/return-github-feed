@@ -1,12 +1,24 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import multipart from "@fastify/multipart";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PLUGIN_V2_MEDIA_TYPE } from "@superhive/protocol";
+import { PLUGIN_V2_MEDIA_TYPE, type LocalPlugin, type PluginApproval } from "@superhive/protocol";
 import { PluginMarket, type PluginMarketFetch } from "./plugin-market.js";
 import { PluginRegistry, registerPluginLocalRoutes } from "./plugins.js";
 import { extractPluginZip } from "./plugin-zip.js";
@@ -309,49 +321,92 @@ afterEach(async () => {
   rmSync(builtinDir, { recursive: true, force: true });
 });
 
-function grantDice() {
-  const plugin = registry.list().find((item) => item.id === "dice")!;
-  return registry.grant("dice", new Date(), {
+function approvalFor(plugin: LocalPlugin): PluginApproval {
+  const approval: PluginApproval = {
     revision: plugin.revision!,
     approvalVersion: plugin.approvalVersion!,
     previous: plugin.grant?.grantedAt ?? null,
+  };
+  if (plugin.apiVersion === 2)
+    approval.rooms = [
+      {
+        roomId: "general",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        owner: ["read"],
+        guest: [],
+        agent: [],
+        guestAgent: [],
+        pin: false,
+      },
+    ];
+  return approval;
+}
+
+function grantDice() {
+  const plugin = registry.list().find((item) => item.id === "dice")!;
+  return registry.grant("dice", new Date(), approvalFor(plugin));
+}
+
+function postApproval(plugin: LocalPlugin) {
+  return app.inject({
+    method: "POST",
+    url: `/api/local/plugins/${plugin.id}/grant`,
+    headers: localHeaders,
+    payload: approvalFor(plugin),
   });
 }
 
 describe("插件市场（Phase 1）", () => {
   for (const id of ["dice", "kanban"]) {
+    it.each(["消失后放回原目录", "消失后重建", "未刷新直接替换", "清单损坏后恢复"])(
+      id + " 手工换目录时拒绝旧审批，%s",
+      async (operation) => {
+        const { plugin } = await market.install(id);
+        const target = path.join(dir, id);
+        const backup = path.join(dir, ".backup");
+        const get = () => registry.list().find((p) => p.id === id);
+        if (operation === "清单损坏后恢复") {
+          const file = path.join(target, "superhive-plugin.json");
+          const manifest = readFileSync(file);
+          writeFileSync(file, "{");
+          expect(get()?.state).toBe("invalid");
+          writeFileSync(file, manifest);
+        } else {
+          const original = statSync(target);
+          renameSync(target, backup);
+          if (operation !== "未刷新直接替换") expect(get()).toBeUndefined();
+          if (operation === "消失后放回原目录") {
+            renameSync(backup, target);
+          } else {
+            cpSync(backup, target, { recursive: true });
+            writeFileSync(path.join(target, "panel.html"), "<p>replacement</p>");
+            utimesSync(target, original.atime, original.mtime);
+          }
+        }
+
+        // 直接提交在途请求，不能依赖另一台设备先刷新列表。
+        const before = changes;
+        const stale = await postApproval(plugin);
+        expect(stale.statusCode).toBe(409);
+        expect(stale.json().text.key).toBe("error.plugin.approvalChanged");
+        expect(changes).toBe(before);
+        expect(existsSync(path.join(dir, ".grants.json"))).toBe(false);
+        const current = get()!;
+        expect(current.revision).toBe(plugin.revision);
+        expect(current.approvalVersion).not.toBe(plugin.approvalVersion);
+        expect(current.state).toBe("needs-approval");
+        expect((await postApproval(current)).json().plugin.state).toBe("enabled");
+      },
+    );
+
     it.each(["批准后撤销", "同清单重新导入", "卸载后重装"])(
       id + " 在%s后迟到的首次审批不能启用插件",
       async (operation) => {
         const { plugin } = await market.install(id);
-        const url = "/api/local/plugins/" + id + "/grant";
-        const post = (reviewed: typeof plugin) =>
-          app.inject({
-            method: "POST",
-            url,
-            headers: localHeaders,
-            payload: {
-              revision: reviewed.revision,
-              approvalVersion: reviewed.approvalVersion,
-              previous: null,
-              ...(id === "kanban" && {
-                rooms: [
-                  {
-                    roomId: "general",
-                    createdAt: "2026-01-01T00:00:00.000Z",
-                    owner: ["read"],
-                    guest: [],
-                    agent: [],
-                    guestAgent: [],
-                    pin: false,
-                  },
-                ],
-              }),
-            },
-          });
         if (operation === "批准后撤销") {
-          const first = await post(plugin);
+          const first = await postApproval(plugin);
           expect(first.statusCode).toBe(200);
+          const url = `/api/local/plugins/${id}/grant`;
           expect(
             (await app.inject({ method: "DELETE", url, headers: localHeaders })).json(),
           ).toEqual({ revoked: true });
@@ -372,11 +427,11 @@ describe("插件市场（Phase 1）", () => {
         expect(current.revision).toBe(plugin.revision);
         expect(current.grant).toBeUndefined();
         const before = changes;
-        expect((await post(plugin)).statusCode).toBe(409);
+        expect((await postApproval(plugin)).statusCode).toBe(409);
         expect(changes).toBe(before);
         expect(registry.enabled("owner", "general")).toEqual([]);
         expect(current.approvalVersion).not.toBe(plugin.approvalVersion);
-        expect((await post(current)).json().plugin.state).toBe("enabled");
+        expect((await postApproval(current)).json().plugin.state).toBe("enabled");
       },
     );
   }
@@ -395,6 +450,61 @@ describe("插件市场（Phase 1）", () => {
     });
     expect(granted?.state).toBe("enabled");
     expect(granted?.approvalVersion).not.toBe(plugin.approvalVersion);
+  });
+
+  it("手工换目录只作废该插件的在途审批，保留已保存的授权和其它卡片", async () => {
+    await market.install("dice");
+    await grantDice();
+    const { plugin: other } = await market.install("kanban");
+    const get = (id: string) => registry.list().find((p) => p.id === id)!;
+    const before = get("dice");
+    const grantsFile = path.join(dir, ".grants.json");
+    const saved = readFileSync(grantsFile, "utf8");
+    const target = path.join(dir, "dice");
+    const backup = path.join(dir, ".backup");
+    renameSync(target, backup);
+    cpSync(backup, target, { recursive: true });
+    await expect(registry.grant("dice", new Date(), approvalFor(before))).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
+    expect(readFileSync(grantsFile, "utf8")).toBe(saved);
+    expect(get("dice").grant).toEqual(before.grant);
+    expect(get("kanban").approvalVersion).toBe(other.approvalVersion);
+  });
+
+  it("手工换目录期间插件消失，原目录连同上级放回也不能重用旧审批", async () => {
+    const { plugin } = await market.install("dice");
+    // 移走上级，保留子目录的路径、inode 和时间，只有中途的扫描能发现它消失了。
+    const moved = path.join(builtinDir, ".offline");
+    renameSync(dir, moved);
+    try {
+      expect((await postApproval(plugin)).statusCode).toBe(404);
+    } finally {
+      renameSync(moved, dir);
+    }
+    expect((await postApproval(plugin)).statusCode).toBe(409);
+    expect(registry.enabled("owner", "general")).toEqual([]);
+  });
+
+  it("手工换目录发生在房间校验期间也不能写入旧审批", async () => {
+    await market.install("kanban");
+    const target = path.join(dir, "kanban");
+    const replacement = path.join(dir, ".replacement");
+    cpSync(target, replacement, { recursive: true });
+    const checking = new PluginRegistry({
+      dir,
+      hostVersion: registry.hostVersion,
+      rooms: registry.rooms,
+      checkSchema: () => {
+        renameSync(target, path.join(dir, ".old"));
+        renameSync(replacement, target);
+      },
+    });
+    const plugin = checking.list()[0]!;
+    await expect(checking.grant("kanban", new Date(), approvalFor(plugin))).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
+    expect(checking.list()[0]!.grant).toBeUndefined();
   });
 
   it("拉取并短时缓存市场索引，支持 ?refresh=1 强制刷新，非本机房主 403", async () => {
