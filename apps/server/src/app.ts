@@ -150,9 +150,12 @@ import {
   HiveError,
   TERMINAL_INVOCATION_STATUSES,
   type CreateMessageInput,
+  type CreateMessageResult,
+  type DeferredQuestion,
   type LocalAgentRename,
   type RoomRelay,
 } from "./database.js";
+import { ToolInputError } from "./tool-input-error.js";
 import { adaptGeminiToolList } from "./gemini-tool-schema.js";
 import {
   createHiveMcpServer,
@@ -4553,38 +4556,13 @@ async function configureApp(
     return !stopping;
   }
 
-  function createAndDispatchMessage(
+  /** 写入成功后再广播。调研答复和提问共用一次提交，两个客户端也会按相同顺序收到。 */
+  function publishMessage(
     participant: Participant,
-    input: CreateMessageInput,
-    options: {
-      inferredParent?: boolean;
-      delegateTo?: string;
-      receipt?: boolean;
-      /** 发送并引导：@ 到的 Agent 正在执行时用来引导当前任务 */
-      steer?: boolean;
-      /** Agent 经 hive_message_send 发出（不是 Bridge 代发的最终回复） */
-      fromTool?: boolean;
-      /**
-       * hive_room_post 替房主转到另一个房间的派活：@ 到发送者自己也要派发。
-       * Agent 在每个房间是不同的成员、各有各的会话，在 A 房间让「自己」去 B 房间干活是正常用法
-       */
-      relay?: boolean;
-    } = {},
+    result: CreateMessageResult,
+    beforeQuestion?: Invocation,
   ) {
-    const answered = answeredQuestion(participant, input);
-    const result = database.createMessage(participant, input);
-    if (!result.created) return result;
-    const message = result.message;
-    // 匿名使用统计：这天有人在用（心跳的 active）。定时任务的触发消息、房间提示虽以人的名义发出，那时人并不在场
-    if (
-      participant.type === "human" &&
-      message.kind !== "schedule" &&
-      message.kind !== "notice" &&
-      message.kind !== "mail" &&
-      !message.via?.passive &&
-      !message.via?.bot
-    )
-      telemetry?.humanMessage();
+    const { message } = result;
     broadcast(participant.roomId, { type: "message.created", message });
     pushMentions(message);
     if (result.participant) {
@@ -4597,8 +4575,60 @@ async function configureApp(
         participant: withAccess(result.participant),
       });
     }
-    broadcastRoomActivity(participant.roomId);
-    imHub.onMessageCreated(message);
+    // 同一事务中的两条都已可见。只在卡片发出后公布最新序号，避免跨窗口提前提示。
+    if (!beforeQuestion) broadcastRoomActivity(participant.roomId);
+    imHub.onMessageCreated(message, beforeQuestion);
+  }
+
+  function createAndDispatchMessage(
+    participant: Participant,
+    input: CreateMessageInput,
+    options: {
+      inferredParent?: boolean;
+      delegateTo?: string;
+      receipt?: boolean;
+      /** 发送并引导：@ 到的 Agent 正在执行时用来引导当前任务 */
+      steer?: boolean;
+      /** Agent 经 hive_message_send 发出（不是 Bridge 代发的最终回复） */
+      fromTool?: boolean;
+      /** 只有通过 Bridge 最终交付校验的正文才能带出暂存的提问。 */
+      finalFor?: Invocation;
+      /**
+       * hive_room_post 替房主转到另一个房间的派活：@ 到发送者自己也要派发。
+       * Agent 在每个房间是不同的成员、各有各的会话，在 A 房间让「自己」去 B 房间干活是正常用法
+       */
+      relay?: boolean;
+    } = {},
+  ) {
+    const answered = answeredQuestion(participant, input);
+    const final = options.finalFor;
+    const draft =
+      final?.status === "running" && input.content.trim()
+        ? database.deferredQuestion(final)
+        : undefined;
+    const pair =
+      final && draft && !("withdrawn" in draft)
+        ? deliverResearch(participant, input, final, draft)
+        : undefined;
+    const result = pair?.reply ?? database.createMessage(participant, input);
+    if (!result.created) return result;
+    const message = result.message;
+    // 匿名使用统计：这天有人在用（心跳的 active）。定时任务的触发消息、房间提示虽以人的名义发出，那时人并不在场
+    if (
+      participant.type === "human" &&
+      message.kind !== "schedule" &&
+      message.kind !== "notice" &&
+      message.kind !== "mail" &&
+      !message.via?.passive &&
+      !message.via?.bot
+    )
+      telemetry?.humanMessage();
+    publishMessage(participant, result, pair?.waiting);
+    if (pair) {
+      // 提问只通知人。正常答复里的提及仍走下方的派发和预算检查。
+      publishMessage(participant, pair.card);
+      emitInvocation(pair.waiting);
+    }
     if (message.kind === "topic") {
       supersedeStale(message.roomId);
       forgetAgentSessions(message.roomId, message.sessionId ?? "main");
@@ -5152,12 +5182,18 @@ async function configureApp(
   }
 
   /**
-   * hive_ask_human：Agent 在执行中需要人拍板时，发一条提问并把当前调用转为等人回答。
+   * hive_ask_human：执行中受阻时立即提问。调研待决策时只登记，正式交付后才发卡。
    * 这一轮照常结束、不占进程；人回复提问后由服务端以回答重新唤醒它，等待期间不算卡住。
    */
   function askHuman(
     agent: Participant,
-    input: { question: string; clientMessageId: string; options?: string[]; multiple?: boolean },
+    input: {
+      question: string;
+      clientMessageId: string;
+      options?: string[];
+      multiple?: boolean;
+      afterReply?: boolean;
+    },
     sessionScope?: string,
   ) {
     const labels = (input.options ?? []).map((label) => label.replace(/\s+/g, " ").trim());
@@ -5192,6 +5228,54 @@ async function configureApp(
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.agent.askOutsideTask"));
     }
+    const request = {
+      clientMessageId: input.clientMessageId,
+      question: input.question,
+      ...(spec ? { spec } : {}),
+    };
+    if (input.afterReply) {
+      if (
+        invocation.status !== "running" ||
+        database.findMessageByClientId(agent.id, input.clientMessageId)
+      )
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      const previous = database.deferredQuestion(invocation);
+      if (previous && !("withdrawn" in previous)) {
+        if (
+          previous.question !== input.question ||
+          JSON.stringify(previous.spec) !== JSON.stringify(spec)
+        )
+          throw new ToolInputError(
+            "已登记调研提问。需要更换时，请先用 hive_question_withdraw 收回原问题。",
+          );
+        return { invocation, deferredId: previous.id };
+      }
+      const draft = { ...request, id: randomUUID() };
+      database.setDeferredQuestion(invocation, draft);
+      return { invocation, deferredId: draft.id };
+    }
+    const { message, created } = createAndDispatchMessage(
+      agent,
+      questionInput(invocation, request),
+      { inferredParent: true },
+    );
+    // 同一请求重发只返回原卡，不改变当前入口，也不能把已经结束的旧卡重新挂上来。
+    if (!created) {
+      if (waitingForQuestion(message)?.id !== invocation.id) {
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      }
+      return { invocation, message };
+    }
+    return {
+      invocation: emitInvocation(waitForAnswer(invocation, message, input.question)),
+      message,
+    };
+  }
+
+  function questionInput(
+    invocation: Invocation,
+    { question, clientMessageId, spec }: Omit<DeferredQuestion, "id">,
+  ): CreateMessageInput {
     const asker =
       invocation.requesterType === "human"
         ? `@${invocation.requesterName} `
@@ -5205,7 +5289,7 @@ async function configureApp(
           })();
     const questionText = serverText("question.ask", {
       asker,
-      question: quoteWithoutMentions(input.question, LIMITS.maxMessageLength - 2_000),
+      question: quoteWithoutMentions(question, LIMITS.maxMessageLength - 2_000),
       choices: spec
         ? serverText("question.choices", {
             mode: serverText(spec.multiple ? "question.multiple" : "question.single"),
@@ -5215,43 +5299,59 @@ async function configureApp(
           })
         : "",
       hint: serverText(spec ? "question.hintOptions" : "question.hintReply", {
-        agent: agent.username,
+        agent: invocation.agentName,
       }),
     });
-    const { message, created } = createAndDispatchMessage(
-      agent,
-      {
-        // 问题里的 @ 换成全角：提问只发给人，不能借机唤醒其他 Agent
-        // 选项也逐行写进正文：不渲染选项的客户端和 Agent 读正文就能看懂、照样能手打回答
-        content: zhText(questionText),
-        text: questionText,
-        clientMessageId: input.clientMessageId,
-        parentMessageId: parent.id,
-        kind: "question",
-        questionAttempt: invocation.attempts,
-        ...(spec ? { question: spec } : {}),
-      },
-      { inferredParent: true },
-    );
-    // 同一请求重发只返回原卡，不改变当前入口，也不能把已经结束的旧卡重新挂上来。
-    if (!created) {
-      if (waitingForQuestion(message)?.id !== invocation.id) {
-        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
-      }
-      return { invocation, message };
-    }
-    const updated = emitInvocation(
-      database.updateInvocation(invocation.id, {
-        status: "waiting_human",
-        progress: null,
-        questionMessageId: message.id,
-        questionSeq: message.seq,
-        detail: serverText("invocation.waitingAnswer", {
-          question: input.question.replace(/\s+/g, " ").slice(0, 440),
-        }),
+    return {
+      // 选项也逐行写进正文，不渲染选项的客户端同样能手打回答。
+      content: zhText(questionText),
+      text: questionText,
+      clientMessageId,
+      parentMessageId: invocation.messageId,
+      kind: "question",
+      questionAttempt: invocation.attempts,
+      ...(spec ? { question: spec } : {}),
+    };
+  }
+
+  function waitForAnswer(
+    invocation: Invocation,
+    message: ChatMessage,
+    question: string,
+    reply?: ChatMessage,
+  ) {
+    return database.updateInvocation(invocation.id, {
+      status: "waiting_human",
+      progress: null,
+      questionMessageId: message.id,
+      questionSeq: message.seq,
+      detail: serverText("invocation.waitingAnswer", {
+        question: question.replace(/\s+/g, " ").slice(0, 440),
       }),
-    );
-    return { invocation: updated, message };
+      // 正文已交付，立刻点选也应续到下一轮，不能把回答插回正在收尾的旧一轮。
+      ...(reply ? { replyMessageId: reply.id, finishedAt: message.createdAt } : {}),
+    });
+  }
+
+  function deliverResearch(
+    agent: Participant,
+    input: CreateMessageInput,
+    invocation: Invocation,
+    draft: DeferredQuestion,
+  ) {
+    // 两条消息、附件绑定和等待状态一起提交。只剩一个发言名额时整体回滚，由 Bridge 重试。
+    return database.connection().transaction(() => {
+      const reply = database.createMessage(agent, input);
+      const card = database.createMessage(agent, {
+        ...questionInput(invocation, draft),
+        reservedQuestionId: draft.id,
+        replyToMessageId: reply.message.id,
+      });
+      if (!reply.created || !card.created)
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      const waiting = waitForAnswer(invocation, card.message, draft.question, reply.message);
+      return { reply, card, waiting };
+    })();
   }
 
   /** 回答已收回的提问（点选、手打回复、IM 里作答）一律拒，说清是谁收回的、为什么 */
@@ -5288,8 +5388,23 @@ async function configureApp(
     agent: Participant,
     input: { questionMessageId: string; reason: string },
     sessionId?: string,
-  ): { question: ChatMessage; invocation?: Invocation; already: boolean } {
+  ) {
     const question = database.getMessage(input.questionMessageId);
+    if (!question) {
+      for (const active of database.listExecutingInvocations(agent.id)) {
+        if (active.sessionId !== sessionId) continue;
+        const draft = database.deferredQuestion(active);
+        if (draft?.id !== input.questionMessageId) continue;
+        const already = "withdrawn" in draft;
+        if (!already)
+          database.setDeferredQuestion(active, {
+            id: draft.id,
+            clientMessageId: draft.clientMessageId,
+            withdrawn: true,
+          });
+        return { deferred: true as const, invocation: active, already };
+      }
+    }
     if (
       !question ||
       question.roomId !== agent.roomId ||
@@ -11304,8 +11419,7 @@ async function configureApp(
           !isCurrentQuestion(question, task)
         )
           return undefined;
-        // replyMessageId 由 Bridge 上报。只认同一 Agent 在提问之后交付的有效答复。
-        // 提问已按当前房间和话题校验过，同房间里更晚的答复也在当前话题。
+        // 仅服务端成对写入的提问可关联前面的答复。旧卡的 Bridge 上报仍须晚于提问。
         const reply = database.getMessage(task.replyMessageId);
         if (
           !reply ||
@@ -11313,7 +11427,10 @@ async function configureApp(
           reply.kind ||
           reply.roomId !== question.roomId ||
           reply.sessionId !== question.sessionId ||
-          reply.seq <= question.seq ||
+          (reply.seq <= question.seq &&
+            (question.replyToMessageId !== reply.id ||
+              reply.parentMessageId !== question.parentMessageId ||
+              reply.seq < database.currentTopicSeq(participant.roomId, scope))) ||
           reply.createdAt > task.finishedAt ||
           reply.senderId !== question.senderId ||
           !reply.parentMessageId
@@ -14002,6 +14119,7 @@ async function configureApp(
         }
         // 仅约束 Bridge 自动交付的新回复。已入库的同编号回复即使后来撤回也要确认；
         // 手动发言仍按 completeFromReply 的规则保留消息、停止后不再派发。
+        let finalFor: Invocation | undefined;
         if (participant.type === "agent" && event.requireActiveParent && event.parentMessageId) {
           const invocation = database.getInvocationFor(event.parentMessageId, participant.id);
           if (
@@ -14014,6 +14132,7 @@ async function configureApp(
           const parent = database.getMessage(event.parentMessageId);
           if (parent?.roomId === participant.roomId && parent.deletedAt)
             throw new HiveError("REPLY_RECALLED", serverText("error.message.replyRecalled"));
+          finalFor = invocation;
         }
         const attachmentIds = [...new Set(event.attachmentIds ?? [])];
         const claimed =
@@ -14039,7 +14158,7 @@ async function configureApp(
                 }
               : {}),
           },
-          event.steer ? { steer: true } : {},
+          { ...(event.steer ? { steer: true } : {}), ...(finalFor ? { finalFor } : {}) },
         );
         if (!result.created) {
           send(socket, { type: "message.created", message: result.message });

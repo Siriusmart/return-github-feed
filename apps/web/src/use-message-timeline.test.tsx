@@ -460,6 +460,34 @@ describe("attention message navigation", () => {
     expect(latestMessages.map((item) => item.seq)).toEqual([20, 21, 200, 300]);
   });
 
+  it.each([true, false])(
+    "从等你回答跳到调研卡时一并载入前面的分析（卡已载入 %s）",
+    async (loaded) => {
+      const reply = message(19, { parentMessageId: trigger.id });
+      const card = { ...question, replyToMessageId: reply.id };
+      const newer = message(21);
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        const query = new URL(String(url), "http://localhost").searchParams;
+        const items = [reply, card, newer].filter(
+          (item) => item.seq > Number(query.get("afterSeq")),
+        );
+        return respond(items.slice(0, Number(query.get("limit"))), 21);
+      });
+      render(<Harness snapshot={loaded ? [card, newer] : [newer]} />);
+      act(() =>
+        jump.locateAttention({
+          ...invocation,
+          questionMessageId: card.id,
+          questionSeq: card.seq,
+          replyMessageId: reply.id,
+        }),
+      );
+      await waitFor(() => expect(jump.highlightedMessageId).toBe(card.id));
+      expect(latestMessages.map((item) => item.id)).toEqual([reply.id, card.id, newer.id]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("falls back to the trigger when the recorded question was recalled", async () => {
     render(<Harness snapshot={[trigger, { ...question, deletedAt: at }]} />);
     vi.mocked(fetch).mockResolvedValue(respond([trigger, { ...question, deletedAt: at }], 20));

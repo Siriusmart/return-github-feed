@@ -384,6 +384,9 @@ describe("buildDeveloperInstructions", () => {
     expect(rule).toContain("已授权");
     expect(rule).toContain("普通咨询");
     expect(rule).toContain("调研结论和依据");
+    expect(rule).toContain("afterReply=true");
+    expect(rule).toContain("先发正文，再发提问卡");
+    expect(rule).toContain("遇阻仍立即提问");
   });
 
   describe("代码改动交给谁 review", () => {
