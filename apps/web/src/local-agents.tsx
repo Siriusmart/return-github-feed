@@ -300,6 +300,8 @@ export type LocalAgentsState = {
   updateSettings(
     id: string,
     settings: {
+      expectedModel?: string | null;
+      expectedEffort?: string | null;
       profileId?: string;
       profileRevision?: string;
       hiveTools?: "full" | "compact";
@@ -1260,24 +1262,8 @@ export function useLocalAgents(
     [request, applyAgent],
   );
 
-  const updateSettings = useCallback(
-    async (
-      id: string,
-      settings: {
-        profileId?: string;
-        profileRevision?: string;
-        hiveTools?: "full" | "compact";
-        mcpDisabled?: string[];
-        autoSteer?: boolean;
-        model?: string | null;
-        effort?: string | null;
-        compactWindow?: ClaudeCompactWindow | null;
-        cacheTtl?: ClaudeCacheTtl | null;
-        access?: LocalAgent["access"];
-        cwd?: string;
-        avatar?: AgentAvatar | null;
-      },
-    ) => {
+  const updateSettings = useCallback<LocalAgentsState["updateSettings"]>(
+    async (id, settings) => {
       const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/settings`, {
         method: "PUT",

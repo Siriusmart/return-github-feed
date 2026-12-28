@@ -305,12 +305,18 @@ type RuntimeModels = {
   /** 还在读时 undefined */
   data: LocalAgentModelsResponse | undefined;
   refresh: () => void;
-  /** 只读到网关模型，或这次刷新无法确认新模型的档位。 */
+  /** 来源或档位未能完整确认，只能按列表明确提供的逐模型档位选择。 */
   partial: boolean;
   unconfirmed: boolean;
 };
 
-type LoadedModels = { key: string; data: LocalAgentModelsResponse; partial: boolean };
+type LoadedModels = {
+  key: string;
+  data: LocalAgentModelsResponse;
+  partial: boolean;
+  /** 这份列表确认来自 CLI 默认。其他页签的保存只能更新配置，不能替列表确认来源。 */
+  defaultVerified: boolean;
+};
 
 /**
  * 决定模型列表从哪个网关拉的配置：地址、key、当前 provider（Codex 还有 model_provider）。这些变了就重新拉
@@ -351,7 +357,7 @@ function useRuntimeModels(
   }, []);
   const requested = useRef<{ key: string; cliDefault: boolean }>(undefined);
   // 只有拉列表时没指定模型，Codex 的 isDefault 才能用来判断「CLI 默认」支持的强度。
-  const model = config?.fields.find((f) => f.id === "model")?.value;
+  const model = config?.fields.find((f) => f.id === "model")?.value ?? null;
   const cliDefault = provider === "codex" && !model;
   const key = config && modelsRevision(config, modelReset);
   const load = useCallback(
@@ -365,32 +371,38 @@ function useRuntimeModels(
           data.configuredModel !== undefined
             ? data.configuredModel !== model
             : listed && model && listed !== model && data.models.some((item) => item.id === model);
+        let checkedModel: RuntimeConfigField["value"] | undefined = model;
         if (provider === "codex" && (refresh || data.configurationChanged || changed)) {
           const actual = await recheck();
           if (!mounted.current || latest.current !== id) return;
           // 两次读配置都可能是 CLI 默认，但列表却读到了另一窗口短暂指定的模型。
-          const actualModel = actual?.fields.find((field) => field.id === "model")?.value;
+          checkedModel = actual?.fields.find((field) => field.id === "model")?.value;
           // 配置在列举途中反复变化时只更新配置，等用户下一次刷新。即使换了网关也不循环探测。
           if (
             actual &&
             (data.configurationChanged ||
-              (data.configuredModel !== undefined && data.configuredModel !== actualModel) ||
+              (data.configuredModel !== undefined && data.configuredModel !== checkedModel) ||
               (changed && modelsRevision(actual, modelReset) !== target))
           ) {
             target = modelsRevision(actual, modelReset);
             data = { ...data, models: [], efforts: [], configurationChanged: true };
             requested.current = {
               key: target,
-              cliDefault: !actualModel,
+              cliDefault: !checkedModel,
             };
           }
         }
         // 刷新失败不能把明确不支持的档位重新放出来。仅沿用同一网关已知的显式模型列表。
         const result = preserveModelEfforts(previous?.data, data);
+        // null 表示已确认清空；回读失败或被新保存取代时是 undefined。旧接口不带 configuredModel。
+        const defaultVerified =
+          cliDefault && checkedModel === null && (result.configuredModel ?? null) === null;
         setLoaded({
           key: target,
-          data: cliDefault ? result : withoutDefault(result),
-          partial: !!data.error && (data.source === "runtime" || refresh),
+          defaultVerified,
+          data: defaultVerified && !result.defaultModelUnknown ? result : withoutDefault(result),
+          partial:
+            checkedModel === undefined || (!!data.error && (data.source === "runtime" || refresh)),
         });
       };
       runtimeModels(provider, refresh).then(done, (reason: unknown) =>
@@ -422,10 +434,13 @@ function useRuntimeModels(
     );
   }, [key, load, provider, cliDefault, loaded]);
   // 配置变了、新列表还没到：按还在读显示，不拿上一个网关的列表给人选
+  const current = loaded?.key === key ? loaded : undefined;
   return {
-    data: loaded && loaded.key === key ? loaded.data : undefined,
-    partial: !!loaded && loaded.key === key && loaded.partial,
-    unconfirmed,
+    data: current?.data,
+    partial: current?.partial ?? false,
+    unconfirmed:
+      unconfirmed ||
+      !!(current && cliDefault && !current.defaultVerified && !current.data.configurationChanged),
     refresh,
   };
 }
@@ -436,6 +451,7 @@ function useRuntimeModels(
 function withoutDefault(data: LocalAgentModelsResponse) {
   return {
     ...data,
+    ...(data.cliEffort && { cliEffort: { ...data.cliEffort, defaultModel: undefined } }),
     models: data.models.map((model) => {
       const copy = { ...model };
       delete copy.isDefault;

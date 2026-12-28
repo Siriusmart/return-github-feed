@@ -2916,6 +2916,10 @@ export const updateLocalAgentSettingsRequestSchema = z
   .object({
     /** 保存模型时携带选取该模型时的认证版本。 */
     profileRevision: z.string().min(1).max(128).optional(),
+    /** 保存模型或强度前核对的成员原模型。null 表示跟随运行时，旧客户端可省略。 */
+    expectedModel: z.string().trim().min(1).max(200).nullable().optional(),
+    /** 只切模型时，保证沿用的仍是客户端校验过的档位。 */
+    expectedEffort: reasoningEffortSchema.nullable().optional(),
     hiveTools: hiveToolsSchema.optional(),
     profileId: agentProfileIdSchema.optional(),
     mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),

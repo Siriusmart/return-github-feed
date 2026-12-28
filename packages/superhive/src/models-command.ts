@@ -1144,7 +1144,8 @@ async function listCodex(
     catalog,
   ]);
   const known = listed.status === "fulfilled" ? listed.value : undefined;
-  const model = config?.model;
+  // 未显式指定时，CLI 的默认模型仍然决定首轮可用的档位，即使网关列表没有它。
+  const model = config?.model ?? known?.find((item) => item.isDefault)?.id;
   if (fetched.status === "fulfilled" && fetched.value) {
     const byId = new Map((known ?? []).map((entry) => [entry.id, entry]));
     const models = fetched.value

@@ -501,8 +501,132 @@ describe("接入时选择思考强度", () => {
       if (effort) expect(create.mock.calls).toMatchObject([[{ effort }], [{ effort }]]);
       else for (const call of create.mock.calls) expect(call.at(0)).not.toHaveProperty("effort");
     };
-    return { older: older.release, newer: newer.release, start, submit, expectPending };
+    return {
+      older: older.release,
+      newer: newer.release,
+      start,
+      submit,
+      expectPending,
+      create,
+      local,
+    };
   }
+
+  it.each(
+    (["older", "newer"] as const).flatMap((first) =>
+      (["none", "before", "after"] as const).map((undo) => ({ first, undo })),
+    ),
+  )(
+    "keeps missing gateway limits through offline failure ($first first, undo $undo)",
+    async ({ first, undo }) => {
+      const batch = await overlappingPreviews(namesOnly, "offline");
+      if (undo !== "none") fireEvent.click(batchButton("移除 alpha2"));
+      if (undo === "before") fireEvent.click(batchButton("撤销"));
+      await batch[first]();
+      await batch[first === "older" ? "newer" : "older"]();
+      if (undo === "after") {
+        fireEvent.click(batchButton("撤销"));
+        await act(async () => undefined);
+      }
+      await batch.submit();
+    },
+  );
+
+  it.each(
+    (["older", "newer"] as const).flatMap((first) =>
+      (["before", "after"] as const).flatMap((undo) =>
+        (["preset", "names"] as const).map((copy) => ({ first, undo, copy })),
+      ),
+    ),
+  )(
+    "fits both rows when restoring a pending $copy $undo delivery ($first first)",
+    async ({ first, undo, copy }) => {
+      const batch =
+        copy === "preset"
+          ? await overlappingPreviews(preset, namesOnly)
+          : await overlappingPreviews(namesOnly, preset, false);
+      fireEvent.click(batchButton("移除 alpha2"));
+      if (undo === "before") fireEvent.click(batchButton("撤销"));
+      await batch[first]();
+      await batch[first === "older" ? "newer" : "older"]();
+      if (undo === "after") {
+        fireEvent.click(batchButton("撤销"));
+        await act(async () => undefined);
+      }
+      await batch.submit("xhigh");
+    },
+  );
+
+  it("allows a single launch following the CLI while the removed copy is still loading", async () => {
+    const batch = await overlappingPreviews(preset, namesOnly);
+    fireEvent.click(batchButton("移除 alpha2"));
+    await batch.newer();
+    expect(field("思考强度")).toHaveProperty("disabled", true);
+    fireEvent.click(batchButton("在本机启动"));
+    await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(1));
+    expect(batch.create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+    await batch.older();
+  });
+
+  it("respects a new choice made before undo even if reloading the list fails", async () => {
+    const batch = await overlappingPreviews(preset, namesOnly);
+    fireEvent.click(batchButton("移除 alpha2"));
+    await batch.newer();
+    vi.mocked(batch.local.launchModels).mockRejectedValue(new Error("offline"));
+    await pick("模型", /^gpt-5.5$/);
+    await pick("思考强度", /跟随 CLI/);
+    await pick("模型", /^运行时默认/);
+    await batch.older();
+    fireEvent.click(batchButton("撤销"));
+    await act(async () => undefined);
+    fireEvent.click(batch.start());
+    await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(2));
+    expect(batch.create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+    expect(batch.create.mock.calls[1]).toMatchObject([{ effort: "xhigh" }]);
+  });
+
+  it.each([
+    ["configuration changed", changedModels],
+    ["unknown default", { ...namesOnly, cliEffort: models.cliEffort, defaultModelUnknown: true }],
+  ] as const)("does not restore an invalidated choice on delayed undo (%s)", async (_, latest) => {
+    const batch = await overlappingPreviews(preset, latest);
+    fireEvent.click(batchButton("移除 alpha2"));
+    await batch.newer();
+    await batch.older();
+    fireEvent.click(batchButton("撤销"));
+    await act(async () => undefined);
+    await batch.submit();
+  });
+
+  it("rechecks only the row that selected an effort when a pending copy is restored twice", async () => {
+    const { open, local, create } = launch();
+    const levels = delayedPreview(preset);
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(levels.load)
+      .mockResolvedValueOnce(namesOnly);
+    open();
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    await pick("思考强度", /跟随 CLI/);
+    refreshModels();
+    fireEvent.click(batchButton(/^alpha /));
+    refreshModels();
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(batchButton("移除 alpha2"));
+      await act(async () => undefined);
+      expect(batchButton("在本机启动")).toHaveProperty("disabled", false);
+      fireEvent.click(batchButton("撤销"));
+      expect(batchButton("在本机启动 ×2")).toHaveProperty("disabled", true);
+    }
+    await levels.release();
+    fireEvent.click(batchButton("在本机启动 ×2"));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0]).toMatchObject([{ effort: "xhigh" }]);
+    expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+  });
 
   it.each([
     ["gpt-5.5", "xhigh", "older"],

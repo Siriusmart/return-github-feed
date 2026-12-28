@@ -41,6 +41,7 @@ import {
   effortLabel,
   effortModelId,
   fitEffort,
+  missingDefaultLevels,
   preserveModelEfforts,
 } from "./model-picker";
 import { agentBatchNames, agentNameProblem } from "./agent-name";
@@ -77,12 +78,16 @@ type ModelSnapshot = {
   levels: Map<string, number>;
 };
 
+type UndoEffort = { sequence: number; edit: number; effort: string };
+
 type ModelRequest = {
   scope: string;
   sequence: number;
   result?: Promise<LocalAgentModelsResponse>;
   snapshot?: ModelSnapshot | undefined;
   refreshOnOpen?: boolean;
+  // 暂时移除本行时，其他行尚未校验完的选择。只跟随这一次请求，不写入启动参数。
+  undoEfforts?: Map<number, UndoEffort>;
 };
 type UpdateModelRequest = (
   id: number,
@@ -100,6 +105,7 @@ type Draft = {
   identity: string;
   model: string;
   effort: string;
+  modelEdit: number;
   modelRequest?: ModelRequest | undefined;
   modelScope?: string;
   modelReset?: boolean;
@@ -126,18 +132,6 @@ function refreshOnOpen(row: Draft): Draft {
     : row;
 }
 
-function missingDefaultLevels(data: LocalAgentModelsResponse | undefined, model: string) {
-  if (!data || model.trim()) return false;
-  return (
-    data.defaultModelUnknown ||
-    (data.error !== undefined &&
-      data.source === "runtime" &&
-      data.cliEffort?.fallback === "model" &&
-      data.models.length > 0 &&
-      !effortChoices(data, "").perModel)
-  );
-}
-
 function refitDraft(row: Draft): Draft {
   const data = row.modelRequest?.snapshot?.data;
   if (!data || !row.effort || row.modelRequest?.result) return row;
@@ -146,6 +140,26 @@ function refitDraft(row: Draft): Draft {
       ? fitEffort(data, row.model, row.effort)
       : "";
   return effort === row.effort ? row : { ...row, effort };
+}
+
+// 移除期间只读到名称的行可以单独按「跟随 CLI」提交。撤销后仅允许原请求为
+// 同一次读取补齐缺少的档位；主动改选、重新读取或配置失效后均不再恢复。
+function effortToRecheck(row: Draft, request: ModelRequest) {
+  const saved = request.undoEfforts?.get(row.id);
+  const prior = row.modelRequest?.snapshot;
+  if (
+    !saved ||
+    !prior ||
+    saved.sequence !== prior.sequence ||
+    saved.edit !== row.modelEdit ||
+    row.effort ||
+    row.model.trim() ||
+    prior.data.configurationChanged ||
+    prior.data.defaultModelUnknown ||
+    !missingDefaultLevels(prior.data, "")
+  )
+    return "";
+  return saved.effort;
 }
 
 function latestSnapshot(rows: Draft[], scope: string) {
@@ -593,7 +607,13 @@ function DraftFields({
           local={local}
           {...(profileId ? { profileId } : {})}
           onChange={(model, effort) =>
-            edit({ model, effort, modelScope: scope, modelReset: false })
+            edit({
+              model,
+              effort,
+              modelScope: scope,
+              modelReset: false,
+              modelEdit: draft.modelEdit + 1,
+            })
           }
         />
       </div>
@@ -950,6 +970,7 @@ function LaunchForm({
         profileId: isGoogleAgent(provider) ? "cli" : "default",
         model: model ?? "",
         effort: "",
+        modelEdit: 0,
         mcpDisabled: [],
         open: true,
       },
@@ -1034,9 +1055,14 @@ function LaunchForm({
           current.result &&
           current.result !== source.result &&
           (current.sequence > source.sequence || !definitive);
+        const recheck = effortToRecheck(row, source);
         return {
           ...row,
-          effort: snapshot.data.configurationChanged ? "" : row.effort,
+          effort: snapshot.data.configurationChanged
+            ? ""
+            : recheck && effortChoices(snapshot.data, "").perModel
+              ? fitEffort(snapshot.data, "", recheck)
+              : row.effort,
           modelRequest: pending
             ? { ...current, snapshot }
             : { scope, sequence: snapshot.sequence, snapshot },
@@ -1192,6 +1218,21 @@ function LaunchForm({
     const next = remaining[Math.min(at, remaining.length - 1)]!;
     focusRow.current = next.id;
     if (!at) syncFirst(next);
+    const request = row.modelRequest;
+    if (request?.result) {
+      const undoEfforts = new Map<number, UndoEffort>();
+      for (const other of remaining) {
+        if (other.modelRequest?.scope !== request.scope || other.model.trim()) continue;
+        const effort = other.effort || effortToRecheck(other, request);
+        if (effort)
+          undoEfforts.set(other.id, {
+            sequence: other.modelRequest.sequence,
+            edit: other.modelEdit,
+            effort,
+          });
+      }
+      row = { ...row, modelRequest: { ...request, undoEfforts } };
+    }
     setRemoved({ row: refreshOnOpen(row), at });
     if (error?.id === row.id) setError(undefined);
     setRows(remaining.map((d) => ({ ...d, open: d.id === next.id })));
@@ -1256,9 +1297,13 @@ function LaunchForm({
     profileError ??
     (profileLoading ? t("加载中…") : undefined) ??
     (drafts.some(
-      (row) =>
-        row.modelRequest?.result &&
-        drafts.some((other) => other.effort && other.modelScope === row.modelRequest?.scope),
+      ({ modelRequest }) =>
+        modelRequest?.result &&
+        drafts.some(
+          (other) =>
+            other.modelScope === modelRequest.scope &&
+            (other.effort || effortToRecheck(other, modelRequest)),
+        ),
     )
       ? t("正在读取模型列表…")
       : undefined) ??

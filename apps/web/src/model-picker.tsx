@@ -318,6 +318,16 @@ export function preserveModelEfforts(
   if (!previous) return next;
   // 服务端已确认配置变动。后续断网也不能重新启用失效的默认模型和通用档位。
   if (previous.configurationChanged) return effortChoices(next, "").perModel ? next : previous;
+  // 纯断网只有新的报错，没有模型信息。尤其不能把网关只返回名称的部分结果
+  // 改成通用 preset，否则会误以为默认模型支持所有档位。
+  if (
+    previous.error !== undefined &&
+    !next.models.length &&
+    !next.cliEffort &&
+    !next.defaultModelUnknown &&
+    next.configuredModel === undefined
+  )
+    return { ...previous, error: next.error };
   const defaultModel = unknown ? "" : currentDefault || effortModelId(previous, "");
   const cliEffort = next.cliEffort ?? previous.cliEffort;
   // 带错误的列表也可能有新数据。明确返回的空数组表示不能调档，不能拿旧值盖掉。
@@ -365,6 +375,19 @@ export function effortChoices(
       perModel: true,
     };
   return { efforts: [...data.efforts], perModel: false };
+}
+
+/** 网关只列出模型名时，接入和重试都不能把通用档位当成默认模型的档位。 */
+export function missingDefaultLevels(data: LocalAgentModelsResponse | undefined, model: string) {
+  if (!data || model.trim()) return false;
+  return (
+    data.defaultModelUnknown ||
+    (data.error !== undefined &&
+      data.source === "runtime" &&
+      data.cliEffort?.fallback === "model" &&
+      data.models.length > 0 &&
+      !effortChoices(data, "").perModel)
+  );
 }
 
 /**
@@ -770,7 +793,7 @@ export function RetryModelDialog({
   const effective = effort || currentEffort;
   const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
   // 只换档位时，CLI 默认模型可能已经改变，刷新失败后不能按上一次的默认模型提交。
-  const unknownDefault = !!data?.defaultModelUnknown && !effortModel.trim();
+  const unknownDefault = missingDefaultLevels(data, effortModel);
   // 部分列表只包含网关模型名。没有上次校验过的档位时，不能默默沿用成员的设置。
   const unverified = !!data?.error && !levels.perModel && !!currentEffort && !effort;
   const ready =

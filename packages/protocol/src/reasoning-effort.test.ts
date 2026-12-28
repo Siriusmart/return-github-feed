@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createLocalAgentRequestSchema,
   localAgentModelsResponseSchema,
+  updateLocalAgentSettingsRequestSchema,
   updateRuntimeConfigFieldsRequestSchema,
 } from "./index.js";
 import {
@@ -12,6 +13,25 @@ import {
 } from "./reasoning-effort.js";
 
 describe("reasoning effort support", () => {
+  it("validates the original member model as a precondition, not an update", () => {
+    for (const expectedEffort of [null, "high"]) {
+      const update = { expectedEffort, model: "small" };
+      expect(updateLocalAgentSettingsRequestSchema.parse(update)).toEqual(update);
+      expect(updateLocalAgentSettingsRequestSchema.safeParse({ expectedEffort }).success).toBe(
+        false,
+      );
+    }
+    for (const expectedModel of [null, "astra"]) {
+      const update = { expectedModel, effort: "high" };
+      expect(updateLocalAgentSettingsRequestSchema.parse(update)).toEqual(update);
+      expect(updateLocalAgentSettingsRequestSchema.safeParse({ expectedModel }).success).toBe(
+        false,
+      );
+    }
+    expect(updateLocalAgentSettingsRequestSchema.parse({ effort: "high" })).toEqual({
+      effort: "high",
+    });
+  });
   it("distinguishes an invalidated model list from an ordinary fetch failure", () => {
     const failed = { source: "preset", models: [], efforts: [], error: "unavailable" };
     expect(localAgentModelsResponseSchema.parse(failed)).toEqual(failed);

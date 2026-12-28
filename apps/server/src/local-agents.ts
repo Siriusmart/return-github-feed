@@ -870,6 +870,7 @@ export class LocalAgentSupervisor {
   private readonly runMcpSignIn: McpSignInChecker;
   private readonly runBeeMcpStatus: () => Promise<string>;
   private readonly listModels: ModelLister;
+  private codexModelsVersion = 0;
   /** 按 provider 缓存；Claude 再按工作目录分（项目配置可能换了接口和密钥） */
   private readonly modelsCache = new Map<
     string,
@@ -1237,6 +1238,8 @@ export class LocalAgentSupervisor {
       mcpDisabled?: string[] | undefined;
       autoSteer?: boolean | undefined;
       model?: string | null | undefined;
+      expectedModel?: string | null | undefined;
+      expectedEffort?: string | null | undefined;
       effort?: string | null | undefined;
       compactWindow?: ClaudeCompactWindow | null | undefined;
       cacheTtl?: ClaudeCacheTtl | null | undefined;
@@ -1246,6 +1249,13 @@ export class LocalAgentSupervisor {
     },
   ): LocalAgent {
     const runtime = this.require(id);
+    if (
+      (settings.expectedModel !== undefined &&
+        settings.expectedModel !== (runtime.config.model ?? null)) ||
+      (settings.expectedEffort !== undefined &&
+        settings.expectedEffort !== (runtime.config.effort ?? null))
+    )
+      throw new HiveError("LOCAL_AGENT_MODEL_CHANGED", serverText("error.localAgent.modelChanged"));
     // 权限和工作目录先整体核对：目录不对就整次不存，别的设置也不动
     const accessChange =
       settings.access !== undefined || settings.cwd !== undefined
@@ -1653,6 +1663,8 @@ export class LocalAgentSupervisor {
    * 下次打开按新配置重新拉；不主动起 CLI
    */
   forgetModels(provider: LocalAgentProvider): void {
+    // 配置写入和失败结果都会清缓存。单独标记前者，识别请求期间指定又清空模型的情况。
+    if (provider === "codex") this.codexModelsVersion++;
     for (const key of [...this.modelsCache.keys()]) {
       if (key === provider || key.startsWith(`${provider}\u0000`)) this.modelsCache.delete(key);
     }
@@ -1732,6 +1744,7 @@ export class LocalAgentSupervisor {
     // 默认模型变了或缓存已被替换时，跟随新请求，不能把旧配置和新列表拼在一起。
     let codexModel = provider === "codex" ? readEffort()?.defaultModel : undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
+      const version = this.codexModelsVersion;
       const pending = this.cachedModels(provider, target.key, target.cwd, refresh && !attempt, {
         codexModel,
       });
@@ -1741,6 +1754,7 @@ export class LocalAgentSupervisor {
         const current = this.modelsCache.get(target.key)?.result;
         // 失败的列表不缓存，但其中可能仍有可用的预设档位。
         if (
+          version !== this.codexModelsVersion ||
           codexModel !== cliEffort?.defaultModel ||
           (current !== pending && (current || !response.error))
         ) {

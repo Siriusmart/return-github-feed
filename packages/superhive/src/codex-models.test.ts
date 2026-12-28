@@ -280,6 +280,39 @@ describe("listModels codex", () => {
     ]);
   });
 
+  it.each([true, false])(
+    "keeps the implicit CLI default and its levels even if absent from the gateway (listed: %s)",
+    async (listed) => {
+      const { providerId, provider, codexHome } = gatewayConfig();
+      const result = await listModels({
+        provider: "codex",
+        codexConfig: () => ({ providerId, provider, codexHome }),
+        listCodex: async () => ({
+          data: [
+            { model: "astra", supportedReasoningEfforts: [{ reasoningEffort: "ultra" }] },
+            {
+              model: "gpt-5.5",
+              isDefault: true,
+              defaultReasoningEffort: "high",
+              supportedReasoningEfforts: [
+                { reasoningEffort: "high" },
+                { reasoningEffort: "xhigh" },
+              ],
+            },
+            { model: "other" },
+          ],
+        }),
+        fetch: async () =>
+          json({ data: listed ? [{ id: "astra" }, { id: "gpt-5.5" }] : [{ id: "astra" }] }),
+      });
+      expect(result.models).toHaveLength(2);
+      expect(result.models.filter((model) => model.isDefault)).toEqual([
+        { id: "gpt-5.5", isDefault: true, defaultEffort: "high", efforts: ["high", "xhigh"] },
+      ]);
+      expect(result.models.find((model) => model.id === "astra")?.efforts).toEqual(["ultra"]);
+    },
+  );
+
   it("keeps gateway models but reports unavailable effort metadata when model/list times out", async () => {
     const result = await listModels({
       provider: "codex",

@@ -394,8 +394,8 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("small", "high");
   });
 
-  it.each(["runtime", "preset"] as const)(
-    "blocks effort-only retries after losing the default model on a %s error",
+  it.each(["runtime", "preset", "names-only"] as const)(
+    "blocks effort-only retries after losing the default model or its levels on a %s error",
     async (source) => {
       const onRetry = vi.fn();
       const astra = { id: "astra", efforts: ["high", "ultra"] };
@@ -411,9 +411,12 @@ describe("换个模型重试", () => {
         .mockResolvedValueOnce(stable)
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValueOnce({
-          source,
+          source: source === "names-only" ? "runtime" : source,
           error: "model/list timeout",
           models: [{ id: astra.id }, { id: small.id }],
+          ...(source === "names-only" && {
+            cliEffort: { layers: [], fallback: "model" as const, defaultModel: "new" },
+          }),
           efforts: stable.efforts,
           ...(source === "preset" && { cliEffort: { layers: [], fallback: "model" as const } }),
         })
@@ -537,6 +540,26 @@ describe("换个模型重试", () => {
     fireEvent.click(screen.getByRole("combobox", { name: "思考强度" }));
     expect(screen.getByRole("option", { name: /high/ })).toBeTruthy();
     expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+  });
+
+  it("keeps a names-only gateway response distinct from a generic preset across repeated outages", () => {
+    const partial: LocalAgentModelsResponse = {
+      source: "runtime",
+      models: [{ id: "small", isDefault: true }],
+      efforts: ["low", "high", "ultra"],
+      cliEffort: { fallback: "model", layers: [], defaultModel: "small" },
+      error: "model/list timeout",
+    };
+    const offline: LocalAgentModelsResponse = {
+      source: "preset",
+      models: [],
+      efforts: [],
+      error: "offline",
+    };
+    const merged = preserveModelEfforts(partial, offline);
+    expect(merged).toEqual({ ...partial, error: "offline" });
+    expect(preserveModelEfforts(merged, offline)).toEqual(merged);
+    expect(preserveModelEfforts(offline, partial)).toEqual(partial);
   });
 
   it("only fills missing capabilities on partial errors, respecting a changed default and explicit empty levels", () => {

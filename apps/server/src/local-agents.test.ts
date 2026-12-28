@@ -1921,6 +1921,75 @@ describe("local agent routes", () => {
     },
   );
 
+  it.each(["runtime", "preset", "partial"] as const)(
+    "rechecks a Codex list when the model is set and cleared during enumeration (%s)",
+    async (source) => {
+      const home = mkdtempSync(path.join(tmpdir(), "hive-codex-recheck-"));
+      const runtimeCredentials = new RuntimeCredentialStore({
+        home,
+        env: {},
+        codexHome: path.join(home, ".codex"),
+      });
+      let model: string | undefined;
+      let calls = 0;
+      const listModels = vi.fn(async () => {
+        // 只在第一轮枚举时模拟另一窗口写入、子进程读取、另一窗口清空的顺序。
+        const first = ++calls === 1;
+        if (first) await set("astra");
+        const actual = model ?? "gpt-5.5";
+        if (first) await set(null);
+        return {
+          source: source === "preset" ? ("preset" as const) : ("runtime" as const),
+          models: [
+            {
+              id: actual,
+              isDefault: true,
+              ...(source !== "partial" && {
+                efforts: actual === "astra" ? ["persistent"] : ["xhigh"],
+              }),
+            },
+          ],
+          efforts: ["xhigh", "persistent"],
+          ...(source !== "runtime" && { error: "incomplete" }),
+        };
+      });
+      const { app, owner } = await setup({
+        home: () => home,
+        runtimeCredentials,
+        listModels,
+        readCliEffort: () => ({
+          fallback: "model",
+          layers: [],
+          ...(model && { defaultModel: model }),
+        }),
+      });
+      const set = async (value: string | null) => {
+        const saved = await app.inject({
+          method: "PUT",
+          url: "/api/local/runtime-config/codex/fields",
+          headers: owner,
+          payload: { values: { model: value } },
+        });
+        expect(saved.statusCode).toBe(200);
+        model = value ?? undefined;
+      };
+      const preview = async () =>
+        (
+          await app.inject({
+            method: "GET",
+            headers: owner,
+            url: "/api/local/runtime-config/codex/models",
+          })
+        ).json();
+      const result = await preview();
+      expect(result.configuredModel).toBeNull();
+      expect(result.models.map((entry: { id: string }) => entry.id)).toEqual(["gpt-5.5"]);
+      expect(listModels).toHaveBeenCalledTimes(2);
+      await preview();
+      expect(listModels).toHaveBeenCalledTimes(source === "runtime" ? 2 : 3);
+    },
+  );
+
   it("invalidates a preview after repeated default changes and recovers on a stable read", async () => {
     let model = "astra";
     let changing = true;
@@ -2457,6 +2526,63 @@ describe("local agent routes", () => {
     expect(rejected.statusCode).toBe(400);
     expect(rejected.json().code).toBe("LOCAL_AGENT_CONTEXT_UNSUPPORTED");
     rmSync(settingsDir, { recursive: true, force: true });
+  });
+
+  it("rejects a stale member model before writing the effort or any other setting", async () => {
+    const { app, owner } = await setup();
+    const agent = (
+      await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: {
+          provider: "codex",
+          name: "rd-codex",
+          access: "read-only",
+          model: "astra",
+          effort: "ultra",
+        },
+      })
+    ).json().agent;
+    const update = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: "PUT",
+        url: `/api/local/agents/${agent.id}/settings`,
+        headers: owner,
+        payload,
+      });
+    expect(
+      (await update({ model: "small", effort: "xhigh", expectedModel: "astra" })).statusCode,
+    ).toBe(200);
+    for (const expectedModel of ["astra", null]) {
+      const stale = await update({
+        effort: "persistent",
+        expectedModel,
+        model: "astra",
+        autoSteer: true,
+      });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().code).toBe("LOCAL_AGENT_MODEL_CHANGED");
+    }
+    const state = (
+      await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })
+    ).json();
+    expect(state.agents[0]).toMatchObject({
+      model: "small",
+      effort: "xhigh",
+      autoSteer: agent.autoSteer,
+    });
+    expect((await update({ model: null, effort: null })).statusCode).toBe(200);
+    expect((await update({ effort: "ultra", expectedModel: "small" })).statusCode).toBe(409);
+    expect((await update({ effort: "high", expectedModel: null })).statusCode).toBe(200);
+    // 两个窗口都看到默认模型，另一窗口先把强度改成了新模型不支持的档位。
+    expect((await update({ effort: "ultra" })).statusCode).toBe(200);
+    for (const expectedEffort of ["high", null]) {
+      expect(
+        (await update({ model: "small", expectedModel: null, expectedEffort })).statusCode,
+      ).toBe(409);
+    }
+    expect((await update({ model: "astra", expectedEffort: "ultra" })).statusCode).toBe(200);
   });
 
   it("keeps the reasoning effort in the settings file and applies it on the next turn", async () => {
