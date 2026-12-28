@@ -146,7 +146,6 @@ describe("侧栏分组排位", () => {
         },
       ],
       attention: 0,
-      unseenDone: 0,
       unread: false,
     };
     const late: RoomRowStatus = {
@@ -160,7 +159,6 @@ describe("侧栏分组排位", () => {
         },
       ],
       attention: 0,
-      unseenDone: 0,
       unread: false,
     };
     expect(summarizeRoomGroup([early, late]).runningAgents.map((item) => item.name)).toEqual([

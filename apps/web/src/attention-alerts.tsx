@@ -382,10 +382,7 @@ export function useAttention({
     }
   }, [includes, closeNotification]);
 
-  /**
-   * 这些完成类提醒（完成、失败、结果未知）看过了：提示、「完成未看」和系统通知里同一条一起收起，
-   * 侧栏房间行上的绿色 ✓ 跟着「完成未看」走，两边不会一处消失、一处还挂着。停下来等人的不在这里收
-   */
+  /** 看过结果时一起收起页面提示、「完成未看」记录和系统通知。等人处理的提醒继续保留。 */
   const forgetSeen = useCallback(
     (keys: ReadonlySet<string>) => {
       if (keys.size === 0) return;
@@ -758,23 +755,14 @@ export function useAttention({
     () => attentionByRoom(items.filter((item) => item.kind !== "unseen")),
     [items],
   );
-  /** 各房间做完了你还没看的，最早做完的在前：侧栏 ✓ 的悬停说明写是谁做完的，点 ✓ 从最早那条跳起 */
-  const unseenItemsByRoom = useMemo(() => {
-    const rooms = new Map<string, Invocation[]>();
-    for (const item of items) {
-      if (item.kind !== "unseen") continue;
-      const list = rooms.get(item.roomId);
-      if (list) list.push(item.invocation);
-      else rooms.set(item.roomId, [item.invocation]);
+  /** 「标为已看」菜单和标签页图标使用筛选后的完成未看数量。 */
+  const unseenByRoom = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { kind, roomId } of items) {
+      if (kind === "unseen") counts.set(roomId, (counts.get(roomId) ?? 0) + 1);
     }
-    for (const list of rooms.values())
-      list.sort((a, b) => finishedTime(a).localeCompare(finishedTime(b)));
-    return rooms;
+    return counts;
   }, [items]);
-  const unseenByRoom = useMemo(
-    () => new Map([...unseenItemsByRoom].map(([roomId, list]) => [roomId, list.length])),
-    [unseenItemsByRoom],
-  );
   const visibleToasts = useMemo(
     () => toasts.filter((toast) => includes(toast.invocation, toast.kind)),
     [toasts, includes],
@@ -810,7 +798,6 @@ export function useAttention({
     filteredOut: scoped.length - items.length,
     byRoom,
     unseenByRoom,
-    unseenItemsByRoom,
     clearRooms,
     markRoomsSeen,
     observe,

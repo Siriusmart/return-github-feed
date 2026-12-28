@@ -946,20 +946,20 @@ describe("房间「标为已看」（rd-mini #1494）", () => {
   const key = (index: number) => `${toast(index).invocation.id}:unseen:1`;
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
-  type Props = { clearedAt?: Record<string, string> };
+  type Props = { clearedAt?: Record<string, string>; agent?: string };
   function mount() {
     localStorage.clear();
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     const onSeen = vi.fn();
     const onClearRooms = vi.fn();
     const hook = renderHook(
-      ({ clearedAt }: Props) =>
+      ({ clearedAt, agent }: Props) =>
         useAttention({
           username: "Alice",
           isOwner: true,
           currentRoomId: "general",
           activeInvocations: new Map(),
-          preferences: { delivery: "page", sound: false },
+          preferences: { delivery: "page", sound: false, agent },
           roomName: (id) => id,
           onOpen: vi.fn(),
           onSeen,
@@ -976,7 +976,11 @@ describe("房间「标为已看」（rd-mini #1494）", () => {
       hook.result.current.observe(done(3, minutesAgo(1)));
       hook.result.current.observe(done(4, minutesAgo(2), "backend"));
     });
-    return { hook, onSeen, onClearRooms };
+    const unseenAgents = () =>
+      hook.result.current.items
+        .filter((item) => item.kind === "unseen" && item.roomId === room)
+        .map((item) => item.invocation.agentName);
+    return { hook, onSeen, onClearRooms, unseenAgents };
   }
 
   afterEach(() => {
@@ -984,15 +988,23 @@ describe("房间「标为已看」（rd-mini #1494）", () => {
     localStorage.clear();
   });
 
-  it("按做完的先后列出是谁做的，侧栏 ✓ 的说明和点 ✓ 从最早那条起都用它", () => {
-    const { hook } = mount();
-    expect(hook.result.current.unseenItemsByRoom.get(room)?.map((item) => item.agentName)).toEqual([
-      "agent-2",
-      "agent-1",
-      "agent-3",
-    ]);
+  it("「跳转」的完成未看结果按完成时间排序，菜单按房间计数，待处理计数不包含这些结果", () => {
+    const { hook, unseenAgents } = mount();
+    expect(unseenAgents()).toEqual(["agent-2", "agent-1", "agent-3"]);
+    expect(hook.result.current.byRoom.size).toBe(0);
     expect(hook.result.current.unseenByRoom.get(room)).toBe(3);
     expect(hook.result.current.unseenByRoom.get("backend")).toBe(1);
+  });
+
+  it("按 Agent 筛选时，菜单计数跟随「跳转」的未看结果，取消筛选后其他结果还在", () => {
+    const { hook, unseenAgents, onSeen } = mount();
+    hook.rerender({ agent: "agent-2" });
+    expect(unseenAgents()).toEqual(["agent-2"]);
+    expect([...hook.result.current.unseenByRoom]).toEqual([[room, 1]]);
+    hook.rerender({});
+    expect(hook.result.current.unseenByRoom.get(room)).toBe(3);
+    expect(hook.result.current.unseenByRoom.get("backend")).toBe(1);
+    expect(onSeen).not.toHaveBeenCalled();
   });
 
   it("一次清掉这个房间的：「完成未看」和完成提示都收起，按条记进已读状态，再记下时间；别的房间不动", () => {
@@ -1023,12 +1035,10 @@ describe("房间「标为已看」（rd-mini #1494）", () => {
   });
 
   it("别的设备上标为已看：这台记着、那台不知道的也收起，之后才做完的照样挂上", () => {
-    const { hook, onSeen } = mount();
+    const { hook, onSeen, unseenAgents } = mount();
     // 那台设备 3 分钟前点的：这台的 agent-2、agent-1 在那之前做完，agent-3 在那之后
     hook.rerender({ clearedAt: { [room]: minutesAgo(3) } });
-    expect(hook.result.current.unseenItemsByRoom.get(room)?.map((item) => item.agentName)).toEqual([
-      "agent-3",
-    ]);
+    expect(unseenAgents()).toEqual(["agent-3"]);
     expect(hook.result.current.toasts.map((item) => item.invocation.agentName).sort()).toEqual([
       "agent-3",
       "agent-4",
@@ -1042,9 +1052,6 @@ describe("房间「标为已看」（rd-mini #1494）", () => {
       hook.result.current.observe(running(7));
       hook.result.current.observe(done(7, minutesAgo(0)));
     });
-    expect(hook.result.current.unseenItemsByRoom.get(room)?.map((item) => item.agentName)).toEqual([
-      "agent-3",
-      "agent-7",
-    ]);
+    expect(unseenAgents()).toEqual(["agent-3", "agent-7"]);
   });
 });
