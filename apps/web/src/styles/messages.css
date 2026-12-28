@@ -1,4 +1,4 @@
-/* 对话流：头像、作者与正文沿同一列排列，待答问题才使用醒目的底色。 */
+/* 对话流：自己的消息靠右，其他成员靠左。人类发言用蓝底，待答问题用金底。 */
 .message-list {
   position: relative;
   min-height: 0;
@@ -412,6 +412,78 @@
   margin-top: 3px;
 }
 
+/* 气泡按消息行的实际宽度留白，连发时不把旁边的操作栏算进气泡宽度。 */
+.message.with-bubble {
+  container-type: inline-size;
+}
+
+.message.with-bubble .message-body {
+  width: fit-content;
+  max-width: min(100%, 78cqi);
+  padding: 8px 13px;
+  border-radius: var(--radius-xl);
+  background: var(--chat-human);
+}
+
+.message.with-bubble.grouped .message-body {
+  margin-top: 0;
+}
+
+/* 只发附件时也能辨认发言人，底色贴着附件，不改变文件卡片和图片网格的宽度。 */
+.message.with-bubble .message-file:not(:hover) {
+  background: var(--chat-human);
+}
+
+.message.with-bubble .message-image {
+  border: 5px solid var(--chat-human);
+}
+
+/* 分享勾选框和连发菜单会压窄图片栏，三张并排时按各自的格子缩小。 */
+.message.with-bubble .message-images.count-3 .message-image {
+  min-height: min(80px, 20cqi);
+}
+
+/* 只移动整条消息，保留正文、引用和代码的阅读方向。 */
+.message.own {
+  grid-template-columns: minmax(0, 1fr) var(--avatar-column);
+}
+
+.message.own > :is(.avatar, .hover-time) {
+  order: 1;
+}
+
+.message.own .message-content > header,
+.message.own .message-stamp {
+  flex-direction: row-reverse;
+}
+
+.message.own :is(.message-body, .message-attachments) {
+  margin-left: auto;
+}
+
+.message.own :is(.message-file, .message-images.count-1 .message-image) {
+  justify-self: end;
+}
+
+.message.own :is(.message-recalled, .message-attachments-cleared, .message-pending-tag) {
+  display: block;
+  text-align: right;
+}
+
+.message.own :is(.message-actions, .invocation-row, .message-pending-status) {
+  justify-content: flex-end;
+}
+
+/* 本人的连发消息把操作栏放在气泡左边，头像一栏仍然显示时间。 */
+.message.own.grouped:has(> .message-actions) {
+  grid-template-columns: minmax(32px, 1fr) minmax(0, max-content) var(--avatar-column);
+}
+
+.message.own.grouped > .message-actions,
+.message.own .message-actions .message-seq {
+  order: -1;
+}
+
 /* 按这条消息实际剩余的宽度收起快捷方式，窄分栏和长名字同样适用。 */
 @container message-actions (width >= 156px) {
   .message-actions::before {
@@ -420,6 +492,11 @@
     height: 14px;
     margin-right: 5px;
     background: var(--chat-line);
+  }
+
+  .message.own .message-actions::before {
+    order: 1;
+    margin: 0 0 0 5px;
   }
 }
 

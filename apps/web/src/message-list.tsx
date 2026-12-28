@@ -133,7 +133,7 @@ function DateDivider({ at, now }: { at: string; now: Date }) {
 }
 
 /**
- * 连续消息（不重复头像和名字）悬停时左边那一栏的时间：和消息头同一套写法，那一栏窄，不是今天的
+ * 连续消息（不重复头像和名字）悬停时头像一栏的时间：和消息头同一套写法，那一栏窄，不是今天的
  * 「昨天」「12月3日」放上面一行、时分放下面一行
  */
 function GroupedTime({ at, options }: { at: string; options: TimeOptions }) {
@@ -1381,6 +1381,9 @@ function MessageItem({
   /** 新邮件提醒：画成邮件卡片（多封的旧提醒拼不出来，照旧显示原文） */
   const mailKind = message.kind === "mail";
   const mailNotice = mailKind ? mailNoticeOf(message) : undefined;
+  // 邮件提醒以房主名义发出，飞书群机器人也可能以 human 身份同步进来。
+  const humanPost = message.senderType === "human" && !mailKind && !message.via?.bot;
+  const ownPost = humanPost && self;
   /** 引用回复：引用 Agent 的话默认顺手 @ 它（访客不能 @ Agent 时不补）；引用新邮件提醒只摘发件人、主题和邮件 id */
   const quoteThis = (selection?: string) =>
     composer.quoteMessage(
@@ -1768,13 +1771,8 @@ function MessageItem({
     })();
   return (
     <article
-      className={`message ${message.senderType} ${
-        // 新邮件提醒以房主名义发出，保留专用身份。
-        message.senderType === "human" &&
-        !mailKind &&
-        message.senderName.toLocaleLowerCase() === username.toLocaleLowerCase()
-          ? "own"
-          : ""
+      className={`message ${message.senderType} ${humanPost ? "with-bubble" : ""} ${
+        ownPost ? "own" : ""
       } ${mailKind ? "mail-notice" : ""} ${grouped ? "grouped" : ""} ${
         shareMode && !message.deletedAt ? "selectable" : ""
       } ${selectedMessageIds.has(message.id) ? "selected" : ""} ${
@@ -1860,7 +1858,7 @@ function MessageItem({
               </strong>
             )}
             {message.senderType === "agent" && <span className="sr-only">Agent</span>}
-            {self && !mailKind && message.senderType === "human" && <b>{t("你")}</b>}
+            {ownPost && <b>{t("你")}</b>}
             {waiting && !pendingAnswers.has(message.id) && !choiceAnswers.has(message.id) && (
               <span className="question-state">{questionLabel}</span>
             )}
@@ -2171,7 +2169,7 @@ function PendingMessageItem({
   const body = quoteState?.body ?? content;
   return (
     <article
-      className={`message human own pending ${item.state} ${grouped ? "grouped" : ""}`}
+      className={`message human with-bubble own pending ${item.state} ${grouped ? "grouped" : ""}`}
       data-pending-id={item.clientMessageId}
       aria-busy={item.state === "sending"}
       style={avatarHueStyle(username)}

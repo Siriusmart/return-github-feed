@@ -4,13 +4,14 @@
  */
 :root {
   color-scheme: light;
-  /* 当前房间用中性选中底色。金色留给待答和定位，蓝色标执行和链接。 */
+  /* 当前房间用中性选中底色。金色留给待答和定位，蓝色标人类发言、执行和链接。 */
   --chat-ink: #20242b;
   --chat-meta: #566273;
   --chat-muted: #f1f3f5;
   --chat-paper: var(--bg-main);
   --chat-line: #dce1e6;
   --chat-blue: #095cb8;
+  --chat-human: rgb(0 122 255 / 0.12);
   --chat-danger: #b72d2a;
   --chat-amber: #8a4300;
   --chat-selected: #ffefc8;
@@ -117,6 +118,7 @@
   --chat-muted: var(--bg-subtle);
   --chat-line: var(--border);
   --chat-blue: #86c5ff;
+  --chat-human: rgb(24 136 240 / 0.25);
   --chat-danger: #ff958d;
   --chat-amber: #ffcd71;
   --chat-selected: #44331c;

@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 const MESSAGE_MODIFIERS = [
   "agent",
   "human",
+  "with-bubble",
   "own",
   "grouped",
   "selectable",

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@superhive/protocol";
 import { MessageList } from "./message-list";
 import { hoverTooltip } from "./test-hover";
+import { buildTimeline } from "./timeline";
 
 vi.mock("./shadow-content", () => ({
   ShadowContent: ({ children }: { children: ReactNode }) => children,
@@ -95,6 +96,49 @@ function props(
   };
 }
 
+describe("对话流里的人类发言", () => {
+  it.each([
+    { username: "rd", isOwner: true, mine: [2, 3] },
+    { username: "li", isOwner: false, mine: [1] },
+  ])(
+    "所有人类都有气泡，只有 $username 自己的发言靠右，连发也一样",
+    ({ username, isOwner, mine }) => {
+      const rd = { ...base, senderName: "rd", senderId: "rd" };
+      const messages: ChatMessage[] = [
+        { ...base, via: { channel: "feishu" } },
+        { ...rd, id: "m2", seq: 2 },
+        { ...rd, id: "m3", seq: 3, content: "我来通知大家" },
+        { ...rd, id: "m4", seq: 4, kind: "mail" },
+        { ...base, id: "m5", seq: 5, senderType: "agent", senderId: "bot", senderName: "helper" },
+      ];
+      const model = props(messages, { username, isOwner });
+      model.win.timeline = buildTimeline(messages);
+      const { container } = render(<MessageList {...model} />);
+      const rows = [...container.querySelectorAll(".message")];
+      expect(rows.filter((row) => row.matches(".with-bubble"))).toEqual(rows.slice(0, 3));
+      expect(rows.filter((row) => row.matches(".own"))).toEqual(mine.map((seq) => rows[seq - 1]));
+      expect(rows[2]!.matches(".grouped")).toBe(true);
+      expect(container.querySelector(".own header b")?.textContent).toBe("你");
+    },
+  );
+
+  it("发送中的消息和确认后的自己发言用相同的气泡和方向", () => {
+    const pending = {
+      clientMessageId: "pending",
+      roomId: base.roomId,
+      payload: { type: "message.send" as const, clientMessageId: "pending", content: "好的" },
+      attachments: [],
+      state: "sending" as const,
+      createdAt: at,
+    };
+    const { container } = render(
+      <MessageList {...props([base], { username: "Li", pendingMessages: [pending] })} />,
+    );
+    expect(container.querySelectorAll(".message.own.with-bubble")).toHaveLength(2);
+    expect(container.querySelector(".pending.grouped")).toBeTruthy();
+  });
+});
+
 describe("飞书群同步进来的消息", () => {
   it("群里别的机器人发的：「来自飞书群」后面标「机器人」，悬停写明只同步、不派活；人发的不标", async () => {
     const chatter: ChatMessage = { ...base, via: { channel: "feishu", passive: true } };
@@ -116,6 +160,9 @@ describe("飞书群同步进来的消息", () => {
     };
     const view = render(<MessageList {...props([chatter, fromBot, backfilled])} />);
     const [human, bot, history] = [...view.container.querySelectorAll(".message-via")];
+    expect(human!.closest(".message")?.classList.contains("with-bubble")).toBe(true);
+    expect(bot!.closest(".message")?.classList.contains("with-bubble")).toBe(false);
+    expect(history!.closest(".message")?.classList.contains("with-bubble")).toBe(false);
     expect(human!.textContent).toBe("来自飞书群");
     expect(human!.querySelector(".message-via-bot")).toBeNull();
     expect(await hoverTooltip(human!)).toBe("群里没 @机器人 的消息，只同步进房间、不派活");
