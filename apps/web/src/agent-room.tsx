@@ -479,20 +479,30 @@ function fitOverview(area: HTMLElement) {
       : 0;
 }
 
-// 原生 Tab 允许只露出一个角。在房间内补足被裁的距离，保留底部键盘标记和上方名牌。
-function revealStation(area: HTMLElement, control: HTMLElement) {
-  if (!control.matches("button:focus-visible")) return;
+function revealStation(area: HTMLElement, reason: "focus" | "restore") {
+  const control = area.ownerDocument.activeElement;
+  if (!(control instanceof HTMLElement) || !area.contains(control)) return;
+  const keyboard = control.matches("button:focus-visible");
+  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原工位是否还点得到。
+  if (!keyboard && reason === "focus") return;
   const station = control.closest(".office-station");
   if (!station) return;
   const view = area.getBoundingClientRect();
   const rect = control.getBoundingClientRect();
-  const tag = station.querySelector(".office-tag")?.getBoundingClientRect();
+  // 原生 Tab 允许只露出一个角。键盘操作时还需保留底部短线和能放下的名牌。
+  const tag = keyboard ? station.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
   const top =
     tag?.height && rect.bottom - tag.top <= area.clientHeight - 8
       ? Math.min(tag.top, rect.top)
       : rect.top;
-  const offset = (start: number, end: number, length: number) =>
-    end > length - 4 || end - start > length - 8 ? end - length + 4 : Math.min(0, start - 4);
+  const offset = (start: number, end: number, length: number) => {
+    if (!keyboard) {
+      const center = (start + end) / 2;
+      if (center >= 0 && center < length) return 0;
+      if (end - start > length - 8) return center - length / 2;
+    }
+    return end > length - 4 || end - start > length - 8 ? end - length + 4 : Math.min(0, start - 4);
+  };
   area.scrollLeft += offset(rect.left - view.left, rect.right - view.left, area.clientWidth);
   area.scrollTop += offset(top - view.top, rect.bottom - view.top, area.clientHeight);
 }
@@ -527,8 +537,7 @@ function useCamera(
       const short = area.clientHeight < 225;
       setLayout(short ? "short" : area.clientWidth < 640 ? "compact" : "wide");
       if (overview) fitOverview(area);
-      const focused = area.ownerDocument.activeElement;
-      if (focused instanceof HTMLElement && area.contains(focused)) revealStation(area, focused);
+      revealStation(area, "restore");
     };
     fit();
     if (typeof ResizeObserver === "undefined") return;
@@ -686,6 +695,10 @@ export default function AgentRoom(props: RoomProps) {
   useEffect(() => {
     if (id && !selected) setId(undefined);
   }, [id, selected]);
+  // AppDialog 可能已经自行还焦点。等两种回焦路径都结束后，按实际焦点检查位置。
+  useEffect(() => {
+    if (!id && floor.current) revealStation(floor.current, "restore");
+  }, [floor, id]);
 
   function locate(seat: Seat) {
     if (seat.request) onMessage(seat.request);
@@ -828,7 +841,7 @@ export default function AgentRoom(props: RoomProps) {
       <div
         className="office-floor"
         ref={floor}
-        onFocus={(event) => revealStation(event.currentTarget, event.target)}
+        onFocus={(event) => revealStation(event.currentTarget, "focus")}
         onPointerDown={(event) => {
           if (
             !zoom ||

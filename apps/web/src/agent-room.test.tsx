@@ -455,7 +455,61 @@ describe("3D 房间操作与绘制", () => {
     check();
   });
 
-  it("改变窗口大小后，仍将键盘选中的工位留在视口里", () => {
+  function mockPointerFocus(seat: HTMLElement) {
+    // jsdom 不区分键盘与触屏焦点。保持实际 focus/blur 事件，只模拟浏览器的伪类匹配。
+    const matches = seat.matches.bind(seat);
+    vi.spyOn(seat, "matches").mockImplementation(
+      (selector) => !selector.includes(":focus-visible") && matches(selector),
+    );
+  }
+
+  it.each([
+    ["转屏后末席在下方", 100, 881, 34, true],
+    ["工位在视口底部只露出 16px", 100, 155, 44, true],
+    ["放大后工位在右侧", 637, 100, 44, true],
+    ["工位高于横屏可视区", 100, 210, 180, false],
+  ] as const)("触屏关闭时恢复工位中心，%s", (_, x, y, size, focusFirst) => {
+    const view = renderRoom(data());
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    mockPointerFocus(seat);
+    // 触屏若先聚焦工位，AppDialog 会自行还焦点。未聚焦时由房间按成员 ID 还焦点。
+    if (focusFirst) seat.focus();
+    fireEvent.click(seat);
+    Object.defineProperties(area, { clientHeight: { value: 83 }, clientWidth: { value: 640 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 88, 640, 83));
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(x - area.scrollLeft, y - area.scrollTop, size, size),
+    );
+    fireEvent.click(screen.getByRole("dialog").querySelector<HTMLElement>(".app-dialog-close")!);
+    expect(document.activeElement).toBe(seat);
+    const rect = seat.getBoundingClientRect();
+    expect(rect.left + size / 2).toBeGreaterThanOrEqual(0);
+    expect(rect.left + size / 2).toBeLessThan(640);
+    expect(rect.top + size / 2).toBeGreaterThanOrEqual(88);
+    expect(rect.top + size / 2).toBeLessThan(171);
+  });
+
+  it("触屏按下部分露出的工位不挪动目标，关闭时中心可见也不补滚", () => {
+    const view = renderRoom(data());
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    mockPointerFocus(seat);
+    Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 300));
+    const box = vi
+      .spyOn(seat, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(10, 284, 44, 44));
+    seat.focus();
+    expect(area.scrollTop).toBe(0);
+    fireEvent.click(seat);
+    box.mockReturnValue(new DOMRect(10, 270, 44, 44));
+    fireEvent.click(screen.getByRole("dialog").querySelector<HTMLElement>(".app-dialog-close")!);
+    expect(document.activeElement).toBe(seat);
+    expect(area.scrollTop).toBe(0);
+  });
+
+  it.each(["键盘", "触屏"])("改变窗口大小后，仍将%s选中的工位留在视口里", (input) => {
     let resize!: () => void;
     vi.stubGlobal(
       "ResizeObserver",
@@ -472,6 +526,7 @@ describe("3D 房间操作与绘制", () => {
     const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
     Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 680 } });
     vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 680, 300));
+    if (input === "触屏") mockPointerFocus(seat);
     seat.focus();
     vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
       () => new DOMRect(45, 440 - area.scrollTop, 56, 56),
