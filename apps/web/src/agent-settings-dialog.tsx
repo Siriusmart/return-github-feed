@@ -453,7 +453,19 @@ export function AgentSettingsDialog({
   const savingModel = useRef(false);
   const modelFailure = useRef<Error | undefined>(undefined);
   const deferredMember = useRef<Pick<LocalAgent, "model" | "effort"> | undefined>(undefined);
+  const memberRevision = useRef(0);
+  const [memberCheck, setMemberCheck] = useState<"ready" | "unknown" | "checking" | "restored">(
+    "ready",
+  );
+  const unconfirmed = memberCheck === "unknown" || memberCheck === "checking";
+  const syncMember = useCallback((next: Pick<LocalAgent, "model" | "effort">) => {
+    confirmed.current = { ...confirmed.current, ...next };
+    if (!typingModel.current) setModel(next.model ?? "");
+    setEffort(next.effort ?? "");
+  }, []);
   useLayoutEffect(() => {
+    memberRevision.current++;
+    setMemberCheck((state) => (state === "ready" ? state : "restored"));
     const next = { model: agent.model ?? null, effort: agent.effort ?? null };
     if (modelProfile.current !== profileSource) {
       modelProfile.current = profileSource;
@@ -465,10 +477,8 @@ export function AgentSettingsDialog({
       deferredMember.current = next;
       return;
     }
-    confirmed.current = { ...confirmed.current, ...next };
-    if (!typingModel.current) setModel(next.model ?? "");
-    setEffort(next.effort ?? "");
-  }, [profileSource, agent]);
+    syncMember(next);
+  }, [profileSource, agent, syncMember]);
 
   useEffect(() => {
     void loadModels(false);
@@ -498,17 +508,28 @@ export function AgentSettingsDialog({
     modelFailure.current = undefined;
     const member = deferredMember.current;
     deferredMember.current = undefined;
-    if (member) confirmed.current = { ...confirmed.current, ...member };
-    const current = confirmed.current;
-    if (!typingModel.current) setModel(current.model ?? "");
-    setEffort(current.effort ?? "");
+    syncMember(member ?? confirmed.current);
   });
   async function recheckMember() {
-    const before = deferredMember.current;
-    const member = await local.refreshAgent?.(agent.id).catch(() => undefined);
+    if (!local.refreshAgent) return;
+    const revision = ++memberRevision.current;
+    if (!savingModel.current) setMemberCheck("checking");
+    const member = await local.refreshAgent(agent.id).catch(() => undefined);
     // 回读也可能晚到或被更新的轮询取代。不能用旧结果覆盖期间收到的快照。
-    if (member && modelProfile.current === profileSource && deferredMember.current === before)
-      deferredMember.current = { model: member.model ?? null, effort: member.effort ?? null };
+    if (memberRevision.current !== revision) return;
+    if (!member) {
+      // 同值的轮询可能发生在本次写入前，无法推断现在生效的值。等刷新或新快照再开放修改。
+      // 暂停编辑会卸载手填框，不能依赖失焦事件，否则恢复时仍会保留未提交的文字。
+      typingModel.current = false;
+      setMemberCheck("unknown");
+      return;
+    }
+    const next = { model: member.model ?? null, effort: member.effort ?? null };
+    if (savingModel.current) deferredMember.current = next;
+    else {
+      syncMember(next);
+      setMemberCheck("restored");
+    }
   }
   function snapshotMatches(model: string | null, effort: string | null) {
     const pending = deferredMember.current;
@@ -519,7 +540,8 @@ export function AgentSettingsDialog({
     confirmed.current = { ...confirmed.current, model, effort };
   }
   function saveModel(nextModel: string, nextEffort: string) {
-    if (!local.canManage) return;
+    if (!local.canManage || unconfirmed) return;
+    setMemberCheck("ready");
     const withEffort = effortSupported;
     // 正在刷新时仍可提交手填的模型名。排队前记下当时读到的配置，不能把 isDefault 当作配置值。
     const selectedCli = (models ?? latestModels.current)?.cliEffort;
@@ -540,13 +562,11 @@ export function AgentSettingsDialog({
       }
       if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
       if (Object.keys(patch).length === 0) return false;
-      // 换模型时，沿用、降档和清空都以原来的强度为依据，不能覆盖另一窗口刚改的档位。
-      if (withEffort && (patch.model !== undefined || queued))
-        patch.expectedEffort = current.effort;
+      // 单独清除或切换强度也要校验原模型和档位，防止覆盖另一窗口在同一模型上的改选。
+      if (withEffort) patch.expectedEffort = current.effort;
       // 切回运行时默认也可能保留上一个模型的档位。按真正发出请求时的列表和已确认设置核对。
       const savedEffort = patch.effort === undefined ? current.effort : patch.effort;
-      if (savedEffort || queued || (patch.model !== undefined && patch.effort === null))
-        patch.expectedModel = current.model;
+      if (withEffort || savedEffort || queued) patch.expectedModel = current.model;
       if (savedEffort) {
         const source = latestModels.current;
         const levels = effortChoices(source, modelValue ?? "");
@@ -851,7 +871,11 @@ export function AgentSettingsDialog({
           {agent.profileId && <AgentProfileSettings agent={agent} local={local} />}
           <section className="agent-model" aria-labelledby="agent-model-title">
             <h3 id="agent-model-title">{effortSupported ? t("模型与思考强度") : t("模型")}</h3>
-            <div className={effortSupported ? "agent-settings-fields" : "agent-settings-field"}>
+            {/* 回读失败时关闭已展开的菜单，不能继续点仍在页面上的旧选项。 */}
+            <div
+              key={unconfirmed ? "unconfirmed" : "current"}
+              className={effortSupported ? "agent-settings-fields" : "agent-settings-field"}
+            >
               <div className="agent-settings-field">
                 {effortSupported && <h4>{t("模型")}</h4>}
                 <ModelPicker
@@ -859,7 +883,7 @@ export function AgentSettingsDialog({
                   data={models}
                   value={model}
                   allowDefault
-                  disabled={!local.canManage}
+                  disabled={!local.canManage || unconfirmed}
                   onChange={(next) => {
                     typingModel.current = true;
                     setModel(next);
@@ -871,8 +895,19 @@ export function AgentSettingsDialog({
                     if (fitted !== effort) setEffort(fitted);
                     saveModel(next, fitted);
                   }}
-                  onRefresh={() => void loadModels(true)}
+                  {...(!unconfirmed && { onRefresh: () => void loadModels(true) })}
                 />
+                {unconfirmed && (
+                  <Button
+                    disabled={memberCheck === "checking"}
+                    onClick={() => {
+                      void recheckMember();
+                      void loadModels(true);
+                    }}
+                  >
+                    {t("刷新")}
+                  </Button>
+                )}
                 <CurrentModelNote lastModel={lastModel} selected={model} models={models} />
               </div>
               {effortSupported && (
@@ -883,10 +918,10 @@ export function AgentSettingsDialog({
                     model={model}
                     value={effort}
                     reported={lastModel}
-                    disabled={!local.canManage || unverified}
+                    disabled={!local.canManage || unverified || unconfirmed}
                     onChange={changeEffort}
                   />
-                  {unverified && (
+                  {unverified && !unconfirmed && (
                     <>
                       <p className="agent-mcp-hint" role="status">
                         {unknownDefault
@@ -904,13 +939,15 @@ export function AgentSettingsDialog({
               )}
             </div>
             <SaveStatus
-              state={modelSave.state}
+              state={memberCheck === "ready" ? modelSave.state : { kind: "idle" }}
               hint={
-                agent.settingsPendingRestart
-                  ? t("这个 Agent 是在支持此设置之前启动的，改了以后需要重启一次才会生效。")
-                  : t(
-                      "选了就保存，从下一次回复开始生效，不用重启。失败的任务也可以点「换个模型重试」只换这一次。",
-                    )
+                unconfirmed
+                  ? t("暂时无法确认成员当前的模型和思考强度，请点模型旁的「刷新」后再修改。")
+                  : agent.settingsPendingRestart
+                    ? t("这个 Agent 是在支持此设置之前启动的，改了以后需要重启一次才会生效。")
+                    : t(
+                        "选了就保存，从下一次回复开始生效，不用重启。失败的任务也可以点「换个模型重试」只换这一次。",
+                      )
               }
               savedHint={
                 agent.settingsPendingRestart

@@ -766,6 +766,49 @@ describe("接入时选择思考强度", () => {
     },
   );
 
+  it.each(["before", "after"].flatMap((undo) => previewOrders.map((order) => ({ undo, order }))))(
+    "does not restore efforts invalidated during removal (undo $undo delivery $order)",
+    async ({ undo, order }) => {
+      const batch = await overlappingPreviews(changedModels, preset, { count: 3 });
+      const names = delayedPreview(namesOnly);
+      vi.mocked(batch.local.launchModels).mockImplementationOnce(names.load);
+      fireEvent.click(batchButton(/^alpha /));
+      refreshModels();
+      fireEvent.click(batchButton("移除 alpha"));
+      if (undo === "before") fireEvent.click(batchButton("撤销"));
+      const releases = [batch.older, batch.newer, names.release];
+      for (const index of order) await releases[Number(index)]!();
+      if (undo === "after") {
+        fireEvent.click(batchButton("撤销"));
+        await act(async () => undefined);
+      }
+      await batch.submit();
+    },
+  );
+
+  it("keeps a fresh selection on a different row while undoing an invalidated preview", async () => {
+    const batch = await overlappingPreviews(changedModels, preset, { count: 3 });
+    const names = delayedPreview(namesOnly);
+    vi.mocked(batch.local.launchModels)
+      .mockImplementationOnce(names.load)
+      .mockResolvedValue(projectModels);
+    fireEvent.click(batchButton(/^alpha /));
+    refreshModels();
+    fireEvent.click(batchButton("移除 alpha"));
+    await batch.newer();
+    await names.release();
+    await batch.older();
+    await pick("思考强度", /· high/);
+    fireEvent.click(batchButton("撤销"));
+    await act(async () => undefined);
+    fireEvent.click(batch.start());
+    await vi.waitFor(() => expect(batch.create).toHaveBeenCalledTimes(3));
+    expect(batch.create.mock.calls[1]).toMatchObject([
+      { name: "alpha2", effort: "high", expectedDefaultModel: "gpt-5.5" },
+    ]);
+    for (const i of [0, 2]) expect(batch.create.mock.calls[i]?.at(0)).not.toHaveProperty("effort");
+  });
+
   it.each(["older", "newer"] as const)(
     "does not discard an overlapping Codex invalidation on a complete response (%s first)",
     async (first) => {
@@ -1270,6 +1313,121 @@ describe("接入时选择思考强度", () => {
         ]);
       else expect(create.mock.calls[2]?.at(0)).not.toHaveProperty("effort");
       expect(create.mock.calls[3]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  async function batchWithDefaultConflict(access: "read-only" | "workspace") {
+    const { local, create } = makeLocal();
+    local.directories = vi.fn(async () => ({
+      defaults: { launch: "/own" },
+    })) as unknown as LocalAgentsState["directories"];
+    const lookup = vi.fn<LocalAgentsState["launchModels"]>(
+      async (_provider, _profile, _cwd, roomId) => (roomId === "docs" ? projectModels : models),
+    );
+    local.launchModels = lookup;
+    create
+      .mockResolvedValueOnce({ id: "one", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(
+        new LocalApiError("default changed", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+      );
+    render(
+      <LocalLaunch
+        local={local}
+        provider="codex"
+        access={access}
+        defaultName="alpha"
+        providerLabel="Codex"
+        rooms={
+          [
+            { id: "build", name: "build", workspace: "/project" },
+            { id: "docs", name: "docs", workspace: "/docs" },
+          ] as RoomSummary[]
+        }
+        identity={{ roomId: "build", ownerName: "rd", value: "", onChange: vi.fn() }}
+      >
+        {null}
+      </LocalLaunch>,
+    );
+    if (access === "workspace") await screen.findByText("/own");
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    fireEvent.click(batchButton("添加同类 Agent"));
+    return { create, lookup };
+  }
+
+  it.each(
+    (["read-only", "workspace"] as const).flatMap((access) =>
+      [false, true].map((mixed) => ({ access, mixed })),
+    ),
+  )(
+    "keeps a batch conflict after switching from $access in the same room project (mixed $mixed)",
+    async ({ access, mixed }) => {
+      const { create, lookup } = await batchWithDefaultConflict(access);
+      const changeAccess = async () => {
+        await pick("权限", access === "read-only" ? /^工作区/ : /^只读/);
+        if (access === "read-only") await screen.findAllByText("/own");
+      };
+      if (mixed) {
+        await changeAccess();
+        await pick("思考强度", /Ultra/);
+      }
+      fireEvent.click(batchButton("在本机启动 ×3"));
+      await screen.findByText("default changed");
+      lookup.mockRejectedValue(new Error("offline"));
+      await changeAccess();
+      fireEvent.click(field("思考强度"));
+      await act(async () => undefined);
+      expect(lookup.mock.calls.at(-1)?.[3]).toBe("build");
+      expect(screen.queryByRole("option", { name: /Ultra/ })).toBeNull();
+      expect(field("思考强度")).toHaveProperty("disabled", true);
+      lookup.mockResolvedValue(projectModels);
+      refreshModels();
+      await act(async () => undefined);
+      await pick("思考强度", /· high/);
+      fireEvent.click(batchButton("重试剩余 2 个"));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(4));
+      expect(create.mock.calls.slice(2)).toMatchObject([
+        [
+          {
+            name: "alpha2",
+            expectedDefaultModel: "gpt-5.5",
+            effort: "high",
+            previewRoomId: "build",
+          },
+        ],
+        [{ name: "alpha3" }],
+      ]);
+      expect(create.mock.calls[3]?.at(0)).not.toHaveProperty("effort");
+    },
+  );
+
+  it.each(["another project", "explicit model"])(
+    "keeps a verified choice on %s when a different default conflicts",
+    async (choice) => {
+      const { create } = await batchWithDefaultConflict("read-only");
+      if (choice === "another project") {
+        fireEvent.click(screen.getByRole("radio", { name: "指定房间" }));
+        fireEvent.click(screen.getByRole("checkbox", { name: "docs" }));
+        fireEvent.click(screen.getByRole("checkbox", { name: "build" }));
+        await pick("思考强度", /· high/);
+      } else {
+        await pick("模型", /^astra$/);
+      }
+      fireEvent.click(batchButton("在本机启动 ×3"));
+      await screen.findByText("default changed");
+      fireEvent.click(batchButton("重试剩余 2 个"));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(4));
+      expect(create.mock.calls[2]?.at(0)).not.toHaveProperty("effort");
+      expect(create.mock.calls[3]).toMatchObject([
+        choice === "another project"
+          ? {
+              name: "alpha3",
+              expectedDefaultModel: "gpt-5.5",
+              effort: "high",
+              previewRoomId: "docs",
+            }
+          : { name: "alpha3", effort: "ultra", model: "astra" },
+      ]);
     },
   );
 

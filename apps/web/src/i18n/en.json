@@ -117,6 +117,7 @@
   "暂时无法确认默认模型，请刷新模型列表或选择具体模型后再设置思考强度。": "Couldn't verify the default model. Refresh the model list or choose a specific model before setting reasoning effort.",
   "暂时无法确认默认模型，请刷新模型列表或先将思考强度设为「跟随 CLI」": "Couldn't verify the default model. Refresh the model list or set reasoning effort to “Follow CLI” first",
   "成员的模型或思考强度已变更，请刷新成员设置后重试": "The agent’s model or reasoning effort changed. Refresh the agent settings and try again",
+  "暂时无法确认成员当前的模型和思考强度，请点模型旁的「刷新」后再修改。": "Can’t confirm the agent’s current model and reasoning effort. Choose Refresh next to Model before making changes.",
   "暂时无法确认模型支持的档位，请刷新模型列表或先将思考强度设为「跟随 CLI」": "Couldn't verify the model’s reasoning levels. Refresh the model list or set reasoning effort to “Follow CLI” first",
   "暂时无法确认模型支持的档位，请刷新模型列表。": "Couldn't verify the model’s reasoning levels. Refresh the model list.",
   "已读取网关模型，但未能更新每个模型的思考强度。请刷新列表。": "Gateway models loaded, but their reasoning effort levels couldn't be updated. Refresh the list.",

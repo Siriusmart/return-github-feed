@@ -279,6 +279,44 @@ describe("Codex", () => {
     expect(read(sub)).toBe("custom-model");
   });
 
+  it.each(["123", "false", '["astra"]', '{ name = "astra" }'])(
+    "reports non-string Codex model %s only in the effective configuration",
+    (value) => {
+      const box = sandbox();
+      const user = path.join(box.home, ".codex", "config.toml");
+      const project = path.join(box.cwd, ".codex", "config.toml");
+      const trust = `[projects.${JSON.stringify(box.cwd)}]\ntrust_level = "trusted"\n`;
+      const read = () =>
+        readCodexEffort({ home: box.home, env: {}, cwd: box.cwd, codexSystemDir: box.system });
+      const invalid = `model = ${value}\n`;
+      box.write(user, 'model = "global"\n');
+      box.write(project, invalid);
+      expect(read().defaultModel).toBe("global");
+      expect(read().problems).toBeUndefined();
+      box.write(user, 'model = "global"\n' + trust);
+      expect(read().problems).toEqual([project]);
+      expect(read().defaultModel).toBeUndefined();
+      box.write(project, 'model = "verified"\n');
+      box.write(user, invalid + trust);
+      expect(read().defaultModel).toBe("verified");
+      expect(read().problems).toBeUndefined();
+      box.write(user, invalid);
+      expect(read().problems).toEqual(["~/.codex/config.toml"]);
+    },
+  );
+
+  it("checks Codex profile model fields but ignores unrelated tables", () => {
+    const box = sandbox();
+    const user = path.join(box.home, ".codex", "config.toml");
+    const read = () => readCodexEffort({ home: box.home, env: {}, codexSystemDir: box.system });
+    box.write(user, 'model = "global"\n[custom]\nmodel = 1\n');
+    expect(read().problems).toBeUndefined();
+    for (const active of ["", 'profile = "bad"\n']) {
+      box.write(user, active + 'model = "global"\n[profiles.bad]\nmodel = [1]\n');
+      expect(read().problems).toEqual(["~/.codex/config.toml"]);
+    }
+  });
+
   it("TOML 坏了：记进 problems", () => {
     const box = sandbox();
     box.write(path.join(box.home, ".codex", "config.toml"), "model_reasoning_effort = ");

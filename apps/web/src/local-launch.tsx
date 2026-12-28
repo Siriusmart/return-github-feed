@@ -93,7 +93,7 @@ type ModelRequest = {
 type UpdateModelRequest = (
   id: number,
   request: Pick<ModelRequest, "scope" | "result">,
-  data?: LocalAgentModelsResponse,
+  response?: { sequence: number; data: LocalAgentModelsResponse },
 ) => void;
 
 type Draft = {
@@ -118,7 +118,13 @@ type Draft = {
 
 export type LaunchMemory = {
   drafts: Draft[];
-  conflicts: ReadonlySet<string>;
+  checks: {
+    sequence: number;
+    // 冲突后，切换权限和目录不能让同批的默认模型重新接受未经确认的档位。
+    lastConflict: number;
+    // 即使新列表覆盖了失效通知，撤销时也不能带回失效前的选择。
+    invalidated: Map<string, number>;
+  };
   // 对比时所有草稿都收起，单靠 open 无法恢复上次编辑的成员。
   lastActive: number | undefined;
   launched: LocalAgent[];
@@ -182,11 +188,21 @@ function latestSnapshot(rows: Draft[], scope: string) {
   return latest;
 }
 
+function confirmedDefault(data: LocalAgentModelsResponse | undefined) {
+  return (
+    data?.cliEffort?.fallback === "model" &&
+    !data.defaultModelUnknown &&
+    !data.configurationChanged &&
+    !data.cliEffort.problems?.length &&
+    effortChoices(data, "").perModel
+  );
+}
+
 function mergePreview(
   previous: ModelSnapshot | undefined,
   sequence: number,
   data: LocalAgentModelsResponse,
-  conflict: boolean,
+  lastConflict: number,
 ): ModelSnapshot {
   if (previous && sequence < previous.sequence) {
     // 迟到的结果只能补同一模型缺少的档位，不能换掉较新列表的默认标记和 CLI 配置。
@@ -223,13 +239,16 @@ function mergePreview(
   // 创建时已确认配置变动。直到同一次读取给出当前 CLI 配置和默认档位，不能把
   // 断网时的通用档位、迟到的目录和另一次读到的模型名拼成有效预览。
   if (
-    conflict &&
-    (!previous || previous.data.defaultModelUnknown || previous.data.configurationChanged) &&
+    lastConflict > 0 &&
     !merged.configurationChanged &&
-    (data.cliEffort?.fallback !== "model" ||
-      data.defaultModelUnknown ||
-      data.cliEffort.problems?.length ||
-      !effortChoices(data, "").perModel)
+    !confirmedDefault(data) &&
+    !(
+      previous &&
+      previous.sequence > lastConflict &&
+      confirmedDefault(previous.data) &&
+      effortModelId(previous.data, "") === effortModelId(merged, "") &&
+      confirmedDefault(merged)
+    )
   )
     merged = {
       ...merged,
@@ -276,6 +295,8 @@ function modelContext(
   return {
     scope,
     roomId,
+    // 正常预览要区分目录不可用时的回退路径。冲突则要清掉同一房间项目下所有权限的旧预览。
+    projectKey: room?.workspace || (roomId && !room ? roomId : scope),
     previewName: joined?.some((item) => item.workspace !== room?.workspace)
       ? room?.name
       : undefined,
@@ -342,7 +363,7 @@ function LaunchModels({
     if (!request?.result || waitForRefresh) return;
     let cancelled = false;
     void request.result.then((data) => {
-      if (!cancelled) updateModelRequest(draft.id, request, data);
+      if (!cancelled) updateModelRequest(draft.id, request, { sequence: request.sequence, data });
     });
     return () => {
       cancelled = true;
@@ -1011,7 +1032,9 @@ function LaunchForm({
     ];
   });
   const [launched, setLaunched] = useState<LocalAgent[]>(() => memory?.current?.launched ?? []);
-  const conflicts = useRef(new Set(memory?.current?.conflicts));
+  const checks = useRef<LaunchMemory["checks"]>(
+    memory?.current?.checks ?? { sequence: 0, lastConflict: 0, invalidated: new Map() },
+  );
   const [creating, setCreating] = useState<number>();
   const submitting = creating !== undefined;
   const active = rows.find((row) => row.open)?.id;
@@ -1050,14 +1073,11 @@ function LaunchForm({
       : refitDraft(d);
   };
   // 同一项目和配置的列表适用于整批，按各自选的模型校验。用请求顺序挡住迟到的旧结果。
-  const sequence = useRef(
-    Math.max(0, ...rows.flatMap((row) => [row.modelEdit, row.modelRequest?.sequence ?? 0])),
-  );
   const updateModelRequest = useCallback<UpdateModelRequest>(
-    (id, request, data) => {
+    (id, request, response) => {
       const { scope } = request;
-      if (!data) {
-        const order = ++sequence.current;
+      if (!response) {
+        const order = ++checks.current.sequence;
         setRows((rows) => {
           const snapshot = latestSnapshot(rows, scope);
           return rows.map((row) =>
@@ -1068,11 +1088,20 @@ function LaunchForm({
         });
         return;
       }
-      const conflict = conflicts.current.has(scope);
+      const { data, sequence } = response;
+      const { invalidated, lastConflict } = checks.current;
+      if (data.configurationChanged)
+        invalidated.set(scope, Math.max(invalidated.get(scope) ?? 0, sequence));
+      const invalidatedAt = invalidated.get(scope) ?? 0;
       setRows((rows) => {
         const source = rows.find((row) => row.id === id)?.modelRequest;
         if (!source || source.result !== request.result) return rows;
-        const snapshot = mergePreview(latestSnapshot(rows, scope), source.sequence, data, conflict);
+        const snapshot = mergePreview(
+          latestSnapshot(rows, scope),
+          source.sequence,
+          data,
+          lastConflict,
+        );
         // Codex 的早期请求还可能报告配置失效。即使新列表带有完整档位，也要等同一批
         // 校验结束才能提交此前的选择。跟随 CLI 的行本身不需要等待。
         const complete =
@@ -1097,8 +1126,7 @@ function LaunchForm({
             ...row,
             // 迟到的失效通知也要清除旧选择，但不要抹掉用户在更新的有效列表上重选的档位。
             effort:
-              snapshot.data.configurationChanged ||
-              (data.configurationChanged && row.modelEdit < source.sequence)
+              snapshot.data.configurationChanged || row.modelEdit < invalidatedAt
                 ? ""
                 : recheck && effortChoices(snapshot.data, "").perModel
                   ? fitEffort(snapshot.data, "", recheck)
@@ -1158,7 +1186,7 @@ function LaunchForm({
       memory.current = drafts.length
         ? {
             drafts: drafts.map(refreshOnOpen),
-            conflicts: conflicts.current,
+            checks: checks.current,
             lastActive: active ?? lastActive.current,
             launched,
             model: model ?? "",
@@ -1214,7 +1242,7 @@ function LaunchForm({
   };
   const edit = (row: Draft, patch: Partial<Draft>) => {
     if (error?.id === row.id) setError(undefined);
-    if (patch.effort !== undefined) patch = { ...patch, modelEdit: ++sequence.current };
+    if (patch.effort !== undefined) patch = { ...patch, modelEdit: ++checks.current.sequence };
     setRows((current) =>
       current.map((d) => (d.id === row.id ? checkModel({ ...checkModel(d), ...patch }) : d)),
     );
@@ -1270,7 +1298,7 @@ function LaunchForm({
         const effort = other.effort || effortToRecheck(other, request);
         if (effort) choices.set(other.id, { edit: other.modelEdit, effort });
       }
-      const undoEfforts = { through: sequence.current, choices };
+      const undoEfforts = { through: checks.current.sequence, choices };
       row = { ...row, modelRequest: { ...request, undoEfforts } };
     }
     setRemoved({ row: refreshOnOpen(row), at });
@@ -1291,7 +1319,11 @@ function LaunchForm({
       ...removed.row,
       modelRequest,
       open: true,
-      effort: modelRequest?.snapshot?.data.configurationChanged ? "" : removed.row.effort,
+      effort:
+        modelRequest?.snapshot?.data.configurationChanged ||
+        (old && removed.row.modelEdit < (checks.current.invalidated.get(old.scope) ?? 0))
+          ? ""
+          : removed.row.effort,
     });
     if (!removed.at) syncFirst(removed.row);
     focusRow.current = removed.row.id;
@@ -1359,13 +1391,23 @@ function LaunchForm({
     setRemoved(undefined);
     setError(undefined);
     const created: LocalAgent[] = [];
-    let changedScope: string | undefined;
+    let changedProject: string | undefined;
     try {
       for (const row of drafts) {
         if (!row.access) throw new Error(t("请选择权限"));
         const role = row.identity.trim();
-        const cli = row.modelRequest?.snapshot?.data.cliEffort;
-        const previewRoomId = previewOf(row).roomId;
+        const data = row.modelRequest?.snapshot?.data;
+        const cli = data?.cliEffort;
+        const { roomId: previewRoomId, projectKey } = previewOf(row);
+        if (
+          checks.current.lastConflict &&
+          !row.model.trim() &&
+          row.effort &&
+          !confirmedDefault(data)
+        ) {
+          changedProject = projectKey;
+          throw new Error(t("模型配置已变更，思考强度已恢复为跟随 CLI。请重新打开模型列表。"));
+        }
         const agent = await local.create({
           provider,
           name: row.name.trim(),
@@ -1404,8 +1446,8 @@ function LaunchForm({
     } catch (reason) {
       const failed = drafts[created.length]!;
       if (reason instanceof LocalApiError && reason.code === "LOCAL_AGENT_MODEL_CHANGED") {
-        changedScope = previewOf(failed).scope;
-        conflicts.current.add(changedScope);
+        changedProject = previewOf(failed).projectKey;
+        checks.current.lastConflict = ++checks.current.sequence;
       }
       setError({
         id: failed.id,
@@ -1417,8 +1459,12 @@ function LaunchForm({
       setLaunched((old) => [...old, ...created]);
       setRows(
         drafts.slice(created.length).map((d, i) => {
-          // 只清除冲突来源的旧预览。明确指定的模型和档位不依赖默认模型。
-          if (changedScope !== undefined && d.modelRequest?.scope === changedScope)
+          // 保留其他来源已确认的预览。明确指定的模型和档位不依赖默认模型。
+          if (
+            changedProject !== undefined &&
+            (previewOf(d).projectKey === changedProject ||
+              !confirmedDefault(d.modelRequest?.snapshot?.data))
+          )
             d = { ...d, modelRequest: undefined, effort: d.model.trim() ? d.effort : "" };
           return { ...d, manualName: true, open: i === 0 };
         }),

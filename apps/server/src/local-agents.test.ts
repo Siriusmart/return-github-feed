@@ -2678,9 +2678,17 @@ describe("local agent routes", () => {
     },
   );
 
-  it.each(["global", "trusted project", "unreadable"])(
-    "rejects creation and member writes when the Codex default cannot be read (%s)",
-    async (where) => {
+  it.each([
+    ["global", "model = "],
+    ["trusted project", "model = "],
+    ["global", "model = 123"],
+    ["global", 'model = ["astra"]'],
+    ["trusted project", "model = 123"],
+    ["trusted project", 'model = ["astra"]'],
+    ["unreadable", ""],
+  ] as const)(
+    "rejects creation and member writes when the Codex default cannot be read (%s, %s)",
+    async (where, contents) => {
       const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-invalid-default-")));
       const cwd = path.join(home, "project");
       const user = path.join(home, ".codex/config.toml");
@@ -2733,7 +2741,7 @@ describe("local agent routes", () => {
       expect((await list()).defaultModelUnknown).toBeUndefined();
       const file = where === "trusted project" ? project : user;
       if (where === "unreadable") mkdirSync(file);
-      else writeFileSync(file, "model = ");
+      else writeFileSync(file, contents);
       const before = spawner.spawn.mock.calls.length;
       expect.soft((await create("second")).statusCode).toBe(409);
       expect.soft((await save()).statusCode).toBe(409);

@@ -73,22 +73,23 @@ class Reader {
     return file.startsWith(this.home + path.sep) ? `~${file.slice(this.home.length)}` : file;
   }
 
+  problem(file: string) {
+    const source = this.display(file);
+    if (this.problems.length < 10 && !this.problems.includes(source)) this.problems.push(source);
+  }
+
   read(file: string, parse: (text: string) => unknown): Json | undefined {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
     } catch (error) {
       // Codex 用这次读取的结果校验默认模型。文件不存在才是没有该配置层。
-      if (
-        this.reportReadErrors &&
-        (error as NodeJS.ErrnoException).code !== "ENOENT" &&
-        this.problems.length < 10
-      )
-        this.problems.push(this.display(file));
+      if (this.reportReadErrors && (error as NodeJS.ErrnoException).code !== "ENOENT")
+        this.problem(file);
       return undefined;
     }
     const data = record(parse(text));
-    if (!data && this.problems.length < 10) this.problems.push(this.display(file));
+    if (!data) this.problem(file);
     return data;
   }
 }
@@ -312,26 +313,37 @@ export function readCodexEffort(options: CliEffortOptions = {}): CliEffortConfig
   // 旧版 profile = "x" 覆盖顶层设置，项目配置里的 profile、profiles 不算。
   const nonProject = stack.filter((entry) => !projects.includes(entry));
   const profileName = nonProject.map(({ config }) => str(config.profile)).find(Boolean);
-  let profileModel: string | undefined;
-  if (profileName) {
-    for (const { file, config } of nonProject) {
-      const profile = record(record(config.profiles)?.[profileName]);
-      profileModel ??= str(profile?.model);
-      const effort = codexEffort(profile?.model_reasoning_effort);
-      if (effort && !layers.length) {
+  // Codex 先合并同名配置，再校验 model 的类型（包括未选中的 profile）。
+  // 非字符串不代表没有指定模型，不能跳过它继续向下找默认值。
+  const modelAt = (file: string, value: unknown) => {
+    if (typeof value !== "string") reader.problem(file);
+    return str(value);
+  };
+  const profileModels = new Map<string, string | undefined>();
+  for (const { file, config } of nonProject) {
+    const profiles = record(config.profiles);
+    for (const [name, entry] of Object.entries(profiles ?? {})) {
+      const value = record(entry)?.model;
+      if (value !== undefined && !profileModels.has(name))
+        profileModels.set(name, modelAt(file, value));
+    }
+    if (profileName && !layers.length) {
+      const effort = codexEffort(record(profiles?.[profileName])?.model_reasoning_effort);
+      if (effort)
         layers.push({
           source: `${reader.display(file)} [profiles.${profileName}]`,
           kind: "file",
           effort,
         });
-      }
     }
   }
   for (const { file, config } of stack) {
     const effort = codexEffort(config.model_reasoning_effort);
     if (effort) layers.push({ source: reader.display(file), kind: "file", effort });
   }
-  const model = profileModel ?? stack.map(({ config }) => str(config.model)).find(Boolean);
+  const direct = stack.find(({ config }) => config.model !== undefined);
+  const base = direct && modelAt(direct.file, direct.config.model);
+  const model = (profileName && profileModels.get(profileName)) ?? base;
   return {
     layers,
     ...(model ? { defaultModel: model.slice(0, 200) } : {}),

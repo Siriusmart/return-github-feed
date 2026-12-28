@@ -740,7 +740,10 @@ export function RetryModelDialog({
       ? undefined
       : list;
   const [model, setModel] = useState("");
-  const [selectedEffort, setEffort] = useState("");
+  // 只有手选的档位绑定这个模型，自动拟合后的值每次都要复查。
+  const [selection, setSelection] = useState<{ selectedFor?: string; value: string }>();
+  // 同一运行时已按模型列过档位，后续只拿到名称也不能改用通用档位校验。
+  const [listsLevels, setListsLevels] = useState(false);
 
   // 调用方常传内联函数（每次渲染都是新的）：effect 依赖它会每渲染一次就重拉一遍、让 Server 起一次 CLI 子进程
   // （issue #24）。用 ref 取最新的 load，只在打开时和点刷新时拉
@@ -766,6 +769,8 @@ export function RetryModelDialog({
       };
     }
     if (id !== latest.current) return;
+    if (next.cliEffort?.fallback === "model" || next.models.some((item) => item.efforts))
+      setListsLevels(true);
     setList((previous) => preserveModelEfforts(previous, next));
     setLoading(false);
   }, []);
@@ -773,7 +778,8 @@ export function RetryModelDialog({
   useEffect(() => {
     if (!canLoad) {
       setList(undefined);
-      setEffort("");
+      setListsLevels(false);
+      setSelection(undefined);
       return;
     }
     void fetchModels(false);
@@ -791,25 +797,31 @@ export function RetryModelDialog({
   }, [onClose]);
 
   const picked = model.trim();
-  // 窗口打开期间，另一处可能改了成员模型。只换档位的选择不能挪到新的模型上。
+  // 能只换思考强度：模型不选时按它设置里的模型列档位。
+  const effortModel = picked || currentModel || "";
+  const levels = effortChoices(data, effortModel);
+  // 刷新时仍可手填模型。等有列表再按目标模型校验，缺少档位时不能自动带入另一模型的选择。
+  let effort = data?.efforts.length && selection ? selection.value : "";
+  if (data && selection && selection.selectedFor !== effortModel) {
+    effort =
+      !levels.perModel && (listsLevels || data.error) ? "" : fitEffort(data, effortModel, effort);
+  }
   const previousMemberModel = useRef(currentModel);
   useEffect(() => {
-    if (!picked && previousMemberModel.current !== currentModel) setEffort("");
+    // 只换档位时成员改了模型，要求重新选择。手动切换后则记住降档或清空的结果。
+    if (!picked && previousMemberModel.current !== currentModel) setSelection(undefined);
+    else if (selection && data?.efforts.length && selection.value !== effort)
+      setSelection(effort ? { value: effort } : undefined);
     previousMemberModel.current = currentModel;
-  }, [currentModel, picked]);
-  // 能只换思考强度：模型不选时按它设置里的模型列档位
-  const effortModel = picked || currentModel || "";
-  const effort = data?.efforts.length ? selectedEffort : "";
+  }, [currentModel, picked, selection, data, effort]);
   // 「不换」会让 Bridge 沿用成员的档位。只换模型、刷新后也要校验实际传递的值。
-  const levels = effortChoices(data, effortModel);
   const effective = effort || currentEffort;
   const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
   // 只换档位时，CLI 默认模型可能已经改变，刷新失败后不能按上一次的默认模型提交。
-  const unknownDefault = missingDefaultLevels(data, effortModel);
+  const missingLevels = !!data?.efforts.length && listsLevels && !levels.perModel;
+  const unknownDefault = missingDefaultLevels(data, effortModel) || (!effortModel && missingLevels);
   // 网关列表即使完整返回也可能漏掉成员后选的模型。通用档位不能作为该模型支持的依据。
-  const listsLevels =
-    data?.cliEffort?.fallback === "model" || data?.models.some((item) => item.efforts);
-  const unknownMember = !picked && !!currentModel && listsLevels && !levels.perModel;
+  const unknownMember = !picked && !!currentModel && missingLevels;
   const unverified =
     (listsLevels || !!data?.error) && !levels.perModel && !!currentEffort && !effort;
   const unknown = unknownDefault || unknownMember;
@@ -859,16 +871,7 @@ export function RetryModelDialog({
             aria-label={t("模型")}
             data={data}
             value={model}
-            onChange={(next) => {
-              setModel(next);
-              // 已选的档位新模型不支持就跟着降，不让人提交一个跑不起来的组合
-              const target = next.trim() || currentModel || "";
-              setEffort((current) =>
-                listsLevels && !effortChoices(data, target).perModel
-                  ? ""
-                  : fitEffort(data, target, current),
-              );
-            }}
+            onChange={setModel}
             {...(load ? { onRefresh: () => void fetchModels(true) } : {})}
           />
           {!load && (
@@ -901,7 +904,9 @@ export function RetryModelDialog({
                 data={data}
                 model={effortModel}
                 value={effort}
-                onChange={setEffort}
+                onChange={(value) =>
+                  setSelection(value ? { selectedFor: effortModel, value } : undefined)
+                }
                 defaultLabel={t("不换")}
                 current={currentEffort}
                 disabled={unknown}

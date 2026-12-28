@@ -316,6 +316,152 @@ describe("换个模型重试", () => {
     expect(onRetry).toHaveBeenCalledWith("gpt-5.5", "high");
   });
 
+  const withSmall = {
+    ...retryModels,
+    efforts: ["high", "xhigh", "ultra"],
+    models: [...retryModels.models, { id: "gpt-5.5", efforts: ["high", "xhigh"] }],
+  };
+
+  async function manualRetry(initial: LocalAgentModelsResponse, inherited: string | null = null) {
+    let release!: (data: LocalAgentModelsResponse) => void;
+    const load = async (refresh: boolean) =>
+      refresh ? new Promise<LocalAgentModelsResponse>((done) => (release = done)) : initial;
+    const { onRetry, effort, snapshot } = liveRetry(load, "astra", inherited);
+    const choose = async (level: RegExp) => {
+      fireEvent.click(await effort());
+      fireEvent.click(screen.getByRole("option", { name: level }));
+    };
+    await choose(/^Ultra$/);
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /手动输入/ }));
+    return {
+      onRetry,
+      choose,
+      snapshot,
+      submit: () => fireEvent.submit(screen.getByRole("dialog")),
+      type: (model = "gpt-5.5") =>
+        fireEvent.change(screen.getByRole("textbox", { name: "模型名" }), {
+          target: { value: model },
+        }),
+      refresh: () => fireEvent.click(screen.getByRole("button", { name: "刷新" })),
+      finish: (result: LocalAgentModelsResponse) => act(async () => release(result)),
+    };
+  }
+
+  it.each(
+    ["before", "during", "after"].flatMap((when) =>
+      [false, true].map((listed) => ({ when, listed })),
+    ),
+  )(
+    "drops a carried level for a model omitted on refresh (typed $when, initially listed $listed)",
+    async ({ when, listed }) => {
+      const retry = await manualRetry(listed ? withSmall : retryModels);
+      if (when === "before") retry.type();
+      retry.refresh();
+      if (when === "during") retry.type();
+      retry.submit();
+      expect(retry.onRetry).not.toHaveBeenCalled();
+      await retry.finish(retryModels);
+      if (when === "after") retry.type();
+      retry.submit();
+      expect(retry.onRetry).toHaveBeenCalledWith("gpt-5.5", "");
+    },
+  );
+
+  it.each(["complete", "offline", "partial"])(
+    "fits a model entered during refresh to verified levels (%s)",
+    async (mode) => {
+      const retry = await manualRetry(withSmall);
+      retry.refresh();
+      retry.type();
+      await retry.finish(
+        mode === "complete"
+          ? withSmall
+          : {
+              source: "runtime",
+              models: mode === "offline" ? [] : [{ id: "gpt-5.5" }],
+              efforts: [],
+              error: "unavailable",
+            },
+      );
+      retry.submit();
+      expect(retry.onRetry).toHaveBeenCalledWith("gpt-5.5", "xhigh");
+    },
+  );
+
+  it("keeps a manual choice for its own model but never silently inherits an unverified effort", async () => {
+    const retry = await manualRetry(retryModels, "ultra");
+    retry.refresh();
+    retry.type();
+    retry.snapshot("small", "ultra");
+    await retry.finish(retryModels);
+    retry.submit();
+    expect(retry.onRetry).not.toHaveBeenCalled();
+    await retry.choose(/high/);
+    retry.refresh();
+    await retry.finish(retryModels);
+    retry.submit();
+    expect(retry.onRetry).toHaveBeenCalledWith("gpt-5.5", "high");
+  });
+
+  it("does not fall back to implicit inheritance when all per-model levels disappear", async () => {
+    const retry = await manualRetry(retryModels, "ultra");
+    retry.refresh();
+    retry.type();
+    await retry.finish({ ...retryModels, models: [{ id: "astra" }] });
+    retry.submit();
+    expect(retry.onRetry).not.toHaveBeenCalled();
+    await retry.choose(/high/);
+    retry.submit();
+    expect(retry.onRetry).toHaveBeenCalledWith("gpt-5.5", "high");
+  });
+
+  it.each(["astra", null])(
+    "blocks an effort-only retry if a full refresh drops all levels for member model %s",
+    async (member) => {
+      const load = async (refresh: boolean) =>
+        refresh ? { ...retryModels, models: [{ id: "astra", isDefault: true }] } : retryModels;
+      const retry = liveRetry(load, member);
+      fireEvent.click(await retry.effort());
+      fireEvent.click(screen.getByRole("option", { name: "Ultra" }));
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await retry.effort();
+      fireEvent.submit(screen.getByRole("dialog"));
+      expect(retry.onRetry).not.toHaveBeenCalled();
+    },
+  );
+
+  it("continues carrying a shared effort if the runtime never lists per-model levels", async () => {
+    const generic = { ...retryModels, models: [{ id: "astra" }, { id: "small" }] };
+    const retry = await manualRetry(generic);
+    retry.refresh();
+    retry.type("small");
+    await retry.finish(generic);
+    retry.submit();
+    expect(retry.onRetry).toHaveBeenCalledWith("small", "ultra");
+  });
+
+  it("rechecks a fitted level when switching back instead of reviving the original choice", async () => {
+    const retry = await manualRetry(withSmall);
+    retry.type();
+    retry.submit();
+    expect(retry.onRetry).toHaveBeenCalledWith("gpt-5.5", "xhigh");
+    retry.type("astra");
+    retry.submit();
+    expect(retry.onRetry).toHaveBeenLastCalledWith("astra", "high");
+  });
+
+  it("checks a return to the member model when the input is cleared during refresh", async () => {
+    const retry = await manualRetry(retryModels);
+    retry.type("astra");
+    retry.snapshot("small");
+    retry.refresh();
+    retry.type("");
+    await retry.finish(retryModels);
+    retry.submit();
+    expect(retry.onRetry).toHaveBeenCalledWith("", "high");
+  });
+
   it("checks the inherited agent effort when retrying with only a different model", async () => {
     const onRetry = vi.fn();
     const load = async () => ({
