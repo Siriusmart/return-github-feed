@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Invocation, Participant, TraceStep } from "@superhive/protocol";
 import AgentRoom from "./agent-room";
 import { drawSeat } from "./agent-room-art";
+import { floorPlan } from "./agent-room-layout";
 import { roomScene, type RoomSceneData } from "./agent-room-state";
 import { mergeTraceSteps } from "./live-trace";
 
-vi.mock("./agent-room-art", () => ({ drawSeat: vi.fn(), drawWall: vi.fn(), drawTable: vi.fn() }));
+vi.mock("./agent-room-art", () => ({ drawSeat: vi.fn(), drawTable: vi.fn() }));
 // Vitest 默认清空 CSS，用一条布局规则检查样式随模块一起挂载、卸载。
 vi.mock("./styles/agent-room.css?inline", () => ({ default: ".office-floor { overflow: auto }" }));
 
@@ -78,6 +79,39 @@ function data(
 }
 
 describe("3D 房间投影", () => {
+  it("工作室、大厅及多层房间的席位不丢失、不重复、不越界", () => {
+    const participants = Array.from({ length: 96 }, (_, i) => bot("A" + i));
+    const { seats } = roomScene(data([], [], { participants }), now);
+    for (const count of [0, 1, 4, 5, 7, 8, 12, 13, 18, 19, 30, 31, 48, 49, 96]) {
+      for (const group of [0, 2, 3, 4, 5, 6, 7, 48, 55, 96].filter((n) => n <= count)) {
+        const speakers = seats.slice(0, group);
+        const speech = msg(2, "A0");
+        const tables = group ? [{ id: "task", seats: speakers, speech }] : [];
+        if (seats[0]) seats[0].speaker = group > 0;
+        const plan = floorPlan(tables, seats.slice(group, count));
+        const meetings = plan.levels.flatMap((level) => level.meetings);
+        expect(meetings.filter((meeting) => meeting.speech)).toHaveLength(group ? 1 : 0);
+        expect(meetings.every((meeting) => meeting.stations.length > 1)).toBe(true);
+        if (group >= 4 && group <= 6 && count - group <= 6) {
+          expect(meetings).toHaveLength(1);
+          expect(meetings[0]!.stations.filter((s) => s.nearSide)).toHaveLength(group - 4);
+        }
+        const all = plan.levels.flatMap((level) => [
+          ...level.stations,
+          ...level.meetings.flatMap((meeting) => meeting.stations),
+        ]);
+        expect(all).toHaveLength(count);
+        expect(new Set(all.map((s) => s.seat))).toEqual(new Set(seats.slice(0, count)));
+        expect(
+          all.every(
+            ({ spot: [x, y, size] }) =>
+              x > size / 2 && x < 1000 - size / 2 && y > size && y < (plan.large ? 850 : 720),
+          ),
+        ).toBe(true);
+      }
+    }
+  });
+
   it("只显示当前房间可见的 Agent 和当前会话的任务，不用房间级忙碌覆盖其它会话", () => {
     const scene = roomScene(
       data(
@@ -240,6 +274,63 @@ afterEach(() => {
 });
 
 describe("3D 房间操作与绘制", () => {
+  it("等待房间和动作图集都到齐，失败可从名单查看输出，重试和切换房型忽略旧资源", () => {
+    const images: HTMLImageElement[] = [];
+    vi.stubGlobal(
+      "Image",
+      class {
+        constructor() {
+          const image = document.createElement("img");
+          images.push(image);
+          return image;
+        }
+      },
+    );
+    const view = renderRoom(data());
+    const scene = () => view.container.querySelector<HTMLElement>(".agent-room")!.dataset.scenery;
+    expect(images).toHaveLength(2);
+    fireEvent.load(images[0]!);
+    expect(scene()).toBe("loading");
+    fireEvent.error(images[1]!);
+    expect(scene()).toBe("error");
+    expect(view.container.querySelector(".office-avatar")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(images).toHaveLength(4);
+    view.update(data([], [], { participants: Array.from({ length: 16 }, (_, i) => bot("A" + i)) }));
+    expect(images).toHaveLength(6);
+    fireEvent.error(images[2]!);
+    fireEvent.load(images[3]!);
+    fireEvent.load(images[5]!);
+    expect(scene()).toBe("loading");
+    fireEvent.load(images[4]!);
+    expect(scene()).toBe("ready");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(images[4]!.src).not.toBe(images[0]!.src);
+    expect(images[1]!.src).toBe(images[5]!.src);
+  });
+
+  it("可放大和恢复全景，筛选成员时退出局部视图，保留手动设置的名牌状态", () => {
+    const participants = Array.from({ length: 18 }, (_, i) => bot("A" + i));
+    const view = renderRoom(data([], [], { participants }));
+    const camera = view.container.querySelector<HTMLElement>(".agent-room")!.dataset;
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    click("隐藏名牌");
+    click("放大");
+    click("放大");
+    expect(camera.zoom).toBe("2");
+    click("缩小");
+    expect(camera.zoom).toBe("1");
+    click("房间全景");
+    expect(camera.zoom).toBe("0");
+    click("放大");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "A17" } });
+    expect(camera.zoom).toBe("0");
+    expect(camera.labels).toBe("false");
+    click("显示名牌");
+    expect(camera.labels).toBe("true");
+  });
   it("房间模块自带滚动样式，反复进入无需单独加载样式表", () => {
     const count = document.styleSheets.length;
     for (let i = 0; i < 2; i++) {
@@ -353,7 +444,7 @@ describe("3D 房间操作与绘制", () => {
     view.update(data());
     expect(screen.getByText("没有匹配的 Agent")).toBeTruthy();
   });
-  it("花圃排在前面，筛选空闲只看休息中的蜂，开工和离线时自动移出", () => {
+  it("休息中的蜂排在前面，筛选空闲时开工和离线的蜂自动移出", () => {
     const participants = [bot("A"), bot("B"), bot("C"), bot("D", { status: "offline" })];
     const initial = data([job("A")], [], { participants });
     const view = renderRoom(initial);

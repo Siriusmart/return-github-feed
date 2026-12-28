@@ -1,18 +1,28 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
-import {
-  indexSceneMessages,
-  roomScene,
-  type RoomSceneData,
-  type Seat,
-  type Table,
-} from "./agent-room-state";
-import { drawSeat, drawTable, drawWall } from "./agent-room-art";
+import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
+import { drawSeat, drawTable } from "./agent-room-art";
 import { Icon } from "./app-icons";
-import { AppDialog } from "./app-dialog";
 import { AvatarGlyph } from "./avatar";
-import { Button } from "./button";
+import { AppDialog } from "./app-dialog";
+import { floorPlan, type Spot, type Station as PlacedSeat } from "./agent-room-layout";
+import hall from "./agent-loft/hall.webp";
+import duskHall from "./agent-loft/hall-dusk.webp";
+import daylight from "./agent-loft/day.webp";
+import night from "./agent-loft/night.webp";
+import bees from "./agent-loft/actors.webp";
+import duskBees from "./agent-loft/actors-dusk.webp";
+import { Button, IconButton } from "./button";
 import { useReturnFocusOnClose } from "./focus-return";
 import { getLocale, t } from "./i18n";
 import { Input } from "./input";
@@ -35,20 +45,27 @@ const darkTheme = () => document.documentElement.dataset.theme === "dark";
 const visibleText = (message: ChatMessage) => stripLeadingQuote(messageBodyContent(message));
 
 // 每个房间一只时钟，用可见的动态席位数限频。进度事件和打字不经过动画循环。
-type DrawFrame = (seconds: number, visible: number) => void;
+type DrawFrame = (seconds: number) => void;
 function createClock() {
   const active = new Set<DrawFrame>();
   let timer: number;
+  let phase = 0;
   function next() {
+    // 大厅拆成三批轮流画，避免几十张画布在同一个显示帧里同时更新。
+    const batches = active.size > 24 ? 3 : 1;
     timer = window.setTimeout(
       () => {
         if (!document.hidden) {
           const seconds = performance.now() / 1000;
-          for (const draw of active) draw(seconds, active.size);
+          let index = 0;
+          for (const draw of active) {
+            if (index++ % batches === phase % batches) draw(seconds);
+          }
+          phase++;
         }
         if (active.size) next();
       },
-      active.size > 24 ? 125 : active.size > 12 ? 90 : 65,
+      batches > 1 ? 42 : active.size > 12 ? 90 : 65,
     );
   }
   return (draw: DrawFrame) => {
@@ -64,6 +81,35 @@ function createClock() {
 const allowMotion = () =>
   document.documentElement.dataset.reduceMotion !== "true" &&
   window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
+
+// 资源只从按需模块引用。一次只解码一种光照，切主题时保留上一帧直到两张图都准备好。
+function useScenery(dark: boolean, large: boolean) {
+  const [revision, retry] = useState(0);
+  const [images, setImages] = useState<{
+    room: HTMLImageElement;
+    atlas: HTMLImageElement;
+    large: boolean;
+  }>();
+  const scene = images?.large === large ? images : undefined;
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const room = new Image();
+    const atlas = new Image();
+    let loaded = 0;
+    const ready = () => {
+      if (++loaded === 2) setImages({ room, atlas, large });
+    };
+    room.onload = atlas.onload = ready;
+    room.onerror = atlas.onerror = () => setFailed(true);
+    setFailed(false);
+    room.src = large ? (dark ? duskHall : hall) : dark ? night : daylight;
+    atlas.src = dark ? duskBees : bees;
+    return () => {
+      room.onload = atlas.onload = room.onerror = atlas.onerror = null;
+    };
+  }, [dark, large, revision]);
+  return { scene, failed, retry: () => retry((n) => n + 1) };
+}
 
 function useRoomLighting(covered: boolean) {
   const [clock] = useState(createClock);
@@ -94,9 +140,10 @@ function useRoomLighting(covered: boolean) {
   return { dark, hidden, animate: !covered && motion ? clock : undefined };
 }
 
+type Light = ReturnType<typeof useRoomLighting> & { atlas?: HTMLImageElement };
 const Artwork = memo(function Artwork({
   part,
-  dark,
+  atlas,
   hidden,
   animate,
   working = false,
@@ -105,15 +152,19 @@ const Artwork = memo(function Artwork({
   speaker = false,
   error = false,
   mirror = false,
+  small = false,
+  nearSide = false,
 }: {
-  part: Seat["mode"] | "wall" | "table";
+  nearSide?: boolean;
+  part: Seat["mode"] | "table";
+  small?: boolean;
   working?: boolean;
   name?: string;
   attention?: boolean;
   speaker?: boolean;
   error?: boolean;
   mirror?: boolean;
-} & ReturnType<typeof useRoomLighting>) {
+} & Light) {
   const ref = useRef<HTMLCanvasElement>(null);
   const painted = useRef<{ key: string; draw?: DrawFrame } | undefined>(undefined);
   useLayoutEffect(() => {
@@ -127,31 +178,46 @@ const Artwork = memo(function Artwork({
   useLayoutEffect(() => {
     const canvas = ref.current;
     if (!canvas || hidden) return;
-    const wide = part === "wall" || part === "table";
     let stop: (() => void) | undefined;
     let disposed = false;
-    let observer: IntersectionObserver | ResizeObserver | undefined;
+    let observer: IntersectionObserver | undefined;
     const paint = () => {
       if (disposed || document.hidden) return;
-      const w = wide ? canvas.clientWidth : 164;
-      const h = part === "wall" ? 118 : part === "table" ? 62 : 136;
-      const key = [part, dark, attention, speaker, error, mirror, working, w, name].join("/");
-      const last = painted.current;
-      if (!w || last?.key === key) return;
+      const key = [
+        part,
+        atlas?.src,
+        small,
+        nearSide,
+        attention,
+        speaker,
+        error,
+        mirror,
+        working,
+        name,
+      ].join("/");
+      if (painted.current?.key === key) return;
       const c = canvas.getContext("2d");
       if (!c) return;
-      const ratio = Math.min(2, Math.max(1.5, window.devicePixelRatio));
-      canvas.width = Math.round(w * ratio);
-      canvas.height = Math.round(h * ratio);
-      c.scale(ratio, ratio);
-      if (part === "wall") drawWall(c, w, dark);
-      else if (part === "table") drawTable(c, w, dark);
-      else {
-        const draw = drawSeat(c, name, part, attention, speaker, error, dark, mirror, working);
+      // 多人大厅的席位只占画面宽度的 5%。放大时仍沿用同一块位图。
+      const size = atlas ? (small ? 160 : atlas.naturalWidth / 6) : 1;
+      canvas.width = canvas.height = size;
+      c.scale(size, size);
+      if (part === "table") {
+        drawTable(c, atlas);
+        painted.current = { key };
+      } else {
+        const draw = drawSeat(c, atlas, {
+          name,
+          mode: part,
+          attention,
+          speaker,
+          error,
+          mirror,
+          nearSide,
+          working,
+        });
         painted.current = { key, draw };
-        return;
       }
-      painted.current = { key };
     };
     const show = (visible: boolean) => {
       stop?.();
@@ -162,13 +228,10 @@ const Artwork = memo(function Artwork({
       if (draw && animate) stop = animate(draw);
     };
     // 第一次进视口才分配像素，滚出视口就从时钟取消订阅。
-    if (!wide && typeof IntersectionObserver !== "undefined") {
+    if (typeof IntersectionObserver !== "undefined") {
       observer = new IntersectionObserver(([entry]) => show(Boolean(entry?.isIntersecting)), {
         root: canvas.closest(".office-floor"),
       });
-      observer.observe(canvas);
-    } else if (wide && typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(paint);
       observer.observe(canvas);
     } else show(true);
     return () => {
@@ -176,75 +239,112 @@ const Artwork = memo(function Artwork({
       observer?.disconnect();
       stop?.();
     };
-  }, [part, dark, hidden, animate, name, attention, speaker, error, mirror, working]);
+  }, [
+    part,
+    atlas,
+    small,
+    nearSide,
+    hidden,
+    animate,
+    name,
+    attention,
+    speaker,
+    error,
+    mirror,
+    working,
+  ]);
   return (
     <canvas ref={ref} width={1} height={1} className={`office-art ${part}`} aria-hidden="true" />
   );
 });
 
-function nameTag(seat: Seat) {
-  const { agent, label } = seat;
+function place([x, bottom, size]: Spot) {
+  return {
+    "--x": (x - size / 2) / 10 + "cqw",
+    "--y": (bottom - size) / 10 + "cqw",
+    "--size": size / 10 + "cqw",
+    "--order": Math.round(bottom),
+  } as CSSProperties;
+}
+function nameTag({ agent, label }: Pick<Seat, "agent" | "label">) {
   return (
     <>
-      <span className="office-avatar" aria-hidden="true">
-        <AvatarGlyph
-          type="agent"
-          name={agent.username}
-          provider={agent.provider}
-          avatar={agent.avatar}
-        />
-      </span>
       <b>{agent.username}</b>
-      <span className="office-state">
-        {seat.attention || seat.error ? "! " : ""}
-        {label}
-      </span>
+      <span className="office-state">{label}</span>
     </>
   );
 }
 
-function Station({
-  seat,
-  lighting,
+// 进度文本只影响打开的弹窗。工位按可见状态刷新，避免每条进度都重建全屋按钮。
+const Station = memo(function Station({
+  x,
+  bottom,
+  size,
+  directory,
   mirror,
+  nearSide,
   inspect,
   locate,
+  agent,
+  mode,
+  label,
+  attention,
+  speaker,
+  error,
+  working,
+  ...lighting
 }: {
-  seat: Seat;
-  lighting: ReturnType<typeof useRoomLighting>;
+  x: number;
+  bottom: number;
+  size: number;
   mirror: boolean;
-  inspect: () => void;
-  locate: () => void;
-}) {
-  const { agent, mode, label, attention, speaker, error } = seat;
+  nearSide?: boolean;
+  directory: boolean;
+  inspect: (id: string) => void;
+  locate?: () => void;
+} & Pick<Seat, "agent" | "mode" | "label" | "attention" | "speaker" | "error" | "working"> &
+  Light) {
   const action = t("查看 {0} 的输出", { 0: agent.username });
   const status = agent.username + " · " + label;
   return (
     <div
       className="office-station"
+      style={place([x, bottom, size])}
       data-mode={mode}
       data-state={attention ? "attention" : error ? "error" : speaker ? "speaker" : undefined}
     >
       {attention && (
         <Tooltip content={status}>
           <Pressable className="office-tag" aria-label={status} onClick={locate}>
-            {nameTag(seat)}
+            {nameTag({ agent, label })}
           </Pressable>
         </Tooltip>
       )}
-      <Tooltip content={action}>
+      <Tooltip content={action + " · " + label}>
         <Pressable
           className="office-screen"
           aria-haspopup="dialog"
           aria-label={action + " · " + label}
           data-agent-id={agent.id}
-          onClick={inspect}
+          onClick={() => inspect(agent.id)}
         >
-          {!attention && <span className="office-tag">{nameTag(seat)}</span>}
+          {directory && (
+            <span aria-hidden="true" className="office-avatar">
+              <AvatarGlyph
+                type="agent"
+                name={agent.username}
+                provider={agent.provider}
+                avatar={agent.avatar}
+              />
+            </span>
+          )}
+          {!attention && <span className="office-tag">{nameTag({ agent, label })}</span>}
           <Artwork
             {...lighting}
             part={mode}
-            working={seat.working}
+            small={size < 64}
+            nearSide={nearSide}
+            working={mode === "desk" && working}
             name={agent.username}
             attention={attention}
             speaker={speaker}
@@ -255,7 +355,7 @@ function Station({
       </Tooltip>
     </div>
   );
-}
+});
 
 function Output({
   seat,
@@ -326,6 +426,90 @@ function Output({
   );
 }
 
+// 坐标只跟随视口、用户筛选和缩放变化，不随任务进度重置。
+function useCamera(
+  filter: string,
+  query: string,
+  large: boolean,
+  dense: boolean,
+  fallback: boolean,
+) {
+  const floor = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<"wide" | "compact" | "short">("wide");
+  const [zoom, setZoom] = useState(0);
+  const overview = zoom === 0;
+  const [showLabels, setLabels] = useState<boolean>();
+  const labels = fallback || (showLabels ?? (!dense || layout === "compact" || zoom > 0));
+  // 矮屏全景里的密集工位只有二十多像素高。展开姓名时用名单，避免盖住后一排屏幕。
+  const directory =
+    fallback || (overview && labels && (layout === "compact" || (dense && layout === "short")));
+  const view = useRef<{ x: number; y: number; level: number } | undefined>(undefined);
+  const drag = useRef<{ x: number; y: number } | undefined>(undefined);
+  useLayoutEffect(() => {
+    view.current = undefined;
+    setZoom(0);
+  }, [filter, query, large, fallback]);
+  useLayoutEffect(() => {
+    const area = floor.current;
+    if (!area) return;
+    // 横屏只有一行高时，首次定位到第一只蜜蜂，也可以向上滚动看窗景。
+    const fit = () => {
+      const short = area.clientHeight < 225;
+      setLayout(short ? "short" : area.clientWidth < 640 ? "compact" : "wide");
+      if (!overview) return;
+      area.scrollLeft = (area.scrollWidth - area.clientWidth) / 2;
+      area.scrollTop = 0;
+      if (short) {
+        const first = area.querySelector<HTMLElement>(".office-station");
+        if (!first) return;
+        const y = first.getBoundingClientRect().top - area.getBoundingClientRect().top;
+        area.scrollTop = y - Math.max(23, (area.clientHeight - first.offsetHeight) / 2);
+      }
+    };
+    fit();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(fit);
+    observer.observe(area);
+    return () => observer.disconnect();
+  }, [filter, query, large, directory, fallback, overview]);
+  function changeZoom(step: number) {
+    const el = floor.current;
+    if (!el) return;
+    if (step === 0) {
+      view.current = undefined;
+      el.scrollTop = 0;
+      setZoom(0);
+      return;
+    }
+    const center = el.scrollTop + el.clientHeight / 2;
+    const levels = Array.from(el.querySelectorAll<HTMLElement>(".office-level"));
+    const level = Math.max(
+      0,
+      levels.findIndex((item) => item.offsetTop + item.offsetHeight > center),
+    );
+    const current = levels[level];
+    const h = current?.querySelector<HTMLElement>(".office-house")?.offsetHeight;
+    view.current = {
+      x: (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth,
+      y: current && h && !directory ? Math.min(1, (center - current.offsetTop) / h) : 0.5,
+      level,
+    };
+    setZoom(step);
+  }
+  useLayoutEffect(() => {
+    const el = floor.current;
+    if (!el || !view.current) return;
+    const { x, y, level } = view.current;
+    view.current = undefined;
+    const target = el.querySelectorAll<HTMLElement>(".office-level")[level];
+    if (!target) return;
+    const h = target.querySelector<HTMLElement>(".office-house")?.offsetHeight ?? 0;
+    el.scrollLeft = el.scrollWidth * x - el.clientWidth / 2;
+    el.scrollTop = target.offsetTop + h * y - el.clientHeight / 2;
+  }, [zoom]);
+  return { floor, zoom, changeZoom, directory, labels, setLabels, drag };
+}
+
 export default function AgentRoom(props: RoomProps) {
   const {
     roomId,
@@ -392,17 +576,6 @@ export default function AgentRoom(props: RoomProps) {
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
   const lighting = useRoomLighting(Boolean(id));
-  const floor = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
-  useLayoutEffect(() => {
-    const area = floor.current;
-    if (!area) return;
-    setWidth(area.clientWidth || 760);
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => setWidth(area.clientWidth));
-    observer.observe(area);
-    return () => observer.disconnect();
-  }, []);
   const waiting = seats.filter((seat) => seat.attention);
   const idle = singles.filter((seat) => seat.mode === "lounge");
   const [filter, setFilter] = useState<"all" | "waiting" | "idle">("all");
@@ -410,9 +583,6 @@ export default function AgentRoom(props: RoomProps) {
   const idleOnly = filter === "idle";
   if ((pendingOnly && !waiting.length) || (idleOnly && !idle.length)) setFilter("all");
   const key = query.trim().toLocaleLowerCase();
-  useLayoutEffect(() => {
-    if (floor.current) floor.current.scrollTop = 0;
-  }, [filter, key]);
   const matches = (seat: Seat) =>
     (!pendingOnly || seat.attention) &&
     (!idleOnly || seat.mode === "lounge") &&
@@ -424,16 +594,19 @@ export default function AgentRoom(props: RoomProps) {
       ? [{ ...table, seats, speech: seats.some((seat) => seat.speaker) ? table.speech : undefined }]
       : [];
   });
-  const count = visibleTables.reduce((total, table) => total + table.seats.length, filtered.length);
-  const limit = Math.min(
-    8,
-    Math.max(width < 268 ? 1 : width >= 316 && count > 4 ? 3 : 2, Math.floor((width - 18) / 146)),
-  );
-  // 保留前排的花圃，在大量工作席和离线成员前也能看到空闲蜂。
+  // 很多成员在工作时，也为第一只空闲蜂保留前排位置。
   const garden = filtered.findIndex((seat) => seat.mode === "lounge");
-  if (garden > 0 && count > 2) filtered.unshift(...filtered.splice(garden, 1));
-  // 少量成员在最后一排落单时，把每排人数摊匀。
-  const cols = count ? Math.ceil(count / Math.ceil(count / limit)) : 1;
+  if (garden > 0 && (filtered.length > 2 || visibleTables.length))
+    filtered.unshift(...filtered.splice(garden, 1));
+  const { large, dense, levels } = floorPlan(visibleTables, filtered);
+  const { scene, failed, retry } = useScenery(lighting.dark, large);
+  const { floor, zoom, changeZoom, directory, labels, setLabels, drag } = useCamera(
+    filter,
+    key,
+    large,
+    dense,
+    failed && !scene,
+  );
   const selected = seats.find((seat) => seat.agent.id === id);
   const openedFrom = useReturnFocusOnClose(
     Boolean(selected),
@@ -454,119 +627,207 @@ export default function AgentRoom(props: RoomProps) {
     if (seat.request) onMessage(seat.request);
     else if (seat.task) onTask(seat.task);
   }
-  const station = (seat: Seat, mirror: boolean) => (
+  const inspect = useCallback(
+    (agent: string) => {
+      openedFrom(agent);
+      setId(agent);
+    },
+    [openedFrom],
+  );
+  const station = ({ seat, spot: [x, bottom, size], mirror, nearSide }: PlacedSeat) => (
     <Station
       key={seat.agent.id}
-      seat={seat}
-      lighting={lighting}
+      agent={seat.agent}
+      mode={seat.mode}
+      label={seat.label}
+      error={seat.error}
+      attention={seat.attention}
+      speaker={seat.speaker}
+      working={seat.working}
+      x={x}
+      bottom={bottom}
+      size={size}
       mirror={mirror}
-      locate={() => locate(seat)}
-      inspect={() => {
-        openedFrom(seat.agent.id);
-        setId(seat.agent.id);
-      }}
+      nearSide={nearSide}
+      directory={directory}
+      {...lighting}
+      atlas={scene?.atlas}
+      locate={seat.attention ? () => locate(seat) : undefined}
+      inspect={inspect}
     />
   );
-  const meeting = ({ id, seats, speech }: Table) => {
-    const span = Math.min(seats.length, cols);
-    const capacity = span === cols && cols <= 3 && width >= 298 ? 3 : span;
-    const columns = Math.ceil(seats.length / Math.ceil(seats.length / capacity));
-    const rows = [];
-    for (let i = 0; i < seats.length; i += columns) {
-      const row = seats.slice(i, i + columns);
-      rows.push(
-        <div key={i} className="office-meeting-row">
-          {row.map((seat, index) => station(seat, index >= row.length / 2))}
-          <Artwork {...lighting} part="table" />
-        </div>,
-      );
-    }
-    return (
-      <div key={id} className="office-meeting" style={{ gridColumn: `span ${span}` }}>
-        {rows}
-        {speech && (
-          <Button size="sm" className="office-speech" onClick={() => onMessage(speech)}>
-            <Icon name="message" size={14} />
-            <span>
-              <b>{speech.senderName}</b> {visibleText(speech).slice(0, 160)}
-            </span>
+  const tableArt = (spot: Spot) => (
+    <div className="office-coffee" style={place(spot)}>
+      <Artwork {...lighting} atlas={scene?.atlas} part="table" />
+    </div>
+  );
+  return (
+    <section
+      aria-label={t("3D 房间")}
+      className="agent-room"
+      aria-busy={!scene && !failed}
+      data-directory={directory}
+      data-hall={large}
+      data-dense={dense}
+      data-labels={labels}
+      data-zoom={zoom}
+      data-scenery={scene ? "ready" : failed ? "error" : "loading"}
+    >
+      <style>{roomStyles}</style>
+      <div className="office-tools">
+        {waiting.length > 0 && (
+          <Button
+            size="sm"
+            variant={pendingOnly ? "primary" : "secondary"}
+            aria-pressed={pendingOnly}
+            onClick={() => {
+              setFilter(pendingOnly ? "all" : "waiting");
+              setQuery("");
+            }}
+          >
+            <Icon name="bell" size={14} />
+            {t("{0} 个待处理", { 0: waiting.length })}
           </Button>
         )}
+        {idle.length > 0 && (
+          <Button
+            size="sm"
+            aria-pressed={idleOnly}
+            variant={idleOnly ? "primary" : "secondary"}
+            onClick={() => {
+              setFilter(idleOnly ? "all" : "idle");
+              setQuery("");
+            }}
+          >
+            {t("{0} 个空闲", { 0: idle.length })}
+          </Button>
+        )}
+        {(seats.length > SELECT_FILTER_THRESHOLD || query) && (
+          <Input
+            size="sm"
+            type="search"
+            value={query}
+            prefix={<Icon name="search" size={14} />}
+            aria-label={t("筛选 Agent")}
+            placeholder={t("筛选 Agent")}
+            onClear={() => setQuery("")}
+            onChange={(event) => {
+              setFilter("all");
+              setQuery(event.target.value);
+            }}
+          />
+        )}
+        {(!failed || scene) && (
+          <div className="office-camera">
+            <IconButton
+              size="sm"
+              label={labels ? t("隐藏名牌") : t("显示名牌")}
+              onClick={() => setLabels(!labels)}
+            >
+              <Icon name={labels ? "eye" : "eye-off"} size={16} />
+            </IconButton>
+            <IconButton
+              size="sm"
+              label={t("缩小")}
+              disabled={zoom === 0}
+              onClick={() => changeZoom(zoom - 1)}
+            >
+              <Icon name="minus" size={16} />
+            </IconButton>
+            <IconButton size="sm" label={t("房间全景")} onClick={() => changeZoom(0)}>
+              <Icon name="maximize" size={15} />
+            </IconButton>
+            <IconButton
+              size="sm"
+              label={t("放大")}
+              disabled={zoom === 3}
+              onClick={() => changeZoom(zoom + 1)}
+            >
+              <Icon name="plus" size={16} />
+            </IconButton>
+          </div>
+        )}
       </div>
-    );
-  };
-  return (
-    <section aria-label={t("3D 房间")} className="agent-room">
-      <style>{roomStyles}</style>
-      {(seats.length > SELECT_FILTER_THRESHOLD ||
-        query ||
-        waiting.length > 0 ||
-        idle.length > 0) && (
-        <div className="office-tools">
-          {waiting.length > 0 && (
-            <Button
-              size="sm"
-              variant={pendingOnly ? "primary" : "secondary"}
-              aria-pressed={pendingOnly}
-              onClick={() => {
-                setFilter(pendingOnly ? "all" : "waiting");
-                setQuery("");
-              }}
-            >
-              <Icon name="bell" size={14} />
-              {t("{0} 个待处理", { 0: waiting.length })}
-            </Button>
-          )}
-          {idle.length > 0 && (
-            <Button
-              size="sm"
-              aria-pressed={idleOnly}
-              variant={idleOnly ? "primary" : "secondary"}
-              onClick={() => {
-                setFilter(idleOnly ? "all" : "idle");
-                setQuery("");
-              }}
-            >
-              {t("{0} 个空闲", { 0: idle.length })}
-            </Button>
-          )}
-          {(seats.length > SELECT_FILTER_THRESHOLD || query) && (
-            <Input
-              size="sm"
-              type="search"
-              value={query}
-              prefix={<Icon name="search" size={14} />}
-              aria-label={t("筛选 Agent")}
-              placeholder={t("筛选 Agent")}
-              onClear={() => setQuery("")}
-              onChange={(event) => {
-                setFilter("all");
-                setQuery(event.target.value);
-              }}
-            />
-          )}
+      {failed && (
+        <div role="alert" className="office-retry">
+          {t("3D 房间加载失败，请重试")}
+          <Button size="sm" onClick={retry}>
+            {t("重试")}
+          </Button>
         </div>
       )}
-      <div className="office-floor" ref={floor}>
-        <Artwork {...lighting} part="wall" />
-        {count === 0 ? (
-          <p className="office-empty" role="status">
-            {seats.length ? t("没有匹配的 Agent") : t("房间里还没有 Agent")}
-          </p>
-        ) : (
-          width > 0 && (
-            <div
-              className="office-layout"
-              style={{
-                gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-                maxWidth: cols * (count <= 4 ? 242 : 198),
-              }}
-            >
-              {visibleTables.map(meeting)}
-              {filtered.map((seat, i) => station(seat, i % cols >= cols / 2))}
-            </div>
+      {!scene && !failed && (
+        <span className="office-loading" role="status">
+          {t("正在加载 3D 房间")}
+        </span>
+      )}
+      <div
+        className="office-floor"
+        ref={floor}
+        onPointerDown={(event) => {
+          if (
+            !zoom ||
+            event.pointerType !== "mouse" ||
+            event.button !== 0 ||
+            (event.target as Element).closest("button")
           )
-        )}
+            return;
+          const el = event.currentTarget;
+          el.setPointerCapture(event.pointerId);
+          drag.current = { x: event.clientX + el.scrollLeft, y: event.clientY + el.scrollTop };
+        }}
+        onPointerMove={(event) => {
+          const el = event.currentTarget;
+          if (!drag.current || !el.hasPointerCapture(event.pointerId)) return;
+          el.scrollLeft = drag.current.x - event.clientX;
+          el.scrollTop = drag.current.y - event.clientY;
+        }}
+        onLostPointerCapture={() => {
+          drag.current = undefined;
+        }}
+      >
+        <div className="office-levels">
+          {levels.map((level, index) => (
+            <div className="office-level" key={index}>
+              <div className="office-layout">
+                <div
+                  className="office-house"
+                  aria-hidden="true"
+                  style={{ backgroundImage: scene ? 'url("' + scene.room.src + '")' : undefined }}
+                />
+                {level.coffee && tableArt(level.coffee)}
+                {level.meetings.map(({ table, stations }) => (
+                  <div className="office-meeting" key={stations[0]!.seat.agent.id}>
+                    {stations.map(station)}
+                    {tableArt(table)}
+                  </div>
+                ))}
+                {level.stations.map(station)}
+              </div>
+              {level.meetings.map(
+                ({ speech }) =>
+                  speech && (
+                    <Button
+                      key={speech.id}
+                      size="sm"
+                      className="office-speech"
+                      onClick={() => onMessage(speech)}
+                    >
+                      <Icon name="message" size={14} />
+                      <span>
+                        <b>{speech.senderName}</b> {visibleText(speech).slice(0, 160)}
+                      </span>
+                    </Button>
+                  ),
+              )}
+              {!level.stations.length && !level.meetings.length && (
+                <p className="office-empty" role="status">
+                  {seats.length ? t("没有匹配的 Agent") : t("房间里还没有 Agent")}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
       </div>
       {selected && (
         <Output
