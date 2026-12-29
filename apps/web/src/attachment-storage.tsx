@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type { RoomAttachmentPreview, RoomStorage } from "@superhive/protocol";
 import { AppDialog } from "./app-dialog";
@@ -239,9 +239,20 @@ function AttachmentStorageDialog({
     quota?: number;
   }>();
   const dialog = useRef<HTMLDivElement>(null);
+  const focusedControl = useRef<HTMLElement | null>(null);
   const saving = useRef(false);
   // 禁用或移除当前按钮前先把焦点留在弹窗里，保证 Esc、Tab 仍由弹窗处理。
   const focusDialog = () => dialog.current?.focus({ preventScroll: true });
+
+  // 另一窗口的更新可能移除恢复按钮，或禁用保存、清理按钮。只接住丢失的焦点，
+  // 不打断输入，也不抢走上层确认框的键盘操作。
+  useLayoutEffect(() => {
+    const control = focusedControl.current;
+    if (!control || (control.isConnected && !control.matches(":disabled"))) return;
+    focusedControl.current = null;
+    if (document.activeElement === control || document.activeElement === document.body)
+      focusDialog();
+  });
 
   const supported = storage?.defaultAttachmentQuotaBytes !== undefined;
   useEffect(() => {
@@ -368,6 +379,7 @@ function AttachmentStorageDialog({
       }),
       confirmLabel: t("永久清理附件"),
       danger: true,
+      fallbackFocus: dialog.current,
       openingClick,
     });
     if (confirmed && dialog.current) {
@@ -409,7 +421,12 @@ function AttachmentStorageDialog({
       ) : !supported ? (
         <span role="alert">{t("请更新服务器后再管理附件空间")}</span>
       ) : (
-        <div className="attachment-storage">
+        <div
+          className="attachment-storage"
+          onFocusCapture={(event) => {
+            focusedControl.current = event.target;
+          }}
+        >
           <div className="attachment-storage-usage">
             <strong>{usage(storage.attachmentBytes, storage.attachmentQuotaBytes)}</strong>
             <span>

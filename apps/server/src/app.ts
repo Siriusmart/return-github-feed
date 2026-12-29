@@ -263,7 +263,12 @@ import {
   type ResolvedAccess,
   type ResolvedSession,
 } from "./access-store.js";
-import { AttachmentStore, publicAttachment, type StoredAttachment } from "./attachment-store.js";
+import {
+  AttachmentStore,
+  publicAttachment,
+  type AttachmentForward,
+  type StoredAttachment,
+} from "./attachment-store.js";
 import { AttachmentSpace } from "./attachment-space.js";
 import {
   RoomPruner,
@@ -4599,6 +4604,8 @@ async function configureApp(
       steer?: boolean;
       /** Agent 经 hive_message_send 发出（不是 Bridge 代发的最终回复） */
       fromTool?: boolean;
+      /** 把已经发过的附件随本条消息一起转发。 */
+      forward?: AttachmentForward | undefined;
       /**
        * hive_room_post 替房主转到另一个房间的派活：@ 到发送者自己也要派发。
        * Agent 在每个房间是不同的成员、各有各的会话，在 A 房间让「自己」去 B 房间干活是正常用法
@@ -4607,7 +4614,11 @@ async function configureApp(
     } = {},
   ) {
     const answered = answeredQuestion(participant, input);
-    const result = database.createMessage(participant, input);
+    const result = options.forward
+      ? attachments.forward(participant.roomId, options.forward, (copies) =>
+          database.createMessage(participant, { ...input, attachments: copies }),
+        )
+      : database.createMessage(participant, input);
     if (!result.created) return result;
     const message = result.message;
     // 匿名使用统计：这天有人在用（心跳的 active）。定时任务的触发消息、房间提示虽以人的名义发出，那时人并不在场
@@ -6562,55 +6573,6 @@ async function configureApp(
     }
   }
 
-  /**
-   * hive_message_send attachmentIds：把这个房间里已经发出的附件再带进一条新消息（比如把截图做成发进群的卡片轮播）。
-   * 只认 Agent 自己也读得到的（同房间、所属消息还在、没撤回）；每个附件另记一行引用，磁盘上的文件按内容共用
-   */
-  async function reattachForAgent(
-    agent: Participant,
-    uploader: string,
-    ids: string[],
-  ): Promise<Pick<CreateMessageInput, "attachments" | "onInsert">> {
-    const unique = [...new Set(ids)];
-    if (unique.length > LIMITS.maxAttachmentsPerMessage) {
-      throw new HiveError("TOO_MANY_ATTACHMENTS", serverText("error.attachment.tooMany"));
-    }
-    const sources = unique.map((id) => {
-      const item = attachments.get(id);
-      const message = item?.messageId ? database.getMessage(item.messageId) : undefined;
-      if (
-        !item ||
-        item.roomId !== agent.roomId ||
-        item.revokedAt ||
-        !message ||
-        message.deletedAt
-      ) {
-        throw new HiveError(
-          "ATTACHMENT_NOT_FOUND",
-          serverText("error.attachment.reattach", { id }),
-        );
-      }
-      return item;
-    });
-    const keepMessages = new Set(sources.map((item) => item.messageId!));
-    const copies: string[] = [];
-    for (const item of sources) {
-      const copy = await attachments.save({
-        roomId: agent.roomId,
-        uploader,
-        name: item.name,
-        keepMessages,
-        stream: userFs.createReadStream(item.filePath),
-        truncated: () => false,
-      });
-      copies.push(copy.id);
-    }
-    return {
-      attachments: attachments.claim(copies, { roomId: agent.roomId, uploader }),
-      onInsert: (messageId: string) => attachments.bind(copies, messageId),
-    };
-  }
-
   function localWorktreeAgent(agent: Participant, local: boolean, write: boolean): string {
     const configured = localAgents?.list().find((item) => item.name === agent.username);
     if (
@@ -7246,8 +7208,9 @@ async function configureApp(
       clientMessageId: string;
       parentMessageId?: string;
       replyToMessageId?: string;
-    } & Pick<CreateMessageInput, "attachments" | "onInsert">,
+    },
     sessionScope?: string,
+    forward?: AttachmentForward,
   ): ChatMessage {
     const existing = database.findMessageByClientId(agent.id, input.clientMessageId);
     if (existing) return existing;
@@ -7284,7 +7247,6 @@ async function configureApp(
     if (used >= limit) {
       throw new HiveError("PROGRESS_LIMIT", serverText("error.progress.limit", { limit }));
     }
-    database.setProgressCount(invocation.id, database.progressCount(invocation.id) + 1);
     return createAndDispatchMessage(
       agent,
       {
@@ -7292,11 +7254,12 @@ async function configureApp(
         clientMessageId: input.clientMessageId,
         parentMessageId: parent.id,
         ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
-        ...(input.attachments ? { attachments: input.attachments } : {}),
-        ...(input.onInsert ? { onInsert: input.onInsert } : {}),
+        // 转发附件失败也要退回本次进度名额。
+        onInsert: () =>
+          database.setProgressCount(invocation.id, database.progressCount(invocation.id) + 1),
         kind: "progress",
       },
-      { fromTool: true },
+      { fromTool: true, forward },
     ).message;
   }
 
@@ -11405,32 +11368,29 @@ async function configureApp(
         const sent = database.findMessageByClientId(participant.id, input.clientMessageId);
         if (sent && trigger && sent.sessionId !== sessionId)
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
-        const files =
-          !sent && attachmentIds?.length
-            ? await reattachForAgent(participant, mcpUploader(), attachmentIds)
-            : {};
+        // 到消息和附件落库为止不让出执行权，同键重试直接复用已提交的消息。
+        const forward = attachmentIds?.length
+          ? { ids: attachmentIds, uploader: mcpUploader() }
+          : undefined;
         if (!isCurrentTurn())
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         let message: ChatMessage;
         if (sent) message = sent;
-        else if (progress)
-          message = sendProgress(participant, { ...input, ...files }, requestedScope);
+        else if (progress) message = sendProgress(participant, input, requestedScope, forward);
         else if (input.parentMessageId) {
-          message = createAndDispatchMessage(
-            participant,
-            { ...input, ...files },
-            { fromTool: true },
-          ).message;
+          message = createAndDispatchMessage(participant, input, {
+            fromTool: true,
+            forward,
+          }).message;
         } else {
           const parent = trigger;
           message = createAndDispatchMessage(
             participant,
             {
               ...input,
-              ...files,
               ...(parent ? { parentMessageId: parent.id } : sessionId ? { sessionId } : {}),
             },
-            { inferredParent: Boolean(parent) },
+            { inferredParent: Boolean(parent), forward },
           ).message;
         }
         if (!requester) return { message };

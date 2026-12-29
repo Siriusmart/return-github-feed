@@ -37,7 +37,7 @@ export interface ConfirmOptions {
   danger?: boolean;
   /** 菜单项和确认按钮可能出现在同一个位置，别让打开弹窗的连点直接确认。 */
   openingClick?: Pick<MouseEvent, "clientX" | "clientY" | "timeStamp">;
-  /** 确认期间原入口被移除时，回到同一列表或所属房间。 */
+  /** 确认期间原入口被移除或无法再聚焦时，回到所属面板。 */
   fallbackFocus?: HTMLElement | null | undefined;
   /** 只是说明、没有可取消的动作：只留确认那一个按钮（Esc、点遮罩照样关） */
   acknowledge?: boolean;
@@ -106,7 +106,8 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
       stack.splice(stack.indexOf(id), 1);
       // 先还焦点再通知调用方：调用方接着要把焦点挪到别处（比如打开新面板）时不会被抢回来
       if (previous?.isConnected) returnFocus(previous);
-      else if (
+      // 禁用的按钮仍在 DOM 里，但 focus() 不生效。若焦点仍在即将卸载的确认框内，退回外层。
+      if (
         options.fallbackFocus?.isConnected &&
         (document.activeElement === document.body || container.contains(document.activeElement))
       )
