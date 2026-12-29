@@ -1627,10 +1627,11 @@ export function RoomWorkspace({
 
       {progressOverview}
 
-      {worktreesOpen && canManageWorktrees && (
+      {worktreesOpen && canManageWorktrees && currentRoom && (
         <WorktreePanel
-          key={currentRoomId}
+          key={JSON.stringify([currentRoomId, currentRoom.createdAt])}
           roomId={currentRoomId}
+          roomCreatedAt={currentRoom.createdAt}
           roomName={currentRoomName}
           api={local}
           onClose={() => {

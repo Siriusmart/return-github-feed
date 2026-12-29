@@ -177,6 +177,14 @@ export const serverTexts = {
     zh: "任务目录 {path} 被换成了链接或别的路径，和登记的不是同一个目录：不能在里面开工。",
     en: "Task workspace {path} was replaced by a link or another path and is not the registered directory, so no work can start in it.",
   },
+  "error.worktree.unverifiedMarker": {
+    zh: "无法核实任务目录 {path} 的工作树标记，已暂停使用和清理。请房主在顶栏分支下拉菜单的「管理任务目录」中核对。",
+    en: 'Hive could not verify the worktree marker for {path}. Work and cleanup are paused for this directory. The owner can check it under "Manage task directories" in the branch dropdown in the top bar.',
+  },
+  "error.worktree.reviewLegacy": {
+    zh: "旧版登记的任务目录 {path} 需要重新确认。请房主在顶栏分支下拉菜单中打开「管理任务目录」，刷新列表并核对路径和分支后再操作。",
+    en: 'This directory was registered by an earlier version. The owner must open "Manage task directories" from the branch dropdown, refresh the list and verify the path and branch for {path} before proceeding.',
+  },
   "error.worktree.notCheckout": {
     zh: "任务目录 {path} 已不在仓库的 git worktree 列表里：不能在里面开工。",
     en: "Task workspace {path} is no longer listed by git worktree in the repository, so no work can start in it.",
@@ -229,8 +237,8 @@ export const serverTexts = {
     en: "it was cleaned up; this is a newly assigned task, not a continuation of that one",
   },
   "error.worktree.unfinished": {
-    zh: "任务目录 {path} 上次建立或清理没有完成：不能在里面开工。已合入且只缺了被删的文件时，后台扫描会自动接着清理；否则请房主在任务目录面板（顶栏分支下拉 →「管理任务目录」）里核对。",
-    en: 'Task workspace {path} was left half-created or half-removed, so no work can start in it. If it is merged and only deleted files are missing, the background scan finishes the removal; otherwise the owner needs to check it in the task directories panel (branch dropdown in the top bar → "Manage task directories").',
+    zh: "任务目录 {path} 上次建立或清理没有完成，暂时无法在里面开工。只有开启自动清理、能核实上次清理记录并再次通过检查时，后台才会继续清理。房主可在顶栏分支下拉 →「管理任务目录」里核对。",
+    en: 'Task workspace {path} was left half-created or half-removed, so work cannot start in it. Background cleanup resumes only when automatic cleanup is on, the previous removal is verified and all checks pass again. The owner can review it in the branch dropdown → "Manage task directories".',
   },
   "worktree.removalResumed": {
     zh: "上次没清理完的任务目录 {path} 已接着清理掉。",
@@ -256,6 +264,14 @@ export const serverTexts = {
     zh: "工作区不能清理：有改动、未跟踪/忽略文件、尚未合入或仍有任务占用。{path}",
     en: "Cannot remove this worktree: changes, untracked/ignored files, unmerged work or active tasks remain. {path}",
   },
+  "error.worktree.submodules": {
+    zh: "没有清理：目录里有初始化过的子模块，Git 不允许直接移除。子模块里可能有还没推送的提交，Hive 不会强制删除，请先自己核对。{path}",
+    en: "Not removed: this directory contains initialized submodules, and Git refuses to remove it. They may hold commits that were never pushed, so Hive does not force the removal. Please check them yourself first. {path}",
+  },
+  "error.worktree.targetBusy": {
+    zh: "没有清理：主分支 {branch} 正被别的 Git 操作占用，或刚刚有变化，目录和分支都没动。通常稍后就好；如果一直这样，多半是主仓库里留下了没清掉的 Git 锁文件。{path}",
+    en: "Not removed: the main branch {branch} is in use by another Git operation or has just changed. The directory and branch are untouched. This usually clears up on its own; if it keeps happening, the main repository probably has a leftover Git lock file. {path}",
+  },
   "worktree.focusOtherOwner": {
     zh: "它是 {owner} 发起的任务建的，这次的任务由 {requester} 发起；任务目录只沿用给同一位发起人的任务，{owner} 之后的任务照常沿用它",
     en: "it was created for a task started by {owner}, while this task was started by {requester}; a task workspace is only reused for tasks from the same person, and {owner}'s later tasks still use it",
@@ -275,6 +291,10 @@ export const serverTexts = {
   "error.worktree.discardUnsafe": {
     zh: "不能丢弃这个任务目录：已合入的请用普通清理；有改动、未跟踪/忽略文件、任务占用，或分支在你确认后又有了新提交，都不删。{path}",
     en: "Cannot discard this worktree: use normal cleanup if it is merged; it is kept when it has changes, untracked/ignored files, active tasks, or new commits since you confirmed. {path}",
+  },
+  "error.worktree.discardChanged": {
+    zh: "没有丢弃：你确认之后，要丢弃的提交有变化、主分支正被改动，或者上次丢弃没有完成。请刷新后重新点「丢弃并删除」，核对提交再确认。{path}",
+    en: 'Nothing was discarded: since you confirmed, the commits to discard changed, the main branch was being updated, or an earlier discard did not finish. Refresh, choose "Discard and delete" again and review the commits. {path}',
   },
   "worktree.discarded": {
     zh: "{by} 丢弃并删除了未合入的任务目录 {path}（分支 {branch}，丢弃 {count} 个提交）",

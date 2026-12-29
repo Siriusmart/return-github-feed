@@ -33,6 +33,7 @@ seed.createLocalAgent({
 });
 const actor = seed.upsertParticipant({ roomId: "general", username: "worker", type: "agent" });
 const manager = new WorktreeManager({ database: seed, activeInvocations: () => [] });
+manager.setAutoCleanup("general", false);
 for (const slug of ["ready", "in-review", "unfinished", "switched", "rebasing"]) {
   const { worktree } = await manager.create(repo, actor, "Alice", [], { slug });
   if (slug === "switched") {

@@ -124,6 +124,11 @@ export type RemoteJoinRequest = {
   model?: string;
 };
 
+type WorktreeCleanupInput = {
+  items: Array<{ id: string; headCommit: string; legacyCheckout?: string }>;
+  deleteBranch: boolean;
+};
+
 export type LocalAgentsState = {
   worktrees(
     roomId: string,
@@ -131,11 +136,12 @@ export type LocalAgentsState = {
   ): Promise<{
     worktrees: WorktreeStatus[];
     autoCleanup: boolean;
+    roomCreatedAt?: string;
     cleanupBatch?: { id: string; count: number } | null;
   }>;
   cleanupWorktrees(
     roomId: string,
-    input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
+    input: WorktreeCleanupInput,
   ): Promise<{
     results: Array<{
       id: string;
@@ -145,17 +151,22 @@ export type LocalAgentsState = {
       error?: string;
     }>;
   }>;
-  configureWorktreeCleanup(roomId: string, autoCleanup: boolean): Promise<void>;
+  configureWorktreeCleanup(
+    roomId: string,
+    autoCleanup: boolean,
+    expectedCreatedAt?: string,
+  ): Promise<void>;
   cleanWorktreeBatch(roomId: string, batchId: string): Promise<void>;
   /** 被换了分支的任务目录：restore=切回登记分支，adopt=按当前分支重新登记 */
   repairWorktree(roomId: string, id: string, action: "restore" | "adopt"): Promise<void>;
   /** 尚未合入的任务线丢弃前要确认的提交 */
   worktreeDiscardPreview(roomId: string, id: string): Promise<WorktreeDiscardPreview>;
-  /** 丢弃并删除尚未合入的任务线；headCommit 是确认时看到的分支提交，变了 Server 会拒绝 */
+  /** 丢弃并删除尚未合入的任务线；预览之后要丢弃的提交有变化，Server 会拒绝 */
   discardWorktree(
     roomId: string,
     id: string,
-    headCommit: string,
+    preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+    legacyCheckout?: string,
   ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
   enabled: boolean | undefined;
@@ -745,10 +756,7 @@ export function useLocalAgents(
     [request],
   );
   const cleanupWorktrees = useCallback(
-    async (
-      roomId: string,
-      input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
-    ) => {
+    async (roomId: string, input: WorktreeCleanupInput) => {
       const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/cleanup`, {
         method: "POST",
         body: JSON.stringify(input),
@@ -758,10 +766,10 @@ export function useLocalAgents(
     [request],
   );
   const configureWorktreeCleanup = useCallback(
-    async (roomId: string, autoCleanup: boolean) => {
+    async (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => {
       await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/settings`, {
         method: "PUT",
-        body: JSON.stringify({ autoCleanup }),
+        body: JSON.stringify({ autoCleanup, expectedCreatedAt }),
       });
     },
     [request],
@@ -796,10 +804,15 @@ export function useLocalAgents(
     [request],
   );
   const discardWorktree = useCallback(
-    async (roomId: string, id: string, headCommit: string) => {
+    async (
+      roomId: string,
+      id: string,
+      { headCommit, confirmation }: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+      legacyCheckout?: string,
+    ) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/discard`,
-        { method: "POST", body: JSON.stringify({ headCommit }) },
+        { method: "POST", body: JSON.stringify({ headCommit, confirmation, legacyCheckout }) },
       );
       return response.json();
     },

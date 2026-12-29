@@ -1524,6 +1524,34 @@ describe("HiveDatabase", () => {
     expect(db.ensureRoom("backend", "Bob").created).toBe(true);
   });
 
+  it("keeps same-id room creation times distinct across repeated recreation, restart and clock rollback", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "hive-room-created-"));
+    const filename = path.join(directory, "test.sqlite");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    vi.setSystemTime(now);
+    let disk = new HiveDatabase(filename);
+    try {
+      for (let generation = 0; generation < 4; generation++) {
+        if (generation === 2) {
+          disk.close();
+          disk = new HiveDatabase(filename);
+        }
+        if (generation === 3) vi.setSystemTime(now - 1_000);
+        const room = disk.createRoom({ id: "dev" });
+        expect(room.createdAt).toBe(new Date(now + generation).toISOString());
+        disk.deleteRoomRecords("dev");
+      }
+      expect(disk.createRoom({ id: "other" }).createdAt).toBe(new Date().toISOString());
+      vi.setSystemTime(now + 1_000);
+      expect(disk.createRoom({ id: "dev" }).createdAt).toBe(new Date().toISOString());
+    } finally {
+      vi.useRealTimers();
+      disk.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("renames, archives, and restores rooms while protecting the default room", () => {
     db.createRoom({ id: "frontend" });
     expect(db.updateRoom("frontend", { name: "前端" }).name).toBe("前端");

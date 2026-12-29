@@ -13,7 +13,6 @@ import type {
   MessagesResponse,
   MetaResponse,
   ReadState,
-  RoomSummary,
   Schedule,
   ServerEvent,
 } from "@superhive/protocol";
@@ -85,7 +84,7 @@ export function useRoomConnection({
   onRoomCleared,
   roomName,
   upsertRoom,
-  setRooms,
+  removeRoom,
   onAccessLost,
   setConnectionState,
   setError,
@@ -125,7 +124,7 @@ export function useRoomConnection({
   currentSessionId?: string | undefined;
   roomName?: (roomId: string, sessionId?: string) => string | undefined;
   upsertRoom: (event: Extract<ServerEvent, { type: "rooms.changed" | "room.activity" }>) => void;
-  setRooms: Dispatch<SetStateAction<RoomSummary[]>>;
+  removeRoom: (roomId: string) => void;
   onAccessLost: ((reason: "expired" | "revoked") => void) | undefined;
   setConnectionState: Dispatch<SetStateAction<"connecting" | "online" | "offline">>;
   setError: Dispatch<SetStateAction<string | undefined>>;
@@ -628,7 +627,8 @@ export function useRoomConnection({
           // 别人的房间（本机 Hive 的后台连接，只推给房主页面）：侧栏、右下角提示各自订阅（remote-rooms-events.ts）
           emitRemoteRoomsEvent(event);
         } else if (event.type === "worktree.cleanup") {
-          worktreeNoticeVersion.current++;
+          // 顶栏只回读当前房间，其他房间的推送不能作废这次回读。
+          if (event.roomId === currentRoomId) worktreeNoticeVersion.current++;
           setWorktreeNotices((current) => {
             const next = new Map(current);
             if (event.state === "available")
@@ -778,7 +778,7 @@ export function useRoomConnection({
           // 访客在这个房间的访问结束了、还能进别的：侧栏拿掉它；正看着它的换到还能进的房间，
           // Server 随后断开这条连接，马上按新房间重连
           if (handlesGlobal) {
-            setRooms((current) => current.filter((item) => item.id !== event.roomId));
+            removeRoom(event.roomId);
             globalEventsRef.current.onRoomDeleted(event.roomId);
           }
           if (event.roomId === currentRoomId && !roomGoneInPlace(event.roomId)) {
@@ -798,7 +798,7 @@ export function useRoomConnection({
           }
         } else if (event.type === "room.deleted") {
           if (handlesGlobal) {
-            setRooms((current) => current.filter((item) => item.id !== event.roomId));
+            removeRoom(event.roomId);
             globalEventsRef.current.onRoomDeleted(event.roomId);
           }
           if (event.roomId === currentRoomId && !roomGoneInPlace(event.roomId)) {
@@ -872,8 +872,7 @@ export function useRoomConnection({
             socket.close();
           } else if (event.code === "ROOM_DELETED") {
             // 打开的是已删除的房间（旧链接、别的设备刚删的）：Server 会断开，重连时进默认房间
-            if (handlesGlobal)
-              setRooms((current) => current.filter((item) => item.id !== currentRoomId));
+            if (handlesGlobal) removeRoom(currentRoomId);
             if (!roomGoneInPlace(currentRoomId)) {
               setError(event.message);
               callbacksRef.current.switchRoom("general");
