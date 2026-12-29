@@ -6,26 +6,40 @@ export type Station = { seat: Seat; spot: Spot; mirror: boolean; nearSide?: bool
 type Meeting = { table: Spot; stations: Station[]; speech: Table["speech"] };
 type Level = { meetings: Meeting[]; stations: Station[]; coffee?: Spot };
 
-const quiet: Spot[] = [
-  [393, 423, 162],
-  [595, 435, 159],
-  [231, 485, 152],
-  [753, 471, 143],
+// 按在场人数布置工位。独处时桌面与窗边书桌等宽，两人相向，三、四人让出中间过道。
+const smallTeams: Spot[][] = [
+  [],
+  [[500, 450, 230]],
+  [
+    [385, 451, 202],
+    [615, 451, 202],
+  ],
+  [
+    [500, 393, 178],
+    [289, 469, 178],
+    [711, 469, 178],
+  ],
+  [
+    [404, 380, 155],
+    [596, 380, 155],
+    [256, 474, 155],
+    [744, 474, 155],
+  ],
 ];
 const team: Spot[] = [
-  [229, 455, 133],
-  [370, 391, 125],
-  [496, 355, 115],
-  [629, 393, 123],
-  [772, 459, 129],
-  [326, 499, 121],
-  [508, 473, 113],
+  [242, 462, 130],
+  [368, 372, 124],
+  [500, 350, 122],
+  [632, 372, 124],
+  [758, 462, 130],
+  [414, 492, 116],
+  [586, 492, 116],
 ];
 const seminar: Spot[] = [
-  [230, 468, 129],
-  [346, 486, 120],
-  [623, 469, 118],
-  [758, 457, 133],
+  [225, 465, 125],
+  [353, 486, 110],
+  [647, 486, 110],
+  [775, 465, 125],
   [483, 469, 99],
 ];
 const full: Spot[] = [
@@ -89,18 +103,22 @@ function place(seat: Seat, spot: Spot): Station {
 }
 
 function studio(groups: Table[], members: Seat[]): Level {
-  const spare = groups.length === 0 && members.length <= quiet.length;
+  const small = groups.length === 0 && smallTeams[members.length];
   const smallGroup = groups.length === 1 && members.length <= seminar.length;
   let spots = full.slice(groups.length * 3);
-  if (spare) spots = quiet;
+  if (small) spots = small;
   else if (smallGroup) spots = seminar;
-  else if (!groups.length && members.length <= team.length) spots = team;
+  else if (!groups.length && members.length <= team.length)
+    spots = members.length === 6 ? [...team.slice(0, 5), [500, 469, 115]] : team;
   return {
     meetings: groups.map((table, j) =>
-      around(table, smallGroup ? [482, members.length < 5 ? 403 : 380, 181] : clusters[j]!),
+      around(
+        table,
+        smallGroup ? (members.length ? [500, 377, 181] : [500, 418, 245]) : clusters[j]!,
+      ),
     ),
     stations: members.map((seat, j) => place(seat, spots[j]!)),
-    coffee: spare ? [472, 477, 185] : undefined,
+    coffee: small && !members.length ? [500, 442, 224] : undefined,
   };
 }
 

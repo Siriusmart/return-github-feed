@@ -116,10 +116,30 @@
 }
 .office-house {
   grid-column: 1/-1;
+  position: relative;
   width: 100%;
   aspect-ratio: 1000 / 720;
   background-size: 100% 100%;
   filter: drop-shadow(0 6px 7px var(--shadow));
+}
+/* 沙发原有的睡蜂属于固定布景。按两套机位的沙发坐标摆放靠枕，与角色一起缩放。 */
+.office-house::after {
+  content: "";
+  position: absolute;
+  left: 47.13%;
+  top: 63.54%;
+  width: 8.34%;
+  aspect-ratio: 1;
+  background: url("../agent-loft/cushion.svg?inline") center/contain no-repeat;
+  filter: drop-shadow(-1px 2px 2px #45220c55);
+}
+.agent-room[data-hall="true"] .office-house::after {
+  left: 46.88%;
+  top: 70.68%;
+  width: 6.68%;
+}
+:root[data-theme="dark"] .office-house::after {
+  filter: brightness(0.72) saturate(0.85) drop-shadow(-1px 2px 2px #25112f88);
 }
 .agent-room:not([data-zoom="0"]) .office-house {
   cursor: grab;
@@ -224,9 +244,6 @@
 .office-station:not([data-mode="desk"]) .office-tag {
   bottom: 88%;
 }
-.office-station[data-mode="offline"] .office-tag::before {
-  background: #939198;
-}
 .office-station[data-mode="desk"] .office-tag::before {
   background: #2787cc;
 }
@@ -265,6 +282,25 @@
   .office-station:not([data-state="attention"], [data-state="speaker"])
   .office-tag {
   display: none;
+}
+.agent-room:is([data-desks="1"], [data-desks="2"], [data-desks="3"])[data-directory="false"]
+  .office-tag {
+  bottom: 100%;
+  max-width: 20cqw;
+  padding: 4px 9px;
+  gap: 6px;
+  font-size: clamp(11px, 1.55cqw, 15px);
+  border-radius: 14px;
+}
+.agent-room[data-desks="1"][data-directory="false"] .office-tag {
+  max-width: 55cqw;
+}
+@container loft (min-width: 720px) {
+  .agent-room:is([data-desks="1"], [data-desks="2"])[data-directory="false"] .office-state {
+    display: inline;
+    color: inherit;
+    opacity: 0.83;
+  }
 }
 .office-speech {
   max-width: min(74%, 90cqw);
@@ -422,6 +458,41 @@
     width: min(100%, 700px);
   }
 }
+.app-popover.office-pending {
+  width: min(316px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  overflow: hidden;
+}
+.office-pending .control {
+  flex: none;
+  width: 100%;
+}
+.office-requests {
+  min-height: 0;
+  overflow-y: auto;
+  max-height: min(48vh, 320px);
+  overscroll-behavior: contain;
+}
+.office-requests > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+}
+.office-requests b {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: var(--weight-semibold);
+}
+.office-requests .btn span {
+  flex: none;
+}
 .agent-room[data-hall="true"] .office-house {
   aspect-ratio: 1000/850;
 }
@@ -429,9 +500,14 @@
   --room-ratio: 0.85;
 }
 .agent-room[data-hall="true"]:not([data-directory="true"]) .office-tag {
-  padding: 2px 5px;
+  padding: 2px 3px;
   gap: 3px;
   font-size: clamp(10px, 1.2cqw, 12px);
+}
+.agent-room[data-hall="true"][data-dense="false"][data-directory="false"]
+  .office-station[data-mode="desk"]
+  .office-tag {
+  max-width: 117%;
 }
 .agent-room[data-dense="true"]:not([data-directory="true"]) .office-tag {
   max-width: 6.48cqw;
@@ -475,6 +551,23 @@
   }
   .office-tag::before {
     display: none;
+  }
+}
+
+/* 较窄的工位给名字末尾的编号留地方。仍保留待处理与发言标记。 */
+@container loft (max-width: 720px) {
+  .agent-room[data-directory="false"]:not([data-desks="1"]) .office-tag {
+    padding: 2px 3px;
+  }
+  .agent-room[data-directory="false"] .office-station:not([data-state]) .office-tag::before {
+    display: none;
+  }
+  .agent-room[data-desks="4"][data-directory="false"] .office-tag {
+    max-width: 17cqw;
+  }
+  .agent-room[data-hall="true"][data-directory="false"] .office-station .office-tag {
+    font-size: clamp(9px, 1.7cqw, 10px);
+    padding: 1px 2px;
   }
 }
 

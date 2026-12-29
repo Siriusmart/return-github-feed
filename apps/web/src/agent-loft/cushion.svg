@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">
+  <defs>
+    <linearGradient id="edge" x2=".7" y2="1">
+      <stop stop-color="#f1d4a2"/>
+      <stop offset=".24" stop-color="#aba373"/>
+      <stop offset=".7" stop-color="#867649"/>
+      <stop offset="1" stop-color="#655336"/>
+    </linearGradient>
+    <radialGradient id="linen" cx=".39" cy=".32" r=".72">
+      <stop stop-color="#d4cb96"/>
+      <stop offset=".52" stop-color="#b3ab77"/>
+      <stop offset=".87" stop-color="#948857"/>
+      <stop offset="1" stop-color="#736343"/>
+    </radialGradient>
+    <pattern id="thread" width="3" height="3" patternUnits="userSpaceOnUse" patternTransform="rotate(-23)">
+      <path d="M0 0h3M0 0v3" stroke="#ffefd6" stroke-opacity=".14"/>
+    </pattern>
+    <path id="face" d="M25 56Q28 48 46 48Q90 43 136 22Q149 16 151 31C149 60 168 87 172 112Q176 126 165 131Q130 142 83 167Q69 174 59 160Q29 107 25 56Z"/>
+  </defs>
+  <path fill="url(#edge)" d="M12 49Q10 35 25 36Q73 33 122 11Q139 5 150 23C154 60 177 110 166 123L78 168Q57 178 43 156Q12 103 12 49Z"/>
+  <use href="#face" fill="url(#linen)" stroke="#dfcb92" stroke-width="2"/>
+  <use href="#face" fill="url(#thread)"/>
+  <g transform="matrix(.87 -.36 .33 .92 94 93)" stroke-linejoin="round" stroke="#f8e3b9" fill="none" stroke-width="4">
+    <path d="M0-29 25-15V15L0 29-25 15V-15Z"/>
+    <path d="M0-17 14-8V8L0 17-14 8V-8Z"/>
+    <circle r="4" fill="#f8e3b9"/>
+  </g>
+</svg>

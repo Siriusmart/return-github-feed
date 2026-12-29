@@ -625,6 +625,7 @@
   "{0} 个待处理": "{0} pending",
   "筛选 Agent": "Filter agents",
   "房间里还没有 Agent": "No agents in this room yet",
+  "当前没有 Agent 在工作": "No agents working right now",
   "工作区": "Workspace",
   "工作区（可选）": "Workspace (optional)",
   "工作目录": "Working directory",

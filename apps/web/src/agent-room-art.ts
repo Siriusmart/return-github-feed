@@ -1,14 +1,35 @@
 import type { Seat } from "./agent-room-state";
 
-// Blender 固定机位烘焙的六列动作图集。工作、休息、离线、围桌各用自己的姿态，
+// Blender 固定机位烘焙的六列动作图集。工位和圆桌使用不同姿态，
 // 最后一格是圆桌。房间只解码当前光照的一份图集，不需要 WebGL 上下文。
 function tile(c: CanvasRenderingContext2D, atlas: HTMLImageElement, row: number, col: number) {
   const side = atlas.naturalWidth / 6;
   c.drawImage(atlas, col * side + 1, row * side + 1, side - 2, side - 2, 0, 0, 1, 1);
 }
 
+const deskFeet = [
+  [0.21, 0.816],
+  [0.61, 0.982],
+  [0.812, 0.893],
+  [0.325, 0.757],
+] as const;
+
 function ground(c: CanvasRenderingContext2D, mode: Seat["mode"]) {
   c.save();
+  // 近景的桌腿需要各自的接触阴影，避免大工位看起来悬在地板上。
+  if (mode === "desk" && c.canvas.width > 160) {
+    const shadow = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+    shadow.addColorStop(0, "#361b09a0");
+    shadow.addColorStop(1, "#53280e00");
+    c.fillStyle = shadow;
+    for (const [x, y] of deskFeet) {
+      c.save();
+      c.translate(x, y);
+      c.scale(0.075, 0.022);
+      c.fillRect(-1, -1, 2, 2);
+      c.restore();
+    }
+  }
   c.translate(0.5, mode === "desk" ? 0.811 : 0.864);
   c.scale(mode === "meeting" ? 0.26 : 0.52, mode === "desk" ? 0.2 : 0.142);
   const shade = c.createRadialGradient(0, 0, 0, 0, 0, 1);
@@ -83,8 +104,6 @@ export function drawSeat(
   const facingAway = nearSide && !speaker;
   const rows = {
     desk: seed % 3,
-    lounge: 3 + (seed % 2),
-    offline: 5,
     meeting: speaker ? 7 : facingAway ? 5 : 6,
   };
   const row = rows[mode];
@@ -95,8 +114,7 @@ export function drawSeat(
     const time = seconds + (seed % 317) / 37;
     const tick = working ? Math.floor(time * 7) : 0;
     const blink = !facingAway && seconds > 0 && time % 4.33 < 0.164;
-    const pose =
-      mode === "offline" ? 0 : blink ? 3 : frames[Math.floor(time * speed) % frames.length]!;
+    const pose = blink ? 3 : frames[Math.floor(time * speed) % frames.length]!;
     const key = tick * 6 + pose;
     if (key === last) return;
     if (last !== -1) c.clearRect(0, 0, 1, 1);
@@ -113,5 +131,5 @@ export function drawSeat(
     c.restore();
   };
   draw(0);
-  return mode === "offline" ? undefined : draw;
+  return draw;
 }

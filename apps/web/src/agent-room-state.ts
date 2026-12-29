@@ -21,7 +21,7 @@ export type RoomSceneData = {
 
 export type Seat = {
   agent: Participant;
-  mode: "desk" | "lounge" | "offline" | "meeting";
+  mode: "desk" | "meeting";
   label: string;
   task?: Invocation;
   request?: ChatMessage;
@@ -34,25 +34,16 @@ export type Seat = {
 
 export type Table = { id: string; seats: Seat[]; speech?: ChatMessage };
 
-const afterDiscussion = 45_000;
-
 function stateOf(
-  agent: Participant,
   task: Invocation | undefined,
   request: ChatMessage | undefined,
   data: RoomSceneData,
+  busy: boolean,
 ): Pick<Seat, "mode" | "attention" | "error" | "label" | "working"> {
-  const offline = agent.status === "offline";
   const attention = task && agentTaskAttention(task, data);
   const awaitingOther = attention === "question" && task && !answerAwaits(task, data).me;
   const issue = task && attentionKind(task);
   const error = issue === "failed" || issue === "unknown";
-  const busy =
-    (task && isRunningTask(task)) ||
-    (agent.status === "busy" &&
-      !data.sessionId &&
-      !data.busyElsewhere.has(agent.username.toLocaleLowerCase()));
-  const mode = offline ? "offline" : busy || attention || request || error ? "desk" : "lounge";
   function label() {
     if (request) return request.approval?.ask ? t("待回答") : t("待放行");
     if (awaitingOther) return t("等待回复");
@@ -60,17 +51,15 @@ function stateOf(
     if (attention === "approval") return t("待放行");
     if (attention === "decide") return t("等你决定");
     if (error) return attentionLabels[issue];
-    if (offline) return task?.status === "queued" ? t("等待上线") : t("离线");
     if (task?.status === "queued") return t("排队中");
     if (task?.status === "cancelling") return t("停止中");
     return busy ? t("工作中") : t("空闲");
   }
   return {
-    mode,
+    mode: "desk",
     label: label(),
     attention: Boolean(request || (attention && !awaitingOther)),
-    working:
-      mode === "desk" && !request && !attention && !error && (!task || task.status === "running"),
+    working: busy && !request && !attention && !error && (!task || task.status === "running"),
     error,
   };
 }
@@ -102,10 +91,14 @@ export function indexSceneMessages({
 }
 
 /** 按成员 ID 配对，防止删掉后重建的同名成员继承旧屏幕。 */
-export function roomScene(data: RoomSceneData, now: number, index = indexSceneMessages(data)) {
+export function roomScene(data: RoomSceneData, index = indexSceneMessages(data)) {
   const here = (item: Invocation) =>
     item.roomId === data.roomId && item.sessionId === data.sessionId;
   const { byId, outputs, requests, topic } = index;
+  const recalled = (item: Invocation) => {
+    const source = byId.get(item.messageId);
+    return item.messageRecalled || source?.deletedAt || (source && isUnknownMessageKind(source));
+  };
   const latest = new Map<string, Invocation>();
   for (const item of data.invocations.values()) {
     if (!here(item)) continue;
@@ -114,43 +107,59 @@ export function roomScene(data: RoomSceneData, now: number, index = indexSceneMe
   }
   const groups = new Map<string, Seat[]>();
   const seats: Seat[] = [];
+  const waiting: Seat[] = [];
+  // 任务刚结束时工位立即消失，已打开的输出仍按最新消息和权限更新，直到用户关闭。
+  const details = new Map<string, Seat>();
   // 心跳和刚发过言会改变成员栏顺序，但不应导致同桌的 Agent 换座。
   const members = data.participants
     .filter((agent) => agent.type === "agent" && agent.roomId === data.roomId && !agent.hidden)
     .sort((a, b) => a.joinedAt.localeCompare(b.joinedAt) || a.id.localeCompare(b.id));
   for (const agent of members) {
-    const tasks = data.tasks.get(agent.username.toLocaleLowerCase());
-    const active = tasks?.find((item) => item.agentId === agent.id && here(item));
-    const current = active ?? latest.get(agent.id);
+    if (agent.status === "offline") continue;
+    const key = agent.username.toLocaleLowerCase();
+    const tasks = data.tasks.get(key)?.filter((item) => item.agentId === agent.id && here(item));
+    const current =
+      tasks?.find((item) => item.status === "waiting_human" || !recalled(item)) ??
+      latest.get(agent.id);
     const source = current && byId.get(current.messageId);
-    const recalled =
-      current?.messageRecalled || source?.deletedAt || (source && isUnknownMessageKind(source));
-    const task = recalled
-      ? current?.status === "waiting_human"
-        ? { ...current, messageRecalled: true }
-        : undefined
-      : current;
+    const task =
+      current && recalled(current)
+        ? current.status === "waiting_human"
+          ? { ...current, messageRecalled: true }
+          : undefined
+        : current;
     const request = requests.get(agent.id);
     const output = outputs.get(agent.id);
+    // 待答可以排在执行中的调用之前。只排队、等人或已结束都不占工位。
+    // 老 Bridge 没有调用记录时，沿用成员栏对主会话 busy 的兜底。
+    const busy = Boolean(
+      (task && isRunningTask(task)) ||
+      tasks?.some((item) => isRunningTask(item) && !recalled(item)) ||
+      (!current &&
+        !tasks?.length &&
+        agent.status === "busy" &&
+        !data.sessionId &&
+        !data.busyElsewhere.has(key)),
+    );
     const seat: Seat = {
       agent,
       task,
       request,
       output,
       speaker: false,
-      ...stateOf(agent, task, request, data),
+      ...stateOf(task, request, data, busy),
     };
+    details.set(agent.id, seat);
+    if (seat.attention) waiting.push(seat);
+    if (!busy) continue;
     seats.push(seat);
     // 同一条派发、后续互相接话沿用服务端 traceId。不同任务哪怕同时开工也不拼桌。
     if (
       !task ||
-      recalled ||
       (source?.seq ?? 0) < topic ||
       source?.kind === "delegation" ||
       source?.kind === "receipt" ||
-      seat.mode === "offline" ||
-      seat.error ||
-      (task.status !== "running" && task.status !== "completed" && task.status !== "waiting_human")
+      task.status !== "running"
     )
       continue;
     // 任务比本地历史窗口更早时仍可按同一条派发配对。
@@ -160,7 +169,6 @@ export function roomScene(data: RoomSceneData, now: number, index = indexSceneMe
     groups.set(group, peers);
   }
   const tables: Table[] = [];
-  let expires = Infinity;
   for (const [id, peers] of groups) {
     if (peers.length < 2) continue;
     let speaker: Seat | undefined;
@@ -168,22 +176,13 @@ export function roomScene(data: RoomSceneData, now: number, index = indexSceneMe
       if (seat.output?.traceId === id && seat.output.seq > (speaker?.output?.seq ?? 0))
         speaker = seat;
     }
-    // 保留刚刚说完的一桌，最后一句还能点开。没有进行中的调用时只安排一次到期唤醒。
-    if (!peers.some((seat) => seat.task?.status === "running")) {
-      const end = Date.parse(speaker?.output?.createdAt ?? "") + afterDiscussion;
-      if (!(end > now) || end - now > 2 * afterDiscussion) continue;
-      expires = Math.min(expires, end);
-    }
     for (const seat of peers) {
       seat.mode = "meeting";
       seat.speaker = speaker === seat;
-      if (!seat.attention && seat.task?.status !== "waiting_human" && !seat.request)
-        seat.label = seat.speaker ? t("发言") : t("讨论中");
+      if (!seat.attention) seat.label = seat.speaker ? t("发言") : t("讨论中");
     }
     tables.push({ id, seats: peers, speech: speaker?.output });
   }
-  const rank = (seat: Seat) =>
-    seat.attention ? 0 : seat.mode === "desk" ? 1 : seat.mode === "lounge" ? 2 : 3;
-  const singles = seats.filter((seat) => seat.mode !== "meeting").sort((a, b) => rank(a) - rank(b));
-  return { seats, singles, tables, expires };
+  const singles = seats.filter((seat) => seat.mode === "desk");
+  return { seats, singles, tables, waiting, details, hasAgents: members.length > 0 };
 }

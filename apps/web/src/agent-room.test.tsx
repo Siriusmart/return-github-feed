@@ -14,7 +14,6 @@ vi.mock("./agent-room-art", () => ({ drawSeat: vi.fn(), drawTable: vi.fn() }));
 vi.mock("./styles/agent-room.css?inline", () => ({ default: ".office-floor { overflow: auto }" }));
 
 const stamp = "2026-12-28T01:00:00Z";
-const now = Date.parse(stamp);
 function bot(name: string, extra: Partial<Participant> = {}): Participant {
   return {
     id: name,
@@ -78,10 +77,15 @@ function data(
   };
 }
 
+function workingRoom(count: number) {
+  const participants = Array.from({ length: count }, (_, i) => bot("A" + i));
+  const jobs = participants.map(({ username }) => job(username, { messageId: "task-" + username }));
+  return data(jobs, [], { participants });
+}
+
 describe("3D 房间投影", () => {
   it("工作室、大厅及多层房间的席位不丢失、不重复、不越界", () => {
-    const participants = Array.from({ length: 96 }, (_, i) => bot("A" + i));
-    const { seats } = roomScene(data([], [], { participants }), now);
+    const { seats } = roomScene(workingRoom(96));
     for (const count of [0, 1, 4, 5, 7, 8, 12, 13, 18, 19, 30, 31, 48, 49, 96]) {
       for (const group of [0, 2, 3, 4, 5, 6, 7, 48, 55, 96].filter((n) => n <= count)) {
         const speakers = seats.slice(0, group);
@@ -128,18 +132,17 @@ describe("3D 房间投影", () => {
           busyElsewhere: new Set(["bot"]),
         },
       ),
-      now,
     );
-    expect(scene.seats.map((s) => [s.agent.id, s.mode, s.task, s.output])).toEqual([
-      ["Bot", "lounge", undefined, undefined],
-      ["Z", "lounge", undefined, undefined],
-    ]);
+    expect(scene.seats).toHaveLength(0);
+    expect([...scene.details.keys()]).toEqual(["Bot", "Z"]);
+    expect(scene.details.get("Bot")?.output).toBeUndefined();
+    expect(scene.details.get("Z")?.task).toBeUndefined();
     const child = data(
       [job("Bot", { sessionId: "x" })],
       [msg(1, "Bot"), msg(2, "Bot", { sessionId: "x" })],
       { sessionId: "x" },
     );
-    expect(roomScene(child, now).seats[0]).toMatchObject({ mode: "desk", output: { seq: 2 } });
+    expect(roomScene(child).seats[0]).toMatchObject({ mode: "desk", output: { seq: 2 } });
   });
   it("重新加入的同名 Agent 不继承旧输出、屏幕或待办", () => {
     const old = job("Bot", { status: "waiting_human" });
@@ -147,8 +150,8 @@ describe("3D 房间投影", () => {
       participants: [bot("Bot", { id: "new" })],
       tasks: new Map([["bot", [old]]]),
     });
-    expect(roomScene(room, now).seats[0]).toMatchObject({
-      mode: "lounge",
+    expect(roomScene(room).seats).toHaveLength(0);
+    expect(roomScene(room).details.get("new")).toMatchObject({
       attention: false,
       task: undefined,
       output: undefined,
@@ -156,11 +159,7 @@ describe("3D 房间投影", () => {
   });
   it("同一条派发及其后续接话围桌，按消息序号突出发言者，其它并行任务仍在工位", () => {
     const room = data(
-      [
-        job("Bot", { status: "completed" }),
-        job("C", { messageId: "2" }),
-        job("D", { messageId: "3" }),
-      ],
+      [job("Bot"), job("C", { messageId: "2" }), job("D", { messageId: "3" })],
       [
         msg(1, "Alice"),
         msg(2, "Bot"),
@@ -171,7 +170,7 @@ describe("3D 房间投影", () => {
       ],
       { participants: [bot("D"), bot("C"), bot("Bot")] },
     );
-    const scene = roomScene(room, now);
+    const scene = roomScene(room);
     expect(scene.tables).toHaveLength(1);
     expect(scene.tables[0]?.speech?.seq).toBe(5);
     expect(scene.tables[0]?.seats.map((s) => [s.agent.id, s.label, s.speaker])).toEqual([
@@ -179,32 +178,67 @@ describe("3D 房间投影", () => {
       ["C", "发言", true],
     ]);
     expect(scene.singles[0]).toMatchObject({ agent: { id: "D" }, mode: "desk" });
-    expect(scene.expires).toBe(Infinity);
-    const split = roomScene(
-      { ...room, messages: [...room.messages, msg(7, "Alice", { kind: "topic" })] },
-      now,
-    );
+    expect(scene.seats).toHaveLength(3);
+    const split = roomScene({
+      ...room,
+      messages: [...room.messages, msg(7, "Alice", { kind: "topic" })],
+    });
     expect(split.tables).toHaveLength(0);
   });
   it("派发已翻出消息窗口时仍可围桌，回执或委派不串入原讨论", () => {
     const room = data([job("Bot"), job("C")], [], { participants: [bot("Bot"), bot("C")] });
-    expect(roomScene(room, now).tables).toHaveLength(1);
+    expect(roomScene(room).tables).toHaveLength(1);
     for (const kind of ["receipt", "delegation"] as const) {
-      expect(roomScene({ ...room, messages: [msg(1, "Bot", { kind })] }, now).tables).toHaveLength(
-        0,
-      );
+      expect(roomScene({ ...room, messages: [msg(1, "Bot", { kind })] }).tables).toHaveLength(0);
     }
   });
-  it("讨论结束只留最后一句 45 秒，随后回到空闲状态", () => {
-    const room = data(
-      [job("Bot", { status: "completed" }), job("C", { status: "completed" })],
-      [msg(1, "Alice"), msg(2, "Bot")],
-      { participants: [bot("Bot"), bot("C")] },
+  it("讨论结束立即收桌，仍在执行的成员回到自己的电脑", () => {
+    const participants = [bot("Bot"), bot("C")];
+    const ended = job("Bot", { status: "completed" });
+    const latest = [msg(1, "Alice"), msg(2, "Bot")];
+    const one = roomScene(data([ended, job("C")], latest, { participants }));
+    expect(one.tables).toHaveLength(0);
+    expect(one.singles.map((s) => s.agent.id)).toEqual(["C"]);
+    const done = roomScene(
+      data([ended, job("C", { status: "completed" })], latest, { participants }),
     );
-    expect(roomScene(room, now + 44999).expires).toBe(now + 45000);
-    const after = roomScene(room, now + 45000);
-    expect(after.tables).toHaveLength(0);
-    expect(after.singles.map((s) => s.mode)).toEqual(["lounge", "lounge"]);
+    expect(done.tables).toHaveLength(0);
+    expect(done.seats).toHaveLength(0);
+  });
+  it("只将本会话执行和停止中的在线成员安排到工位，旧版忙碌只在主会话兜底", () => {
+    const participants = [
+      bot("Run"),
+      bot("Stopping"),
+      bot("Legacy", { status: "busy" }),
+      bot("Idle"),
+      bot("Pending"),
+      bot("Paused"),
+      bot("Failed"),
+      bot("Finished", { status: "busy" }),
+      bot("Away", { status: "offline" }),
+      bot("Hidden", { hidden: true }),
+      bot("Person", { type: "human" }),
+    ];
+    const jobs = [
+      job("Run"),
+      job("Stopping", { status: "cancelling" }),
+      job("Pending", { status: "queued" }),
+      job("Paused", { status: "waiting_human" }),
+      job("Failed", { status: "failed" }),
+      job("Finished", { status: "completed" }),
+      job("Away"),
+      job("Hidden"),
+      job("Person"),
+    ];
+    const input = data(jobs, [], { participants });
+    const live = roomScene(input);
+    expect(live.seats.map((s) => s.agent.id).sort()).toEqual(["Legacy", "Run", "Stopping"]);
+    expect(live.waiting.map((s) => s.agent.id)).toEqual(["Paused"]);
+    expect(live.singles.find((s) => s.agent.id === "Stopping")).toMatchObject({
+      label: "停止中",
+      working: false,
+    });
+    expect(roomScene({ ...input, sessionId: "child" }).seats).toHaveLength(0);
   });
   it("撤回、删除、服务端回执都不能成为屏幕输出，已撤回派发不显示过程", () => {
     const room = data(
@@ -218,10 +252,14 @@ describe("3D 房间投影", () => {
         msg(6, "Bot", { kind: "schedule" }),
       ],
     );
-    expect(roomScene(room, now).seats[0]).toMatchObject({ task: undefined, output: { seq: 2 } });
+    expect(roomScene(room).seats).toHaveLength(0);
+    expect(roomScene(room).details.get("Bot")).toMatchObject({
+      task: undefined,
+      output: { seq: 2 },
+    });
     const question = job("Bot", { status: "waiting_human" });
     expect(
-      roomScene({ ...room, invocations: new Map([[question.id, question]]) }, now).seats[0],
+      roomScene({ ...room, invocations: new Map([[question.id, question]]) }).waiting[0],
     ).toMatchObject({
       task: { messageRecalled: true },
       attention: true,
@@ -237,8 +275,8 @@ describe("3D 房间投影", () => {
     [job("Bot", { status: "cancelling" }), "停止中", false],
     [job("Bot", { status: "queued" }), "排队中", false],
   ] as const)("按查看者身份显示 %s 的状态", (task, label, attention) => {
-    const scene = roomScene(data([task], [], { isOwner: false }), now);
-    expect(scene.seats[0]).toMatchObject({ label, attention });
+    const scene = roomScene(data([task], [], { isOwner: false }));
+    expect(scene.details.get("Bot")).toMatchObject({ label, attention });
   });
   it("有阻塞提问的任务优先于同名当前执行和旧失败", () => {
     const question = job("Bot", { status: "waiting_human", id: "ask" });
@@ -247,7 +285,6 @@ describe("3D 房间投影", () => {
       data([job("Bot", { status: "failed" })], [], {
         tasks: new Map([["bot", [question, other]]]),
       }),
-      now,
     );
     expect(scene.seats[0]?.task).toBe(question);
   });
@@ -291,7 +328,7 @@ function captureImages() {
 describe("3D 房间操作与绘制", () => {
   it("等待房间和动作图集都到齐，失败可从名单查看输出，重试和切换房型忽略旧资源", () => {
     const images = captureImages();
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const scene = () => view.container.querySelector<HTMLElement>(".agent-room")!.dataset.scenery;
     expect(images).toHaveLength(2);
     fireEvent.load(images[0]!);
@@ -303,7 +340,7 @@ describe("3D 房间操作与绘制", () => {
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(images).toHaveLength(4);
-    view.update(data([], [], { participants: Array.from({ length: 16 }, (_, i) => bot("A" + i)) }));
+    view.update(workingRoom(16));
     expect(images).toHaveLength(6);
     fireEvent.error(images[2]!);
     fireEvent.load(images[3]!);
@@ -319,14 +356,14 @@ describe("3D 房间操作与绘制", () => {
 
   it.each([0, 1])("素材 %i 连续损坏，点击重试和退出再进入都只更新失败地址", (bad) => {
     const images = captureImages();
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const good = 1 - bad;
     fireEvent.load(images[good]!);
     fireEvent.error(images[bad]!);
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     fireEvent.error(images[bad + 2]!);
     view.unmount();
-    const reopened = renderRoom(data());
+    const reopened = renderRoom(data([job("Bot")]));
     const urls = [0, 2, 4].map((i) => images[bad + i]!.src);
     expect(new Set(urls).size).toBe(3);
     expect(new Set(urls.map((url) => new URL(url).pathname)).size).toBe(1);
@@ -344,9 +381,9 @@ describe("3D 房间操作与绘制", () => {
   it.each([0, 1])("素材 %i 在离开房间后才报错，首次重进直接绕过损坏的缓存", (bad) => {
     const images = captureImages();
     const good = 1 - bad;
-    renderRoom(data()).unmount();
+    renderRoom(data([job("Bot")])).unmount();
     fireEvent.error(images[bad]!);
-    const reopened = renderRoom(data());
+    const reopened = renderRoom(data([job("Bot")]));
     expect(images[bad + 2]!.src).not.toBe(images[bad]!.src);
     expect(images[good + 2]!.src).toBe(images[good]!.src);
     fireEvent.load(images[2]!);
@@ -359,7 +396,7 @@ describe("3D 房间操作与绘制", () => {
   it.each([0, 1])("素材 %i 触发 load 但解码失败，保留名单和重试入口", async (bad) => {
     const images = captureImages();
     const good = 1 - bad;
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const scene = () => view.container.querySelector<HTMLElement>(".agent-room")!.dataset.scenery;
     images[bad]!.decode = vi.fn().mockRejectedValue(new Error("truncated WebP"));
     await act(async () => {
@@ -386,7 +423,7 @@ describe("3D 房间操作与绘制", () => {
 
   it("重进后旧请求才解码失败，不改变新房间或已经可用的地址", async () => {
     const images = captureImages();
-    const first = renderRoom(data());
+    const first = renderRoom(data([job("Bot")]));
     let fail!: () => void;
     images[0]!.decode = vi.fn(
       () =>
@@ -397,18 +434,18 @@ describe("3D 房间操作与绘制", () => {
     fireEvent.load(images[0]!);
     expect(images[0]!.decode).toHaveBeenCalledOnce();
     first.unmount();
-    const second = renderRoom(data());
+    const second = renderRoom(data([job("Bot")]));
     fireEvent.load(images[2]!);
     fireEvent.load(images[3]!);
     await act(async () => fail());
     expect(screen.queryByRole("alert")).toBeNull();
     second.unmount();
-    renderRoom(data());
+    renderRoom(data([job("Bot")]));
     expect(images[4]!.src).toBe(images[2]!.src);
   });
 
   it("矮屏已在全景档再次复位，第一只蜂仍在可见区域", () => {
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
     const bee = area.querySelector<HTMLCanvasElement>(".office-screen canvas")!;
     Object.defineProperties(area, {
@@ -431,7 +468,7 @@ describe("3D 房间操作与绘制", () => {
   });
 
   it("放大后聚焦、关闭回焦只补足房间内被裁掉的范围", () => {
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     fireEvent.click(screen.getByRole("button", { name: "放大" }));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
     const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
@@ -469,7 +506,7 @@ describe("3D 房间操作与绘制", () => {
     ["放大后工位在右侧", 637, 100, 44, true],
     ["工位高于横屏可视区", 100, 210, 180, false],
   ] as const)("触屏关闭时恢复工位中心，%s", (_, x, y, size, focusFirst) => {
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
     const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
     mockPointerFocus(seat);
@@ -491,7 +528,7 @@ describe("3D 房间操作与绘制", () => {
   });
 
   it("触屏按下部分露出的工位不挪动目标，关闭时中心可见也不补滚", () => {
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
     const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
     mockPointerFocus(seat);
@@ -510,7 +547,7 @@ describe("3D 房间操作与绘制", () => {
   });
 
   it("窄屏点场景里的电脑不跳到下方名单，再点同一成员的名单仍按名单定位", () => {
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
     const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
     const art = seat.querySelector("canvas")!;
@@ -550,7 +587,7 @@ describe("3D 房间操作与绘制", () => {
         disconnect() {}
       },
     );
-    const view = renderRoom(data());
+    const view = renderRoom(data([job("Bot")]));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
     const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
     Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 680 } });
@@ -569,17 +606,14 @@ describe("3D 房间操作与绘制", () => {
     const view = renderRoom(data([], [], { participants: [] }));
     const floor = view.container.querySelector(".office-floor")!;
     expect(floor.contains(screen.getByText("房间里还没有 Agent"))).toBe(false);
-    view.update(
-      data([], [], { participants: Array.from({ length: 48 }, (_, i) => bot("Bee" + i)) }),
-    );
+    view.update(workingRoom(48));
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "nobody" } });
     fireEvent.click(screen.getByRole("button", { name: "放大" }));
     expect(floor.contains(screen.getByText("没有匹配的 Agent"))).toBe(false);
   });
 
   it("可放大和恢复全景，筛选成员时退出局部视图，保留手动设置的名牌状态", () => {
-    const participants = Array.from({ length: 18 }, (_, i) => bot("A" + i));
-    const view = renderRoom(data([], [], { participants }));
+    const view = renderRoom(workingRoom(18));
     const camera = view.container.querySelector<HTMLElement>(".agent-room")!.dataset;
     const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
     click("隐藏名牌");
@@ -600,7 +634,7 @@ describe("3D 房间操作与绘制", () => {
   it("房间模块自带滚动样式，反复进入无需单独加载样式表", () => {
     const count = document.styleSheets.length;
     for (let i = 0; i < 2; i++) {
-      const view = renderRoom(data());
+      const view = renderRoom(data([job("Bot")]));
       const floor = view.container.querySelector(".office-floor")!;
       expect(getComputedStyle(floor).overflow).toBe("auto");
       view.unmount();
@@ -693,50 +727,141 @@ describe("3D 房间操作与绘制", () => {
     view.update(base);
     expect(screen.queryByText(/待放行/)).toBeNull();
     view.update(data([job("Bot", { status: "waiting_human" })]));
+    expect(view.container.querySelector(".office-station")).toBeNull();
+    fireEvent.click(screen.getByText("1 个待处理"));
     fireEvent.click(screen.getByRole("button", { name: "Bot · 待回答" }));
     expect(view.onTask).toHaveBeenCalledWith(expect.objectContaining({ status: "waiting_human" }));
   });
-  it("超过八人可搜索、只看待处理和恢复全员", () => {
-    const participants = Array.from({ length: 16 }, (_, i) => bot("A" + i));
-    const view = renderRoom(data([job("A7", { status: "waiting_human" })], [], { participants }));
+  it("超过八人可搜索，待处理面板单独打开，不改变原场景", () => {
+    const input = workingRoom(16);
+    const ask = msg(2, "A7", { kind: "question", approval: { requestId: "req", tool: "test" } });
+    const view = renderRoom({ ...input, messages: [ask], pendingApprovals: new Set([ask.id]) });
     const count = () => view.container.querySelectorAll(".office-screen").length;
     fireEvent.click(screen.getByText("1 个待处理"));
-    expect(count()).toBe(1);
+    expect(count()).toBe(16);
+    expect(screen.getByRole("dialog").querySelectorAll(".office-requests > div")).toHaveLength(1);
     fireEvent.click(screen.getByText("1 个待处理"));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(count()).toBe(16);
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "a14" } });
     expect(count()).toBe(1);
     expect(screen.getByText("A14")).toBeTruthy();
-    view.update(data());
+    view.update(data([job("Bot")]));
     expect(screen.getByText("没有匹配的 Agent")).toBeTruthy();
   });
-  it("休息中的蜂排在前面，筛选空闲时开工和离线的蜂自动移出", () => {
-    const participants = [bot("A"), bot("B"), bot("C"), bot("D", { status: "offline" })];
-    const initial = data([job("A")], [], { participants });
-    const view = renderRoom(initial);
-    const visible = () =>
-      [...view.container.querySelectorAll<HTMLElement>(".office-screen")].map(
-        (el) => el.dataset.agentId,
-      );
-    expect(visible()).toEqual(["B", "A", "C", "D"]);
-    fireEvent.click(screen.getByText("2 个空闲"));
-    expect(visible()).toEqual(["B", "C"]);
-    view.update(data([job("A"), job("B", { messageId: "2" })], [], { participants }));
-    expect(visible()).toEqual(["C"]);
-    view.update({ ...initial, participants: [bot("A"), bot("B", { status: "offline" })] });
-    expect(visible()).toEqual(["A", "B"]);
+  it("51 个成员只有一个在执行时只画一个居中的大工位和可见姓名，完成后不再占位", () => {
+    const participants = [
+      bot("Codex"),
+      ...Array.from({ length: 50 }, (_, i) =>
+        bot("Bee" + i, { status: i < 11 ? "online" : "offline" }),
+      ),
+    ];
+    const running = job("Codex");
+    const view = renderRoom(data([running], [], { participants }));
+    const room = view.container.querySelector<HTMLElement>(".agent-room")!;
+    expect(room.dataset.labels).toBe("true");
+    expect(room.dataset.hall).toBe("false");
+    expect(room.querySelectorAll(".office-screen")).toHaveLength(1);
+    expect(room.querySelector(".office-tag b")?.textContent).toBe("Codex");
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(room.textContent).not.toContain("空闲");
+    const [spot] = floorPlan([], roomScene(data([running], [], { participants })).singles)
+      .levels[0]!.stations;
+    expect(spot!.spot[0]).toBe(500);
+    expect(spot!.spot[2]).toBeGreaterThanOrEqual(200);
+    fireEvent.click(screen.getByRole("button", { name: /查看 Codex 的输出/ }));
+    view.update(data([{ ...running, status: "completed" }], [msg(3, "Codex")], { participants }));
+    expect(room.querySelector(".office-station")).toBeNull();
+    expect(screen.getByText("当前没有 Agent 在工作")).toBeTruthy();
+    expect(screen.getByText("发言 3")).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "隐藏名牌" }));
+    view.update(data([job("Bee1")], [], { participants }));
+    expect(room.querySelector(".office-tag b")?.textContent).toBe("Bee1");
   });
-
+  it("大厅密集时也默认显示姓名，手动隐藏才隐藏，待处理列表无角色", () => {
+    const view = renderRoom(workingRoom(48));
+    const room = view.container.querySelector<HTMLElement>(".agent-room")!;
+    expect(room.dataset.dense).toBe("true");
+    expect(room.dataset.labels).toBe("true");
+    expect(room.querySelectorAll(".office-tag b")).toHaveLength(48);
+    fireEvent.click(screen.getByRole("button", { name: "隐藏名牌" }));
+    expect(room.dataset.labels).toBe("false");
+    const pending = workingRoom(10);
+    const paused = [...pending.invocations.values()].map((item) => ({
+      ...item,
+      status: "waiting_human" as const,
+    }));
+    view.update(data(paused, [], { participants: pending.participants }));
+    expect(room.querySelectorAll(".office-station")).toHaveLength(0);
+    fireEvent.click(screen.getByText("10 个待处理"));
+    const dialog = screen.getByRole("dialog");
+    expect(room.querySelectorAll(".office-station")).toHaveLength(0);
+    expect(dialog.querySelectorAll(".office-requests > div")).toHaveLength(10);
+    expect(dialog.querySelector("canvas")).toBeNull();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "A9" } });
+    expect(dialog.querySelectorAll(".office-requests > div")).toHaveLength(1);
+    expect(screen.getByText("A9")).toBeTruthy();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "10 个待处理" }));
+    expect(room.querySelector(".office-station")).toBeNull();
+  });
+  it("另一窗口处理了当前项，筛选无结果时焦点回到输入框，最后一项消失后回到房间", () => {
+    const { participants, invocations } = workingRoom(10);
+    const paused = [...invocations.values()].map((item) => ({
+      ...item,
+      status: "waiting_human" as const,
+    }));
+    const view = renderRoom(data(paused, [], { participants }));
+    fireEvent.click(screen.getByText("10 个待处理"));
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "A9" } });
+    screen.getByRole("button", { name: "A9 · 待回答" }).focus();
+    view.update(
+      data(
+        paused.filter((item) => item.agentName !== "A9"),
+        [],
+        { participants },
+      ),
+    );
+    expect(screen.getByText("没有匹配的 Agent")).toBeTruthy();
+    expect(document.activeElement).toBe(search);
+    view.update(data([], [], { participants }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "隐藏名牌" }));
+  });
+  it("点空白收起待处理后回焦，点其它按钮不阻止它获取焦点", () => {
+    const view = renderRoom(data([job("Bot", { status: "waiting_human" })]));
+    const bell = screen.getByRole("button", { name: "1 个待处理" });
+    const blank = view.container.querySelector(".office-house")!;
+    const hide = screen.getByRole("button", { name: "隐藏名牌" });
+    const press = (el: Element) =>
+      fireEvent(el, new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+    fireEvent.click(bell);
+    expect(press(blank)).toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(bell);
+    fireEvent.click(bell);
+    expect(press(hide)).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
   it("同桌筛选只显示匹配成员，不展示其他人的发言", () => {
     const participants = Array.from({ length: 10 }, (_, i) => bot("A" + i));
-    renderRoom(data([job("A4"), job("A8")], [msg(1, "Alice"), msg(2, "A8")], { participants }));
+    renderRoom(
+      data(
+        participants.map(({ username }) => job(username)),
+        [msg(1, "Alice"), msg(2, "A8")],
+        { participants },
+      ),
+    );
     expect(screen.getByText(/发言 2/)).toBeTruthy();
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "A4" } });
     expect(screen.getAllByRole("button", { name: /的输出/ })).toHaveLength(1);
     expect(screen.queryByText(/发言 2/)).toBeNull();
   });
 
-  it("提问撤回移除当前按钮时留在弹窗里，工位退出筛选后回到筛选按钮", () => {
+  it("提问撤回移除当前按钮时留在弹窗里，关闭后回到待处理入口", () => {
     const participants = [bot("Bot"), bot("Z")];
     const task = job("Bot", { status: "waiting_human" });
     const second = job("Z", { status: "waiting_human", messageId: "2" });
@@ -778,7 +903,11 @@ describe("3D 房间操作与绘制", () => {
     vi.mocked(drawSeat).mockImplementation(() => (time) => draw(time));
     vi.useFakeTimers();
     try {
-      const view = renderRoom(data([job("Bot")], [], { participants: [bot("Bot"), bot("Z")] }));
+      const view = renderRoom(
+        data([job("Bot"), job("Z", { messageId: "2" })], [], {
+          participants: [bot("Bot"), bot("Z")],
+        }),
+      );
       const show = (visible: boolean) => listeners.forEach((notify) => notify(visible));
       const step = () => vi.advanceTimersByTime(70);
       show(true);
@@ -820,7 +949,9 @@ describe("3D 房间操作与绘制", () => {
 
   it("进度文字、静止和后台不重新绘制，前台仅补画发生变化的工位，卸载时释放位图", () => {
     const visible = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
-    const initial = data([job("Bot")], [], { participants: [bot("Bot"), bot("Z")] });
+    const initial = data([job("Bot"), job("Z", { messageId: "2" })], [], {
+      participants: [bot("Bot"), bot("Z")],
+    });
     const view = renderRoom(initial);
     expect(drawSeat).toHaveBeenCalledTimes(2);
     view.update({ ...initial, messages: [msg(2, "Bot")] });
@@ -831,11 +962,15 @@ describe("3D 房间操作与绘制", () => {
         document.dispatchEvent(new Event("visibilitychange"));
       });
     change(true);
-    view.update({ ...initial, invocations: new Map() });
+    const stopping = job("Bot", { status: "cancelling" });
+    view.update({
+      ...initial,
+      invocations: new Map(initial.invocations).set(stopping.id, stopping),
+    });
     expect(drawSeat).toHaveBeenCalledTimes(2);
     change(false);
     expect(drawSeat).toHaveBeenCalledTimes(3);
-    const art = view.container.querySelector("canvas.lounge")!;
+    const art = view.container.querySelector("canvas.desk")!;
     expect(art.getAttribute("width")).not.toBe("0");
     view.unmount();
     expect(art.getAttribute("width")).toBe("0");

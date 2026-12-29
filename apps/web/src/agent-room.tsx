@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  type RefObject,
   memo,
   useCallback,
   useEffect,
@@ -23,11 +24,13 @@ import night from "./agent-loft/night.webp";
 import bees from "./agent-loft/actors.webp";
 import duskBees from "./agent-loft/actors-dusk.webp";
 import { Button, IconButton } from "./button";
-import { useReturnFocusOnClose } from "./focus-return";
+import { isBlankPointerDown } from "./context-menu";
+import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import { getLocale, t } from "./i18n";
 import { Input } from "./input";
 import { TraceLog } from "./live-trace";
 import { stripLeadingQuote } from "./message-quote";
+import { Popover } from "./popover";
 import { Pressable } from "./pressable";
 import { SELECT_FILTER_THRESHOLD } from "./select";
 import { messageBodyContent } from "./server-text";
@@ -236,7 +239,8 @@ const Artwork = memo(function Artwork({
       const c = canvas.getContext("2d");
       if (!c) return;
       // 多人大厅的席位只占画面宽度的 5%。放大时仍沿用同一块位图。
-      const size = atlas ? (small ? 160 : atlas.naturalWidth / 6) : 1;
+      // 大工位与 tile 去掉一圈边距后的原始像素对齐，避免二次插值。
+      const size = atlas ? (small ? 160 : Math.max(1, atlas.naturalWidth / 6 - 2)) : 1;
       canvas.width = canvas.height = size;
       c.scale(size, size);
       if (part === "table") {
@@ -394,6 +398,84 @@ const Station = memo(function Station({
   );
 });
 
+// 暂停等人的任务只在用户展开铃铛后列出。查看输出和处理请求分开，避免误操作。
+function PendingTasks({
+  waiting,
+  anchor,
+  close,
+  inspect,
+  locate,
+}: {
+  waiting: Seat[];
+  anchor: RefObject<HTMLButtonElement | null>;
+  close: () => void;
+  inspect: (id: string) => void;
+  locate: (seat: Seat) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const key = query.trim().toLocaleLowerCase();
+  const rows = waiting.filter((s) => s.agent.username.toLocaleLowerCase().includes(key));
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // 其它窗口已答复，焦点所在的动作可能刚被移除。
+    if (document.activeElement === document.body)
+      returnFocus(
+        list.current?.closest(".office-pending")?.querySelector<HTMLElement>("input,button"),
+      );
+  }, [waiting]);
+  return (
+    <Popover
+      anchorRef={anchor}
+      className="office-pending"
+      label={t("待处理")}
+      onClose={(outside) => {
+        close();
+        // 按下空白处时防止后续 mousedown 把焦点带回页面，点其它控件仍交给它。
+        if (outside && isBlankPointerDown(outside)) {
+          outside.preventDefault();
+          returnFocus(anchor.current);
+        }
+      }}
+    >
+      {(waiting.length > SELECT_FILTER_THRESHOLD || query) && (
+        <Input
+          size="sm"
+          type="search"
+          value={query}
+          aria-label={t("筛选 Agent")}
+          placeholder={t("筛选 Agent")}
+          onClear={() => setQuery("")}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      )}
+      <div className="office-requests" ref={list}>
+        {rows.map((seat) => {
+          const { agent, label } = seat;
+          const status = agent.username + " · " + label;
+          return (
+            <div key={agent.id}>
+              <Tooltip content={status}>
+                <Button variant="ghost" size="sm" aria-label={status} onClick={() => locate(seat)}>
+                  <b>{agent.username}</b>
+                  <span>{label}</span>
+                </Button>
+              </Tooltip>
+              <IconButton
+                size="sm"
+                label={t("查看 {0} 的输出", { 0: agent.username })}
+                onClick={() => inspect(agent.id)}
+              >
+                <Icon name="terminal" size={15} />
+              </IconButton>
+            </div>
+          );
+        })}
+        {!rows.length && <span>{t("没有匹配的 Agent")}</span>}
+      </div>
+    </Popover>
+  );
+}
+
 function Output({
   seat,
   traces,
@@ -514,7 +596,7 @@ function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAge
 
 // 坐标只跟随视口、用户筛选和缩放变化，不随任务进度重置。
 function useCamera(
-  filter: string,
+  inlineNames: boolean,
   query: string,
   large: boolean,
   dense: boolean,
@@ -525,23 +607,27 @@ function useCamera(
   const [layout, setLayout] = useState<"wide" | "compact" | "short">("wide");
   const [zoom, setZoom] = useState(0);
   const overview = zoom === 0;
-  const [showLabels, setLabels] = useState<boolean>();
-  const labels = fallback || (showLabels ?? (!dense || layout === "compact" || zoom > 0));
+  const [showLabels, setLabels] = useState(true);
+  const labels = fallback || showLabels;
   // 矮屏全景里的密集工位只有二十多像素高。展开姓名时用名单，避免盖住后一排屏幕。
   const directory =
-    fallback || (overview && labels && (layout === "compact" || (dense && layout === "short")));
+    fallback ||
+    (overview &&
+      labels &&
+      ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const view = useRef<{ x: number; y: number; level: number } | undefined>(undefined);
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
   useLayoutEffect(() => {
     view.current = undefined;
     setZoom(0);
-  }, [filter, query, large, fallback]);
+  }, [query, large, fallback]);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
     const fit = () => {
       const short = area.clientHeight < 225;
-      setLayout(short ? "short" : area.clientWidth < 640 ? "compact" : "wide");
+      const compact = area.clientWidth < (large ? 640 : 500);
+      setLayout(short ? "short" : compact ? "compact" : "wide");
       if (overview) fitOverview(area);
       revealStation(area, "restore", canvasAgent.current);
     };
@@ -550,7 +636,7 @@ function useCamera(
     const observer = new ResizeObserver(fit);
     observer.observe(area);
     return () => observer.disconnect();
-  }, [filter, query, large, directory, fallback, overview]);
+  }, [query, large, directory, fallback, overview]);
   function changeZoom(step: number) {
     const el = floor.current;
     if (!el) return;
@@ -606,13 +692,12 @@ export default function AgentRoom(props: RoomProps) {
     traces,
   } = props;
 
-  const [epoch, refresh] = useState(0);
   const locale = getLocale();
   const index = useMemo(
     () => indexSceneMessages({ roomId, sessionId, messages, pendingApprovals }),
     [roomId, sessionId, messages, pendingApprovals],
   );
-  const { seats, singles, tables, expires } = useMemo(
+  const { seats, singles, tables, waiting, details, hasAgents } = useMemo(
     () =>
       roomScene(
         {
@@ -627,7 +712,6 @@ export default function AgentRoom(props: RoomProps) {
           busyElsewhere,
           pendingApprovals,
         },
-        Date.now(),
         index,
       ),
     [
@@ -642,30 +726,17 @@ export default function AgentRoom(props: RoomProps) {
       tasks,
       busyElsewhere,
       pendingApprovals,
-      epoch,
       locale,
     ],
   );
-  useEffect(() => {
-    if (!Number.isFinite(expires)) return;
-    const timer = window.setTimeout(() => refresh((n) => n + 1), Math.max(0, expires - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [expires, epoch]);
-
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
   const lighting = useRoomLighting(Boolean(id));
-  const waiting = seats.filter((seat) => seat.attention);
-  const idle = singles.filter((seat) => seat.mode === "lounge");
-  const [filter, setFilter] = useState<"all" | "waiting" | "idle">("all");
-  const pendingOnly = filter === "waiting";
-  const idleOnly = filter === "idle";
-  if ((pendingOnly && !waiting.length) || (idleOnly && !idle.length)) setFilter("all");
+  const [pendingOpen, setPendingOpen] = useState(false);
+  const pendingButton = useRef<HTMLButtonElement>(null);
+  if (pendingOpen && !waiting.length) setPendingOpen(false);
   const key = query.trim().toLocaleLowerCase();
-  const matches = (seat: Seat) =>
-    (!pendingOnly || seat.attention) &&
-    (!idleOnly || seat.mode === "lounge") &&
-    seat.agent.username.toLocaleLowerCase().includes(key);
+  const matches = (seat: Seat) => seat.agent.username.toLocaleLowerCase().includes(key);
   const filtered = singles.filter(matches);
   const visibleTables = tables.flatMap((table) => {
     const seats = table.seats.filter(matches);
@@ -673,28 +744,30 @@ export default function AgentRoom(props: RoomProps) {
       ? [{ ...table, seats, speech: seats.some((seat) => seat.speaker) ? table.speech : undefined }]
       : [];
   });
-  // 很多成员在工作时，也为第一只空闲蜂保留前排位置。
-  const garden = filtered.findIndex((seat) => seat.mode === "lounge");
-  if (garden > 0 && (filtered.length > 2 || visibleTables.length))
-    filtered.unshift(...filtered.splice(garden, 1));
   const { large, dense, levels } = floorPlan(visibleTables, filtered);
   const { scene, failed, retry } = useScenery(lighting.dark, large);
   const { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag } = useCamera(
-    filter,
+    visibleTables.length
+      ? visibleTables.length === 1 && !filtered.length && visibleTables[0]!.seats.length <= 3
+      : filtered.length <= 4,
     key,
     large,
     dense,
     failed && !scene,
   );
-  const selected = seats.find((seat) => seat.agent.id === id);
+  const selected = id ? details.get(id) : undefined;
   const openedFrom = useReturnFocusOnClose(
-    Boolean(selected),
+    pendingOpen || Boolean(selected),
     (agent) =>
+      (!agent ? pendingButton.current : null) ??
       [...(floor.current?.querySelectorAll<HTMLElement>(".office-screen") ?? [])].find(
         (el) => el.dataset.agentId === agent,
       ) ??
       floor.current?.parentElement?.querySelector<HTMLElement>(
-        '.office-tools [aria-pressed="true"], .office-screen',
+        ".office-tools [aria-expanded], .office-screen",
+      ) ??
+      floor.current?.parentElement?.querySelector<HTMLElement>(
+        ".office-camera button:enabled, .office-retry button",
       ) ??
       floor.current?.closest(".chat-panel")?.querySelector<HTMLElement>(".room-view-toggle"),
   );
@@ -751,6 +824,7 @@ export default function AgentRoom(props: RoomProps) {
       className="agent-room"
       aria-busy={!scene && !failed}
       data-directory={directory}
+      data-desks={!visibleTables.length ? filtered.length : undefined}
       data-hall={large}
       data-dense={dense}
       data-labels={labels}
@@ -761,30 +835,33 @@ export default function AgentRoom(props: RoomProps) {
       <div className="office-tools">
         {waiting.length > 0 && (
           <Button
+            ref={pendingButton}
             size="sm"
-            variant={pendingOnly ? "primary" : "secondary"}
-            aria-pressed={pendingOnly}
+            aria-expanded={pendingOpen}
+            aria-haspopup="dialog"
             onClick={() => {
-              setFilter(pendingOnly ? "all" : "waiting");
-              setQuery("");
+              if (!pendingOpen) openedFrom("");
+              setPendingOpen(!pendingOpen);
             }}
           >
             <Icon name="bell" size={14} />
             {t("{0} 个待处理", { 0: waiting.length })}
           </Button>
         )}
-        {idle.length > 0 && (
-          <Button
-            size="sm"
-            aria-pressed={idleOnly}
-            variant={idleOnly ? "primary" : "secondary"}
-            onClick={() => {
-              setFilter(idleOnly ? "all" : "idle");
-              setQuery("");
+        {pendingOpen && (
+          <PendingTasks
+            waiting={waiting}
+            anchor={pendingButton}
+            close={() => setPendingOpen(false)}
+            locate={(seat) => {
+              setPendingOpen(false);
+              locate(seat);
             }}
-          >
-            {t("{0} 个空闲", { 0: idle.length })}
-          </Button>
+            inspect={(agent) => {
+              setPendingOpen(false);
+              setId(agent);
+            }}
+          />
         )}
         {(seats.length > SELECT_FILTER_THRESHOLD || query) && (
           <Input
@@ -795,10 +872,7 @@ export default function AgentRoom(props: RoomProps) {
             aria-label={t("筛选 Agent")}
             placeholder={t("筛选 Agent")}
             onClear={() => setQuery("")}
-            onChange={(event) => {
-              setFilter("all");
-              setQuery(event.target.value);
-            }}
+            onChange={(event) => setQuery(event.target.value)}
           />
         )}
         {(!failed || scene) && (
@@ -911,7 +985,11 @@ export default function AgentRoom(props: RoomProps) {
       </div>
       {!filtered.length && !visibleTables.length && (
         <p className="office-empty" role="status">
-          {seats.length ? t("没有匹配的 Agent") : t("房间里还没有 Agent")}
+          {key
+            ? t("没有匹配的 Agent")
+            : hasAgents
+              ? t("当前没有 Agent 在工作")
+              : t("房间里还没有 Agent")}
         </p>
       )}
       {selected && (
