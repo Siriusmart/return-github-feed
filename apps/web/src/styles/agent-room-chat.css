@@ -1,14 +1,22 @@
 /* 给浮动对话留出可用宽度，取景、缩放和命中区域始终共用剩余的场地。 */
-.agent-room {
-  --chat-space: clamp(282px, 23cqw, 366px);
-  --chat-inset: clamp(12px, 1.5cqw, 30px);
+.chat-panel[data-studio] {
+  --chat-space: clamp(282px, 23%, 366px);
+  --chat-inset: clamp(12px, 1.5%, 30px);
+  --studio-chat-space: calc(var(--chat-space) + var(--chat-inset) + 6px);
+}
+/* 输入栏和场地按同一列居中，展开也不遮住右侧的消息或回到最新按钮。 */
+.chat-views.in-room:has(.agent-room > .studio-chat) ~ .composer[data-studio] {
+  left: var(--studio-rail-space, 0px);
+  right: var(--studio-chat-space);
+  width: min(100% - var(--studio-rail-space, 0px) - var(--studio-chat-space) - 20px, 720px);
 }
 .chat-panel[data-studio] .agent-room:has(> .studio-chat) > .office-floor {
-  margin-right: calc(var(--chat-space) + var(--chat-inset) + 6px);
+  margin-right: var(--studio-chat-space);
 }
 .agent-room:has(> .studio-chat) :is(.office-empty, .office-replay) {
-  margin-right: calc(var(--chat-space) + var(--chat-inset));
-  max-width: calc(100% - var(--chat-space) - var(--chat-inset) - 20px);
+  margin-left: var(--studio-rail-space, 0px);
+  margin-right: var(--studio-chat-space);
+  max-width: calc(100% - var(--studio-rail-space, 0px) - var(--studio-chat-space) - 20px);
 }
 .studio-chat-toggle {
   --bg-hover: color-mix(in srgb, var(--studio-gold) 10%, transparent);

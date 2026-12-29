@@ -1055,6 +1055,22 @@ export default function AgentRoom(props: RoomProps) {
     if (!id && floor.current) revealStation(floor.current, "restore", canvasAgent.current);
   }, [floor, canvasAgent, id]);
 
+  // 结果行只能向上借用场地高度，不能越过工具栏。筛选、提醒和终端都会改变可用空间。
+  const hasReplay = Boolean(recent || restoring || restoreFailed);
+  useLayoutEffect(() => {
+    const area = floor.current;
+    const main = area?.closest<HTMLElement>(".chat-main");
+    if (!hasReplay || !area || !main || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      main.style.setProperty("--studio-floor-height", `${area.clientHeight}px`);
+    });
+    observer.observe(area);
+    return () => {
+      observer.disconnect();
+      main.style.removeProperty("--studio-floor-height");
+    };
+  }, [floor, hasReplay]);
+
   function locate(seat: Seat) {
     if (seat.request) onMessage(seat.request);
     else if (seat.task) onTask(seat.task);

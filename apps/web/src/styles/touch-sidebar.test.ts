@@ -64,6 +64,21 @@ describe("工作区最小尺寸", () => {
     );
   });
 
+  it("工作室保留结果行原位，向上避开长稿，并给右侧房间对话留出整列", () => {
+    const css = lines(room);
+    const result = rule(css, ".chat-panel[data-studio] .office-replay");
+    expect(result).toContain("position: relative;");
+    expect(result).toContain("bottom: max(0px, calc(var(--studio-composer-height");
+    expect(css).toContain("var(--studio-floor-height");
+    const chat = lines(readFileSync(path.join(stylesDir, "agent-room-chat.css"), "utf8"));
+    const composer = rule(
+      chat,
+      ".chat-views.in-room:has(.agent-room > .studio-chat) ~ .composer[data-studio]",
+    );
+    expect(composer).toContain("right: var(--studio-chat-space);");
+    expect(composer).toContain("- var(--studio-chat-space) - 20px");
+  });
+
   it("悬浮输入栏的普通附件队列内部滚动，矮横屏只占一行", () => {
     const queue = ".composer[data-studio] .composer-attachments:first-child";
     const attachments = rule(lines(room), queue);

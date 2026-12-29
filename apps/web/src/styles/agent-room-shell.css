@@ -164,8 +164,11 @@
     height: 6px;
     border-radius: 50%;
   }
+  .studio-rail ~ .chat-panel[data-studio] {
+    --studio-rail-space: 76px;
+  }
   .studio-rail ~ .chat-panel[data-studio] .office-floor {
-    margin-inline: 76px;
+    margin-inline: var(--studio-rail-space);
   }
 }
 

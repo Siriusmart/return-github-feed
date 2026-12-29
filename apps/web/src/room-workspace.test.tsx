@@ -576,6 +576,59 @@ describe("RoomWorkspace", () => {
     }
   });
 
+  it("3D 工位获焦时暂收长稿，返回编辑时恢复原稿，退出后停止同步悬浮高度", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const listeners = new Set<() => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: ResizeObserverCallback) {}
+        private resize = () => this.notify([], this);
+        observe(target: Element) {
+          if (target.matches(".composer")) listeners.add(this.resize);
+        }
+        unobserve() {
+          listeners.delete(this.resize);
+        }
+        disconnect() {
+          listeners.delete(this.resize);
+        }
+      },
+    );
+    try {
+      const { out, container, findByText } = mount(LOCAL);
+      const socket = connect("general", []);
+      const bar = container.querySelector<HTMLElement>(".composer")!;
+      const height = () => bar.parentElement!.style.getPropertyValue("--studio-composer-height");
+      const draft = "保留这份长稿\n".repeat(28);
+      const bot = { ...person("general", "Helper"), type: "agent", status: "busy" };
+      act(() => {
+        socket.receive({ type: "presence.changed", participant: bot });
+        out.current!.workspace.composer.setDraft(draft);
+        out.current!.workspace.setRoomViewOpen(true);
+      });
+      await findByText("工作中", { selector: ".office-state" });
+      Object.defineProperty(bar, "offsetHeight", { value: 368 });
+      act(() => listeners.forEach((resize) => resize()));
+      expect(height()).toBe("368px");
+      const seat = container.querySelector<HTMLButtonElement>(".office-screen")!;
+      const editor = bar.querySelector("textarea")!;
+      act(() => seat.focus());
+      expect(bar.hasAttribute("data-floor-focus")).toBe(true);
+      act(() => editor.focus());
+      expect(bar.hasAttribute("data-floor-focus")).toBe(false);
+      expect(editor.value).toBe(draft);
+      act(() => seat.focus());
+      act(() => out.current!.workspace.setRoomViewOpen(false));
+      expect(bar.hasAttribute("data-floor-focus")).toBe(false);
+      expect(listeners.size).toBe(0);
+      expect(height()).toBe("");
+      expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
   it("3D 房间一次插入提及词，按 Esc 收起候选并保留文本，即使此时选区才更新", async () => {
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     Element.prototype.scrollIntoView = noOp;

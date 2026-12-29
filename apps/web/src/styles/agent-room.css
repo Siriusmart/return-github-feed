@@ -67,6 +67,11 @@
   padding-bottom: calc(60px + var(--studio-bottom));
   background: var(--studio-chrome);
 }
+/* 保留结果行的原始占位。与输入栏之间留出 6px 间隔和结果行自身的外边距。 */
+.chat-panel[data-studio] .office-replay {
+  position: relative;
+  bottom: max(0px, calc(var(--studio-composer-height, 0px) - var(--studio-bottom) - 54px));
+}
 .composer[data-studio] {
   position: absolute;
   inset: auto 0 0;
@@ -76,6 +81,24 @@
   /* 横屏时工作室可能比可视窗口高，附件和发送按钮仍要能同时点到。 */
   max-height: min(80%, 80dvh);
   padding-bottom: var(--studio-bottom);
+}
+/* 结果行上移量不超过场地高度。横屏外层滚到底时还要给状态栏、结果和间距留位。 */
+.chat-views.in-room:has(.office-replay) ~ .composer[data-studio]:not(:has(> .mention-menu)) {
+  max-height: min(
+    80%,
+    80dvh,
+    100dvh - 88px,
+    var(--studio-floor-height, 100%) + 48px + var(--studio-bottom)
+  );
+}
+/* 工位导航期间仍可点击或 Tab 回原编辑器，不清空草稿和展开状态。 */
+.composer[data-studio="editing"][data-floor-focus] .composer-input {
+  max-height: 54px;
+  mask-image: linear-gradient(#000 70%, transparent);
+}
+.composer[data-studio="editing"][data-floor-focus]
+  :is(.composer-answering, .composer-uploads, .composer-footer) {
+  display: none;
 }
 .composer[data-studio] .composer-answering {
   background: var(--studio-panel);
