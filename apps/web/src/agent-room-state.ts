@@ -115,7 +115,6 @@ export function roomScene(data: RoomSceneData, index = indexSceneMessages(data))
     .filter((agent) => agent.type === "agent" && agent.roomId === data.roomId && !agent.hidden)
     .sort((a, b) => a.joinedAt.localeCompare(b.joinedAt) || a.id.localeCompare(b.id));
   for (const agent of members) {
-    if (agent.status === "offline") continue;
     const key = agent.username.toLocaleLowerCase();
     const tasks = data.tasks.get(key)?.filter((item) => item.agentId === agent.id && here(item));
     const current =
@@ -132,15 +131,17 @@ export function roomScene(data: RoomSceneData, index = indexSceneMessages(data))
     const output = outputs.get(agent.id);
     // 待答可以排在执行中的调用之前。只排队、等人或已结束都不占工位。
     // 老 Bridge 没有调用记录时，沿用成员栏对主会话 busy 的兜底。
-    const busy = Boolean(
-      (task && isRunningTask(task)) ||
-      tasks?.some((item) => isRunningTask(item) && !recalled(item)) ||
-      (!current &&
-        !tasks?.length &&
-        agent.status === "busy" &&
-        !data.sessionId &&
-        !data.busyElsewhere.has(key)),
-    );
+    const busy =
+      agent.status !== "offline" &&
+      Boolean(
+        (task && isRunningTask(task)) ||
+        tasks?.some((item) => isRunningTask(item) && !recalled(item)) ||
+        (!current &&
+          !tasks?.length &&
+          agent.status === "busy" &&
+          !data.sessionId &&
+          !data.busyElsewhere.has(key)),
+      );
     const seat: Seat = {
       agent,
       task,
@@ -149,6 +150,8 @@ export function roomScene(data: RoomSceneData, index = indexSceneMessages(data))
       speaker: false,
       ...stateOf(task, request, data, busy),
     };
+    // 提问或放行卡可能比发起它的连接活得久。离线时保留有效入口，不安排工位。
+    if (agent.status === "offline" && !seat.attention) continue;
     details.set(agent.id, seat);
     if (seat.attention) waiting.push(seat);
     if (!busy) continue;

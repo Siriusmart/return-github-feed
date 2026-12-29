@@ -19,7 +19,7 @@ import { drawSeat, drawTable } from "./agent-room-art";
 import { Icon } from "./app-icons";
 import { AvatarGlyph } from "./avatar";
 import { AppDialog } from "./app-dialog";
-import { floorPlan, type Spot, type Station as PlacedSeat } from "./agent-room-layout";
+import { floorPlan, studioSpan, type Spot, type Station as PlacedSeat } from "./agent-room-layout";
 import hall from "./agent-loft/hall.webp";
 import duskHall from "./agent-loft/hall-dusk.webp";
 import daylight from "./agent-loft/day.webp";
@@ -620,6 +620,21 @@ function fitOverview(area: HTMLElement) {
     area.scrollTop = 0;
     return;
   }
+  // 工作室的首席可能在圆桌侧面。按实际可见的名牌和整组工位居中，不把下方的名单算进来。
+  if (area.closest('.agent-room[data-hall="false"][data-directory="false"]')) {
+    const origin = area.getBoundingClientRect().top - area.scrollTop;
+    let top = Infinity;
+    let bottom = 0;
+    for (const station of area.querySelectorAll(".office-station")) {
+      const art = station.querySelector(".office-art")?.getBoundingClientRect();
+      if (!art?.height) continue;
+      const tag = station.querySelector(".office-tag")?.getBoundingClientRect();
+      top = Math.min(top, art.top, tag?.height ? tag.top : art.top);
+      bottom = Math.max(bottom, art.bottom);
+    }
+    area.scrollTop = Math.max(0, Math.min(top - 3, (top + bottom - height) / 2) - origin);
+    return;
+  }
   const y = first.getBoundingClientRect().top - area.getBoundingClientRect().top + area.scrollTop;
   area.scrollTop =
     height < 225 || y + first.offsetHeight > height
@@ -660,9 +675,10 @@ function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAge
   area.scrollTop += offset(top - view.top, rect.bottom - view.top, area.clientHeight);
 }
 
-// 坐标只跟随视口、用户筛选和缩放变化，不随任务进度重置。
+// 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
 function useCamera(
   inlineNames: boolean,
+  span: number,
   query: string,
   large: boolean,
   dense: boolean,
@@ -702,7 +718,7 @@ function useCamera(
     const observer = new ResizeObserver(fit);
     observer.observe(area);
     return () => observer.disconnect();
-  }, [query, large, directory, fallback, overview]);
+  }, [query, large, directory, fallback, overview, span, labels]);
   function changeZoom(step: number) {
     const el = floor.current;
     if (!el) return;
@@ -813,17 +829,30 @@ export default function AgentRoom(props: RoomProps) {
       : [];
   });
   const { large, dense, levels } = floorPlan(visibleTables, filtered);
+  const span = large ? 0 : studioSpan(levels[0]!);
   const { scene, failed, retry } = useScenery(lighting.dark, large);
   const { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag } = useCamera(
     visibleTables.length
       ? visibleTables.length === 1 && !filtered.length && visibleTables[0]!.seats.length <= 3
       : filtered.length <= 4,
+    span,
     key,
     large,
     dense,
     failed && !scene,
   );
   const selected = id ? details.get(id) : undefined;
+  const overviewButton = useRef<HTMLButtonElement>(null);
+  const focusedEntry = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const entry = focusedEntry.current;
+    if (!entry || entry.isConnected) return;
+    focusedEntry.current = null;
+    // 尚未打开就被另一端处理掉时，回到全景按钮，不把下一次回车交给另一个人。
+    if (!pendingOpen && !id && document.activeElement === document.body) {
+      returnFocus(overviewButton.current);
+    }
+  }, [seats, waiting, pendingOpen, id]);
   const openedFrom = useReturnFocusOnClose(
     pendingOpen || Boolean(selected),
     (agent) =>
@@ -893,6 +922,13 @@ export default function AgentRoom(props: RoomProps) {
     <section
       aria-label={t("3D 房间")}
       className="agent-room"
+      onFocusCapture={({ target }) => {
+        focusedEntry.current =
+          target === pendingButton.current || target.closest(".office-station") ? target : null;
+      }}
+      onBlurCapture={({ target }) => {
+        if (target.isConnected) focusedEntry.current = null;
+      }}
       aria-busy={!scene && !failed}
       data-directory={directory}
       data-desks={!visibleTables.length ? filtered.length : undefined}
@@ -964,7 +1000,12 @@ export default function AgentRoom(props: RoomProps) {
             >
               <Icon name="minus" size={16} />
             </IconButton>
-            <IconButton size="sm" label={t("房间全景")} onClick={() => changeZoom(0)}>
+            <IconButton
+              ref={overviewButton}
+              size="sm"
+              label={t("房间全景")}
+              onClick={() => changeZoom(0)}
+            >
               <Icon name="maximize" size={15} />
             </IconButton>
             <IconButton
@@ -1017,7 +1058,10 @@ export default function AgentRoom(props: RoomProps) {
           drag.current = undefined;
         }}
       >
-        <div className="office-levels">
+        <div
+          className="office-levels"
+          style={span ? ({ "--studio-span": span } as CSSProperties) : undefined}
+        >
           {levels.map((level, index) => (
             <div className="office-level" key={index}>
               <div className="office-layout">

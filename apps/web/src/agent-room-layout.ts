@@ -46,12 +46,13 @@ const full: Spot[] = [
   [383, 362, 104],
   [496, 340, 106],
   [603, 369, 103],
-  [195, 468, 110],
-  [289, 405, 101],
-  [305, 506, 104],
-  [804, 460, 105],
-  [708, 391, 103],
-  [698, 494, 100],
+  // 两翼的前席放在后排两个屏幕之间，缩到横屏全景时名牌仍能点到本人。
+  [180, 439, 110],
+  [304, 405, 101],
+  [242, 520, 104],
+  [820, 439, 105],
+  [696, 391, 103],
+  [758, 520, 100],
   [401, 475, 98],
   [502, 471, 99],
   [597, 465, 93],
@@ -67,8 +68,8 @@ const sideSeats: Spot[] = [
   [771, 451, 116],
   [277, 377, 99],
   [715, 373, 101],
-  [317, 482, 100],
-  [675, 478, 100],
+  [317, 514, 100],
+  [675, 514, 100],
 ];
 
 function around({ seats, speech }: Table, table: Spot): Meeting {
@@ -100,6 +101,15 @@ function around({ seats, speech }: Table, table: Spot): Meeting {
 
 function place(seat: Seat, spot: Spot): Station {
   return { seat, spot, mirror: spot[0] > 500 };
+}
+
+// 取景至少容纳后排头顶到前排电脑。脚下留四分之一工位可裁，名牌像素由样式另留。
+export function studioSpan(level: Level): number {
+  const stations = [...level.stations, ...level.meetings.flatMap((table) => table.stations)];
+  if (!stations.length) return 0;
+  const back = Math.min(...stations.map(({ spot: [, y, size] }) => y - size));
+  const front = Math.max(...stations.map(({ spot: [, y, size] }) => y - size / 4));
+  return (front - back) / 1000;
 }
 
 function studio(groups: Table[], members: Seat[]): Level {

@@ -167,6 +167,10 @@
 .office-levels:has(.office-speech) {
   --caption-height: 50px;
 }
+.agent-room[data-hall="false"][data-zoom="0"][data-directory="false"] .office-levels {
+  /* 空房没有跨度，沿用原宽度。横屏输入时保留后排的名牌和前排电脑。 */
+  max-width: max(240px, (100cqh - 24px) / var(--studio-span));
+}
 .agent-room[data-zoom="1"] .office-levels {
   width: max(140cqw, 660px);
 }

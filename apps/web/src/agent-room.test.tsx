@@ -444,6 +444,59 @@ describe("3D 房间操作与绘制", () => {
     expect(images[4]!.src).toBe(images[2]!.src);
   });
 
+  it("矮屏空房首次开工自动取景，同一工位进度更新不改变手动滚动位置", () => {
+    const view = renderRoom(data());
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    Object.defineProperties(area, {
+      clientHeight: { value: 120 },
+      clientWidth: { value: 520 },
+    });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 88, 520, 120));
+    vi.spyOn(HTMLCanvasElement.prototype, "offsetHeight", "get").mockReturnValue(96);
+    vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(230, 221 - area.scrollTop, 96, 96),
+    );
+    view.update(data([job("Bot")]));
+    const bee = area.querySelector(".office-station .office-art")!;
+    expect(bee.getBoundingClientRect().top).toBeGreaterThanOrEqual(88);
+    expect(bee.getBoundingClientRect().bottom).toBeLessThanOrEqual(208);
+    area.scrollTop = 54;
+    view.update(data([job("Bot")], [msg(2, "Bot")]));
+    expect(area.scrollTop).toBe(54);
+  });
+
+  it("横屏圆桌复位同时保留后排名牌和前排电脑，不能只对准第一席", () => {
+    const participants = ["A", "B", "C", "D"].map((name) => bot(name));
+    const view = renderRoom(
+      data([job("A"), job("B"), job("C"), job("D", { messageId: "4" })], [], { participants }),
+    );
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    Object.defineProperties(area, { clientHeight: { value: 120 }, clientWidth: { value: 520 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 75, 520, 120));
+    const positions = new Map([
+      ["A", 213],
+      ["B", 213],
+      ["C", 183],
+      ["D", 248],
+    ]);
+    for (const station of area.querySelectorAll<HTMLElement>(".office-station")) {
+      const agent = station.querySelector<HTMLElement>(".office-screen")!.dataset.agentId!;
+      const art = station.querySelector<HTMLElement>(".office-art")!;
+      const tag = station.querySelector<HTMLElement>(".office-tag")!;
+      const y = positions.get(agent)!;
+      Object.defineProperty(art, "offsetHeight", { value: 46 });
+      vi.spyOn(art, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(150, y - area.scrollTop, 46, 46),
+      );
+      vi.spyOn(tag, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(150, y - area.scrollTop - 16, 46, 16),
+      );
+    }
+    fireEvent.click(screen.getByRole("button", { name: "房间全景" }));
+    expect(positions.get("C")! - area.scrollTop - 16).toBeGreaterThanOrEqual(75);
+    expect(positions.get("D")! - area.scrollTop + 23).toBeLessThan(195);
+  });
+
   it("矮屏已在全景档再次复位，第一只蜂仍在可见区域", () => {
     const view = renderRoom(data([job("Bot")]));
     const area = view.container.querySelector<HTMLElement>(".office-floor")!;
@@ -812,6 +865,49 @@ describe("3D 房间操作与绘制", () => {
     fireEvent.click(screen.getByRole("button", { name: "Bot · 待回答" }));
     expect(view.onTask).toHaveBeenCalledWith(expect.objectContaining({ status: "waiting_human" }));
   });
+  it("提问者离线仍可定位当前会话的待回答和放行，处理后撤掉入口，始终不占工位", () => {
+    const task = job("Bot", { status: "waiting_human" });
+    const offline = { participants: [bot("Bot", { status: "offline" })] };
+    const view = renderRoom(data([task]));
+    view.update(data([task], [], offline));
+    expect(view.container.querySelector(".office-screen")).toBeNull();
+    fireEvent.click(screen.getByText("1 个待处理"));
+    fireEvent.click(screen.getByRole("button", { name: "Bot · 待回答" }));
+    expect(view.onTask).toHaveBeenCalledWith(task);
+    view.update(data([task], [], { ...offline, sessionId: "child" }));
+    expect(screen.queryByText("1 个待处理")).toBeNull();
+    const request = msg(2, "Bot", {
+      kind: "question",
+      approval: { requestId: "req", tool: "test" },
+    });
+    const base = data([job("Bot")], [request], offline);
+    view.update({ ...base, pendingApprovals: new Set([request.id]) });
+    expect(view.container.querySelector(".office-screen")).toBeNull();
+    fireEvent.click(screen.getByText("1 个待处理"));
+    fireEvent.click(screen.getByRole("button", { name: "Bot · 待放行" }));
+    expect(view.onMessage).toHaveBeenCalledWith(request);
+    view.update(base);
+    expect(screen.queryByText("1 个待处理")).toBeNull();
+    expect(view.container.querySelector(".office-screen")).toBeNull();
+  });
+
+  it("键盘聚焦的铃铛或电脑消失时落到全景按钮，已经离开则不抢焦点", () => {
+    const view = renderRoom(data([job("Bot", { status: "waiting_human" })]));
+    const reset = screen.getByRole("button", { name: "房间全景" });
+    screen.getByRole("button", { name: "1 个待处理" }).focus();
+    view.update(data([job("Bot")]));
+    expect(document.activeElement).toBe(reset);
+    screen.getByRole("button", { name: /查看 Bot 的输出/ }).focus();
+    view.update(data());
+    expect(document.activeElement).toBe(reset);
+    view.update(data([job("Bot")]));
+    const screenButton = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    screenButton.focus();
+    screenButton.blur();
+    view.update(data());
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("超过八人可搜索，待处理面板单独打开，不改变原场景", () => {
     const input = workingRoom(16);
     const ask = msg(2, "A7", { kind: "question", approval: { requestId: "req", tool: "test" } });
