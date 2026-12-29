@@ -11564,7 +11564,7 @@ async function configureApp(
             const draft = database.deferredQuestion(invocation);
             if (draft)
               throw new ToolInputError(
-                `这条没有发出。已登记调研提问（questionMessageId=${draft.id}），提问卡只随最终回复发出，请把完整分析直接写进最终回复。中途进度传 progress=true。确实要先用本工具发，就先用 hive_question_withdraw 收回登记，发完再提问。`,
+                `这条没有发出。已登记调研提问（questionMessageId=${draft.id}），提问卡只随最终回复发出，请把完整分析直接写进最终回复。中途进度传 progress=true，进度不算交付分析。确实要先用本工具发，就先用 hive_question_withdraw 收回登记，发完再省略 afterReply 直接提问。`,
               );
           }
         }

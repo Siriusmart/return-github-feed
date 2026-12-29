@@ -4080,6 +4080,8 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
           expect(refused.isError).toBe(true);
           const text = JSON.stringify(refused.content);
           expect(text).toContain("最终回复");
+          expect(text).toContain("进度不算交付分析");
+          expect(text).toContain("省略 afterReply 直接提问");
           expect(text).toContain(data.questionMessageId);
         }
         expect((await send(early)).isError).not.toBe(true);
