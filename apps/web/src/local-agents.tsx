@@ -161,11 +161,11 @@ export type LocalAgentsState = {
   repairWorktree(roomId: string, id: string, action: "restore" | "adopt"): Promise<void>;
   /** 尚未合入的任务线丢弃前要确认的提交 */
   worktreeDiscardPreview(roomId: string, id: string): Promise<WorktreeDiscardPreview>;
-  /** 丢弃并删除尚未合入的任务线；headCommit 是确认时看到的分支提交，变了 Server 会拒绝 */
+  /** 丢弃并删除尚未合入的任务线；预览之后要丢弃的提交有变化，Server 会拒绝 */
   discardWorktree(
     roomId: string,
     id: string,
-    headCommit: string,
+    preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
     legacyCheckout?: string,
   ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
@@ -804,10 +804,15 @@ export function useLocalAgents(
     [request],
   );
   const discardWorktree = useCallback(
-    async (roomId: string, id: string, headCommit: string, legacyCheckout?: string) => {
+    async (
+      roomId: string,
+      id: string,
+      { headCommit, confirmation }: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+      legacyCheckout?: string,
+    ) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/discard`,
-        { method: "POST", body: JSON.stringify({ headCommit, legacyCheckout }) },
+        { method: "POST", body: JSON.stringify({ headCommit, confirmation, legacyCheckout }) },
       );
       return response.json();
     },

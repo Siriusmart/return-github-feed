@@ -45,6 +45,8 @@ export const managedWorktreeSchema = z.object({
   checkoutMarked: z.literal(true).optional(),
   /** 仅表示房主确认的丢弃在移除目录时失败。允许重新预览和确认，不能自动重试。 */
   discardFailed: z.literal(true).optional(),
+  /** 每次动手丢弃时换新。之前打开的确认框和在途请求随之失效，重启后也一样。 */
+  discardRevision: z.string().uuid().optional(),
   /** 仅在通过全部检查、即将执行清理时记录。仅凭 error 或 removing 无法区分创建失败、丢弃和清理中断。 */
   pendingRemoval: z
     .object({
@@ -118,11 +120,18 @@ export const worktreeDiscardPreviewSchema = z.object({
   headCommit: z.string(),
   total: z.number().int().nonnegative(),
   commits: z.array(z.object({ hash: z.string(), subject: z.string() })),
+  /** 本次预览的凭据，绑定全部将丢弃的提交（含没列出的）和当时的丢弃次数。确认时原样带回 */
+  confirmation: z.string(),
 });
 
 export const discardWorktreeRequestSchema = z.object({
   headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
   legacyCheckout: legacyCheckoutSchema,
+  /** 旧页面不带这一项。丢弃找不回来，不能凭提交号放行，由 Server 提示重新预览 */
+  confirmation: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
 });
 
 export const worktreeCleanupEventSchema = z.object({

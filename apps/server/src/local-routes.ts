@@ -233,6 +233,7 @@ export type LocalRoomActions = {
       headCommit: string,
       by: string,
       legacyCheckout?: string,
+      confirmation?: string,
     ) => Promise<{ branch: string; discarded: string[] }>;
   };
   /** 本机房主校验（含本机密钥校验，或 --trust-loopback）；默认 checkLocalOwnerRequest */
@@ -806,6 +807,7 @@ export function registerLocalAgentRoutes(
           input.data.headCommit,
           caller.kind === "device" ? `${caller.name}（房主设备）` : "本机房主",
           input.data.legacyCheckout,
+          input.data.confirmation,
         );
         audit(
           request,

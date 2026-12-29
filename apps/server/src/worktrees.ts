@@ -35,6 +35,9 @@ type GitResult = { code: number; stdout: string; stderr: string };
 
 /** 自动批次尚未执行删除时遇到临时故障，保留当前项等待下一次扫描。 */
 class CleanupDeferred extends Error {}
+/** 说不清是临时故障还是真的坏了。先留在原批次重查几轮，仍不行再报告保留，不能让整批一直等下去。 */
+class CleanupUncertain extends Error {}
+const UNCERTAIN_SCANS = 3;
 
 /**
  * 任务目录和登记的对不上。switched：同一个 checkout，只是被人切到了另一条（有名字的）分支，
@@ -52,10 +55,12 @@ export class WorktreeIdentityError extends HiveError {
 /** 仅供后台批次区分已被替换的目录与暂时无法核对的工作树，不通过接口传递。 */
 class ReplacedCheckout extends WorktreeIdentityError {}
 class CheckoutUnavailable extends WorktreeIdentityError {}
+/** 没锁住目标分支：正被别的 Git 占用，或已经移动。还没有删除任何东西。 */
+class TargetUnavailable extends HiveError {}
 const cleanupIssue = Symbol("cleanupIssue");
 const legacyGitDir = Symbol("legacyGitDir");
 type InspectedStatus = WorktreeStatus & {
-  [cleanupIssue]?: "replaced" | "retry";
+  [cleanupIssue]?: "replaced" | "retry" | "uncertain";
   [legacyGitDir]?: string;
 };
 
@@ -439,7 +444,10 @@ async function withVerifiedTarget<T>(
   run: (held: () => boolean) => Promise<T>,
 ): Promise<T> {
   const unsafe = () =>
-    new HiveError("WORKTREE_UNSAFE", serverText("error.worktree.unsafe", { path: record.path }));
+    new TargetUnavailable(
+      "WORKTREE_UNSAFE",
+      serverText("error.worktree.unsafe", { path: record.path }),
+    );
   if (record.target.includes("\0") || !/^[0-9a-f]+$/.test(target)) throw unsafe();
   const child = gitProcess(record.repo, [
     "-c",
@@ -758,6 +766,8 @@ export class WorktreeManager {
   private readonly dependencyJobs = new Map<string, Promise<WorktreeDependencies>>();
   /** 接着清理没做完的目录时上次失败的原因，同样的原因不重复记审计日志 */
   private readonly resumeFailures = new Map<string, string>();
+  /** 批次和任务目录 → 连续几轮没能核实。只在本进程里计数，重启后重新数 */
+  private readonly uncertainScans = new Map<string, number>();
   private installing = 0;
   private readonly installQueue: Array<() => void> = [];
   private readonly stopInstalls = new AbortController();
@@ -1239,6 +1249,7 @@ export class WorktreeManager {
             automatic: batch.automatic,
           });
           batch.results.push(successfulRemoval(item.path, result));
+          this.uncertainScans.delete(`${batch.id}\0${item.id}`);
         } catch (error) {
           if (!this.cleanupBatch(batch.id)) continue batches;
           // 重启后同一批里可能既有续清项又有尚未开始的项。临时占用或 Git 读取失败时，
@@ -1251,6 +1262,26 @@ export class WorktreeManager {
           ) {
             waiting = true;
             continue;
+          }
+          // Git 或文件系统读取失败、主分支正被占用，多半下一轮就好。目录还没动过，先不拆批。
+          if (
+            batch.automatic &&
+            interrupted?.phase === "ready" &&
+            (error instanceof CleanupUncertain ||
+              error instanceof TargetUnavailable ||
+              (error instanceof HiveError &&
+                ["WORKTREE_GIT_FAILED", "WORKTREE_GIT_LIMIT", "WORKTREE_IDENTITY"].includes(
+                  error.code,
+                )))
+          ) {
+            const key = `${batch.id}\0${item.id}`;
+            const scans = (this.uncertainScans.get(key) ?? 0) + 1;
+            if (scans < UNCERTAIN_SCANS) {
+              this.uncertainScans.set(key, scans);
+              waiting = true;
+              continue;
+            }
+            this.uncertainScans.delete(key);
           }
           // 清理前发生其他变化。下次符合条件时按房间当时的设置重新处理。
           if (
@@ -2903,7 +2934,9 @@ export class WorktreeManager {
           ? { [cleanupIssue]: "replaced" as const }
           : error instanceof CheckoutUnavailable || error instanceof CleanupDeferred
             ? { [cleanupIssue]: "retry" as const }
-            : {}),
+            : switched
+              ? {}
+              : { [cleanupIssue]: "uncertain" as const }),
         ...(switched ? { branchSwitched: switched } : {}),
       };
     }
@@ -3312,6 +3345,8 @@ export class WorktreeManager {
             this.dependencyJobs.has(record.id))
         )
           throw new CleanupDeferred();
+        if (automaticBatch && status[cleanupIssue] === "uncertain")
+          throw new CleanupUncertain(status.error);
         if (!status.removable || this.dependencyJobs.has(record.id)) throw unsafe();
         if (status.missing) {
           if (
@@ -3463,27 +3498,17 @@ export class WorktreeManager {
         serverText("error.worktree.unregistered", { path }),
       );
     const headCommit = await commit(record.repo, `refs/heads/${record.branch}`);
-    const { total, commits } = await this.unmergedCommits(
-      record,
-      headCommit,
-      DISCARD_PREVIEW_LIMIT,
-    );
-    return { headCommit, total, commits };
-  }
-
-  private async unmergedCommits(
-    record: ManagedWorktree,
-    tip: string,
-    limit?: number,
-  ): Promise<{ total: number; commits: Array<{ hash: string; subject: string }> }> {
-    const range = [tip, "--not", `refs/heads/${record.target}`, "--"];
-    const total = Number((await git(record.repo, ["rev-list", "--count", ...range])).trim());
+    const target = await commit(record.repo, `refs/heads/${record.target}`);
+    const { hashes, confirmation } = await this.discardScope(record, headCommit, target);
     const commits = (
       await git(record.repo, [
         "log",
         "--format=%H%x1f%s%x1e",
-        ...(limit ? [`--max-count=${limit}`] : []),
-        ...range,
+        `--max-count=${DISCARD_PREVIEW_LIMIT}`,
+        headCommit,
+        "--not",
+        target,
+        "--",
       ])
     )
       .split("\x1e")
@@ -3493,7 +3518,27 @@ export class WorktreeManager {
         const [hash = "", subject = ""] = entry.split("\x1f");
         return { hash, subject };
       });
-    return { total, commits };
+    return { headCommit, total: hashes.length, commits, confirmation };
+  }
+
+  /**
+   * 丢弃会丢掉哪些提交，以及对应的确认凭据。只绑定实际范围，不绑定目标分支的提交号：
+   * 主分支照常前进、范围没变时，房主看过的确认仍然有效。
+   */
+  private async discardScope(
+    record: ManagedWorktree,
+    tip: string,
+    target: string,
+  ): Promise<{ hashes: string[]; confirmation: string }> {
+    const hashes = (await git(record.repo, ["rev-list", tip, "--not", target, "--"]))
+      .split("\n")
+      .filter(Boolean);
+    const confirmation = createHash("sha256")
+      .update(
+        JSON.stringify([record.id, record.branch, record.discardRevision ?? null, tip, hashes]),
+      )
+      .digest("hex");
+    return { hashes, confirmation };
   }
 
   /**
@@ -3506,6 +3551,7 @@ export class WorktreeManager {
       path: string;
       expectedCommit: string;
       by: string;
+      confirmation: string | undefined;
       expected?: ManagedWorktree;
       legacyCheckout?: string | undefined;
     },
@@ -3529,6 +3575,11 @@ export class WorktreeManager {
           "WORKTREE_UNSAFE",
           serverText("error.worktree.discardUnsafe", { path: record.path }),
         );
+      const changed = () =>
+        new HiveError(
+          "WORKTREE_UNSAFE",
+          serverText("error.worktree.discardChanged", { path: record.path }),
+        );
       return this.writing(record.id, async () => {
         if (input.expected && !isDeepStrictEqual(input.expected, record)) throw unsafe();
         const status = await this.status(record, repository.target);
@@ -3542,8 +3593,9 @@ export class WorktreeManager {
         )
           throw reviewLegacy(record);
         const tip = input.expectedCommit;
-        const { commits } = await this.unmergedCommits(record, tip);
-        const discarded = commits.map((item) => item.hash);
+        const target = await commit(record.repo, `refs/heads/${record.target}`);
+        const { hashes: discarded, confirmation } = await this.discardScope(record, tip, target);
+        if (input.confirmation !== confirmation) throw changed();
         const { operation, gitDir } = await this.identity(record);
         if (operation) throw operationInProgress(record.path, operation);
         const changes = await this.changes(record.path, false, true);
@@ -3559,40 +3611,71 @@ export class WorktreeManager {
           this.options.activeInvocations(record).length !== 0
         )
           throw unsafe();
-        delete record.pendingRemoval;
-        delete record.discardFailed;
-        record.phase = "removing";
-        this.save(record);
-        try {
-          // 不加 --force：目录里这时冒出改动，git 会拒绝，宁可不删
-          await git(record.repo, ["worktree", "remove", "--", record.path]);
-        } catch (error) {
-          if (this.stillRegistered(record)) {
-            record.phase = "error";
-            record.discardFailed = true;
-            this.save(record);
-          }
-          throw error;
-        }
-        let branchDeleted = false;
-        let branchError: string | undefined;
-        try {
-          if (
-            (await commit(record.repo, `refs/heads/${record.branch}`)) !== tip ||
-            !this.stillRegistered(record)
-          ) {
-            branchError = zhText(serverText("error.worktree.identity", { path: record.path }));
-          } else {
+        const deleteBranch = async (): Promise<{
+          branchDeleted: boolean;
+          branchError?: string;
+        }> => {
+          try {
+            if (
+              (await commit(record.repo, `refs/heads/${record.branch}`)) !== tip ||
+              !this.stillRegistered(record)
+            )
+              return {
+                branchDeleted: false,
+                branchError: zhText(serverText("error.worktree.identity", { path: record.path })),
+              };
             const deletion = await worktreeGit(record.repo, ["branch", "-D", "--", record.branch]);
-            branchDeleted = deletion.code === 0;
-            if (!branchDeleted)
-              branchError = zhText(
+            if (deletion.code === 0) return { branchDeleted: true };
+            return {
+              branchDeleted: false,
+              branchError: zhText(
                 serverText("error.worktree.branchRetained", { branch: record.branch }),
-              );
+              ),
+            };
+          } catch (error) {
+            return {
+              branchDeleted: false,
+              branchError: error instanceof Error ? error.message : String(error),
+            };
           }
-        } catch (error) {
-          branchError = error instanceof Error ? error.message : String(error);
-        }
+        };
+        // 核对范围之后主分支还可能回退，那样会多丢没预览过的提交。锁住它再删，锁不住就什么都不删。
+        let { branchDeleted, branchError } = await withVerifiedTarget(
+          record,
+          target,
+          async (held) => {
+            if (!held()) throw changed();
+            delete record.pendingRemoval;
+            delete record.discardFailed;
+            record.discardRevision = randomUUID();
+            record.phase = "removing";
+            this.save(record);
+            try {
+              // 不加 --force：目录里这时冒出改动，git 会拒绝，宁可不删
+              await git(record.repo, ["worktree", "remove", "--", record.path]);
+            } catch (error) {
+              if (this.stillRegistered(record)) {
+                record.phase = "error";
+                record.discardFailed = true;
+                this.save(record);
+              }
+              throw error;
+            }
+            return held() ? deleteBranch() : { branchDeleted: false, branchError: undefined };
+          },
+        ).catch((error: unknown) => {
+          throw error instanceof TargetUnavailable ? changed() : error;
+        });
+        // reftable 持锁时不能删任何分支。放开后确认主分支没动过，再删一次。
+        if (
+          !branchDeleted &&
+          (await commit(record.repo, `refs/heads/${record.target}`).catch(() => undefined)) ===
+            target
+        )
+          ({ branchDeleted, branchError } = await deleteBranch());
+        branchError ??= branchDeleted
+          ? undefined
+          : zhText(serverText("error.worktree.branchRetained", { branch: record.branch }));
         if (this.stillRegistered(record)) this.finishRemoval(record);
         this.options.audit?.(
           zhText(

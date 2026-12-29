@@ -2915,12 +2915,13 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.discardPreview(workspace, record.path);
       },
-      discard: async (roomId, id, headCommit, by, legacyCheckout) => {
+      discard: async (roomId, id, headCommit, by, legacyCheckout, confirmation) => {
         const { workspace, record } = roomWorktree(roomId, id);
         const result = await worktrees.discard(workspace, {
           path: record.path,
           expected: record,
           expectedCommit: headCommit,
+          confirmation,
           legacyCheckout,
           by,
         });

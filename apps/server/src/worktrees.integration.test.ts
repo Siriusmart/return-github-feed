@@ -1552,11 +1552,16 @@ describe("worktree MCP permissions and bindings", () => {
       expect(first.legacyCheckout).toBeTruthy();
       const remove = async (legacyCheckout?: string) => {
         const selection = { headCommit: first.headCommit, legacyCheckout };
+        const discardUrl = url + "/items/" + w.id + "/discard";
+        const { confirmation } = (await server.app.inject({ url: discardUrl, headers })).json();
         const result = await server.app.inject({
           method: "POST",
           headers,
-          url: action === "cleanup" ? url + "/cleanup" : url + "/items/" + w.id + "/discard",
-          payload: action === "cleanup" ? { items: [{ id: w.id, ...selection }] } : selection,
+          url: action === "cleanup" ? url + "/cleanup" : discardUrl,
+          payload:
+            action === "cleanup"
+              ? { items: [{ id: w.id, ...selection }] }
+              : { ...selection, confirmation },
         });
         if (action === "cleanup") return result.json().results[0].removed;
         expect([200, 409]).toContain(result.statusCode);
@@ -1737,7 +1742,7 @@ describe("worktree MCP permissions and bindings", () => {
       method: "POST",
       url,
       headers: ownerHeaders,
-      payload: { headCommit: item.headCommit },
+      payload: { headCommit: item.headCommit, confirmation: preview.json().confirmation },
     });
     expect(dirty.statusCode).toBe(409);
     expect(dirty.json().code).toBe("WORKTREE_UNSAFE");
@@ -1750,17 +1755,27 @@ describe("worktree MCP permissions and bindings", () => {
       method: "POST",
       url,
       headers: ownerHeaders,
-      payload: { headCommit: item.headCommit },
+      payload: { headCommit: item.headCommit, confirmation: preview.json().confirmation },
     });
     expect(stale.statusCode).toBe(409);
     expect(existsSync(worktree.path)).toBe(true);
     const latest = (await app.inject({ url, headers: ownerHeaders })).json();
     expect(latest.total).toBe(2);
-    const discarded = await app.inject({
+    // 升级前打开的页面不带确认凭据：不删，提示重新核对
+    const old = await app.inject({
       method: "POST",
       url,
       headers: ownerHeaders,
       payload: { headCommit: latest.headCommit },
+    });
+    expect(old.statusCode).toBe(409);
+    expect(old.json().error).toContain("重新点「丢弃并删除」");
+    expect(existsSync(worktree.path)).toBe(true);
+    const discarded = await app.inject({
+      method: "POST",
+      url,
+      headers: ownerHeaders,
+      payload: { headCommit: latest.headCommit, confirmation: latest.confirmation },
     });
     expect(discarded.statusCode).toBe(200);
     expect(discarded.json()).toMatchObject({

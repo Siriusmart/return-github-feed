@@ -29,7 +29,9 @@ function sameCheckout(previous: WorktreeStatus | undefined, current: WorktreeSta
     current &&
     previous.worktree.branch === current.worktree.branch &&
     previous.headCommit === current.headCommit &&
-    previous.legacyCheckout === current.legacyCheckout
+    previous.legacyCheckout === current.legacyCheckout &&
+    // 丢弃失败过一次，之前打开的确认框就作废，要重新核对提交。
+    previous.worktree.discardRevision === current.worktree.discardRevision
   );
 }
 
@@ -175,13 +177,8 @@ export function WorktreePanel({
     setResult(undefined);
     try {
       const response = item.legacyCheckout
-        ? await api.discardWorktree(
-            roomId,
-            item.worktree.id,
-            preview.headCommit,
-            item.legacyCheckout,
-          )
-        : await api.discardWorktree(roomId, item.worktree.id, preview.headCommit);
+        ? await api.discardWorktree(roomId, item.worktree.id, preview, item.legacyCheckout)
+        : await api.discardWorktree(roomId, item.worktree.id, preview);
       setResult(
         [
           t("已丢弃并删除 {0}，丢掉 {1} 个提交。", {

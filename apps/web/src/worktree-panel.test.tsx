@@ -68,6 +68,7 @@ const api = (canManage = true) => {
         hash: `${index}`.padStart(2, "0") + "e".repeat(38),
         subject: `commit ${index}`,
       })),
+      confirmation: "c".repeat(64),
     })),
     discardWorktree: vi.fn(async () => ({
       branchDeleted: true,
@@ -854,7 +855,11 @@ describe("WorktreePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "丢弃并删除" }));
     fireEvent.click(await screen.findByRole("button", { name: "确认丢弃并删除" }));
     await waitFor(() =>
-      expect(client.discardWorktree).toHaveBeenCalledWith("general", "rebased", "d".repeat(40)),
+      expect(client.discardWorktree).toHaveBeenCalledWith(
+        "general",
+        "rebased",
+        expect.objectContaining({ headCommit: "d".repeat(40), confirmation: "c".repeat(64) }),
+      ),
     );
     await screen.findByText("已丢弃并删除 feat/rebased，丢掉 22 个提交。");
     await waitFor(() => expect(screen.queryByText("feat/rebased")).toBeNull());
@@ -895,7 +900,12 @@ describe("WorktreePanel", () => {
           await new Promise<void>((resolve) => {
             release = resolve;
           });
-          return { headCommit: "d".repeat(40), total: 0, commits: [] };
+          return {
+            headCommit: "d".repeat(40),
+            total: 0,
+            commits: [],
+            confirmation: "c".repeat(64),
+          };
         });
       }
       render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
@@ -916,12 +926,44 @@ describe("WorktreePanel", () => {
       expect(client.discardWorktree).toHaveBeenCalledWith(
         "general",
         "legacy",
-        "d".repeat(40),
+        expect.objectContaining({ headCommit: "d".repeat(40), confirmation: "c".repeat(64) }),
         "2".repeat(64),
       );
       await screen.findByText("已丢弃并删除 feat/legacy，丢掉 22 个提交。");
     },
   );
+
+  it("closes an open discard confirmation once another window's discard failed", async () => {
+    const client = api();
+    const unmerged = { ...row("rebased", false), dirty: false, merged: false, discardable: true };
+    const inventory = { worktrees: [unmerged], autoCleanup: false, cleanupBatch: null };
+    client.worktrees.mockResolvedValue(inventory);
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
+    await screen.findByText("确认丢弃 feat/rebased？");
+    // 普通刷新、内容没变：确认框留着
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(client.worktrees).toHaveBeenCalledTimes(2));
+    await screen.findByText("确认丢弃 feat/rebased？");
+    client.worktrees.mockResolvedValue({
+      ...inventory,
+      worktrees: [
+        {
+          ...unmerged,
+          worktree: {
+            ...unmerged.worktree,
+            phase: "error" as const,
+            discardFailed: true as const,
+            discardRevision: "7c1c1d5e-3f0b-4a53-9f0e-0d6f3c1b2a11",
+          },
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(screen.queryByText("确认丢弃 feat/rebased？")).toBeNull());
+    expect(client.discardWorktree).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "丢弃并删除" })).toBeTruthy();
+  });
 
   it("requests a fresh worktree scan only when clicking manual refresh", async () => {
     const client = api();

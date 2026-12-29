@@ -284,6 +284,10 @@ export const serverTexts = {
     zh: "不能丢弃这个任务目录：已合入的请用普通清理；有改动、未跟踪/忽略文件、任务占用，或分支在你确认后又有了新提交，都不删。{path}",
     en: "Cannot discard this worktree: use normal cleanup if it is merged; it is kept when it has changes, untracked/ignored files, active tasks, or new commits since you confirmed. {path}",
   },
+  "error.worktree.discardChanged": {
+    zh: "没有丢弃：你确认之后，要丢弃的提交有变化、主分支正被改动，或者上次丢弃没有完成。请刷新后重新点「丢弃并删除」，核对提交再确认。{path}",
+    en: 'Nothing was discarded: since you confirmed, the commits to discard changed, the main branch was being updated, or an earlier discard did not finish. Refresh, choose "Discard and delete" again and review the commits. {path}',
+  },
   "worktree.discarded": {
     zh: "{by} 丢弃并删除了未合入的任务目录 {path}（分支 {branch}，丢弃 {count} 个提交）",
     en: {
