@@ -4587,6 +4587,7 @@ async function configureApp(
       );
       return true;
     }
+    if (askOnFinish(agent, invocation, reply)) return true;
     const stopping = invocation.status === "cancelling";
     emitInvocation(
       database.updateInvocation(invocation.id, {
@@ -5400,7 +5401,8 @@ async function configureApp(
     invocation: Invocation,
     message: ChatMessage,
     question: string,
-    reply?: ChatMessage,
+    /** 这一轮已经结束：立刻点选也应续到下一轮，不能把回答插回正在收尾的旧一轮 */
+    ended?: { replyMessageId?: string },
   ) {
     return database.updateInvocation(invocation.id, {
       status: "waiting_human",
@@ -5410,8 +5412,7 @@ async function configureApp(
       detail: serverText("invocation.waitingAnswer", {
         question: question.replace(/\s+/g, " ").slice(0, 440),
       }),
-      // 正文已交付，立刻点选也应续到下一轮，不能把回答插回正在收尾的旧一轮。
-      ...(reply ? { replyMessageId: reply.id, finishedAt: message.createdAt } : {}),
+      ...(ended ? { ...ended, finishedAt: message.createdAt } : {}),
     });
   }
 
@@ -5438,9 +5439,42 @@ async function configureApp(
       if (!reply.created || !card.created)
         throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
       if (source.id !== invocation.id) database.retireDeferredQuestion(source, draft.id);
-      const waiting = waitForAnswer(invocation, card.message, draft.question, reply.message);
+      const waiting = waitForAnswer(invocation, card.message, draft.question, {
+        replyMessageId: reply.message.id,
+      });
       return { reply, card, waiting };
     })();
+  }
+
+  /**
+   * 任务正常结束时兜底：旧 Bridge 的回复不走上面的成对交付，分析也可能只用进度或工具发过、最后静默。
+   * 登记的提问这时还没发出，就直接发卡等人回答，不随任务结束丢掉。已撤回、停止、被人收起的不补。
+   */
+  function askOnFinish(
+    agent: Participant,
+    invocation: Invocation,
+    reply?: ChatMessage,
+  ): Invocation | undefined {
+    const draft = database.deferredQuestion(invocation);
+    const trigger = draft && database.getMessage(invocation.messageId);
+    if (!trigger || trigger.deletedAt || invocation.resolution?.kind === "dismissed") return;
+    const { card, waiting } = database.connection().transaction(() => {
+      const card = database.createMessage(agent, {
+        ...questionInput(invocation, draft),
+        reservedQuestionId: draft.id,
+        skipRateLimit: true,
+        ...(reply ? { replyToMessageId: reply.id } : {}),
+      });
+      const waiting = waitForAnswer(
+        invocation,
+        card.message,
+        draft.question,
+        reply ? { replyMessageId: reply.id } : {},
+      );
+      return { card, waiting };
+    })();
+    publishMessage(agent, card);
+    return emitInvocation(waiting);
   }
 
   /** 回答已收回的提问（点选、手打回复、IM 里作答）一律拒，说清是谁收回的、为什么 */
@@ -8405,6 +8439,11 @@ async function configureApp(
       );
       return;
     }
+    if (
+      report.status === "completed" &&
+      askOnFinish(agent, invocation, replyMessageId ? reported : undefined)
+    )
+      return;
     const finished = database.updateInvocation(invocation.id, {
       status: invocation.status === "cancelling" ? "cancelled" : report.status,
       finishedAt: now,
@@ -11501,7 +11540,7 @@ async function configureApp(
           !isCurrentQuestion(question, task)
         )
           return undefined;
-        // 仅服务端成对写入的提问可关联前面的答复。旧卡的 Bridge 上报仍须晚于提问。
+        // 仅服务端发卡时写明了答复的提问可关联前面的答复。旧卡的 Bridge 上报仍须晚于提问。
         const reply = database.getMessage(task.replyMessageId);
         if (
           !reply ||
@@ -11511,7 +11550,6 @@ async function configureApp(
           reply.sessionId !== question.sessionId ||
           (reply.seq <= question.seq &&
             (question.replyToMessageId !== reply.id ||
-              reply.parentMessageId !== question.parentMessageId ||
               reply.seq < database.currentTopicSeq(participant.roomId, scope))) ||
           reply.createdAt > task.finishedAt ||
           reply.senderId !== question.senderId ||
@@ -11562,7 +11600,7 @@ async function configureApp(
         const sent = database.findMessageByClientId(participant.id, input.clientMessageId);
         if (sent && trigger && sent.sessionId !== sessionId)
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
-        // 提问卡只跟着最终回复发出。分析改用这个工具发、最后静默，登记的提问会不声不响地丢掉
+        // 提问卡跟在最终回复后面。分析改用这个工具发，中间隔着别的消息，人看到卡片时要往回翻
         if (!sent && !progress) {
           for (const invocation of batch ?? []) {
             const draft = database.deferredQuestion(invocation);
