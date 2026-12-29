@@ -77,6 +77,22 @@ describe("resolveCodexConfig", () => {
     expect(resolveCodexConfig({ home, systemDir, env, cwd }).model).toBe("managed");
   });
 
+  it("checks trust for each project layer when the repository and a subdirectory disagree", () => {
+    const { home, systemDir, repo, cwd, env } = fixture();
+    const user = path.join(home, ".codex", "config.toml");
+    write(path.join(repo, ".codex", "config.toml"), 'model = "repo-model"\n');
+    write(path.join(cwd, ".codex", "config.toml"), 'model = "local-model"\n');
+    const trust = (dir: string, level: string) =>
+      `[projects.${JSON.stringify(dir)}]\ntrust_level = "${level}"\n`;
+    const read = () => resolveCodexConfig({ home, systemDir, env, cwd }).model;
+    write(user, GATEWAY + trust(repo, "trusted") + trust(cwd, "untrusted"));
+    expect(read()).toBe("repo-model");
+    write(user, GATEWAY + trust(cwd, "trusted"));
+    expect(read()).toBe("local-model");
+    write(path.join(cwd, ".codex", "config.toml"), 'model_reasoning_effort = "high"\n');
+    expect(read()).toBe("gpt-6.1-sol");
+  });
+
   it("ignores project config when the project is not trusted", () => {
     const { home, systemDir, repo, cwd, env } = fixture();
     write(path.join(home, ".codex", "config.toml"), GATEWAY);
@@ -209,7 +225,17 @@ describe("listModels codex", () => {
     codexHome: "/nonexistent",
     provider: { base_url: "https://gw.example.com/v1", experimental_bearer_token: KEY },
   });
-  const efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const efforts = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+  ];
 
   it("lists the gateway's models sorted, with efforts from model/list and the configured default", async () => {
     const fetchImpl = vi.fn(async () =>
@@ -248,7 +274,58 @@ describe("listModels codex", () => {
       listCodex: async () => catalog,
       fetch: async () => json({ data: [{ id: "gpt-a" }] }),
     });
-    expect(result.models).toEqual([{ id: "gpt-6.1-sol", isDefault: true }, { id: "gpt-a" }]);
+    expect(result.models).toEqual([
+      expect.objectContaining({ id: "gpt-6.1-sol", isDefault: true, efforts: ["low", "high"] }),
+      { id: "gpt-a" },
+    ]);
+  });
+
+  it.each([true, false])(
+    "keeps the implicit CLI default and its levels even if absent from the gateway (listed: %s)",
+    async (listed) => {
+      const { providerId, provider, codexHome } = gatewayConfig();
+      const result = await listModels({
+        provider: "codex",
+        codexConfig: () => ({ providerId, provider, codexHome }),
+        listCodex: async () => ({
+          data: [
+            { model: "astra", supportedReasoningEfforts: [{ reasoningEffort: "ultra" }] },
+            {
+              model: "gpt-5.5",
+              isDefault: true,
+              defaultReasoningEffort: "high",
+              supportedReasoningEfforts: [
+                { reasoningEffort: "high" },
+                { reasoningEffort: "xhigh" },
+              ],
+            },
+            { model: "other" },
+          ],
+        }),
+        fetch: async () =>
+          json({ data: listed ? [{ id: "astra" }, { id: "gpt-5.5" }] : [{ id: "astra" }] }),
+      });
+      expect(result.models).toHaveLength(2);
+      expect(result.models.filter((model) => model.isDefault)).toEqual([
+        { id: "gpt-5.5", isDefault: true, defaultEffort: "high", efforts: ["high", "xhigh"] },
+      ]);
+      expect(result.models.find((model) => model.id === "astra")?.efforts).toEqual(["ultra"]);
+    },
+  );
+
+  it("keeps gateway models but reports unavailable effort metadata when model/list times out", async () => {
+    const result = await listModels({
+      provider: "codex",
+      codexConfig: gatewayConfig,
+      listCodex: async () => {
+        throw new Error("model/list timed out");
+      },
+      fetch: async () => json({ data: [{ id: "gpt-6.1-sol" }, { id: "custom" }] }),
+    });
+    expect(result.source).toBe("runtime");
+    expect(result.models).toEqual([{ id: "custom" }, { id: "gpt-6.1-sol", isDefault: true }]);
+    expect(result.error).toContain("model/list");
+    expect(JSON.stringify(result)).not.toContain(KEY);
   });
 
   it("falls back to model/list with the reason when the gateway fails, still showing the configured model", async () => {

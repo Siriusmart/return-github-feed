@@ -319,6 +319,18 @@
 .launch-comparison {
   display: none;
 }
+.launch-model-summary {
+  display: grid;
+  gap: 2px;
+}
+.launch-model-summary > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.launch-model-summary small {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
 .local-launch-result.running .launch-state {
   color: var(--success);
 }
@@ -380,7 +392,8 @@
   align-items: start;
   gap: 16px;
 }
-.launch-fields > :nth-child(5):last-child,
+.launch-fields:has(> .launch-effort:nth-child(5)) > :nth-child(3),
+.launch-fields > :nth-child(5):last-child:not(.launch-effort),
 .launch-fields:not(:has(> :nth-child(4))) > :first-child {
   grid-column: 1/-1;
 }
@@ -403,6 +416,10 @@
 .launch-model-reset {
   color: var(--text-secondary);
   font-size: var(--text-xs);
+}
+.launch-effort .effort-picker {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
 }
 .launch-editor .openclaw-access-note {
   margin: 0;

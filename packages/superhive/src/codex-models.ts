@@ -132,22 +132,20 @@ function mainRepoRoot(root: string): string | undefined {
   return index >= 0 ? gitdir.slice(0, index) : undefined;
 }
 
-function trusted(projects: unknown, dirs: Array<string | undefined>): boolean {
-  if (!isTable(projects)) return false;
-  return dirs.some((dir) => {
-    const entry = dir ? projects[dir] : undefined;
-    return isTable(entry) && entry.trust_level === "trusted";
-  });
-}
-
 /** 项目里要加载的 .codex/config.toml：从项目根到工作目录，越靠近工作目录越优先 */
 function projectLayers(cwd: string, projects: unknown, skip: string): string[] {
+  if (!isTable(projects)) return [];
   const dir = path.resolve(cwd);
   const root = projectRoot(dir);
-  if (!trusted(projects, [dir, root, root ? mainRepoRoot(root) : undefined])) return [];
+  // 每个目录单独判断，不能让子目录的信任覆盖仓库，也不能忽略子目录明确的不信任。
+  const trust = (at: string | undefined) => {
+    const entry = at && projects[at];
+    return isTable(entry) ? entry.trust_level : undefined;
+  };
+  const repoTrust = trust(root) ?? (root && trust(mainRepoRoot(root)));
   const dirs: string[] = [];
   for (let at = dir; ; at = path.dirname(at)) {
-    dirs.unshift(at);
+    if ((trust(at) ?? repoTrust) === "trusted") dirs.unshift(at);
     if (!root || at === root || path.dirname(at) === at) break;
   }
   return dirs

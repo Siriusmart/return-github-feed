@@ -19,6 +19,7 @@ import { z } from "zod";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   agentRoomScopeSchema,
+  agentJoinsRoom,
   type AgentRoomScope,
   type LocalAgent,
   removeAgentMemberRequestSchema,
@@ -48,6 +49,7 @@ import {
   type RemoteAgentState,
   resumeCommand,
   roomClearRequestSchema,
+  roomIdSchema,
   roomDeleteRequestSchema,
   roomAttachmentQuotaRequestSchema,
   roomAttachmentPreviewRequestSchema,
@@ -172,6 +174,7 @@ const ERROR_STATUS: Record<string, number> = {
   LOCAL_AGENT_MCP_LIST_FAILED: 502,
   LOCAL_AGENT_BUSY: 409,
   LOCAL_AGENT_CONFIG_CHANGED: 409,
+  LOCAL_AGENT_MODEL_CHANGED: 409,
   RUNTIME_CREDENTIALS_NOT_EDITABLE: 409,
   RUNTIME_CREDENTIALS_UNREADABLE: 409,
   RUNTIME_CREDENTIALS_WRITE_FAILED: 500,
@@ -1471,6 +1474,7 @@ export function registerLocalAgentRoutes(
         input.data.profileId,
         input.data.refresh,
         input.data.cwd,
+        input.data.roomId ? rooms.roomWorkspace?.(input.data.roomId) : undefined,
       );
     } catch (error) {
       return fail(reply, error);
@@ -1508,7 +1512,13 @@ export function registerLocalAgentRoutes(
             roomIdentity.ownerName,
           );
       }
-      const agent = supervisor!.create(parsed.data);
+      const { previewRoomId, roomScope } = parsed.data;
+      if (previewRoomId && !agentJoinsRoom(roomScope, previewRoomId))
+        throw new HiveError("MEMBER_NOT_FOUND", serverText("error.member.notFound"));
+      const agent = supervisor!.create(
+        parsed.data,
+        previewRoomId ? rooms.roomWorkspace?.(previewRoomId) : undefined,
+      );
       if (roomIdentity) rooms.members?.agentAppearanceChanged?.(agent.name);
       audit(
         request,
@@ -1677,13 +1687,23 @@ export function registerLocalAgentRoutes(
   );
 
   /** 运行时能用的模型：Agent 设置里选模型、失败任务上「换个模型重试」用；?refresh=1 重新拉 */
-  app.get<{ Params: { id: string }; Querystring: { refresh?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { refresh?: string; roomId?: string } }>(
     "/api/local/agents/:id/models",
     async (request, reply) => {
-      const caller = authorize(request, reply);
-      if (!caller) return reply;
+      if (!authorize(request, reply)) return reply;
+      const room = roomIdSchema.optional().safeParse(request.query.roomId);
+      if (!room.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
-        return await supervisor!.models(request.params.id, request.query.refresh === "1");
+        const { id } = request.params;
+        if (room.data && !agentJoinsRoom(supervisor!.get(id).roomScope, room.data))
+          throw new HiveError("MEMBER_NOT_FOUND", serverText("error.member.notFound"));
+        // 子会话和主对话共用房间配置。只读服务器绑定的工作区，不使用客户端指定的路径。
+        return await supervisor!.models(
+          id,
+          request.query.refresh === "1",
+          room.data ? rooms.roomWorkspace?.(room.data) : undefined,
+        );
       } catch (error) {
         return fail(reply, error);
       }

@@ -312,6 +312,9 @@ export type LocalAgentsState = {
   updateSettings(
     id: string,
     settings: {
+      expectedModel?: string | null;
+      expectedDefaultModel?: string | null;
+      expectedEffort?: string | null;
       profileId?: string;
       profileRevision?: string;
       hiveTools?: "full" | "compact";
@@ -328,8 +331,8 @@ export type LocalAgentsState = {
   ): Promise<LocalAgent>;
   /** 改名：它手上有任务时 Server 拒绝；改好后用新名字重启 */
   rename(id: string, name: string): Promise<LocalAgent>;
-  /** 这个 Agent 的运行时能用的模型；refresh 时让 Server 重新拉 */
-  models(id: string, refresh?: boolean): Promise<LocalAgentModelsResponse>;
+  /** 成员设置按自己的目录列模型；重试时传原调用的房间，由 Server 解析工作区。 */
+  models(id: string, refresh?: boolean, roomId?: string): Promise<LocalAgentModelsResponse>;
   /** 房主自己用 hive join 接进来的 Agent：网页上设的模型、思考强度，它在不在线、Bridge 认不认 */
   remoteAgent(roomId: string, name: string): Promise<RemoteAgentState>;
   /** 改它的模型、思考强度：Server 存下、推给它的 Bridge，下一轮起生效 */
@@ -434,11 +437,12 @@ export type LocalAgentsState = {
   ): Promise<RuntimeCredentialsWithAgents>;
   /** 本机：Agent CLI 的配置面板（附加项、行为、MCP、提示词、原始文件） */
   runtimeConfig(provider: RuntimeCredentialProvider): Promise<RuntimeConfigResult>;
-  /** 本机：这个运行时按全局配置能选的模型（「接入」里的模型下拉）；refresh 让 Server 重新拉 */
+  /** 接入时按指定房间预览，cwd 仍为成员自己的工作目录。 */
   launchModels(
     provider: LocalAgentProvider,
     profileId?: string,
     cwd?: string,
+    roomId?: string,
   ): Promise<LocalAgentModelsResponse>;
   setHiveDefault(profileId: string): Promise<RuntimeProfilesResult>;
   runtimeModels(
@@ -448,6 +452,7 @@ export type LocalAgentsState = {
   updateRuntimeFields(
     provider: RuntimeCredentialProvider,
     values: Record<string, string | boolean | null>,
+    expectedModel?: string | null,
   ): Promise<RuntimeConfigResult>;
   putRuntimeMcp(
     provider: RuntimeCredentialProvider,
@@ -1220,9 +1225,12 @@ export function useLocalAgents(
   );
 
   const models = useCallback(
-    async (id: string, refresh = false) => {
+    async (id: string, refresh = false, roomId?: string) => {
+      const query = new URLSearchParams();
+      if (refresh) query.set("refresh", "1");
+      if (roomId) query.set("roomId", roomId);
       const response = await request(
-        `/api/local/agents/${id}/models${refresh ? "?refresh=1" : ""}`,
+        `/api/local/agents/${id}/models${refresh || roomId ? "?" + query : ""}`,
       );
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },
@@ -1269,24 +1277,8 @@ export function useLocalAgents(
     [request, applyAgent],
   );
 
-  const updateSettings = useCallback(
-    async (
-      id: string,
-      settings: {
-        profileId?: string;
-        profileRevision?: string;
-        hiveTools?: "full" | "compact";
-        mcpDisabled?: string[];
-        autoSteer?: boolean;
-        model?: string | null;
-        effort?: string | null;
-        compactWindow?: ClaudeCompactWindow | null;
-        cacheTtl?: ClaudeCacheTtl | null;
-        access?: LocalAgent["access"];
-        cwd?: string;
-        avatar?: AgentAvatar | null;
-      },
-    ) => {
+  const updateSettings = useCallback<LocalAgentsState["updateSettings"]>(
+    async (id, settings) => {
       const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/settings`, {
         method: "PUT",
@@ -1781,10 +1773,10 @@ export function useLocalAgents(
     [configRequest],
   );
   const launchModels = useCallback(
-    async (provider: LocalAgentProvider, profileId?: string, cwd?: string) => {
+    async (provider: LocalAgentProvider, profileId?: string, cwd?: string, roomId?: string) => {
       const response = await request("/api/local/launch-models", {
         method: "POST",
-        body: JSON.stringify({ provider, profileId, cwd }),
+        body: JSON.stringify({ provider, profileId, cwd, roomId }),
       });
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },
@@ -1800,8 +1792,15 @@ export function useLocalAgents(
     [request],
   );
   const updateRuntimeFields = useCallback(
-    (provider: RuntimeCredentialProvider, values: Record<string, string | boolean | null>) =>
-      configRequest(`${provider}/fields`, { method: "PUT", body: JSON.stringify({ values }) }),
+    (
+      provider: RuntimeCredentialProvider,
+      values: Record<string, string | boolean | null>,
+      expectedModel?: string | null,
+    ) =>
+      configRequest(`${provider}/fields`, {
+        method: "PUT",
+        body: JSON.stringify({ values, expectedModel }),
+      }),
     [configRequest],
   );
   const putRuntimeMcp = useCallback(

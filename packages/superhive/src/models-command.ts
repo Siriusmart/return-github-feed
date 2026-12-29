@@ -110,7 +110,7 @@ export type ModelList = {
   models: ModelEntry[];
   /** 运行时接受的全部思考强度；空数组表示不支持按 Agent 切换（与 @superhive/protocol 的 RUNTIME_REASONING_EFFORTS 一致） */
   efforts: string[];
-  /** 拉取失败的原因（这时 models 是常用选项） */
+  /** 拉取失败的原因；Codex 网关能列模型但 model/list 不可用时仍保留网关列表。 */
   error?: string;
   /**
    * 为什么只给常用选项（不算失败）：oauth=Claude 用账号登录、没有 API key；cloud=走 Bedrock / Vertex 等云平台；
@@ -183,7 +183,7 @@ const PRESETS: Partial<Record<ModelProvider, ModelEntry[]>> = {
  */
 export const RUNTIME_EFFORTS: Partial<Record<ModelProvider, string[]>> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
-  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   copilot: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
   agy: ["none", "low", "medium", "high", "xhigh", "max"],
@@ -767,11 +767,15 @@ function entry(id: string, label?: string, isDefault?: boolean): ModelEntry {
   };
 }
 
-function withEfforts(model: ModelEntry, efforts: string[], defaultEffort?: string): ModelEntry {
-  const list = [...new Set(efforts)];
+function withEfforts(
+  model: ModelEntry,
+  efforts: string[] | undefined,
+  defaultEffort?: string,
+): ModelEntry {
   return {
     ...model,
-    ...(list.length ? { efforts: list } : {}),
+    // 显式空列表表示不能调，只有缺少信息时才回退到运行时的通用档位。
+    ...(efforts ? { efforts: [...new Set(efforts)] } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
   };
 }
@@ -788,12 +792,12 @@ function parseCodex(result: unknown): ModelEntry[] {
   return data.flatMap((item) => {
     const id = text(item?.model) ?? text(item?.id);
     if (!id || item.hidden === true) return [];
-    const efforts = (
-      Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : []
-    ).flatMap((option: { reasoningEffort?: unknown } | null) => {
-      const effort = text(option?.reasoningEffort);
-      return effort ? [effort] : [];
-    });
+    const efforts = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts.flatMap((option: { reasoningEffort?: unknown } | null) => {
+          const effort = text(option?.reasoningEffort);
+          return effort ? [effort] : [];
+        })
+      : undefined;
     return [
       withEfforts(
         entry(id, text(item.displayName), item.isDefault === true),
@@ -1140,17 +1144,23 @@ async function listCodex(
     catalog,
   ]);
   const known = listed.status === "fulfilled" ? listed.value : undefined;
-  const model = config?.model;
+  // 未显式指定时，CLI 的默认模型仍然决定首轮可用的档位，即使网关列表没有它。
+  const model = config?.model ?? known?.find((item) => item.isDefault)?.id;
   if (fetched.status === "fulfilled" && fetched.value) {
     const byId = new Map((known ?? []).map((entry) => [entry.id, entry]));
     const models = fetched.value
       .map((id) => byId.get(id) ?? entry(id))
       .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+    // 网关没列出配置里的默认模型时，也要带上 CLI 已知的档位。
+    if (model && !models.some((item) => item.id === model) && byId.has(model))
+      models.unshift(byId.get(model)!);
     return {
       provider: "codex",
       source: "runtime",
       models: withCodexDefault(unique(models), model),
       efforts,
+      // 列表可用，但不能缓存为完整结果或丢掉上次已知的模型限制。
+      ...(listed.status === "rejected" ? { error: "Codex model/list failed" } : {}),
     };
   }
   if (fetched.status === "rejected") gatewayError = errorText(fetched.reason);
@@ -1247,7 +1257,7 @@ export function parseGrokInitialize(result: unknown): { models: ModelEntry[]; lo
     models.push({
       ...entry(id, text(item?.name), id === current),
       ...(text(item?.description) ? { description: text(item?.description)! } : {}),
-      ...(efforts.length ? { efforts } : {}),
+      ...(Array.isArray(item?._meta?.reasoningEfforts) ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
       ...(typeof context === "number" && context > 0 ? { contextWindow: context } : {}),
     });
@@ -1337,7 +1347,12 @@ export async function modelsCommand(argv: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  if (result.error) console.log(`拉取模型列表失败：${result.error}`);
+  if (result.error)
+    console.log(
+      result.source === "runtime"
+        ? `未能读取模型的思考强度：${result.error}`
+        : `拉取模型列表失败：${result.error}`,
+    );
   if (result.presetReason === "oauth")
     console.log("（Claude 用账号登录、没有 API key，列不出完整列表，以下是常用选项，也可以手填）");
   else if (result.presetReason === "cloud")

@@ -8,7 +8,12 @@ import {
   type LocalAgentModelsResponse,
 } from "@superhive/protocol";
 import { t } from "./i18n";
-import { SELECT_FILTER_THRESHOLD, Select, type SelectOption } from "./select";
+import {
+  FILTER_PANEL_MAX_HEIGHT,
+  SELECT_FILTER_THRESHOLD,
+  Select,
+  type SelectOption,
+} from "./select";
 import { Button, IconButton } from "./button";
 import { ControlRow } from "./control-row";
 import { Input } from "./input";
@@ -72,6 +77,36 @@ export function ModelPicker({
   const listed = value === "" || legacy || models.some((model) => model.id === value);
   // 人点了「手动输入」；列表到了以后当前值不在列表里也按手填显示
   const [custom, setCustom] = useState(false);
+  // 自动出现的输入框也要等回车或失焦才收起。清空、匹配列表或刷新都可能发生在编辑途中。
+  const [typing, setTyping] = useState<false | "focused" | "leaving">(false);
+  // 收起输入框，下面的内容会上移。失焦多半是正按着下面的按钮，松手前就收起，按钮挪走，这次点击就落空了，
+  // 所以等点按结束再收。触屏是抬手以后才失焦，click 紧跟着到，也要晚一拍。
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (!typing) return;
+    let timer: number | undefined;
+    const collapse = () => {
+      if (typing === "leaving") timer = window.setTimeout(() => setTyping(false));
+    };
+    const press = () => {
+      pressed.current = true;
+    };
+    const release = () => {
+      pressed.current = false;
+      collapse();
+    };
+    if (typing === "focused") pressed.current = false;
+    if (!pressed.current) collapse();
+    window.addEventListener("pointerdown", press, true);
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointerdown", press, true);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+    };
+  }, [typing]);
   const runtimeDefault = models.find((model) => model.isDefault);
   const options: SelectOption[] = [
     ...(allowDefault
@@ -121,7 +156,7 @@ export function ModelPicker({
     </p>
   ) : null;
   // 选项多：用带过滤框的面板，手填也在过滤框里（过滤不到时「使用『xxx』」），不再另给输入框
-  if (data && options.length > SELECT_FILTER_THRESHOLD) {
+  if (!typing && data && options.length > SELECT_FILTER_THRESHOLD) {
     return (
       <div className="model-picker">
         <ControlRow>
@@ -162,6 +197,7 @@ export function ModelPicker({
     !data && !showValueWhileLoading && !options.some((option) => option.value === value);
   // 没有可选的（拉不到、不是本机 Agent）又不能选默认：直接给手填框
   const editing =
+    typing ||
     custom ||
     (data !== undefined && !listed) ||
     (data !== undefined && models.length === 0 && !allowDefault);
@@ -179,6 +215,7 @@ export function ModelPicker({
           filter={false}
           placeholder={data ? t("选择模型") : t("正在读取模型列表…")}
           onChange={(next) => {
+            setTyping(false);
             if (next === CUSTOM) {
               setCustom(true);
               return;
@@ -202,11 +239,19 @@ export function ModelPicker({
           autoComplete="off"
           placeholder={t("模型名，例如 {0}", { 0: models[0]?.id ?? "gpt-5" })}
           aria-label={t("模型名")}
-          onChange={(event) => onChange(event.target.value)}
-          onBlur={() => onCommit?.(value)}
+          onFocus={() => setTyping("focused")}
+          onChange={(event) => {
+            setTyping("focused");
+            onChange(event.target.value);
+          }}
+          onBlur={() => {
+            setTyping("leaving");
+            onCommit?.(value);
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault();
+              setTyping(false);
               onCommit?.(value);
             }
           }}
@@ -234,7 +279,12 @@ function currentDefaultName(id: string, data: LocalAgentModelsResponse | undefin
 /** 列表从哪来：拉取失败的原因，或者为什么只有常用选项；从运行时拉到的完整列表不提示 */
 export function ModelListHint({ data }: { data: LocalAgentModelsResponse }) {
   let text: string | undefined;
-  if (data.error)
+  if (data.configurationChanged) text = t("模型配置已变更，请刷新模型列表后再选择思考强度。");
+  else if (data.defaultModelUnknown && data.cliEffort?.problems?.length)
+    text = t("无法读取文件（{0}）", { 0: data.cliEffort.problems[0]! });
+  else if (data.error && data.source === "runtime")
+    text = t("已读取网关模型，但未能更新每个模型的思考强度。请刷新列表。");
+  else if (data.error)
     text =
       data.models.length > 0
         ? t("没能拉到完整的模型列表（{0}），下面是常用选项，也可以手动输入。", { 0: data.error })
@@ -267,6 +317,7 @@ export function formatContext(tokens: number): string {
 
 /** 档位的显示名；运行时报出不认识的档位就原样显示 */
 export function effortLabel(effort: string): string {
+  if (effort === "ultra") return "Ultra";
   const names: Record<string, string> = {
     off: t("关闭思考"),
     none: t("不思考"),
@@ -276,10 +327,80 @@ export function effortLabel(effort: string): string {
     high: t("高"),
     xhigh: t("很高"),
     max: t("最高"),
+    persistent: t("持续推理"),
     auto: t("自动"),
   };
   const name = names[effort];
   return name ? `${name} · ${effort}` : effort;
+}
+
+/** 没选模型时优先用这次读到的 CLI 配置，缓存列表的默认标记可能已经过时。 */
+export function effortModelId(data: LocalAgentModelsResponse | undefined, model: string): string {
+  return (
+    model.trim() || data?.cliEffort?.defaultModel || data?.models.find((m) => m.isDefault)?.id || ""
+  );
+}
+
+/** 同一来源刷新失败时保留已知档位，避免把失败时的通用预设当成模型实际支持的全部选项。 */
+export function preserveModelEfforts(
+  previous: LocalAgentModelsResponse | undefined,
+  next: LocalAgentModelsResponse,
+): LocalAgentModelsResponse {
+  if (next.error === undefined || next.configurationChanged) return next;
+  // 网关只返回模型名或 CLI 明确清空了默认模型时，旧档位只能按模型 ID 复用。
+  // 普通断网没有新的配置信息，保留上次的校验状态。
+  const currentDefault = effortModelId(next, "");
+  const unknown =
+    !currentDefault &&
+    (next.defaultModelUnknown ||
+      previous?.defaultModelUnknown ||
+      (next.models.length > 0 &&
+        (next.source === "runtime" || next.cliEffort?.fallback === "model")));
+  if (unknown) next = { ...next, defaultModelUnknown: true };
+  if (!previous) return next;
+  // 服务端已确认配置变动。后续断网也不能重新启用失效的默认模型和通用档位。
+  if (previous.configurationChanged) return effortChoices(next, "").perModel ? next : previous;
+  // 纯断网只有新的报错，没有模型信息。尤其不能把网关只返回名称的部分结果
+  // 改成通用 preset，否则会误以为默认模型支持所有档位。
+  if (
+    previous.error !== undefined &&
+    !next.models.length &&
+    !next.cliEffort &&
+    !next.defaultModelUnknown &&
+    next.configuredModel === undefined
+  )
+    return { ...previous, error: next.error };
+  const defaultModel = unknown ? "" : currentDefault || effortModelId(previous, "");
+  // isDefault 可能仅来自模型目录。提交时要区分 CLI 未指定模型和显式配置了同名模型。
+  const cliEffort =
+    next.cliEffort ??
+    (previous.cliEffort?.defaultModel && previous.cliEffort.defaultModel !== defaultModel
+      ? { ...previous.cliEffort, defaultModel: undefined }
+      : previous.cliEffort);
+  // 带错误的列表也可能有新数据。明确返回的空数组表示不能调档，不能拿旧值盖掉。
+  const models = new Map(next.models.map((item) => [item.id, item]));
+  for (const known of previous.models) {
+    const item = models.get(known.id);
+    if (!item) {
+      if (!next.models.length || known.efforts || known.id === defaultModel)
+        models.set(known.id, known);
+    } else if (!item.efforts && known.efforts) {
+      models.set(item.id, {
+        ...item,
+        efforts: known.efforts,
+        ...(known.defaultEffort && !item.defaultEffort && { defaultEffort: known.defaultEffort }),
+      });
+    }
+  }
+  return {
+    ...next,
+    models: Array.from(models.values(), (item) => ({
+      ...item,
+      isDefault: item.id === defaultModel,
+    })),
+    efforts: next.efforts.length ? next.efforts : previous.efforts,
+    ...(cliEffort && { cliEffort }),
+  };
 }
 
 /**
@@ -291,9 +412,8 @@ export function effortChoices(
   model: string,
 ): { efforts: string[]; defaultEffort?: string; perModel: boolean } {
   if (!data || data.efforts.length === 0) return { efforts: [], perModel: false };
-  const entry = model
-    ? data.models.find((item) => item.id === model)
-    : data.models.find((item) => item.isDefault);
+  const id = effortModelId(data, model);
+  const entry = data.models.find((item) => item.id === id);
   // 运行时按模型列出了（空数组表示这个模型不能调，例如 Copilot 的 auto）就照它的来
   if (entry?.efforts)
     return {
@@ -302,6 +422,18 @@ export function effortChoices(
       perModel: true,
     };
   return { efforts: [...data.efforts], perModel: false };
+}
+
+/** 网关或 CLI 出错时，两种来源都可能只知道默认模型的名称，缺少对应档位。 */
+export function missingDefaultLevels(data: LocalAgentModelsResponse | undefined, model: string) {
+  if (!data || model.trim()) return false;
+  return (
+    data.defaultModelUnknown ||
+    (data.error !== undefined &&
+      data.cliEffort?.fallback === "model" &&
+      (data.models.length > 0 || !!data.cliEffort.defaultModel) &&
+      !effortChoices(data, "").perModel)
+  );
 }
 
 /**
@@ -313,9 +445,8 @@ export function referenceEfforts(
   model: string,
 ): string[] | undefined {
   if (!data || data.efforts.length === 0) return undefined;
-  const entry = model
-    ? data.models.find((item) => item.id === model)
-    : data.models.find((item) => item.isDefault);
+  const id = effortModelId(data, model);
+  const entry = data.models.find((item) => item.id === id);
   if (!entry || entry.efforts || !entry.catalog?.efforts) return undefined;
   const listed = data.efforts.filter((effort) => entry.catalog!.efforts!.includes(effort));
   return listed.length ? listed : undefined;
@@ -339,6 +470,18 @@ export function fitEffort(
   return below.at(-1) ?? efforts[0]!;
 }
 
+/** 仅用于从别的模型带过来的档位。缺少目标模型的档位时，不能用运行时的通用列表代替。 */
+export function fitEffortOnModelChange(
+  data: LocalAgentModelsResponse | undefined,
+  model: string,
+  effort: string,
+  perModel: boolean,
+): string {
+  if (!effort) return "";
+  if ((perModel || data?.error) && !effortChoices(data, model).perModel) return "";
+  return fitEffort(data, model, effort);
+}
+
 /** 不指定思考强度时实际会用的那一档：Agent 设置里选了的（「不换」时），否则按 CLI 自己的配置算 */
 export type EffortFollow =
   { from: "agent"; effort: string } | (CliEffortResolution & { problems?: string[] });
@@ -351,9 +494,7 @@ export function followEffort(
   if (current) return { from: "agent", effort: current };
   const { defaultEffort } = effortChoices(data, model.trim());
   const config = data?.cliEffort;
-  // 没选模型：CLI 配置里读到的默认模型，其次模型列表标的默认模型
-  const effective =
-    model.trim() || config?.defaultModel || data?.models.find((entry) => entry.isDefault)?.id || "";
+  const effective = effortModelId(data, model);
   const resolved = resolveCliEffort(config, effective, { modelDefault: defaultEffort });
   return config?.problems?.length ? { ...resolved, problems: config.problems } : resolved;
 }
@@ -485,6 +626,7 @@ export function EffortPicker({
   reported,
   elsewhere = false,
   disabled = false,
+  onOpen,
   id,
 }: {
   data: LocalAgentModelsResponse | undefined;
@@ -501,6 +643,8 @@ export function EffortPicker({
   /** 跑在别的电脑上（hive join 接进来的）：CLI 配置在那边，这里本来就看不到，不说成「读不到」 */
   elsewhere?: boolean;
   disabled?: boolean;
+  /** 接入时只在展开模型或强度下拉后才启动 CLI 列举模型。 */
+  onOpen?: () => void;
   id?: string;
 }) {
   const { efforts, defaultEffort, perModel } = effortChoices(data, model.trim());
@@ -515,7 +659,10 @@ export function EffortPicker({
           aria-label={t("思考强度")}
           value=""
           options={[]}
-          disabled
+          disabled={disabled || !onOpen}
+          onOpen={onOpen}
+          loading
+          panelMaxHeight={FILTER_PANEL_MAX_HEIGHT}
           placeholder={value ? effortLabel(value) : (defaultLabel ?? t("跟随 CLI 配置"))}
           onChange={onChange}
         />
@@ -572,6 +719,8 @@ export function EffortPicker({
         value={value}
         options={options}
         disabled={disabled}
+        onOpen={onOpen}
+        panelMaxHeight={FILTER_PANEL_MAX_HEIGHT}
         onChange={onChange}
       />
       {value === "" && (
@@ -635,36 +784,60 @@ export function RetryModelDialog({
   onRetry: (model: string, effort: string) => void;
   onClose: () => void;
 }) {
-  const [data, setData] = useState<LocalAgentModelsResponse | undefined>(
-    load ? undefined : { source: "preset", models: [], efforts: [] },
-  );
+  const [list, setList] = useState<LocalAgentModelsResponse>();
+  const [loading, setLoading] = useState(false);
+  const data: LocalAgentModelsResponse | undefined = !load
+    ? { source: "preset", models: [], efforts: [] }
+    : loading
+      ? undefined
+      : list;
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("");
+  // 只有手选的档位绑定这个模型，自动拟合后的值每次都要复查。
+  const [selection, setSelection] = useState<{ selectedFor?: string; value: string }>();
+  // 同一运行时已按模型列过档位，后续只拿到名称也不能改用通用档位校验。
+  const [listsLevels, setListsLevels] = useState(false);
 
   // 调用方常传内联函数（每次渲染都是新的）：effect 依赖它会每渲染一次就重拉一遍、让 Server 起一次 CLI 子进程
   // （issue #24）。用 ref 取最新的 load，只在打开时和点刷新时拉
   const loadRef = useRef(load);
   loadRef.current = load;
   const canLoad = load !== undefined;
+  const latest = useRef(0);
 
   const fetchModels = useCallback(async (refresh: boolean) => {
     const current = loadRef.current;
     if (!current) return;
-    if (refresh) setData(undefined);
+    const id = ++latest.current;
+    setLoading(true);
+    let next: LocalAgentModelsResponse;
     try {
-      setData(await current(refresh));
+      next = await current(refresh);
     } catch (cause) {
-      setData({
+      next = {
         source: "preset",
         models: [],
         efforts: [],
         error: cause instanceof Error ? cause.message : String(cause),
-      });
+      };
     }
+    if (id !== latest.current) return;
+    if (next.cliEffort?.fallback === "model" || next.models.some((item) => item.efforts))
+      setListsLevels(true);
+    setList((previous) => preserveModelEfforts(previous, next));
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    if (canLoad) void fetchModels(false);
+    if (!canLoad) {
+      setList(undefined);
+      setListsLevels(false);
+      setSelection(undefined);
+      return;
+    }
+    void fetchModels(false);
+    return () => {
+      latest.current++;
+    };
   }, [fetchModels, canLoad]);
 
   useEffect(() => {
@@ -676,9 +849,40 @@ export function RetryModelDialog({
   }, [onClose]);
 
   const picked = model.trim();
-  // 能只换思考强度：模型不选时按它设置里的模型列档位
+  // 能只换思考强度：模型不选时按它设置里的模型列档位。
   const effortModel = picked || currentModel || "";
-  const ready = Boolean(picked || effort);
+  const levels = effortChoices(data, effortModel);
+  // 刷新时仍可手填模型。等有列表再按目标模型校验，缺少档位时不能自动带入另一模型的选择。
+  let effort = data?.efforts.length && selection ? selection.value : "";
+  if (data && selection && selection.selectedFor !== effortModel) {
+    effort = fitEffortOnModelChange(data, effortModel, effort, listsLevels);
+  }
+  const previousMemberModel = useRef(currentModel);
+  useEffect(() => {
+    // 只换档位时成员改了模型，要求重新选择。手动切换后则记住降档或清空的结果。
+    if (!picked && previousMemberModel.current !== currentModel) setSelection(undefined);
+    else if (selection && data?.efforts.length && selection.value !== effort)
+      setSelection(effort ? { value: effort } : undefined);
+    previousMemberModel.current = currentModel;
+  }, [currentModel, picked, selection, data, effort]);
+  // 「不换」会让 Bridge 沿用成员的档位。只换模型、刷新后也要校验实际传递的值。
+  const effective = effort || currentEffort;
+  const incompatible = effective && levels.perModel && !levels.efforts.includes(effective);
+  // 只换档位时，CLI 默认模型可能已经改变，刷新失败后不能按上一次的默认模型提交。
+  const missingLevels = !!data?.efforts.length && listsLevels && !levels.perModel;
+  const unknownDefault = missingDefaultLevels(data, effortModel) || (!effortModel && missingLevels);
+  // 网关列表即使完整返回也可能漏掉成员后选的模型。通用档位不能作为该模型支持的依据。
+  const unknownMember = !picked && !!currentModel && missingLevels;
+  const unverified =
+    (listsLevels || !!data?.error) && !levels.perModel && !!currentEffort && !effort;
+  const unknown = unknownDefault || unknownMember;
+  const ready =
+    !!data &&
+    !data.configurationChanged &&
+    !unknown &&
+    !!(picked || effort) &&
+    !incompatible &&
+    !unverified;
   const submitLabel =
     picked && effort
       ? t("用 {0}（{1}）重试", { 0: picked, 1: effortLabel(effort) })
@@ -718,11 +922,7 @@ export function RetryModelDialog({
             aria-label={t("模型")}
             data={data}
             value={model}
-            onChange={(next) => {
-              setModel(next);
-              // 已选的档位新模型不支持就跟着降，不让人提交一个跑不起来的组合
-              setEffort((current) => fitEffort(data, next.trim() || currentModel || "", current));
-            }}
+            onChange={setModel}
             {...(load ? { onRefresh: () => void fetchModels(true) } : {})}
           />
           {!load && (
@@ -730,17 +930,52 @@ export function RetryModelDialog({
               {t("这个 Agent 不在这台电脑上，拿不到它的模型列表，请手动输入模型名。")}
             </p>
           )}
+          {unknownDefault && (
+            <p className="agent-mcp-hint" role="status">
+              {t("暂时无法确认默认模型，请刷新模型列表或为这次重试选择模型。")}
+            </p>
+          )}
+          {unknownMember && !data?.configurationChanged && (
+            <p className="agent-mcp-hint" role="status">
+              {t("暂时无法确认模型支持的档位，请刷新模型列表。")}
+            </p>
+          )}
+          {!unknown && unverified && data && !data.configurationChanged && (
+            <p className="agent-mcp-hint" role="status">
+              {data.efforts.length
+                ? t("无法确认当前模型是否支持成员的思考强度，请刷新列表或明确选择这次重试的档位。")
+                : t("无法确认当前模型是否支持成员的思考强度，请刷新模型列表后再重试。")}
+            </p>
+          )}
           {data && data.efforts.length > 0 && (
             <div className="retry-effort">
               <span className="retry-effort-label">{t("思考强度")}</span>
               <EffortPicker
+                key={currentModel ?? ""}
                 data={data}
                 model={effortModel}
                 value={effort}
-                onChange={setEffort}
+                onChange={(value) =>
+                  setSelection(value ? { selectedFor: effortModel, value } : undefined)
+                }
                 defaultLabel={t("不换")}
                 current={currentEffort}
+                disabled={unknown}
               />
+              {!effort && incompatible && (
+                <p className="agent-mcp-hint" role="status">
+                  {levels.efforts.length
+                    ? t("当前模型不支持成员设置中的 {0}，请为这次重试另选一档。", {
+                        0: effortLabel(effective),
+                      })
+                    : t(
+                        "当前模型不能使用成员设置中的 {0}。请换个模型，或先在成员设置里改为「跟随 CLI」。",
+                        {
+                          0: effortLabel(effective),
+                        },
+                      )}
+                </p>
+              )}
             </div>
           )}
           <div className="dialog-actions">

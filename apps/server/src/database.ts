@@ -4695,8 +4695,8 @@ export class HiveDatabase {
     };
     this.db
       .prepare(
-        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id, hive_tools)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, effort, autostart, created_at, mcp_disabled, profile_id, hive_tools)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         config.id,
@@ -4706,6 +4706,7 @@ export class HiveDatabase {
         config.access,
         config.cwd,
         config.model,
+        config.effort ?? null,
         1,
         config.createdAt,
         JSON.stringify(config.mcpDisabled ?? []),

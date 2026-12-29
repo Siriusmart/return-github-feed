@@ -12,6 +12,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { failureClass } from "@superhive/protocol";
 import { buildApp, type BuildAppOptions } from "./app.js";
+import { readCliEffort } from "./cli-effort.js";
 import { SecretBox } from "./im/secret-box.js";
 import { RuntimeCredentialStore } from "./runtime-credentials.js";
 import { RuntimeProfileStore } from "./runtime-profiles.js";
@@ -1671,6 +1672,460 @@ describe("local agent routes", () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
+  it("previews the same Copilot project effort as the created agent without caching it with models", async () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-copilot-")));
+    try {
+      const cwd = path.join(home, "project");
+      const project = path.join(cwd, ".github", "copilot");
+      mkdirSync(path.join(home, ".copilot"));
+      mkdirSync(path.join(cwd, ".git"), { recursive: true });
+      mkdirSync(project, { recursive: true });
+      writeFileSync(path.join(home, ".copilot", "settings.json"), '{"effortLevel":"high"}');
+      writeFileSync(path.join(project, "settings.json"), '{"effortLevel":"low"}');
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [{ id: "model" }],
+        efforts: ["low", "high"],
+      }));
+      const { app, owner } = await setup({
+        listModels,
+        home: () => home,
+        settingsDir: path.join(home, "agents"),
+        readCliEffort: (provider, options) => readCliEffort(provider, { ...options, env: {} }),
+      });
+      const provider = "copilot";
+      const preview = async (dir?: string) =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/local/launch-models",
+            headers: owner,
+            payload: { provider, cwd: dir },
+          })
+        ).json().cliEffort;
+      expect((await preview()).layers[0].effort).toBe("high");
+      const launch = await preview(cwd);
+      expect(launch.layers[0]).toMatchObject({ effort: "low", condition: "trusted" });
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider, name: "fixture", access: "workspace", cwd },
+      });
+      expect(created.statusCode).toBe(201);
+      const saved = await app.inject({
+        method: "GET",
+        url: `/api/local/agents/${created.json().agent.id}/models`,
+        headers: owner,
+      });
+      expect(saved.json().cliEffort).toEqual(launch);
+      expect((await preview()).layers[0].effort).toBe("high");
+      expect(listModels).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the room project for the Codex preview without changing the agent's own startup folder", async () => {
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-room-")));
+    try {
+      const project = path.join(home, "project");
+      const other = path.join(home, "other");
+      mkdirSync(path.join(project, ".git"), { recursive: true });
+      mkdirSync(path.join(project, ".codex"));
+      mkdirSync(path.join(home, ".codex"));
+      mkdirSync(other);
+      writeFileSync(path.join(project, ".codex/config.toml"), 'model="small"');
+      writeFileSync(
+        path.join(home, ".codex/config.toml"),
+        'model="astra"\n[projects.' + JSON.stringify(project) + ']\ntrust_level="trusted"\n',
+      );
+      const listModels = vi.fn(async (_provider: string, options: { cwd?: string }) => ({
+        source: "runtime" as const,
+        models: [{ id: options.cwd === project ? "small" : "astra", isDefault: true }],
+        efforts: ["high", "ultra"],
+      }));
+      const { app, owner } = await setup({
+        listModels,
+        home: () => home,
+        readCliEffort: (provider, options) =>
+          readCliEffort(provider, { ...options, env: {}, codexSystemDir: home }),
+      });
+      const room = await app.inject({
+        method: "POST",
+        url: "/api/rooms",
+        headers: { authorization: "Bearer join-token" },
+        payload: { id: "proj", workspace: project },
+      });
+      expect(room.statusCode).toBe(201);
+      const preview = async (cwd?: string, roomId?: string, fallback = false) => {
+        const result = await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex", cwd, roomId },
+        });
+        expect(result.statusCode).toBe(200);
+        const { models, cliEffort, roomWorkspaceUnavailable } = result.json();
+        expect(roomWorkspaceUnavailable).toBe(fallback || undefined);
+        expect(models[0].id).toBe(cliEffort.defaultModel);
+        return cliEffort.defaultModel;
+      };
+      expect(await preview(undefined, "proj")).toBe("small");
+      expect(await preview(other, "proj")).toBe("small");
+      expect(await preview(other)).toBe("astra");
+      expect(await preview()).toBe("astra");
+      expect(listModels.mock.calls.map(([, options]) => options.cwd)).toEqual([
+        project,
+        other,
+        undefined,
+      ]);
+      // 只读成员在该房间重试时也读项目配置。普通设置仍读成员目录，各自复用列表。
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider: "codex", name: "rd-codex", access: "read-only" },
+      });
+      expect(created.statusCode).toBe(201);
+      const url = `/api/local/agents/${created.json().agent.id}/models`;
+      const read = async (query: string) => {
+        const result = await app.inject({ method: "GET", url: url + query, headers: owner });
+        expect(result.statusCode).toBe(200);
+        const { models, cliEffort } = result.json();
+        expect(models[0].id).toBe(cliEffort.defaultModel);
+        return cliEffort.defaultModel;
+      };
+      expect(await read("")).toBe("astra");
+      expect(await read("?roomId=proj")).toBe("small");
+      expect(await read("?roomId=general")).toBe("astra");
+      expect(await read("?roomId=general&cwd=" + encodeURIComponent(project))).toBe("astra");
+      expect(listModels).toHaveBeenCalledTimes(3);
+      expect(await read("?refresh=1&roomId=proj")).toBe("small");
+      expect(await read("")).toBe("astra");
+      expect(listModels).toHaveBeenCalledTimes(4);
+      expect(listModels).toHaveBeenLastCalledWith("codex", { cwd: project });
+      // 工作区目录消失时和 Bridge 一样留在原目录。
+      rmSync(project, { recursive: true });
+      expect(await preview(other, "proj", true)).toBe("astra");
+      expect(await preview(undefined, "proj", true)).toBe("astra");
+      expect(await read("?roomId=proj")).toBe("astra");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("checks the owner and the agent's room scope before looking up retry models", async () => {
+    const { app, create, listModels, call } = await profileFixture();
+    const id = await create("rd-claude", "cli");
+    const url = id + "/models?roomId=";
+    const anonymous = await app.inject({ method: "GET", url: "/api/local/" + url + "general" });
+    expect(anonymous.statusCode).toBeGreaterThanOrEqual(400);
+    expect((await call(url + "../project", "GET")).statusCode).toBe(400);
+    expect((await call(url + "general&roomId=other", "GET")).statusCode).toBe(400);
+    expect((await call(url + "missing", "GET")).statusCode).toBe(404);
+    expect((await call(id + "/rooms", "PUT", { mode: "selected", rooms: [] })).statusCode).toBe(
+      200,
+    );
+    expect((await call(url + "general", "GET")).statusCode).toBe(404);
+    expect(listModels).not.toHaveBeenCalled();
+    expect((await call(id + "/models", "GET")).statusCode).toBe(200);
+  });
+
+  it("discards the cached Codex default when the trusted project stops overriding the model", async () => {
+    const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-launch-default-")));
+    try {
+      let override: string | undefined = "astra";
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [{ id: override ?? "small", isDefault: true }],
+        efforts: ["high", "ultra"],
+      }));
+      const { app, owner } = await setup({
+        listModels,
+        readCliEffort: () => ({
+          fallback: "model",
+          layers: [],
+          ...(override ? { defaultModel: override } : {}),
+        }),
+      });
+      const preview = async () =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/local/launch-models",
+            headers: owner,
+            payload: { provider: "codex", cwd },
+          })
+        ).json();
+      expect((await preview()).models[0].id).toBe("astra");
+      override = undefined;
+      expect((await preview()).models[0].id).toBe("small");
+      expect((await preview()).models[0].id).toBe("small");
+      expect(listModels).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["before", "after", "cleared", "effort only"] as const)(
+    "rechecks the Codex configuration when a second window changes it during a list request (%s)",
+    async (change) => {
+      let model: string | undefined = "astra";
+      let effort = "ultra";
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const listModels = vi.fn(async () => {
+        const previous = model;
+        await gate;
+        const actual = change === "after" ? model : previous;
+        return {
+          source: "runtime" as const,
+          models: [
+            { id: "astra", isDefault: actual === "astra", efforts: ["high", "ultra"] },
+            { id: "small", isDefault: actual !== "astra", efforts: ["low", "high"] },
+          ],
+          efforts: ["low", "high", "ultra"],
+        };
+      });
+      const { app, owner } = await setup({
+        listModels,
+        readCliEffort: () => ({
+          fallback: "model",
+          layers: [{ kind: "file", source: "~/.codex/config.toml", effort }],
+          ...(model ? { defaultModel: model } : {}),
+        }),
+      });
+      const preview = async () =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/local/launch-models",
+            headers: owner,
+            payload: { provider: "codex" },
+          })
+        ).json();
+      const first = preview();
+      await vi.waitFor(() => expect(listModels).toHaveBeenCalledOnce());
+      if (change !== "effort only") model = change === "cleared" ? undefined : "small";
+      effort = "high";
+      const second = preview();
+      release();
+      for (const result of await Promise.all([first, second, preview()])) {
+        expect(result.cliEffort.defaultModel).toBe(model);
+        expect(result.cliEffort.layers[0].effort).toBe("high");
+        expect(result.models.filter((item: { isDefault: boolean }) => item.isDefault)).toEqual([
+          expect.objectContaining({ id: model ?? "small" }),
+        ]);
+      }
+      expect(listModels).toHaveBeenCalledTimes(change === "effort only" ? 1 : 2);
+    },
+  );
+
+  it.each(["runtime", "preset", "partial"] as const)(
+    "rechecks a Codex list when the model is set and cleared during enumeration (%s)",
+    async (source) => {
+      const home = mkdtempSync(path.join(tmpdir(), "hive-codex-recheck-"));
+      const runtimeCredentials = new RuntimeCredentialStore({
+        home,
+        env: {},
+        codexHome: path.join(home, ".codex"),
+      });
+      let model: string | undefined;
+      let calls = 0;
+      const listModels = vi.fn(async () => {
+        // 只在第一轮枚举时模拟另一窗口写入、子进程读取、另一窗口清空的顺序。
+        const first = ++calls === 1;
+        if (first) await set("astra");
+        const actual = model ?? "gpt-5.5";
+        if (first) await set(null);
+        return {
+          source: source === "preset" ? ("preset" as const) : ("runtime" as const),
+          models: [
+            {
+              id: actual,
+              isDefault: true,
+              ...(source !== "partial" && {
+                efforts: actual === "astra" ? ["persistent"] : ["xhigh"],
+              }),
+            },
+          ],
+          efforts: ["xhigh", "persistent"],
+          ...(source !== "runtime" && { error: "incomplete" }),
+        };
+      });
+      const { app, owner } = await setup({
+        home: () => home,
+        runtimeCredentials,
+        listModels,
+        readCliEffort: () => ({
+          fallback: "model",
+          layers: [],
+          ...(model && { defaultModel: model }),
+        }),
+      });
+      const set = async (value: string | null) => {
+        const saved = await app.inject({
+          method: "PUT",
+          url: "/api/local/runtime-config/codex/fields",
+          headers: owner,
+          payload: { values: { model: value } },
+        });
+        expect(saved.statusCode).toBe(200);
+        model = value ?? undefined;
+      };
+      const preview = async () =>
+        (
+          await app.inject({
+            method: "GET",
+            headers: owner,
+            url: "/api/local/runtime-config/codex/models",
+          })
+        ).json();
+      const result = await preview();
+      expect(result.configuredModel).toBeNull();
+      expect(result.models.map((entry: { id: string }) => entry.id)).toEqual(["gpt-5.5"]);
+      expect(listModels).toHaveBeenCalledTimes(2);
+      await preview();
+      expect(listModels).toHaveBeenCalledTimes(source === "runtime" ? 2 : 3);
+    },
+  );
+
+  it("invalidates a preview after repeated default changes and recovers on a stable read", async () => {
+    let model = "astra";
+    let changing = true;
+    const listModels = vi.fn(async () => {
+      const id = model;
+      if (changing) model = model === "astra" ? "small" : "astra";
+      return {
+        source: "runtime" as const,
+        models: [{ id, isDefault: true, efforts: id === "astra" ? ["ultra"] : ["high"] }],
+        efforts: ["high", "ultra"],
+      };
+    });
+    const { app, owner } = await setup({
+      listModels,
+      readCliEffort: () => ({ fallback: "model", layers: [], defaultModel: model }),
+    });
+    const preview = async () =>
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex" },
+        })
+      ).json();
+    expect(await preview()).toMatchObject({
+      configurationChanged: true,
+      error: expect.any(String),
+      models: [],
+      efforts: [],
+    });
+    expect(listModels).toHaveBeenCalledTimes(3);
+    changing = false;
+    const result = await preview();
+    expect(result.configurationChanged).toBeUndefined();
+    expect(result.cliEffort.defaultModel).toBe("small");
+    expect(result.models).toEqual([{ id: "small", isDefault: true, efforts: ["high"] }]);
+  });
+
+  it("marks an unresolved Codex default after clearing the configured model on a partial lookup", async () => {
+    let model: string | undefined = "astra";
+    let partial = true;
+    const { app, owner } = await setup({
+      listModels: async () => ({
+        source: "runtime",
+        models: [{ id: "astra" }, { id: "small", isDefault: !partial }],
+        efforts: ["high", "ultra"],
+        ...(partial && { error: "model/list timeout" }),
+      }),
+      readCliEffort: () => ({
+        fallback: "model",
+        layers: [],
+        ...(model && { defaultModel: model }),
+      }),
+    });
+    const preview = async () =>
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex" },
+        })
+      ).json();
+    expect((await preview()).defaultModelUnknown).toBeUndefined();
+    model = undefined;
+    expect((await preview()).defaultModelUnknown).toBe(true);
+    partial = false;
+    expect((await preview()).defaultModelUnknown).toBeUndefined();
+  });
+
+  it("previews fresh CLI effort defaults in the launch form without a working directory", async () => {
+    const listModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      models: [{ id: "astra", isDefault: true }],
+      efforts: ["medium", "ultra", "persistent"],
+    }));
+    let effort = "persistent";
+    const { app, owner } = await setup({
+      listModels,
+      readCliEffort: () => ({
+        fallback: "model",
+        layers: [{ kind: "file", source: "~/.codex/config.toml", effort }],
+      }),
+    });
+    const preview = async () =>
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/launch-models",
+          headers: owner,
+          payload: { provider: "codex" },
+        })
+      ).json();
+    expect((await preview()).cliEffort.layers[0].effort).toBe("persistent");
+    effort = "ultra";
+    expect((await preview()).cliEffort.layers[0].effort).toBe("ultra");
+    expect(listModels).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes the selected effort before the first launch and omits it when following the CLI", async () => {
+    const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-launch-effort-"));
+    try {
+      const { app, owner, spawner } = await setup({ settingsDir });
+      const create = (name: string, fields: object) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/agents",
+          headers: owner,
+          payload: { provider: "codex", name, access: "read-only", ...fields },
+        });
+      expect((await create("bad", { effort: "not valid" })).statusCode).toBe(400);
+      const rejected = await create("test", { provider: "opencode", effort: "high" });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json().code).toBe("LOCAL_AGENT_EFFORT_UNSUPPORTED");
+      expect(spawner.children).toHaveLength(0);
+
+      const explicit = { model: "gpt-test", effort: "ultra", mcpDisabled: ["docs"] };
+      const first = await create("test", explicit);
+      expect(first.statusCode).toBe(201);
+      expect(first.json().agent).toMatchObject(explicit);
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(1));
+      const second = await create("default", {});
+      expect(second.json().agent.effort).toBeNull();
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(2));
+      const settings = spawner.children.map(({ args }) => {
+        const file = args.find((arg) => arg.startsWith("--agent-settings="))!;
+        return JSON.parse(readFileSync(file.slice("--agent-settings=".length), "utf8"));
+      });
+      expect(settings).toEqual([explicit, { mcpDisabled: [] }]);
+    } finally {
+      rmSync(settingsDir, { recursive: true, force: true });
+    }
+  });
+
   it("saves and clears reasoning effort for local agy agents in the settings file without restarting", async () => {
     const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-agy-effort-"));
     const listModels = vi.fn(async () => ({
@@ -2074,6 +2529,293 @@ describe("local agent routes", () => {
     rmSync(settingsDir, { recursive: true, force: true });
   });
 
+  it.each(["read-only", "workspace"] as const)(
+    "rechecks the preview room before creating a Codex agent following its default (%s)",
+    async (access) => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-preview-change-")));
+      const project = path.join(home, "project");
+      mkdirSync(project);
+      let model: string | undefined = "astra";
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [],
+        efforts: ["high", "ultra"],
+      }));
+      const { app, owner, spawner } = await setup({
+        home: () => home,
+        listModels,
+        readCliEffort: (_provider, options) => ({
+          fallback: "model",
+          layers: [],
+          defaultModel: options?.cwd === project ? model : "other",
+        }),
+      });
+      const room = await app.inject({
+        method: "POST",
+        url: "/api/rooms",
+        headers: { authorization: "Bearer join-token" },
+        payload: { id: "proj", workspace: project },
+      });
+      expect(room.statusCode).toBe(201);
+      const create = (expectedDefaultModel: string | null) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/agents",
+          headers: owner,
+          payload: {
+            name: "rd-codex",
+            provider: "codex",
+            access,
+            cwd: home,
+            effort: "high",
+            expectedDefaultModel,
+            previewRoomId: "proj",
+          },
+        });
+      const preview = await app.inject({
+        method: "POST",
+        url: "/api/local/launch-models",
+        headers: owner,
+        payload: { provider: "codex", roomId: "proj" },
+      });
+      expect(preview.json().cliEffort.defaultModel).toBe("astra");
+      model = undefined;
+      const stale = await create("astra");
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().code).toBe("LOCAL_AGENT_MODEL_CHANGED");
+      model = "small";
+      expect((await create(null)).statusCode).toBe(409);
+      expect(spawner.spawn).not.toHaveBeenCalled();
+      expect(
+        (await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })).json()
+          .agents,
+      ).toHaveLength(0);
+      const ok = await create("small");
+      expect(ok.statusCode).toBe(201);
+      expect(ok.json().agent).toMatchObject({
+        effort: "high",
+        model: null,
+        cwd: access === "read-only" ? null : home,
+      });
+      expect(listModels).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["implicit", "explicit", "project"])(
+    "checks the current Codex default before writing a member effort (%s)",
+    async (mode) => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-check-model-")));
+      const project = path.join(home, "project");
+      mkdirSync(path.join(project, ".git"), { recursive: true });
+      mkdirSync(path.join(home, ".codex"));
+      mkdirSync(path.join(project, ".codex"));
+      const projectFile = path.join(project, ".codex/config.toml");
+      const configure = (model?: string) =>
+        writeFileSync(
+          path.join(home, ".codex/config.toml"),
+          (model ? 'model="' + model + '"\n' : "") +
+            "[projects." +
+            JSON.stringify(project) +
+            ']\ntrust_level="trusted"\n',
+        );
+      configure(mode === "explicit" ? "astra" : undefined);
+      if (mode === "project") writeFileSync(projectFile, 'model="astra"');
+      const listModels = vi.fn(async () => ({
+        source: "runtime" as const,
+        models: [{ id: "astra", isDefault: true, efforts: ["high", "persistent"] }],
+        efforts: ["high", "persistent"],
+      }));
+      const { app, owner } = await setup({
+        home: () => home,
+        listModels,
+        readCliEffort: (provider, options) =>
+          readCliEffort(provider, { ...options, env: {}, codexSystemDir: home }),
+      });
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: {
+          provider: "codex",
+          name: "rd-codex",
+          access: "workspace",
+          cwd: project,
+          effort: "high",
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const pathPrefix = "/api/local/agents/" + created.json().agent.id;
+      const read = async () =>
+        (await app.inject({ method: "GET", url: pathPrefix + "/models", headers: owner })).json()
+          .cliEffort.defaultModel ?? null;
+      const save = (expectedDefaultModel: string | null, effort: string) =>
+        app.inject({
+          method: "PUT",
+          url: pathPrefix + "/settings",
+          headers: owner,
+          payload: { expectedModel: null, expectedDefaultModel, effort },
+        });
+      const original = await read();
+      expect(original).toBe(mode === "implicit" ? null : "astra");
+      configure("small");
+      if (mode === "project") {
+        // 项目仍覆盖全局配置，不能仅因全局变更拒绝保存。
+        expect((await save(original, "high")).statusCode).toBe(200);
+        rmSync(projectFile);
+      }
+      const rejected = await save(original, "persistent");
+      expect(rejected.statusCode).toBe(409);
+      expect(rejected.json().code).toBe("LOCAL_AGENT_MODEL_CHANGED");
+      expect(
+        (await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })).json()
+          .agents[0].effort,
+      ).toBe("high");
+      expect(listModels).toHaveBeenCalledTimes(1);
+      expect(await read()).toBe("small");
+      expect((await save("small", "high")).statusCode).toBe(200);
+      configure();
+      expect((await save("small", "high")).statusCode).toBe(409);
+      expect((await save(null, "high")).statusCode).toBe(200);
+    },
+  );
+
+  it.each([
+    ["global", "model = "],
+    ["trusted project", "model = "],
+    ["global", "model = 123"],
+    ["global", 'model = ["astra"]'],
+    ["trusted project", "model = 123"],
+    ["trusted project", 'model = ["astra"]'],
+    ["unreadable", ""],
+  ] as const)(
+    "rejects creation and member writes when the Codex default cannot be read (%s, %s)",
+    async (where, contents) => {
+      const home = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-invalid-default-")));
+      const cwd = path.join(home, "project");
+      const user = path.join(home, ".codex/config.toml");
+      const project = path.join(cwd, ".codex/config.toml");
+      mkdirSync(path.dirname(user));
+      mkdirSync(path.dirname(project), { recursive: true });
+      mkdirSync(path.join(cwd, ".git"));
+      const expectedDefaultModel = where === "trusted project" ? "astra" : null;
+      if (expectedDefaultModel)
+        writeFileSync(
+          user,
+          `model="astra"\n[projects.${JSON.stringify(cwd)}]\ntrust_level="trusted"\n`,
+        );
+      const { app, owner, spawner } = await setup({
+        home: () => home,
+        readCliEffort: (provider, options) =>
+          readCliEffort(provider, { ...options, env: {}, codexSystemDir: home }),
+        listModels: async () => ({
+          source: "runtime",
+          models: [{ id: "astra", isDefault: true, efforts: ["high", "ultra"] }],
+          efforts: ["high", "ultra"],
+        }),
+      });
+      const create = (name: string) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/agents",
+          headers: owner,
+          payload: {
+            provider: "codex",
+            access: "workspace",
+            cwd,
+            name,
+            effort: "high",
+            expectedDefaultModel,
+          },
+        });
+      const original = await create("first");
+      expect(original.statusCode).toBe(201);
+      const url = "/api/local/agents/" + original.json().agent.id;
+      const save = () =>
+        app.inject({
+          method: "PUT",
+          url: url + "/settings",
+          headers: owner,
+          payload: { effort: "ultra", expectedModel: null, expectedDefaultModel },
+        });
+      const list = async () =>
+        (await app.inject({ method: "GET", url: url + "/models", headers: owner })).json();
+      expect((await list()).defaultModelUnknown).toBeUndefined();
+      const file = where === "trusted project" ? project : user;
+      if (where === "unreadable") mkdirSync(file);
+      else writeFileSync(file, contents);
+      const before = spawner.spawn.mock.calls.length;
+      expect.soft((await create("second")).statusCode).toBe(409);
+      expect.soft((await save()).statusCode).toBe(409);
+      expect.soft((await list()).defaultModelUnknown).toBe(true);
+      expect.soft(spawner.spawn).toHaveBeenCalledTimes(before);
+      const entries = (
+        await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })
+      ).json().agents;
+      expect.soft(entries.map((agent: { effort: string }) => agent.effort)).toEqual(["high"]);
+      rmSync(file, { recursive: true });
+      expect((await list()).defaultModelUnknown).toBeUndefined();
+      expect((await save()).statusCode).toBe(200);
+      expect((await create("recovered")).statusCode).toBe(201);
+    },
+  );
+
+  it("rejects a stale member model before writing the effort or any other setting", async () => {
+    const { app, owner } = await setup();
+    const agent = (
+      await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: {
+          provider: "codex",
+          name: "rd-codex",
+          access: "read-only",
+          model: "astra",
+          effort: "ultra",
+        },
+      })
+    ).json().agent;
+    const update = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: "PUT",
+        url: `/api/local/agents/${agent.id}/settings`,
+        headers: owner,
+        payload,
+      });
+    expect(
+      (await update({ model: "small", effort: "xhigh", expectedModel: "astra" })).statusCode,
+    ).toBe(200);
+    for (const expectedModel of ["astra", null]) {
+      const stale = await update({
+        effort: "persistent",
+        expectedModel,
+        model: "astra",
+        autoSteer: true,
+      });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().code).toBe("LOCAL_AGENT_MODEL_CHANGED");
+    }
+    const state = (
+      await app.inject({ method: "GET", url: "/api/local/agents", headers: owner })
+    ).json();
+    expect(state.agents[0]).toMatchObject({
+      model: "small",
+      effort: "xhigh",
+      autoSteer: agent.autoSteer,
+    });
+    expect((await update({ model: null, effort: null })).statusCode).toBe(200);
+    expect((await update({ effort: "ultra", expectedModel: "small" })).statusCode).toBe(409);
+    expect((await update({ effort: "high", expectedModel: null })).statusCode).toBe(200);
+    // 两个窗口都看到默认模型，另一窗口先把强度改成了新模型不支持的档位。
+    expect((await update({ effort: "ultra" })).statusCode).toBe(200);
+    for (const expectedEffort of ["high", null]) {
+      expect(
+        (await update({ model: "small", expectedModel: null, expectedEffort })).statusCode,
+      ).toBe(409);
+    }
+    expect((await update({ model: "astra", expectedEffort: "ultra" })).statusCode).toBe(200);
+  });
+
   it("keeps the reasoning effort in the settings file and applies it on the next turn", async () => {
     const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-agent-settings-"));
     const { app, owner, spawner } = await setup({ settingsDir });
@@ -2201,7 +2943,7 @@ describe("local agent routes", () => {
     expect(models.json()).toEqual({
       source: "preset",
       models: [],
-      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
       error: "spawn hive ENOENT",
     });
   });
@@ -2892,6 +3634,19 @@ describe("LocalAgentSupervisor", () => {
       database.close();
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it("persists the launch effort without a separate settings update", () => {
+    const database = new HiveDatabase(":memory:");
+    const { supervisor } = supervisorWith(database);
+    supervisor.create({
+      provider: "codex",
+      name: "fixture",
+      access: "read-only",
+      effort: "persistent",
+    });
+    expect(database.listLocalAgents()[0]).toMatchObject({ effort: "persistent" });
+    database.close();
   });
 
   it("stores Claude's context settings so they survive a server restart", () => {

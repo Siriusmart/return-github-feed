@@ -1790,6 +1790,7 @@ export function App({
       // 设置里的身份和重新接入时的草稿都属于原房间，切走就关。
       setContextMenu(undefined);
       setPendingRemoval(undefined);
+      setRetryModelFor(undefined);
       setAgentDialogOpen(false);
       setRejoinAgent(undefined);
       returnToAgentDialogRef.current = false;
@@ -2041,6 +2042,7 @@ export function App({
   }, [remoteShownKey]);
   useEffect(() => {
     if (!remoteShownOrigin) return;
+    setRetryModelFor(undefined);
     setWorkspaceOpen(false);
     setArtifactsOpen(false);
     setWorktreesOpen(false);
@@ -4798,17 +4800,31 @@ export function App({
           onClose={() => setInviteDialogOpen(false)}
         />
       )}
-      {retryModelFor && (
+      {retryModelFor?.roomId === viewingRoomId && (
         <RetryModelDialog
-          key={retryModelFor.id}
+          key={
+            retryModelAgent
+              ? JSON.stringify([
+                  retryModelFor.id,
+                  retryModelAgent.id,
+                  retryModelAgent.profileRevision,
+                  retryModelAgent.cwd,
+                  rooms.find((room) => room.id === retryModelFor.roomId)?.workspace,
+                ])
+              : retryModelFor.id
+          }
           agentName={retryModelFor.agentName}
           currentModel={retryModelAgent?.model}
           currentEffort={retryModelAgent?.effort}
           load={
-            retryModelAgent ? (refresh) => local.models(retryModelAgent.id, refresh) : undefined
+            retryModelAgent
+              ? (refresh) => local.models(retryModelAgent.id, refresh, retryModelFor.roomId)
+              : undefined
           }
           onRetry={(model, effort) => {
-            retryInvocation(retryModelFor, model || undefined, effort || undefined);
+            // 重试走当前房间的连接，不能把旧弹窗的调用发到新房间。
+            if (retryModelFor.roomId === currentRoomIdRef.current)
+              retryInvocation(retryModelFor, model || undefined, effort || undefined);
             setRetryModelFor(undefined);
           }}
           onClose={() => setRetryModelFor(undefined)}
