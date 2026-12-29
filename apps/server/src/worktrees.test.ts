@@ -28,6 +28,7 @@ import {
   WorktreeIdentityError,
   WorktreeManager,
   blockingIgnored,
+  missingKey,
   screenshotArtifact,
   worktreeGit,
   worktreeRepository,
@@ -611,6 +612,7 @@ describe("managed worktrees", () => {
       branch: worktree.branch,
       headCommit,
       deleteBranch: true,
+      missing: missingKey(["first.txt"]),
     };
     // #4274：清理时 git 被中途杀掉，已跟踪的文件删了一半，记录停在 error
     rmSync(path.join(worktree.path, "first.txt"));
@@ -1092,6 +1094,7 @@ describe("managed worktrees", () => {
       headCommit: string,
       deleteBranch: boolean,
       batchId?: string | null,
+      missing: string[] = [],
     ) {
       const pendingRemoval = {
         roomId: w.roomId,
@@ -1099,6 +1102,7 @@ describe("managed worktrees", () => {
         headCommit,
         deleteBranch,
         batchId,
+        missing: missingKey(missing),
       };
       database
         .connection()
@@ -1176,7 +1180,7 @@ describe("managed worktrees", () => {
         const w = await merged();
         const resume = name !== ".env";
         if (resume) {
-          interrupt(w, await git(w.path, "rev-parse", "HEAD"), true);
+          interrupt(w, await git(w.path, "rev-parse", "HEAD"), true, undefined, ["first.txt"]);
           rmSync(path.join(w.path, "first.txt"));
         }
         writeFileSync(path.join(w.commonDir, "info", "exclude"), "output/\n*.env\n");
@@ -1486,7 +1490,7 @@ describe("managed worktrees", () => {
         const name = "-file with spaces.txt";
         await change(w, "./" + name);
         await git(repo, "merge", "--ff-only", w.branch);
-        interrupt(w, await git(w.path, "rev-parse", "HEAD"), false);
+        interrupt(w, await git(w.path, "rev-parse", "HEAD"), false, undefined, [name]);
         const missing = path.join(w.path, name);
         rmSync(missing);
         const internals = manager as unknown as {

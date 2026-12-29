@@ -44,7 +44,7 @@ import {
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
 import { MergeHistory, type MergeCheck } from "./worktree-merge.js";
-import { aliasLeft, removalBranchState } from "./worktree-refs.js";
+import { aliasElsewhere, aliasLeft, linkedTables, removalBranchState } from "./worktree-refs.js";
 import {
   dependencyPlan,
   planCommand,
@@ -769,24 +769,29 @@ async function deleteVerifiedBranch(
     branchError: text ?? zhText(serverText("error.worktree.branchRetained", { branch })),
   });
   /** 有没有理由留着它。git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个 */
-  const kept = async () => {
+  const kept = async (commonDir: string) => {
     if (isProtected(await protectedBranches(repo, record.target), branch))
       return retained(zhText(serverText("error.worktree.branchProtected", { branch })));
-    return (await branchAmbiguous(repo, branch)) || (await branchInUse(repo, branch))
+    return (await branchAmbiguous(repo, branch)) ||
+      (await branchInUse(repo, branch)) ||
+      (await aliasElsewhere(repo, commonDir, branch, worktreeGit))
       ? retained()
       : undefined;
   };
   const ref = `refs/heads/${branch}`;
   let deleted = false;
+  let tables = "";
   try {
-    let reason = await kept();
+    const commonDir = await commonDirOf(repo);
+    let reason = await kept(commonDir);
     if (reason) return reason;
     deleted = await withVerifiedTarget(
       record,
       targets,
       async (_, commit) => {
         // 目录一删，这条分支就空出来了，刚才看的时候可能正有人切过来。锁住以后再认一遍
-        reason = await kept();
+        tables = await linkedTables(commonDir);
+        reason = await kept(commonDir);
         return !reason && (await commit());
       },
       { ref, commit: tip },
@@ -795,7 +800,8 @@ async function deleteVerifiedBranch(
     // 切到一条分支、给它起个别名都不用锁它，删的那一刻仍可能刚被用上。查不清楚也一样，补回同一个提交，什么都没丢
     const needed = await Promise.all([
       branchInUse(repo, branch),
-      commonDirOf(repo).then((commonDir) => aliasLeft(commonDir, branch)),
+      aliasLeft(commonDir, branch),
+      linkedTables(commonDir).then((now) => now !== tables),
     ]).catch(() => [true]);
     if (needed.includes(true)) {
       const create = ["update-ref", "--no-deref", ref, tip, "0".repeat(tip.length)];
@@ -916,6 +922,12 @@ function interruptedRemoval(record: ManagedWorktree, headCommit: string) {
     ? pending
     : undefined;
 }
+
+/** 缺的是哪几个文件。只用来比是不是同样的一批，名字可能有几万个，不存原文 */
+export const missingKey = (files: string[]) =>
+  createHash("sha256")
+    .update(JSON.stringify([...files].sort()))
+    .digest("hex");
 
 /** 动手以后停下来了，但 git 还没开始删目录：最多少了几个忽略文件，目录和分支都留着，照常能用 */
 class RemovalInterrupted extends HiveError {}
@@ -3093,7 +3105,7 @@ export class WorktreeManager {
       };
       const { dirty, untracked, hidden, ignoredFiles, deepScan } = await this.changes(
         record.path,
-        !!record.checkoutMarked && !!interruptedRemoval(record, headCommit),
+        record.checkoutMarked ? interruptedRemoval(record, headCommit)?.missing : undefined,
         false,
         false,
       ).catch(later);
@@ -3158,11 +3170,12 @@ export class WorktreeManager {
   /**
    * 同时读取提交、分支、普通文件和忽略文件。返回的 settled、removeIgnored 用在动手删的时候：核对要花时间，
    * 确认这期间 HEAD 和文件都没变过。deep 为 false 时不看依赖目录里面、也不找藏着的仓库（文件多），由调用方决定要不要看。
+   * leftoverDeletions 是上次清理停下时缺的那些已跟踪文件（missingKey），现在缺的还是那些就不算改动。
    * pinned 是动手删之前、还没做任何核对时记下的目录：核对的和删的都得是它，中间换成了别的就算有改动
    */
   private async changes(
     directory: string,
-    leftoverDeletions = false,
+    leftoverDeletions?: string,
     beforeRemoval = false,
     deep = true,
     pinned?: PinnedCheckout,
@@ -3216,17 +3229,22 @@ export class WorktreeManager {
     };
     const changedDuringScan = beforeRemoval && !(await settled());
 
-    // 只有清理记录匹配，才允许缺少已跟踪文件。暂存删除（D.）仍然挡住清理。
+    // 暂存删除（D.）仍然挡住清理。
     const missing = (entry: string) => entry.startsWith("1 .D N... ");
+    // porcelain v2 的普通条目在路径前有八个字段。保留路径中的空格、换行和前导短横线。
+    const missingTracked = entries
+      .filter(missing)
+      .map((entry) => entry.split(" ").slice(8).join(" "));
+    // 缺的正好是清理停下时缺的那些，才是它删的。多一个少一个，都有别人动过
+    const leftover = missingKey(missingTracked) === leftoverDeletions;
     return {
       hidden: snapshot.hidden || undefined,
       dirty:
         snapshot.hidden ||
         changedDuringScan ||
-        entries.some((entry) => !/^[#!?] /.test(entry) && !(leftoverDeletions && missing(entry))),
+        entries.some((entry) => !/^[#!?] /.test(entry) && !(leftover && missing(entry))),
       untracked: entries.some((entry) => entry.startsWith("? ")),
-      // porcelain v2 的普通条目在路径前有八个字段。保留路径中的空格、换行和前导短横线。
-      missingTracked: entries.filter(missing).map((entry) => entry.split(" ").slice(8).join(" ")),
+      missingTracked,
       ignoredFiles,
       deepScan,
       matches: (branch: string, tip: string) =>
@@ -3731,13 +3749,17 @@ export class WorktreeManager {
         // 在申请目标锁前先确认文件状态，避免让耗时的合入计算、工作区解析阻塞主仓写入。
         // 申请期间也可能出现 .env 等 Git 默认可删的文件，拿到锁后连同当前登记再查一遍。
         const recheck = async (final = false) => {
-          const changes = await this.changes(record.path, !!pending, final, true, checkout).catch(
-            (error: unknown) => {
-              if (automaticBatch)
-                throw new CleanupDeferred(error instanceof Error ? error.message : String(error));
-              throw error;
-            },
-          );
+          const changes = await this.changes(
+            record.path,
+            pending?.missing,
+            final,
+            true,
+            checkout,
+          ).catch((error: unknown) => {
+            if (automaticBatch)
+              throw new CleanupDeferred(error instanceof Error ? error.message : String(error));
+            throw error;
+          });
           if ((await this.checkoutMarker(record, gitDir)) !== input.legacyCheckout)
             throw reviewLegacy(record);
           const kept =
@@ -3794,19 +3816,19 @@ export class WorktreeManager {
           };
           // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
           // 上次删到一半的，缺的文件到这里都已经补齐，再停下就和没清理过一样
+          const resumed = input.resume && pending ? { ...pending } : undefined;
+          delete resumed?.missing;
           const removal = this.beginRemoval(
             record,
             pending ? "ready" : undefined,
-            input.resume && pending
-              ? pending
-              : {
-                  roomId: record.roomId,
-                  branch: record.branch,
-                  headCommit: tip,
-                  deleteBranch: input.deleteBranch !== false,
-                  batchId: input.batchId ?? null,
-                  ...(input.legacyCheckout ? { legacyCheckout: input.legacyCheckout } : {}),
-                },
+            resumed ?? {
+              roomId: record.roomId,
+              branch: record.branch,
+              headCommit: tip,
+              deleteBranch: input.deleteBranch !== false,
+              batchId: input.batchId ?? null,
+              ...(input.legacyCheckout ? { legacyCheckout: input.legacyCheckout } : {}),
+            },
           );
           await this.removeCheckout(
             record.repo,
@@ -4044,14 +4066,15 @@ export class WorktreeManager {
 
   /**
    * 登记清理的进度。先只删忽略文件，目录照常能用，停下来（包括 Server 退出）就回到 back，刚接手它的任务能开工。
-   * 要让 git 删目录了（started）才记下 pendingRemoval：从那以后缺的文件才是清理删的，下次能补回来接着删；
-   * 早记的话，别人刚删掉的文件会被当成清理留下的补回去。丢弃没有 pendingRemoval，删到一半的要房主重新确认
+   * 要让 git 删目录了（started）才记下 pendingRemoval，Server 这时退出，目录要是已经整个没了就能核销。
+   * 删到一半停下的（stopped），马上再记下缺了哪些文件：下次缺的还是那些，才能补回来接着删。没来得及记的
+   * 说不清是谁删的，不能补回来，也不能接着删。丢弃没有 pendingRemoval，删到一半的要房主重新确认
    */
   private beginRemoval(
     record: ManagedWorktree,
     back: "ready" | "error" = record.phase === "ready" ? "ready" : "error",
     pendingRemoval?: ManagedWorktree["pendingRemoval"],
-  ): { started: () => void; stopped: (error: unknown) => never } {
+  ): { started: () => void; stopped: (error: unknown) => Promise<never> } {
     const { discardFailed } = record;
     let begun = false;
     delete record.pendingRemoval;
@@ -4066,18 +4089,33 @@ export class WorktreeManager {
         if (pendingRemoval) record.pendingRemoval = pendingRemoval;
         this.save(record);
       },
-      stopped: (error) => {
+      stopped: async (error) => {
         if (!begun) this.stopClearing(record.id);
         else if (this.stillRegistered(record)) {
-          if (error instanceof RemovalInterrupted) {
+          const restore = () => {
             record.phase = back;
             delete record.pendingRemoval;
+            delete record.discardFailed;
             if (discardFailed) record.discardFailed = discardFailed;
-          } else {
+            this.save(record);
+          };
+          if (error instanceof RemovalInterrupted) restore();
+          else {
             record.phase = "error";
             if (!pendingRemoval) record.discardFailed = true;
+            this.save(record);
+            const missing = await this.changes(record.path, undefined, false, false).then(
+              (changes) => changes.missingTracked,
+              () => undefined,
+            );
+            if (missing && this.stillRegistered(record)) {
+              if (!missing.length) restore();
+              else if (pendingRemoval) {
+                record.pendingRemoval = { ...pendingRemoval, missing: missingKey(missing) };
+                this.save(record);
+              }
+            }
           }
-          this.save(record);
         }
         throw error;
       },
@@ -4204,7 +4242,7 @@ export class WorktreeManager {
         if (input.confirmation !== confirmation) throw changed();
         const { operation, gitDir } = await this.identity(record);
         if (operation) throw operationInProgress(record.path, operation);
-        const changes = await this.changes(record.path, false, true, true, checkout);
+        const changes = await this.changes(record.path, undefined, true, true, checkout);
         const kept = changes.ignoredFiles.length
           ? await this.leftoversOf(record.path, changes)
           : undefined;
@@ -4462,7 +4500,7 @@ export class WorktreeManager {
       const { gitDir, operation } = await this.manualIdentity(repository, item.path);
       const { dirty, untracked, hidden, ignoredFiles, deepScan } = await this.changes(
         item.path,
-        false,
+        undefined,
         false,
         false,
       );
@@ -4516,7 +4554,7 @@ export class WorktreeManager {
     const { gitDir, instance, operation } = await this.manualIdentity(repository, directory);
     if (operation) throw operationInProgress(directory, operation);
     const occupied = await this.occupiedDirectories();
-    const changes = await this.changes(directory, false, removing, true, checkout);
+    const changes = await this.changes(directory, undefined, removing, true, checkout);
     if (
       item.locked ||
       changes.dirty ||

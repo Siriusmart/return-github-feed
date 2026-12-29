@@ -22,7 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManagedWorktree, Participant } from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
 import { userFs } from "./user-fs.js";
-import { WorktreeManager, worktreeGit } from "./worktrees.js";
+import { WorktreeManager, missingKey, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -480,6 +480,130 @@ describe("what cleaning up worktrees must never delete", () => {
       await survivesCleanup(record, picked[3]!);
     });
 
+    /** 一个提交里把几个文件改成这样 */
+    const put = async (cwd: string, files: Record<string, string>, message = "edit") => {
+      for (const [file, content] of Object.entries(files))
+        writeFileSync(path.join(cwd, file), `${content}\n`);
+      await git(cwd, "add", ".");
+      await git(cwd, "commit", "-m", message);
+      return git(cwd, "rev-parse", "HEAD");
+    };
+
+    it.each(["on main", "on another branch", "on another branch, mixed with other edits"])(
+      "does not add up files that matched at different times (the last pick is %s)",
+      async (where) => {
+        await put(repo, { "x.txt": text(), "y.txt": "1" });
+        const record = await create();
+        const picked = [
+          await put(record.path, { "x.txt": text({ 3: "B" }) }),
+          await put(record.path, { "y.txt": "2" }),
+          await put(record.path, { "x.txt": text({ 3: "C" }) }),
+        ];
+        const tip = await put(record.path, { "x.txt": text({ 3: "B" }), "y.txt": "3" });
+        await put(repo, { "y.txt": "3" }, "main does the same to one file by itself");
+        await git(repo, "cherry-pick", picked[0]!);
+        await put(repo, { "y.txt": "1" }, "and takes it back");
+        const pick = (cwd: string) => git(cwd, "cherry-pick", picked[1]!);
+        if (where === "on main") await pick(repo);
+        else {
+          const start = await git(repo, "rev-parse", "HEAD");
+          if (where.includes("mixed")) await put(repo, { "x.txt": text({ 3: "B", 30: "D" }) });
+          else await commitFile(repo, "unrelated.txt", "unrelated\n");
+          await mergeSide(start, pick);
+        }
+        expect(readFileSync(path.join(repo, "y.txt"), "utf8")).toBe("2\n");
+        await survivesCleanup(record, tip);
+      },
+    );
+
+    it("does not take a branch both sides merged for merged when main kept its own version", async () => {
+      await put(repo, { "x.txt": "A", "y.txt": "S" });
+      const record = await create();
+      const side = await manualWorktree("side", "-b", "side");
+      await put(side, { "x.txt": "B" });
+      const picked = await put(record.path, { "y.txt": "T" });
+      await git(record.path, "merge", "--no-edit", "side");
+      const tip = await git(record.path, "rev-parse", "HEAD");
+      await moveMain();
+      await git(repo, "cherry-pick", picked);
+      await put(repo, { "x.txt": "C" });
+      expect(await worktreeGit(repo, ["merge", "side"])).toMatchObject({ code: 1 });
+      await put(repo, { "x.txt": "C" }, "merge side, keep what main has");
+      await git(repo, "worktree", "remove", side);
+      await git(repo, "branch", "-D", "side");
+      await survivesCleanup(record, tip);
+      // 分支自己的提交主分支都有，缺的是合并带来的那个文件
+      expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+        equivalent: 1,
+        commits: [{ hash: tip }],
+      });
+      await put(repo, { "x.txt": "B" });
+      expect(await status(record)).toMatchObject({ merged: true });
+    });
+
+    it.each([
+      ["took the same steps by itself before", ["C", "first"], 1],
+      ["passed through the same content by itself before", ["D", "C", "first"], 2],
+      ["did the same by itself and moved on", ["B", "C"], 0],
+      ["did the same by itself and took it back", ["C", "D", "first"], 1],
+    ])("needs the whole branch when main %s", async (_, before, count) => {
+      const record = await create();
+      const picked = await steps(record.path, "B", "C");
+      await moveMain();
+      await steps(repo, ...before);
+      if (count) await git(repo, "cherry-pick", ...picked.slice(0, count));
+      if (count === 2 || !count) {
+        // 每一步都有了，或者现在正好是最后的样子
+        expect(await status(record)).toMatchObject({ merged: true });
+        await steps(repo, "elsewhere");
+        expect(await status(record)).toMatchObject({ merged: true });
+        return;
+      }
+      expect(readFileSync(path.join(repo, "first.txt"), "utf8")).toBe("B\n");
+      await survivesCleanup(record, picked[1]!);
+    });
+
+    it("stops counting on matching content once main changes it, unless every step is there", async () => {
+      const record = await create();
+      const picked = await steps(record.path, "B", "C", "B");
+      await moveMain();
+      await git(repo, "cherry-pick", picked[0]!);
+      // 内容和分支最后一样，删了什么都不丢
+      expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+      await steps(repo, "D");
+      await survivesCleanup(record, picked[2]!);
+      expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+        equivalent: 1,
+        total: 3,
+      });
+    });
+
+    it.each(["the whole branch", "only part of it"])(
+      "recognizes a squash of %s after main has moved on",
+      async (what) => {
+        await put(repo, { "x.txt": "A", "y.txt": "1" });
+        const record = await create();
+        await put(record.path, { "x.txt": "B" });
+        await put(record.path, { "x.txt": "C", "y.txt": "2" });
+        const tip = await put(record.path, { "new.txt": "new" });
+        await moveMain();
+        const all = { "x.txt": "C", "y.txt": "2", "new.txt": "new" };
+        if (what === "the whole branch") await put(repo, all, "squashed");
+        else {
+          await put(repo, { "x.txt": "C", "y.txt": "2" }, "squashed");
+          await put(repo, { "new.txt": "new" }, "the rest");
+        }
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+        await put(repo, { "x.txt": "D" });
+        if (what === "the whole branch") {
+          expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+          // 退回分支经过的样子：分不清是不是又从头来了一遍
+          await put(repo, { "x.txt": "B" });
+        }
+        await survivesCleanup(record, tip);
+      },
+    );
+
     it("notices the last edit is missing when a merge on the branch made it", async () => {
       const record = await create();
       const picked = await steps(record.path, "B", "first");
@@ -910,6 +1034,92 @@ esac`,
         expect(await git(other, "status", "--porcelain")).toBe("");
       },
     );
+
+    /** 换成 reftable。这台机器的 Git 不支持时返回 false */
+    async function useReftable() {
+      const probe = await worktreeGit(root, ["init", "--ref-format=reftable", "probe"]);
+      if (probe.code !== 0) return false;
+      await git(repo, "refs", "migrate", "--ref-format=reftable");
+      return true;
+    }
+
+    const elsewhere = ["refs/worktree/pin", "refs/bisect/pin", "PINNED_HEAD"];
+    it.each([
+      ...["files", "reftable"].flatMap((format) =>
+        elsewhere.map((alias) => [alias, format, "remove"] as const),
+      ),
+      [elsewhere[0]!, "reftable", "remove by hand"] as const,
+      [elsewhere[0]!, "reftable", "discard"] as const,
+      ["nothing", "reftable", "remove"] as const,
+      ["an unreadable list", "reftable", "remove"] as const,
+    ])(
+      "only deletes a branch when no private ref of another worktree points at it (%s, %s, %s)",
+      async (alias, format, how) => {
+        if (format === "reftable" && !(await useReftable())) return;
+        const other = await manualWorktree("other", "--detach");
+        const record = how === "remove by hand" ? undefined : await create();
+        const directory = record?.path ?? (await manualWorktree("by-hand", "-b", "fix/by-hand"));
+        const branch = record?.branch ?? "fix/by-hand";
+        const tip = await commitFile(directory, "feature.txt", "done\n");
+        await moveMain();
+        if (how !== "discard") await git(repo, "cherry-pick", tip);
+        const pinned = elsewhere.includes(alias);
+        if (pinned) await git(other, "symbolic-ref", alias, `refs/heads/${branch}`);
+        const { confirmation } = record
+          ? await manager.discardPreview(repo, directory)
+          : await manager.manualPreview(repo, directory);
+        if (alias === "an unreadable list")
+          wrapGit(() => `case "$*" in *"--git-dir="*" for-each-ref "*) exit 128; esac`);
+        const result =
+          how === "remove"
+            ? await manager.remove(repo, { path: directory })
+            : how === "discard"
+              ? await manager.discard(repo, {
+                  path: directory,
+                  expectedCommit: tip,
+                  confirmation,
+                  by: "Alice",
+                })
+              : await removeManual(directory, confirmation);
+        expect(existsSync(directory)).toBe(false);
+        expect(result.branchDeleted).toBe(alias === "nothing");
+        expect(await branchExists(branch)).toBe(alias !== "nothing");
+        if (pinned) expect(await git(other, "rev-parse", alias)).toBe(tip);
+      },
+    );
+
+    it("puts the branch back when another worktree starts to point at it just before the deletion (reftable)", async () => {
+      if (!(await useReftable())) return;
+      const other = await manualWorktree("other", "--detach");
+      const record = await create();
+      const tip = await commitFile(record.path, "feature.txt", "done\n");
+      await git(repo, "merge", "--ff-only", record.branch);
+      const filter = path.join(root, "filter.pl");
+      const restore = wrapGit((real) => {
+        writeFileSync(
+          filter,
+          `$| = 1; $/ = "\\0";
+while (<STDIN>) {
+  if (/^commit/) { system("${real}", "-C", "${other}", "symbolic-ref", "refs/worktree/pin", "refs/heads/${record.branch}"); }
+  print;
+}`,
+        );
+        return `
+case "$*" in *" update-ref --stdin"*)
+  perl '${filter}' | '${real}' "$@"
+  exit
+esac`;
+      });
+      try {
+        expect(await manager.remove(repo, { path: record.path })).toMatchObject({
+          removed: true,
+          branchDeleted: false,
+        });
+      } finally {
+        restore();
+      }
+      expect(await git(other, "rev-parse", "refs/worktree/pin")).toBe(tip);
+    });
 
     it.each([
       ["a tag", "refs/tags/pin"],
@@ -1854,6 +2064,41 @@ esac`,
         },
       );
 
+      it.each([
+        ["the whole worktree", "dist", "", true],
+        ["the whole worktree", "dist/deep", "", false],
+        ["the directory above", "dist/deep", "dist", true],
+        ["the directory above", "dist/deep", "dist", false],
+      ])(
+        "stops when %s was replaced and %s moved back into it (inside: %s, listed: %s)",
+        async (_, output, replaced, listed) => {
+          const { record, inside } = await built(output, listed);
+          const saved = path.join(root, "saved");
+          const place = path.join(record.path, replaced);
+          await stopped(record, () => {
+            renameSync(place, saved);
+            mkdirSync(path.dirname(inside), { recursive: true });
+            if (!replaced) init(record.path);
+            renameSync(path.join(saved, path.relative(place, inside)), inside);
+            for (const name of readdirSync(inside).filter((item) => names.includes(item)))
+              writeFileSync(path.join(inside, name), "mine\n");
+          });
+          expect(mine(inside)).toHaveLength(9);
+        },
+      );
+
+      it.each(["refs/heads", "refs/heads/team", "objects/pack"])(
+        "stops when dist becomes a bare repository that owns %s",
+        async (owned) => {
+          const { record, inside } = await built(`dist/${owned}`, false);
+          await stopped(record, () => {
+            execFileSync("git", ["init", "--quiet", "--bare", path.join(record.path, "dist")]);
+            for (const name of names) writeFileSync(path.join(inside, name), "mine\n");
+          });
+          expect(mine(inside)).toHaveLength(10);
+        },
+      );
+
       it("leaves a directory it has not come to yet alone when it was replaced", async () => {
         const { record, inside } = await built("dist/a", false);
         const later = path.join(record.path, "dist/z");
@@ -1872,6 +2117,35 @@ esac`,
         expect(await manager.remove(repo, { path: record.path })).toMatchObject({ removed: true });
         expect(existsSync(record.path)).toBe(false);
       });
+
+      it.each(["dist/Cookies", "dist/Cache", "dist/sub/Cookies", "node_modules/p/Cache"])(
+        "keeps %s when the owner agreed to delete it and it was closed with new records",
+        async (name) => {
+          ignore("dist/", "node_modules/");
+          const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
+          const file = path.join(directory, name);
+          mkdirSync(path.dirname(file), { recursive: true });
+          writeFileSync(path.join(path.dirname(file), "000.js"), "x\n");
+          const live = new Database(file);
+          live.pragma("journal_mode = WAL");
+          live.exec("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('before')");
+          const { confirmation, leftovers } = await manager.manualPreview(repo, directory);
+          expect(leftovers).toMatchObject({ files: 3 });
+          const fired = whenDeleting(() => {
+            live.exec("INSERT INTO notes VALUES ('while deleting')");
+            live.close();
+          });
+          await expect(removeManual(directory, confirmation)).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          expect(fired()).toBe(true);
+          expect(existsSync(`${file}-wal`)).toBe(false);
+          const reopened = new Database(file, { readonly: true });
+          const count = reopened.prepare("SELECT count(*) AS count FROM notes").get();
+          reopened.close();
+          expect(count).toEqual({ count: 2 });
+        },
+      );
 
       it.each(["dist/Cookies", "dist/Cache", "node_modules/p/Cache"])(
         "keeps all of %s when it is opened as a database at that moment",
@@ -2063,11 +2337,28 @@ esac`,
       expect(manager.allRecords()).toEqual([second]);
     });
 
+    /** git 删掉两个文件以后被杀了 */
+    async function stoppedHalfWay(record: ManagedWorktree) {
+      const kept = path.join(record.path, "kept.txt");
+      await commitFile(record.path, "kept.txt", "kept\n");
+      const other = path.join(record.path, "other.txt");
+      await commitFile(record.path, "other.txt", "other\n");
+      await git(repo, "merge", "--ff-only", record.branch);
+      const deleted = path.join(record.path, "first.txt");
+      const restore = wrapGit(
+        () => `case "$*" in *" worktree remove "*) rm '${deleted}' '${other}'; kill -9 $$; esac`,
+      );
+      await expect(manager.remove(repo, { path: record.path })).rejects.toMatchObject({
+        code: "WORKTREE_GIT_FAILED",
+      });
+      restore();
+      expect([existsSync(deleted), existsSync(kept)]).toEqual([false, true]);
+      return { kept, deleted };
+    }
+
     it("only treats missing files as its own once Git started deleting", async () => {
       const record = await create();
       await commitFile(record.path, "feature.txt", "done\n");
-      mkdirSync(path.join(record.path, "zz-stuck"));
-      await commitFile(record.path, "zz-stuck/kept.txt", "kept\n");
       await git(repo, "merge", "--ff-only", record.branch);
       const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
       const original = target.removeCheckout.bind(manager);
@@ -2090,14 +2381,13 @@ esac`,
       rmSync(file);
 
       // 删到一半删不动：这时缺的文件才是清理删的
-      const stuck = path.join(record.path, "zz-stuck");
-      chmodSync(stuck, 0o555);
-      await expect(manager.remove(repo, { path: record.path })).rejects.toMatchObject({
-        code: "WORKTREE_GIT_FAILED",
-      });
-      chmodSync(stuck, 0o755);
+      await stoppedHalfWay(record);
       expect(manager.allRecords()).toMatchObject([
-        { id: record.id, phase: "error", pendingRemoval: { branch: record.branch } },
+        {
+          id: record.id,
+          phase: "error",
+          pendingRemoval: { branch: record.branch, missing: expect.any(String) },
+        },
       ]);
     });
 
@@ -2148,6 +2438,122 @@ esac`,
       expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
     });
 
+    const restart = async () => {
+      await manager.close();
+      manager = new WorktreeManager({
+        database,
+        activeInvocations: () => active,
+        statusCacheMs: 0,
+      });
+      manager.setAutoCleanup("general", true);
+    };
+
+    it.each([
+      ["the server quits before Git starts", "the owner deletes a file"],
+      ["the server quits before Git starts", "nothing else happens"],
+      ["Git is killed and can't be asked what is left", "the owner deletes a file"],
+      ["Git is killed and can't be asked what is left", "nothing else happens"],
+    ])(
+      "only finishes a cleanup nobody could look into when nothing is missing (%s, %s)",
+      async (how, then) => {
+        const record = await create();
+        const tip = await commitFile(record.path, "feature.txt", "done\n");
+        await git(repo, "merge", "--ff-only", record.branch);
+        const killed = path.join(root, "killed");
+        if (how.startsWith("Git")) {
+          const restore = wrapGit(
+            () =>
+              `case "$*" in *" worktree remove "*) touch '${killed}'; kill -9 $$;; *" status "*) [ -e '${killed}' ] && exit 128;; esac`,
+          );
+          await expect(manager.remove(repo, { path: record.path })).rejects.toMatchObject({
+            code: "WORKTREE_GIT_FAILED",
+          });
+          restore();
+        } else {
+          // 登记停在 git 动手之前写进库里的样子
+          const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+          let saved: unknown;
+          const read = () =>
+            database.connection().prepare("SELECT record FROM managed_worktrees").pluck().get();
+          const spy = vi.spyOn(target, "removeCheckout").mockImplementation(async (...args) => {
+            (args[5] as () => void)();
+            saved = read();
+            throw new Error("gone");
+          });
+          await expect(manager.remove(repo, { path: record.path })).rejects.toThrow("gone");
+          spy.mockRestore();
+          database
+            .connection()
+            .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
+            .run(saved, record.id);
+        }
+        const [stopped] = manager.allRecords();
+        expect(stopped!.phase).not.toBe("ready");
+        expect(stopped!.pendingRemoval).toMatchObject({ headCommit: tip });
+        expect(stopped!.pendingRemoval).not.toHaveProperty("missing");
+        const file = path.join(record.path, "first.txt");
+        if (then === "the owner deletes a file") {
+          rmSync(file);
+          await restart();
+          expect(await status(record)).toMatchObject({ dirty: true, removable: false });
+          await manager.scan();
+          await manager.scan();
+          await expect(manager.remove(repo, { path: record.path })).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          expect(existsSync(file)).toBe(false);
+          expect(existsSync(path.join(record.path, "feature.txt"))).toBe(true);
+          expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+          await git(record.path, "restore", "first.txt");
+        } else await restart();
+        await manager.scan();
+        expect(existsSync(record.path)).toBe(false);
+        expect(await branchExists(record.branch)).toBe(false);
+      },
+    );
+
+    it.each(["merged", "unmerged"])(
+      "goes back to usable when Git is killed before it deletes anything and a file just changed (%s)",
+      async (kind) => {
+        const record = await create();
+        const tip = await commitFile(record.path, "feature.txt", "done\n");
+        if (kind === "merged") await git(repo, "merge", "--ff-only", record.branch);
+        const { confirmation } = await manager.discardPreview(repo, record.path);
+        const restore = wrapGit(
+          () =>
+            `case "$*" in *" worktree remove "*) echo new > '${record.path}/feature.txt'; kill -9 $$; esac`,
+        );
+        const input = { path: record.path, expectedCommit: tip, confirmation, by: "Alice" };
+        await expect(
+          kind === "merged" ? manager.remove(repo, input) : manager.discard(repo, input),
+        ).rejects.toMatchObject({ code: "WORKTREE_GIT_FAILED" });
+        restore();
+        const [current] = manager.allRecords();
+        expect(current).toMatchObject({ phase: "ready" });
+        expect(current).not.toHaveProperty("pendingRemoval");
+        expect(current).not.toHaveProperty("discardFailed");
+        expect(readFileSync(path.join(record.path, "feature.txt"), "utf8")).toBe("new\n");
+      },
+    );
+
+    it.each(["finishes", "keeps what the owner deleted since", "keeps what the owner restored"])(
+      "%s after Git stopped half way",
+      async (what) => {
+        const record = await create();
+        const { kept, deleted } = await stoppedHalfWay(record);
+        const tip = await git(repo, "rev-parse", record.branch);
+        if (what.includes("deleted")) rmSync(kept);
+        if (what.includes("restored")) await git(record.path, "restore", "--", deleted);
+        await restart();
+        await manager.scan();
+        expect(existsSync(record.path)).toBe(what !== "finishes");
+        if (what === "finishes") return;
+        expect(await status(record)).toMatchObject({ dirty: true, removable: false });
+        expect(existsSync(kept)).toBe(!what.includes("deleted"));
+        expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+      },
+    );
+
     it("goes back to usable when a resumed cleanup is stopped by a new task, then finishes", async () => {
       ignore("dist/");
       const record = await create();
@@ -2162,6 +2568,7 @@ esac`,
           headCommit: tip,
           deleteBranch: true,
           batchId: null,
+          missing: missingKey(["feature.txt"]),
         },
       };
       database

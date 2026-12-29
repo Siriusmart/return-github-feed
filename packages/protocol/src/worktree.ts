@@ -64,6 +64,8 @@ export const managedWorktreeSchema = z.object({
       deleteBranch: z.boolean(),
       /** null 表示单独清理，旧的中断记录没有这一项。 */
       batchId: z.string().uuid().nullable().optional(),
+      /** 停下来那一刻缺了哪些已跟踪的文件（指纹）。没有的话说不清缺的是谁删的，一律当成别人的改动。 */
+      missing: z.string().optional(),
       /** 仅供核对房主上次手动选择的旧目录。不得用作自动续清的凭据。 */
       legacyCheckout: legacyCheckoutSchema,
     })

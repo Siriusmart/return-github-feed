@@ -432,6 +432,8 @@ export class UnexpectedFile extends Error {
 const EMPTY_ATTEMPTS = 3;
 /** 一口气最多删多久就让一让：删文件是同步的，别的请求要等它 */
 const SLICE_MS = 8;
+/** 目录的 ctime 过了这么久没动，才拿它当「里面没多出东西」的依据：有的磁盘时间只记到秒 */
+const SETTLED_NS = 3_000_000_000n;
 
 /**
  * 任务目录里的一个目录，和看到它时的身份。real 是软链都解开以后的位置；
@@ -444,6 +446,8 @@ type Place = {
   ino: bigint;
   at: string;
   parent?: Place;
+  /** 看过它不是别的仓库时的 ctime。里面多出、少掉东西，ctime 一定会变 */
+  settled?: bigint;
 };
 /** 任务目录自己。link 是它的 .git 文件当时的样子：原地换成一个独立的仓库，目录还是同一个 */
 export type Checkout = Place & { link: string | undefined };
@@ -543,23 +547,31 @@ export async function surveyDirectories(checkout: string, ignored: string[]): Pr
 }
 
 /**
- * 还是当初看到的那个目录，也还在原来的位置。已经没了返回 false；换成了别的目录，或者被挪到外面、
+ * 原来的位置上还是当初看到的那个目录时返回它现在的信息。已经没了返回 undefined，换成了别的目录，或者被挪到外面、
  * 再用软链指回来的（那是有人要留着它），抛 UnexpectedFile
  */
-function present(place: Place): boolean {
+function current(place: Place): BigIntStats | undefined {
+  let info: BigIntStats | undefined;
   try {
-    const { dev, ino } = userFs.statSync(place.real, { bigint: true });
-    if (
-      dev !== place.dev ||
-      ino !== place.ino ||
-      userFs.realpathSync.native(place.real) !== place.real
-    )
-      throw new UnexpectedFile(place.relative);
-    return true;
+    info = lstatSync(place.real);
   } catch (error) {
-    if (codeOf(error) === "ENOENT") return false;
     throw codeOf(error) === "ENOTDIR" ? new UnexpectedFile(place.relative) : error;
   }
+  if (info && (info.dev !== place.dev || info.ino !== place.ino))
+    throw new UnexpectedFile(place.relative);
+  return info;
+}
+
+/** 同上，还要求整条路径上都没有软链。慢一些，进目录的时候才看；动每个文件之前是一层一层认的（见 assertOrdinary） */
+function present(place: Place): boolean {
+  if (!current(place)) return false;
+  try {
+    if (userFs.realpathSync.native(place.real) === place.real) return true;
+  } catch (error) {
+    if (codeOf(error) === "ENOENT") return false;
+    if (codeOf(error) !== "ENOTDIR") throw error;
+  }
+  throw new UnexpectedFile(place.relative);
 }
 
 /** 任务目录还是核对过的那一个，.git 也没换过，不是就抛 UnexpectedFile */
@@ -577,6 +589,8 @@ export function assertInPlace(root: Checkout): void {
 class Remover {
   /** 放在一边的：数据库的几个文件算一份 */
   private readonly aside = new Map<string, { parent: Place; base: string }>();
+  /** 房主看过的文件属于哪些数据库（普通文件就是它自己） */
+  private readonly confirmed: ReadonlySet<string>;
 
   constructor(
     private readonly checkout: string,
@@ -584,7 +598,11 @@ class Remover {
     private readonly directories: Directories,
     private readonly reviewed: ReviewedFiles,
     private readonly main: Main,
-  ) {}
+  ) {
+    this.confirmed = new Set(
+      Array.from(reviewed.keys(), (file) => directoryKey(databaseName(file))),
+    );
+  }
 
   get waiting(): boolean {
     return this.aside.size > 0;
@@ -644,6 +662,7 @@ class Remover {
       if (!directory) return true;
       if (!(yield* this.empty(directory, rule))) return false;
       if (!present(parent)) return true;
+      this.assertOrdinary(parent);
       try {
         // 只删得掉空目录：列完以后又冒出来的会留在里面，再来一遍就看得到
         userFs.rmdirSync(path.join(parent.at, name));
@@ -681,8 +700,10 @@ class Remover {
     if (!file) return true;
     if (file.info.isDirectory()) throw new UnexpectedFile(file.relative);
     const base = databaseName(name);
-    // 旁边还有同一个数据库的别的文件时，不能只看名字。数据库可能刚刚才打开，所以现看，不用列目录时的
+    // 能重新生成的按名字删。旁边还有同一个数据库的别的文件时不行：数据库可能刚刚才打开，所以现看，不用列目录时的。
+    // 给房主看过的也不行：它当时就是个数据库，正常关掉以后旁边那几个文件会消失，看着又像个普通文件
     const alone = () =>
+      !this.confirmed.has(directoryKey(join(parent, base))) &&
       databaseFiles(base).every((other) => other === name || !has(parent.at, other));
     if (
       SCREENSHOT_NOISE.has(name) ||
@@ -727,19 +748,24 @@ class Remover {
   }
 
   /**
-   * 所在的目录和每一层上级，现在都不是别的仓库。原地 git init 的话目录还是同一个，只看身份看不出来。
-   * 上级只看 .git，别的几种进目录的时候看过：路径可能很深，每个文件都要看一遍
+   * 所在的目录和每一层上级，现在都还是核对过的那一个、在原来的位置，也没有变成别的仓库。
+   * 每一层都要认：整个任务目录可能被挪走，原处换成独立的仓库，再把这个目录搬进去。原地 git init 的话目录还是
+   * 同一个，只看身份看不出来。每个文件都要走一遍，路径又可能很深，所以上级里没多出东西的不重复找。
    */
   private assertOrdinary(parent: Place): void {
-    if (
-      parent.parent &&
-      ([...REPOSITORY_NAMES].some((name) => has(parent.at, name)) ||
-        BARE_REPOSITORY.every((name) => has(parent.at, name)))
-    )
-      throw new UnexpectedFile(`${parent.relative}/`);
-    for (let up = parent.parent; up?.parent; up = up.parent)
-      if (has(up.at, ".git")) throw new UnexpectedFile(`${up.relative}/`);
-    if (linkOf(this.root.at) !== this.root.link) throw new UnexpectedFile("");
+    for (let place = parent; place.parent; place = place.parent) {
+      const ctime = current(place)?.ctimeNs;
+      if (ctime !== undefined && place !== parent && place.settled === ctime) continue;
+      if (
+        ctime === undefined ||
+        [...REPOSITORY_NAMES].some((name) => has(place.at, name)) ||
+        BARE_REPOSITORY.every((name) => has(place.at, name))
+      )
+        throw new UnexpectedFile(`${place.relative}/`);
+      if (BigInt(Date.now()) * 1_000_000n - ctime > SETTLED_NS) place.settled = ctime;
+    }
+    if (!current(this.root) || linkOf(this.root.at) !== this.root.link)
+      throw new UnexpectedFile("");
   }
 
   /** 紧接着 look 调用：所在的目录刚认过 */
@@ -781,7 +807,7 @@ class Remover {
   }
 
   private look(parent: Place, name: string): Found | undefined {
-    if (!present(parent)) {
+    if (!current(parent)) {
       if (parent === this.root) throw new UnexpectedFile("");
       return undefined;
     }
