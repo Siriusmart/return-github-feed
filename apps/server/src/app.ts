@@ -2384,10 +2384,17 @@ async function configureApp(
     return { room, fallback };
   }
 
-  async function roomDeletePreview(roomId: string): Promise<RoomDeletePreview> {
+  async function roomDeletePreview(
+    roomId: string,
+    expectedCreatedAt?: string,
+  ): Promise<RoomDeletePreview> {
+    if (expectedCreatedAt !== undefined) requireRoomInstance(roomId, expectedCreatedAt);
+    const checked = deletableRoom(roomId);
+    const plan = await worktreeHandoff(roomId);
+    // 等仓库识别的时候房间可能被删掉重建：再查一遍，之后一路同步读完，不把两个房间的数拼在一起
+    requireRoomInstance(roomId, checked.room.createdAt);
     const { fallback } = deletableRoom(roomId);
     const { active, ...records } = database.roomRecordCounts(roomId);
-    const plan = await worktreeHandoff(roomId);
     const movedTo = [...plan.values()].find((target) => target);
     const im = imHub.roomDeletionPreview(roomId, fallback);
     const named = (id: string | undefined) => {
@@ -2953,6 +2960,9 @@ async function configureApp(
     deleteRoom,
     roomDeletePreview,
     storage: {
+      checkRoom: (roomId, expectedCreatedAt) => {
+        if (expectedCreatedAt !== undefined) requireRoomInstance(roomId, expectedCreatedAt);
+      },
       room: roomStorage,
       setAttachmentQuota: (roomId, quotaBytes) => {
         attachments.setRoomQuota(roomId, quotaBytes);

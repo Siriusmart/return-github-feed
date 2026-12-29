@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { RoomAttachmentPreview, RoomStorage } from "@superhive/protocol";
 import { AppDialog } from "./app-dialog";
@@ -11,6 +11,7 @@ import { Tooltip } from "./tooltip";
 import { t } from "./i18n";
 import { formatBytes, type QueuedAttachment } from "./attachments";
 import type { LocalAgentsState } from "./local-agents";
+import { isRoomChanged, roomChangedError } from "./rooms";
 
 const MB = 1024 * 1024;
 const errorText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
@@ -22,17 +23,22 @@ const usage = (used: number, limit: number) =>
 
 type StorageProps = {
   roomId: string;
+  /** 打开时的房间创建时间：同 ID 的房间重建过就停用，不把操作用到新房间上 */
+  roomCreatedAt: string | undefined;
   local: LocalAgentsState;
+  onRoomChanged?: (() => void) | undefined;
 };
 
 /** 多个文件因同一原因失败只提示一次，不动原队列里的文件和本地预览。 */
 export function AttachmentQuotaNotice({
   roomId,
+  roomCreatedAt,
   local,
   items,
   updateQuota,
 }: {
   roomId: string;
+  roomCreatedAt: string | undefined;
   local: LocalAgentsState | undefined;
   items: QueuedAttachment[];
   updateQuota: (used: number, limit: number) => void;
@@ -59,7 +65,14 @@ export function AttachmentQuotaNotice({
         {known && <span>{usage(used, limit)}</span>}
         {!local?.ownerAccess && <span>{t("请联系房主扩容或清理旧附件")}</span>}
       </div>
-      {local?.ownerAccess && <AttachmentStorageButton key={roomId} roomId={roomId} local={local} />}
+      {local?.ownerAccess && (
+        <AttachmentStorageButton
+          key={roomId}
+          roomId={roomId}
+          roomCreatedAt={roomCreatedAt}
+          local={local}
+        />
+      )}
     </div>
   );
 }
@@ -83,7 +96,11 @@ export function AttachmentStorageButton(props: StorageProps) {
       </Button>
       {open &&
         createPortal(
-          <AttachmentStorageDialog key={props.roomId} {...props} onClose={() => setOpen(false)} />,
+          <AttachmentStorageDialog
+            key={JSON.stringify([props.roomId, props.roomCreatedAt])}
+            {...props}
+            onClose={() => setOpen(false)}
+          />,
           document.body,
         )}
     </>
@@ -91,11 +108,20 @@ export function AttachmentStorageButton(props: StorageProps) {
 }
 
 /** 两个窗口各自按需加载，收到写入结果后，早先发出的用量请求不能覆盖它。 */
-export function useRoomStorage({ local, roomId }: StorageProps) {
+export function useRoomStorage({ local, roomId, roomCreatedAt, onRoomChanged }: StorageProps) {
   const { roomStorage, roomStorageUpdates } = local;
   const [storage, setStorage] = useState<RoomStorage>();
   const [error, setError] = useState<string>();
+  const [roomChanged, setRoomChanged] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  /** 记下失败原因；原房间没了就不是能重试的失败，由打开它的弹窗停用 */
+  const fail = useCallback((reason: unknown, show: (message: string) => void = setError) => {
+    if (isRoomChanged(reason)) setRoomChanged(true);
+    else show(errorText(reason));
+  }, []);
+  useEffect(() => {
+    if (roomChanged) onRoomChanged?.();
+  }, [roomChanged, onRoomChanged]);
   useEffect(() => {
     let active = true;
     setError(undefined);
@@ -104,25 +130,41 @@ export function useRoomStorage({ local, roomId }: StorageProps) {
       setError(undefined);
       setStorage(result);
     });
-    roomStorage(roomId).then(
+    roomStorage(roomId, roomCreatedAt).then(
       (result) => active && setStorage(result),
-      (reason) => active && setError(errorText(reason)),
+      (reason) => active && fail(reason),
     );
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [roomId, roomStorage, roomStorageUpdates, attempt]);
-  return { storage, setStorage, error, setError, refresh: () => setAttempt((value) => value + 1) };
+  }, [roomId, roomCreatedAt, roomStorage, roomStorageUpdates, attempt, fail]);
+  return {
+    storage,
+    setStorage,
+    error,
+    setError,
+    roomChanged,
+    fail,
+    refresh: () => setAttempt((value) => value + 1),
+  };
 }
 
 function AttachmentStorageDialog({
   roomId,
+  roomCreatedAt,
   local,
+  onRoomChanged,
   onClose,
 }: StorageProps & { onClose: () => void }) {
   const { roomStorage, previewAttachments, roomStorageUpdates } = local;
-  const { storage, error: loadError, refresh } = useRoomStorage({ local, roomId });
+  const {
+    storage,
+    error: loadError,
+    roomChanged,
+    fail,
+    refresh,
+  } = useRoomStorage({ local, roomId, roomCreatedAt, onRoomChanged });
   const [limitDraft, setLimitDraft] = useState<string>();
   const text = limitDraft ?? (storage ? String(Math.ceil(storage.attachmentQuotaBytes / MB)) : "");
   const [days, setDays] = useState<RoomAttachmentPreview["days"]>(30);
@@ -143,14 +185,23 @@ function AttachmentStorageDialog({
     let active = true;
     setPreview(undefined);
     setPreviewError(undefined);
-    previewAttachments(roomId, days).then(
+    previewAttachments(roomId, days, roomCreatedAt).then(
       (result) => active && setPreview(result),
-      (reason) => active && setPreviewError(errorText(reason)),
+      (reason) => active && fail(reason, setPreviewError),
     );
     return () => {
       active = false;
     };
-  }, [roomId, days, previewAttachments, previewAttempt, supported, storage?.attachments]);
+  }, [
+    roomId,
+    roomCreatedAt,
+    days,
+    previewAttachments,
+    previewAttempt,
+    supported,
+    storage?.attachments,
+    fail,
+  ]);
 
   async function apply(save: () => Promise<RoomStorage>, message: string, cleaning = false) {
     if (saving.current) return;
@@ -167,7 +218,7 @@ function AttachmentStorageDialog({
     const syncUsage = async (result?: RoomStorage) => {
       if (!result || changed) {
         changed = false;
-        result = await roomStorage(roomId).catch(() => undefined);
+        result = await roomStorage(roomId, roomCreatedAt).catch(() => undefined);
       }
       if (result && !changed) roomStorageUpdates.publish(result);
     };
@@ -177,7 +228,7 @@ function AttachmentStorageDialog({
       if (!cleaning) setLimitDraft(undefined);
       setDone(message);
     } catch (reason) {
-      setError(errorText(reason));
+      fail(reason, setError);
       // 确认时预览已失效，或其他窗口已改变用量。重算预览时也要对齐使用量和待发队列。
       if (cleaning || (reason instanceof Error && "status" in reason && reason.status === 409)) {
         await syncUsage();
@@ -229,7 +280,13 @@ function AttachmentStorageDialog({
     });
     if (confirmed && dialog.current) {
       await apply(
-        () => local.pruneAttachments(roomId, { days, before, revision }),
+        () =>
+          local.pruneAttachments(roomId, {
+            days,
+            before,
+            revision,
+            expectedCreatedAt: roomCreatedAt,
+          }),
         t("已清理 {0} 个附件，释放 {1} 额度", {
           0: attachments.toLocaleString(),
           1: formatBytes(attachmentBytes),
@@ -248,7 +305,9 @@ function AttachmentStorageDialog({
       onClose={onClose}
       onKeyDown={(event) => event.stopPropagation()}
     >
-      {loadError ? (
+      {roomChanged ? (
+        <div role="alert">{roomChangedError().message}</div>
+      ) : loadError ? (
         <div role="alert">
           {loadError}{" "}
           <Button
@@ -309,7 +368,10 @@ function AttachmentStorageDialog({
                   variant="primary"
                   disabled={busy || Boolean(saveHint)}
                   onClick={() =>
-                    void apply(() => local.setAttachmentQuota(roomId, limit), t("上限已保存"))
+                    void apply(
+                      () => local.setAttachmentQuota(roomId, limit, roomCreatedAt),
+                      t("上限已保存"),
+                    )
                   }
                 >
                   {t("保存上限")}
@@ -323,7 +385,10 @@ function AttachmentStorageDialog({
                   variant="link"
                   disabled={busy || resetBlocked}
                   onClick={() =>
-                    void apply(() => local.setAttachmentQuota(roomId, null), t("上限已保存"))
+                    void apply(
+                      () => local.setAttachmentQuota(roomId, null, roomCreatedAt),
+                      t("上限已保存"),
+                    )
                   }
                 >
                   {t("恢复默认上限（{0}）", { 0: formatBytes(defaultQuota) })}

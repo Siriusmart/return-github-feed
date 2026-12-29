@@ -1544,7 +1544,7 @@ export function RoomWorkspace({
               <Composer
                 composer={composer}
                 {...(isOwner && !currentGuest && local.ownerAccess && !remote
-                  ? { storageOwner: local }
+                  ? { storageOwner: local, roomCreatedAt: currentRoom?.createdAt }
                   : {})}
                 showJumpToBottom={scroll.showJumpToBottom}
                 pendingNewMessages={scroll.pendingNewMessages}
