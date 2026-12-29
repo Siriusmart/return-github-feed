@@ -1,5 +1,5 @@
 import { AgentRoomSettings, waitingForRoom } from "./agent-room-scope";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   runtimeReasoningEfforts,
   type RoomSummary,
@@ -10,7 +10,12 @@ import {
   type LocalMcpServer,
 } from "@superhive/protocol";
 import { localized, t } from "./i18n";
-import { LogViewer, localAgentStatusLabels, type LocalAgentsState } from "./local-agents";
+import {
+  LocalApiError,
+  LogViewer,
+  localAgentStatusLabels,
+  type LocalAgentsState,
+} from "./local-agents";
 import { RestartNowButton, agentUpdateNotes } from "./local-agent-updates";
 import { ClaudeContextSettings } from "./claude-context-settings";
 import { Button, IconButton } from "./button";
@@ -19,7 +24,14 @@ import { Icon } from "./app-icons";
 import { SELECT_FILTER_THRESHOLD } from "./select";
 import { Tooltip } from "./tooltip";
 import { AgentProfileSettings, independentSession } from "./agent-profile";
-import { EffortPicker, ModelPicker, effortLabel, fitEffort } from "./model-picker";
+import {
+  EffortPicker,
+  ModelPicker,
+  effortChoices,
+  effortLabel,
+  fitEffortOnModelChange,
+  preserveModelEfforts,
+} from "./model-picker";
 import { modelDisplayName } from "./agent-models";
 import { SaveStatus, useAutoSave } from "./auto-save";
 import { AgentAccessSettings } from "./agent-access-settings";
@@ -320,6 +332,7 @@ export function AgentSettingsDialog({
       Pick<
         LocalAgentsState,
         | "directories"
+        | "refreshAgent"
         | "hostPlatform"
         | "hostLabel"
         | "mode"
@@ -405,77 +418,223 @@ export function AgentSettingsDialog({
   const canManage = local.canManage;
 
   const modelRequest = useRef(0);
+  const latestModels = useRef<LocalAgentModelsResponse | undefined>(undefined);
+  const listsLevels = useRef(false);
   const loadModels = useCallback(
     async (refresh: boolean) => {
       const request = ++modelRequest.current;
       setModels(undefined);
+      let result: LocalAgentModelsResponse;
       try {
-        const result = await localRef.current.models(agent.id, refresh);
-        if (request === modelRequest.current) setModels(result);
+        result = await localRef.current.models(agent.id, refresh);
       } catch (cause) {
-        if (request !== modelRequest.current) return;
-        setModels({
+        result = {
           source: "preset",
           models: [],
           efforts: [],
           error: cause instanceof Error ? cause.message : String(cause),
-        });
+        };
       }
+      if (request !== modelRequest.current) return;
+      // 只在同一配置下刷新时沿用已知档位，后续断网也不能解除默认模型未确认的限制。
+      if (refresh) result = preserveModelEfforts(latestModels.current, result);
+      if (result.cliEffort?.fallback === "model" || result.models.some((item) => item.efforts))
+        listsLevels.current = true;
+      latestModels.current = result;
+      setModels(result);
     },
     [agent.id],
   );
 
-  const profileSource = agent.profileRevision ?? agent.resolvedProfileId;
+  const profileSource = JSON.stringify([
+    agent.id,
+    agent.profileRevision ?? agent.resolvedProfileId,
+    agent.cwd,
+  ]);
   const modelProfile = useRef(profileSource);
-  useEffect(() => {
-    if (modelProfile.current === profileSource) return;
-    modelProfile.current = profileSource;
-    confirmed.current.model = agent.model;
-    setModel(agent.model ?? "");
-  }, [profileSource, agent.model]);
+  const typingModel = useRef(false);
+  // 当前输入框在打字时就会变化；已保存或手选的档位只属于当时的模型。
+  const effortFor = useRef<string | undefined>(agent.model ?? "");
+  const savingModel = useRef(false);
+  const modelFailure = useRef<Error | undefined>(undefined);
+  const deferredMember = useRef<Pick<LocalAgent, "model" | "effort"> | undefined>(undefined);
+  const memberRevision = useRef(0);
+  const [memberCheck, setMemberCheck] = useState<"ready" | "unknown" | "checking" | "restored">(
+    "ready",
+  );
+  const unconfirmed = memberCheck === "unknown" || memberCheck === "checking";
+  const syncMember = useCallback((next: Pick<LocalAgent, "model" | "effort">) => {
+    confirmed.current = { ...confirmed.current, ...next };
+    effortFor.current = next.model ?? "";
+    if (!typingModel.current) setModel(next.model ?? "");
+    setEffort(next.effort ?? "");
+  }, []);
+  useLayoutEffect(() => {
+    memberRevision.current++;
+    setMemberCheck((state) => (state === "ready" ? state : "restored"));
+    const next = { model: agent.model ?? null, effort: agent.effort ?? null };
+    if (modelProfile.current !== profileSource) {
+      modelProfile.current = profileSource;
+      latestModels.current = undefined;
+      listsLevels.current = false;
+      deferredMember.current = undefined;
+      typingModel.current = false;
+    } else if (savingModel.current) {
+      // 另一窗口可能已改回原值，轮询没看到中间值。保留每份新快照，等回执后再核对。
+      deferredMember.current = next;
+      return;
+    }
+    syncMember(next);
+  }, [profileSource, agent, syncMember]);
 
   useEffect(() => {
     void loadModels(false);
-  }, [loadModels, profileSource, agent.cwd]);
+  }, [loadModels, profileSource]);
 
-  // 运行时能切思考强度才显示、才保存（不支持的运行时 Server 也会拒绝）。列表没读到前按运行时判断，读完不跳版
-  const effortSupported = models
-    ? models.efforts.length > 0
-    : runtimeReasoningEfforts(agent.provider).length > 0;
+  function unverifiedLevels(data: LocalAgentModelsResponse | undefined, name: string) {
+    return (
+      !!data &&
+      (data.configurationChanged ||
+        (!name && data.defaultModelUnknown) ||
+        (agent.provider === "codex" &&
+          data.error !== undefined &&
+          !effortChoices(data, name).perModel))
+    );
+  }
+  const unverified = unverifiedLevels(models, model.trim());
+  const unknownDefault = !!models?.defaultModelUnknown && !model.trim();
+  // 列表失效时仍允许清除原有档位，避免被旧强度卡住。
+  const effortSupported =
+    models && !unverified
+      ? models.efforts.length > 0
+      : runtimeReasoningEfforts(agent.provider).length > 0;
 
   /** 模型和思考强度写进设置文件，下一次回复就按新的跑，不用重启 */
-  const modelSave = useAutoSave((ok) => {
-    const current = confirmed.current;
-    // 成功时只把整理过的模型名（去掉首尾空格）对齐回来；人在那之后又改了的不动
-    if (ok) {
-      if (model.trim() === (current.model ?? "")) setModel(current.model ?? "");
+  const modelSave = useAutoSave(() => {
+    savingModel.current = false;
+    modelFailure.current = undefined;
+    const member = deferredMember.current;
+    deferredMember.current = undefined;
+    syncMember(member ?? confirmed.current);
+  });
+  async function recheckMember() {
+    if (!local.refreshAgent) return;
+    const revision = ++memberRevision.current;
+    if (!savingModel.current) setMemberCheck("checking");
+    const member = await local.refreshAgent(agent.id).catch(() => undefined);
+    // 回读也可能晚到或被更新的轮询取代。不能用旧结果覆盖期间收到的快照。
+    if (memberRevision.current !== revision) return;
+    if (!member) {
+      // 同值的轮询可能发生在本次写入前，无法推断现在生效的值。等刷新或新快照再开放修改。
+      // 暂停编辑会卸载手填框，不能依赖失焦事件，否则恢复时仍会保留未提交的文字。
+      typingModel.current = false;
+      setMemberCheck("unknown");
       return;
     }
-    setModel(current.model ?? "");
-    setEffort(current.effort ?? "");
-  });
+    const next = { model: member.model ?? null, effort: member.effort ?? null };
+    if (savingModel.current) deferredMember.current = next;
+    else {
+      syncMember(next);
+      setMemberCheck("restored");
+    }
+  }
+  function snapshotMatches(model: string | null, effort: string | null) {
+    const pending = deferredMember.current;
+    return pending && pending.model === model && pending.effort === effort;
+  }
+  function confirmModelWrite(model: string | null, effort: string | null) {
+    if (snapshotMatches(model, effort)) deferredMember.current = undefined;
+    confirmed.current = { ...confirmed.current, model, effort };
+  }
   function saveModel(nextModel: string, nextEffort: string) {
-    if (!local.canManage) return;
-    const withEffort = effortSupported;
+    if (!local.canManage || unconfirmed) return;
+    setMemberCheck("ready");
+    const target = nextModel.trim();
+    const inherited = effortFor.current !== target;
+    if (inherited) effortFor.current = undefined;
+    const perModel = () => agent.provider === "codex" || listsLevels.current;
+    // 失效的列表仍走下面的拒绝与提示流程。完整列表漏列模型时，随模型一起清除旧档位。
+    const fit = (value: string) => {
+      const source = latestModels.current;
+      if (!inherited || !source || !perModel() || unverifiedLevels(source, target)) return value;
+      return fitEffortOnModelChange(source, target, value, true);
+    };
+    const requested = fit(nextEffort);
+    setEffort(requested);
+    const withEffort = effortSupported || perModel();
+    // 正在刷新时仍可提交手填的模型名。排队前记下当时读到的配置，不能把 isDefault 当作配置值。
+    const selectedCli = (models ?? latestModels.current)?.cliEffort;
+    const queued = savingModel.current;
+    savingModel.current = true;
     modelSave.save(async () => {
       if (modelProfile.current !== profileSource) return false;
+      // 成员快照与上一笔保存的结果不同，不能再按旧选择发送排队的修改。
+      if (modelFailure.current) throw modelFailure.current;
+      if (deferredMember.current)
+        throw new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
       const current = confirmed.current;
-      const patch: { model?: string | null; effort?: string | null; profileRevision?: string } = {};
-      const modelValue = nextModel.trim() || null;
+      const patch: Parameters<LocalAgentsState["updateSettings"]>[1] = {};
+      const modelValue = target || null;
       if (modelValue !== current.model) {
         patch.model = modelValue;
         if (agent.profileRevision) patch.profileRevision = agent.profileRevision;
       }
-      if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
+      // 保存排队期间模型列表可能刷新过，不能再沿用上次自动降出的档位。
+      const validated = fit(requested) || null;
+      if (withEffort && validated !== current.effort) patch.effort = validated;
       if (Object.keys(patch).length === 0) return false;
-      const updated = await local.updateSettings(agent.id, patch);
+      // 单独清除或切换强度也要校验原模型和档位，防止覆盖另一窗口在同一模型上的改选。
+      if (withEffort) patch.expectedEffort = current.effort;
+      // 切回运行时默认也可能保留上一个模型的档位。按真正发出请求时的列表和已确认设置核对。
+      const savedEffort = patch.effort === undefined ? current.effort : patch.effort;
+      if (withEffort || savedEffort || queued) patch.expectedModel = current.model;
+      if (savedEffort) {
+        const source = latestModels.current;
+        const levels = effortChoices(source, modelValue ?? "");
+        if (source?.defaultModelUnknown && !modelValue)
+          throw new Error(t("暂时无法确认默认模型，请刷新模型列表或先将思考强度设为「跟随 CLI」"));
+        if (
+          (!source && agent.provider === "codex") ||
+          unverifiedLevels(source, modelValue ?? "") ||
+          (levels.perModel && !levels.efforts.includes(savedEffort))
+        )
+          throw new Error(
+            t("暂时无法确认模型支持的档位，请刷新模型列表或先将思考强度设为「跟随 CLI」"),
+          );
+        if (agent.provider === "codex" && !modelValue && selectedCli)
+          patch.expectedDefaultModel = selectedCli.defaultModel ?? null;
+      }
+      const updated = await local.updateSettings(agent.id, patch).catch(async (cause: unknown) => {
+        if (modelProfile.current !== profileSource) throw cause;
+        // 只有回执丢失且快照已确认此次保存时，才可以继续下一笔。明确拒绝则停止整批。
+        if (!(cause instanceof LocalApiError) && snapshotMatches(modelValue, savedEffort)) {
+          confirmModelWrite(modelValue, savedEffort);
+          throw cause;
+        }
+        let failure = cause instanceof Error ? cause : new Error(String(cause));
+        if (
+          cause instanceof LocalApiError &&
+          cause.status === 409 &&
+          cause.code === "LOCAL_AGENT_MODEL_CHANGED"
+        ) {
+          await recheckMember();
+          failure = new Error(t("成员的模型或思考强度已变更，请刷新成员设置后重试"));
+        }
+        modelFailure.current = failure;
+        throw failure;
+      });
       if (modelProfile.current !== profileSource) return false;
-      confirmed.current = {
-        ...confirmed.current,
-        model: updated.model ?? null,
-        effort: updated.effort ?? null,
-      };
+      // 同值快照可能在保存前读到，也可能在另一窗口恢复原值后读到。仅此时需要再次回读。
+      if (snapshotMatches(current.model, current.effort)) {
+        await recheckMember();
+        if (modelProfile.current !== profileSource) return false;
+      }
+      confirmModelWrite(updated.model ?? null, updated.effort ?? null);
     });
+  }
+  function changeEffort(next: string) {
+    effortFor.current = model.trim();
+    saveModel(model, next);
   }
 
   /** 自动引导：服务端在派发时判断，改了立即生效，不用重启 */
@@ -733,7 +892,11 @@ export function AgentSettingsDialog({
           {agent.profileId && <AgentProfileSettings agent={agent} local={local} />}
           <section className="agent-model" aria-labelledby="agent-model-title">
             <h3 id="agent-model-title">{effortSupported ? t("模型与思考强度") : t("模型")}</h3>
-            <div className={effortSupported ? "agent-settings-fields" : "agent-settings-field"}>
+            {/* 回读失败时关闭已展开的菜单，不能继续点仍在页面上的旧选项。 */}
+            <div
+              key={unconfirmed ? "unconfirmed" : "current"}
+              className={effortSupported ? "agent-settings-fields" : "agent-settings-field"}
+            >
               <div className="agent-settings-field">
                 {effortSupported && <h4>{t("模型")}</h4>}
                 <ModelPicker
@@ -741,16 +904,28 @@ export function AgentSettingsDialog({
                   data={models}
                   value={model}
                   allowDefault
-                  disabled={!local.canManage}
-                  onChange={setModel}
-                  onCommit={(next) => {
-                    // 新模型不支持原来那档（例如 gemini 没有 max）就一起降到它支持的档，不留一个跑不起来的组合
-                    const fitted = fitEffort(models, next, effort);
-                    if (fitted !== effort) setEffort(fitted);
-                    saveModel(next, fitted);
+                  disabled={!local.canManage || unconfirmed}
+                  onChange={(next) => {
+                    typingModel.current = true;
+                    setModel(next);
                   }}
-                  onRefresh={() => void loadModels(true)}
+                  onCommit={(next) => {
+                    typingModel.current = false;
+                    saveModel(next, effort);
+                  }}
+                  {...(!unconfirmed && { onRefresh: () => void loadModels(true) })}
                 />
+                {unconfirmed && (
+                  <Button
+                    disabled={memberCheck === "checking"}
+                    onClick={() => {
+                      void recheckMember();
+                      void loadModels(true);
+                    }}
+                  >
+                    {t("刷新")}
+                  </Button>
+                )}
                 <CurrentModelNote lastModel={lastModel} selected={model} models={models} />
               </div>
               {effortSupported && (
@@ -761,23 +936,36 @@ export function AgentSettingsDialog({
                     model={model}
                     value={effort}
                     reported={lastModel}
-                    disabled={!local.canManage}
-                    onChange={(next) => {
-                      setEffort(next);
-                      saveModel(model, next);
-                    }}
+                    disabled={!local.canManage || unverified || unconfirmed}
+                    onChange={changeEffort}
                   />
+                  {unverified && !unconfirmed && (
+                    <>
+                      <p className="agent-mcp-hint" role="status">
+                        {unknownDefault
+                          ? t(
+                              "暂时无法确认默认模型，请刷新模型列表或选择具体模型后再设置思考强度。",
+                            )
+                          : t("暂时无法确认模型支持的档位，请刷新模型列表。")}
+                      </p>
+                      {effort && local.canManage && (
+                        <Button onClick={() => changeEffort("")}>{t("跟随 CLI")}</Button>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
             </div>
             <SaveStatus
-              state={modelSave.state}
+              state={memberCheck === "ready" ? modelSave.state : { kind: "idle" }}
               hint={
-                agent.settingsPendingRestart
-                  ? t("这个 Agent 是在支持此设置之前启动的，改了以后需要重启一次才会生效。")
-                  : t(
-                      "选了就保存，从下一次回复开始生效，不用重启。失败的任务也可以点「换个模型重试」只换这一次。",
-                    )
+                unconfirmed
+                  ? t("暂时无法确认成员当前的模型和思考强度，请点模型旁的「刷新」后再修改。")
+                  : agent.settingsPendingRestart
+                    ? t("这个 Agent 是在支持此设置之前启动的，改了以后需要重启一次才会生效。")
+                    : t(
+                        "选了就保存，从下一次回复开始生效，不用重启。失败的任务也可以点「换个模型重试」只换这一次。",
+                      )
               }
               savedHint={
                 agent.settingsPendingRestart

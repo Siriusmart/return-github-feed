@@ -328,6 +328,15 @@ const MCP_SIGN_IN_KILL_MS = 60_000;
 /** `hive mcp status`：pi 并发连所有服务，每个请求默认 60 秒超时（mcp.json 里的 timeout 可改），stdio 第一次还要下载 */
 const BEE_MCP_STATUS_KILL_MS = 120_000;
 
+function checkAgentEffort(provider: LocalAgentProvider, effort?: string | null) {
+  if (effort && !supportsReasoningEffort(provider)) {
+    throw new HiveError(
+      "LOCAL_AGENT_EFFORT_UNSUPPORTED",
+      serverText("error.localAgent.effortUnsupported"),
+    );
+  }
+}
+
 function checkAgentAccess(provider: LocalAgentProvider, access: LocalAgentAccess) {
   if (!supportsReadOnlyAccess(provider) && access === "read-only") {
     throw new HiveError(
@@ -861,6 +870,7 @@ export class LocalAgentSupervisor {
   private readonly runMcpSignIn: McpSignInChecker;
   private readonly runBeeMcpStatus: () => Promise<string>;
   private readonly listModels: ModelLister;
+  private codexModelsVersion = 0;
   /** 按 provider 缓存；Claude 再按工作目录分（项目配置可能换了接口和密钥） */
   private readonly modelsCache = new Map<
     string,
@@ -1228,6 +1238,9 @@ export class LocalAgentSupervisor {
       mcpDisabled?: string[] | undefined;
       autoSteer?: boolean | undefined;
       model?: string | null | undefined;
+      expectedModel?: string | null | undefined;
+      expectedDefaultModel?: string | null | undefined;
+      expectedEffort?: string | null | undefined;
       effort?: string | null | undefined;
       compactWindow?: ClaudeCompactWindow | null | undefined;
       cacheTtl?: ClaudeCacheTtl | null | undefined;
@@ -1237,12 +1250,26 @@ export class LocalAgentSupervisor {
     },
   ): LocalAgent {
     const runtime = this.require(id);
+    if (
+      (settings.expectedModel !== undefined &&
+        settings.expectedModel !== (runtime.config.model ?? null)) ||
+      (settings.expectedEffort !== undefined &&
+        settings.expectedEffort !== (runtime.config.effort ?? null)) ||
+      (settings.expectedDefaultModel !== undefined &&
+        runtime.config.provider === "codex" &&
+        !this.matchesCodexDefault(
+          this.modelsKey(runtime.config).cwd,
+          settings.expectedDefaultModel,
+        ))
+    )
+      throw new HiveError("LOCAL_AGENT_MODEL_CHANGED", serverText("error.localAgent.modelChanged"));
     // 权限和工作目录先整体核对：目录不对就整次不存，别的设置也不动
     const accessChange =
       settings.access !== undefined || settings.cwd !== undefined
         ? this.accessChange(runtime, settings.access, settings.cwd)
         : undefined;
     this.checkHiveTools(runtime.config.provider, settings.hiveTools);
+    checkAgentEffort(runtime.config.provider, settings.effort);
     if (
       settings.profileId !== undefined ||
       settings.hiveTools !== undefined ||
@@ -1278,12 +1305,6 @@ export class LocalAgentSupervisor {
     // 思考强度同样写进设置文件，下一轮生效；运行时不支持的不让设（网页上也不显示）
     if (settings.effort !== undefined) {
       const effort = settings.effort?.trim() || null;
-      if (effort && !supportsReasoningEffort(runtime.config.provider)) {
-        throw new HiveError(
-          "LOCAL_AGENT_EFFORT_UNSUPPORTED",
-          serverText("error.localAgent.effortUnsupported"),
-        );
-      }
       runtime.config.effort = this.options.database.setLocalAgentEffort(id, effort);
       this.writeSettings(runtime.config);
     }
@@ -1572,24 +1593,29 @@ export class LocalAgentSupervisor {
     profileId?: string,
     refresh = false,
     workspace?: string,
+    roomWorkspace?: string,
   ) {
     const id = this.resolvedProfile(profileId);
-    const cwd =
-      workspace &&
-      (provider === "claude" || provider === "codex" || (provider === "gemini" && id !== "cli"))
-        ? resolveWorkspace(workspace)
-        : null;
+    let cwd: string | null = null;
+    let roomWorkspaceUnavailable = false;
+    if (
+      provider === "claude" ||
+      provider === "codex" ||
+      provider === "copilot" ||
+      (provider === "gemini" && id !== "cli")
+    ) {
+      cwd = previewWorkspace(roomWorkspace);
+      roomWorkspaceUnavailable = !!roomWorkspace && !cwd;
+      if (!cwd && workspace) cwd = resolveWorkspace(workspace);
+    }
     this.profileEnv(provider, profileId, cwd);
     if (id === "cli") {
-      if (!cwd) return this.runtimeModels(provider, refresh);
-      const target = { provider, cwd };
-      const { key, cwd: resolved } = this.modelsKey(target);
-      const list = await this.cachedModels(provider, key, resolved, refresh);
-      return this.withCliEffort(this.withCatalog(list, provider), target);
+      const list = await this.cliModels({ provider, cwd }, refresh);
+      return roomWorkspaceUnavailable ? { ...list, roomWorkspaceUnavailable: true } : list;
     }
     const target = this.modelsKey({ provider, profileId: id, cwd });
     return this.withCatalog(
-      await this.cachedModels(provider, target.key, target.cwd, refresh, id),
+      await this.cachedModels(provider, target.key, target.cwd, refresh, { profileId: id }),
       provider,
     );
   }
@@ -1598,22 +1624,26 @@ export class LocalAgentSupervisor {
    * 这个 Agent 的运行时能用的模型（按 provider 缓存 10 分钟，refresh 时重新拉）。
    * 拉不到不报错：返回空列表和原因，网页上照样可以手填。
    */
-  async models(id: string, refresh = false): Promise<LocalAgentModelsResponse> {
+  async models(
+    id: string,
+    refresh = false,
+    roomWorkspace?: string,
+  ): Promise<LocalAgentModelsResponse> {
     const { config } = this.require(id);
     const { provider } = config;
-    if (this.resolvedProfile(config.profileId) !== "cli")
-      return this.launchModels(
-        provider,
-        config.profileId,
-        refresh,
-        provider === "gemini"
-          ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
-          : undefined,
-      );
-    const { key, cwd } = this.modelsKey(config);
-    // 补资料库信息和 CLI 配置的强度：缓存里存的是 CLI 原样返回的列表
-    const list = await this.cachedModels(provider, key, cwd, refresh);
-    return this.withCliEffort(this.withCatalog(list, provider), config);
+    const cli = this.resolvedProfile(config.profileId) === "cli";
+    if (cli && !roomWorkspace) return this.cliModels(config, refresh);
+    // 重试和接入用相同的房间目录解析及缓存。独立的 Claude 配置不跟随项目。
+    const project = cli || provider === "gemini";
+    return this.launchModels(
+      provider,
+      config.profileId,
+      refresh,
+      project
+        ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
+        : undefined,
+      project ? roomWorkspace : undefined,
+    );
   }
 
   /**
@@ -1627,9 +1657,8 @@ export class LocalAgentSupervisor {
     const cwd =
       provider === "claude" || provider === "codex"
         ? (this.options.home?.() ?? homeDirectory())
-        : undefined;
-    const key = cwd ? `${provider}\u0000${cwd}` : provider;
-    return this.withCatalog(await this.cachedModels(provider, key, cwd, refresh), provider);
+        : null;
+    return this.cliModels({ provider, cwd }, refresh, false);
   }
 
   /**
@@ -1637,20 +1666,25 @@ export class LocalAgentSupervisor {
    * 下次打开按新配置重新拉；不主动起 CLI
    */
   forgetModels(provider: LocalAgentProvider): void {
+    // 配置写入和失败结果都会清缓存。单独标记前者，识别请求期间指定又清空模型的情况。
+    if (provider === "codex") this.codexModelsVersion++;
     for (const key of [...this.modelsCache.keys()]) {
       if (key === provider || key.startsWith(`${provider}\u0000`)) this.modelsCache.delete(key);
     }
   }
 
-  private async cachedModels(
+  // 保留缓存中的 Promise 身份，等候方据此判断请求期间是否已刷新或作废。
+  private cachedModels(
     provider: LocalAgentProvider,
     key: string,
     cwd: string | undefined,
     refresh: boolean,
-    profileId?: string,
+    options: { profileId?: string; codexModel?: string | undefined },
   ): Promise<LocalAgentModelsResponse> {
+    const { profileId } = options;
+    // 模型列表会标记 Codex 当前的默认模型。清掉配置后也要重拉，不能沿用旧标记。
+    let project = options.codexModel ?? "";
     // Gemini 项目的认证策略也会使预览失效，包括设置文件的创建、替换和删除。
-    let project = "";
     if (provider === "gemini" && profileId && cwd) {
       try {
         const info = statSync(path.join(cwd, ".gemini", "settings.json"), { bigint: true });
@@ -1687,22 +1721,98 @@ export class LocalAgentSupervisor {
     return result;
   }
 
+  private cliEffortAt(provider: LocalAgentProvider, cwd: string | undefined | null) {
+    const home = this.options.home?.();
+    return (this.options.readCliEffort ?? readCliEffort)(provider, {
+      ...(cwd ? { cwd } : {}),
+      ...(home ? { home } : {}),
+    });
+  }
+
+  // 只读配置，不启动 CLI。没有显式模型和无法读取配置不能视为同一种情况。
+  private matchesCodexDefault(cwd: string | null | undefined, expected: string | null): boolean {
+    const current = this.cliEffortAt("codex", cwd);
+    return (
+      current?.fallback === "model" &&
+      !current.problems?.length &&
+      (current.defaultModel ?? null) === expected
+    );
+  }
+
   /**
    * 补上「不指定强度时 CLI 自己会用哪一档」的依据：每次现读 CLI 配置（几个小文件），不跟列表一起缓存，
    * 改完配置重新打开就能看到。按 Agent 的工作目录读项目级配置，目录用不了就按主目录，和启动时一样
    */
-  private withCliEffort(
-    list: LocalAgentModelsResponse,
+  private async cliModels(
     config: Pick<LocalAgentConfig, "provider" | "cwd">,
-  ): LocalAgentModelsResponse {
-    if (list.efforts.length === 0) return list;
-    const home = this.options.home?.();
-    const cwd = checkCwd(config.cwd, home)?.to ?? config.cwd ?? undefined;
-    const cliEffort = (this.options.readCliEffort ?? readCliEffort)(config.provider, {
-      ...(cwd ? { cwd } : {}),
-      ...(home ? { home } : {}),
-    });
-    return cliEffort ? { ...list, cliEffort } : list;
+    refresh: boolean,
+    includeEffort = true,
+  ): Promise<LocalAgentModelsResponse> {
+    const { provider } = config;
+    const target = this.modelsKey(config);
+    // Copilot 的模型目录共用，但默认思考强度可以由项目覆盖。
+    const cwd =
+      provider === "copilot"
+        ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd)
+        : target.cwd;
+    const readEffort = () =>
+      provider === "codex" || (includeEffort && supportsReasoningEffort(provider))
+        ? this.cliEffortAt(provider, cwd)
+        : undefined;
+    // CLI 子进程可能在另一个窗口保存配置之前或之后读到模型。等它返回后再读强度，
+    // 默认模型变了或缓存已被替换时，跟随新请求，不能把旧配置和新列表拼在一起。
+    let codexModel = provider === "codex" ? readEffort()?.defaultModel : undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const version = this.codexModelsVersion;
+      const pending = this.cachedModels(provider, target.key, target.cwd, refresh && !attempt, {
+        codexModel,
+      });
+      const response = await pending;
+      const cliEffort = readEffort();
+      if (provider === "codex") {
+        const current = this.modelsCache.get(target.key)?.result;
+        // 失败的列表不缓存，但其中可能仍有可用的预设档位。
+        if (
+          version !== this.codexModelsVersion ||
+          codexModel !== cliEffort?.defaultModel ||
+          (current !== pending && (current || !response.error))
+        ) {
+          codexModel = cliEffort?.defaultModel;
+          continue;
+        }
+      }
+      const list = this.withCatalog(response, provider);
+      const result =
+        includeEffort && cliEffort && list.efforts.length ? { ...list, cliEffort } : list;
+      // 目录能列出模型，也不能据此推断损坏或不可读的配置层有没有覆盖默认模型。
+      if (
+        provider === "codex" &&
+        (cliEffort?.problems?.length || cliEffort?.fallback === "unknown")
+      )
+        return {
+          ...result,
+          defaultModelUnknown: true,
+          error: "Could not read the Codex default model configuration.",
+        };
+      // 网关名称列表可能可用，但 CLI 没有返回实际默认模型。不能从上一次读取中借用它。
+      if (
+        provider === "codex" &&
+        list.error &&
+        (cliEffort || list.models.length) &&
+        !cliEffort?.defaultModel &&
+        !list.models.some((item) => item.isDefault)
+      ) {
+        return { ...result, defaultModelUnknown: true };
+      }
+      return result;
+    }
+    return {
+      source: "preset",
+      models: [],
+      efforts: [],
+      configurationChanged: true,
+      error: "Codex configuration changed while listing models.",
+    };
   }
 
   /** 固定来源按配置版本区分，Gemini 还受项目认证策略约束。终端的 Claude、Codex 按工作目录。 */
@@ -2156,8 +2266,9 @@ export class LocalAgentSupervisor {
     this.probeCache = undefined;
   }
 
-  create(request: CreateLocalAgentRequest): LocalAgent {
+  create(request: CreateLocalAgentRequest, roomWorkspace?: string): LocalAgent {
     checkAgentAccess(request.provider, request.access);
+    checkAgentEffort(request.provider, request.effort);
     const name = request.name.trim();
     if (this.options.isNameInUse(name)) {
       throw new HiveError(
@@ -2172,6 +2283,21 @@ export class LocalAgentSupervisor {
       (request.provider === "claude" && this.options.runtimeProfiles ? "default" : undefined);
     this.checkHiveTools(request.provider, request.hiveTools);
     this.profileEnv(request.provider, profileId, cwd);
+    // 预览完成后、批量创建期间都可能换默认模型。落库前同步检查，不再启动 CLI。
+    if (
+      request.provider === "codex" &&
+      !request.model &&
+      request.effort &&
+      request.expectedDefaultModel !== undefined &&
+      !this.matchesCodexDefault(
+        previewWorkspace(roomWorkspace) ?? cwd,
+        request.expectedDefaultModel,
+      )
+    )
+      throw new HiveError(
+        "LOCAL_AGENT_MODEL_CHANGED",
+        serverText("error.localAgent.previewChanged"),
+      );
     const config = this.options.database.createLocalAgent(
       {
         provider: request.provider,
@@ -2179,6 +2305,7 @@ export class LocalAgentSupervisor {
         access: request.access,
         cwd,
         model: request.model ?? null,
+        effort: request.effort ?? null,
         ...(profileId ? { profileId } : {}),
         ...(request.hiveTools ? { hiveTools: request.hiveTools } : {}),
         ...(request.mcpDisabled && MCP_SELECTABLE.has(request.provider)
@@ -3149,6 +3276,17 @@ export function adoptedLaunch(
     ? checkCwd(config.cwd, home) !== undefined || commandLine.includes(cliOption("cwd", config.cwd))
     : !commandLine.includes("--cwd=");
   return { access, cwd: cwdMatches ? config.cwd : undefined };
+}
+
+// 预览和创建都跟随房间工作区，只读成员同样适用。失效目录回退到成员目录。
+function previewWorkspace(roomWorkspace: string | undefined): string | null {
+  if (!roomWorkspace) return null;
+  try {
+    return resolveWorkspace(roomWorkspace);
+  } catch (error) {
+    if (error instanceof HiveError && error.code === "LOCAL_AGENT_CWD_INVALID") return null;
+    throw error;
+  }
 }
 
 /** workspace / full 的目录必须真实存在且是绝对路径；取 realpath 存储，拒绝文件系统根目录 */

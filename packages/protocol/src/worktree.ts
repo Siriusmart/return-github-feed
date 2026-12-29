@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+const legacyCheckoutSchema = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/)
+  .optional();
+
 export const worktreeClaimSchema = z.object({
   repo: z.string().trim().min(1).max(4096),
   branch: z.string().trim().min(1).max(200),
@@ -36,6 +41,25 @@ export const managedWorktreeSchema = z.object({
   invocationIds: z.array(z.string().uuid()),
   createdAt: z.string().datetime(),
   phase: z.enum(["creating", "ready", "removing", "error"]),
+  /** 该登记的 id 已写入当前工作树独有的 Git 管理目录。旧版登记没有此字段。 */
+  checkoutMarked: z.literal(true).optional(),
+  /** 仅表示房主确认的丢弃在移除目录时失败。允许重新预览和确认，不能自动重试。 */
+  discardFailed: z.literal(true).optional(),
+  /** 每次动手丢弃时换新。之前打开的确认框和在途请求随之失效，重启后也一样。 */
+  discardRevision: z.string().uuid().optional(),
+  /** 仅在通过全部检查、即将执行清理时记录。仅凭 error 或 removing 无法区分创建失败、丢弃和清理中断。 */
+  pendingRemoval: z
+    .object({
+      roomId: z.string(),
+      branch: z.string(),
+      headCommit: z.string(),
+      deleteBranch: z.boolean(),
+      /** null 表示单独清理，旧的中断记录没有这一项。 */
+      batchId: z.string().uuid().nullable().optional(),
+      /** 仅供核对房主上次手动选择的旧目录。不得用作自动续清的凭据。 */
+      legacyCheckout: legacyCheckoutSchema,
+    })
+    .optional(),
 });
 
 /**
@@ -56,6 +80,8 @@ export const worktreeDependenciesSchema = z.object({
 
 export const worktreeStatusSchema = z.object({
   worktree: managedWorktreeSchema,
+  /** 旧版登记没有独立标记，只有房主核对当前工作树后才能按本次看到的实例手动操作。 */
+  legacyCheckout: legacyCheckoutSchema,
   dirty: z.boolean(),
   untracked: z.boolean(),
   /** 有挡住清理的忽略文件。依赖目录、构建产物和只装着截图的根目录 output/ 不算 */
@@ -94,10 +120,18 @@ export const worktreeDiscardPreviewSchema = z.object({
   headCommit: z.string(),
   total: z.number().int().nonnegative(),
   commits: z.array(z.object({ hash: z.string(), subject: z.string() })),
+  /** 本次预览的凭据，绑定全部将丢弃的提交（含没列出的）和当时的丢弃次数。确认时原样带回 */
+  confirmation: z.string(),
 });
 
 export const discardWorktreeRequestSchema = z.object({
   headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+  legacyCheckout: legacyCheckoutSchema,
+  /** 旧页面不带这一项。丢弃找不回来，不能凭提交号放行，由 Server 提示重新预览 */
+  confirmation: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
 });
 
 export const worktreeCleanupEventSchema = z.object({

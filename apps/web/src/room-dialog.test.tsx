@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef, useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -131,6 +131,221 @@ describe("房间和 Agent 双向选择", () => {
   });
 });
 
+describe("房间设置 → 自动清理已合入的任务目录", () => {
+  const name = /自动清理已合入的任务目录/;
+  const checkbox = () => screen.getByRole("checkbox", { name });
+  function client() {
+    // 飞书群和消息保留各自加载，测试只驱动任务目录接口。
+    vi.stubGlobal("fetch", () => new Promise(() => undefined));
+    const settings = new Map<string, boolean>();
+    return {
+      enabled: true,
+      ownerAccess: true,
+      canManage: true,
+      roomStorage: () => new Promise(() => undefined),
+      roomStorageUpdates: { subscribe: () => () => undefined },
+      worktrees: vi.fn(async (id: string) => ({
+        worktrees: [],
+        autoCleanup: settings.get(id) ?? false,
+      })),
+      configureWorktreeCleanup: vi.fn(async (id: string, enabled: boolean) => {
+        settings.set(id, enabled);
+      }),
+    } as unknown as LocalAgentsState;
+  }
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("编辑其他房间时只读写该房间，确认开启、直接关闭都不提交房间表单", async () => {
+    const user = userEvent.setup();
+    const local = client();
+    const submitRenameRoom = vi.fn();
+    dialog({ local, currentRoomId: "general", submitRenameRoom });
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    expect(local.worktrees).toHaveBeenCalledWith(room.id, { notice: true });
+    await user.click(checkbox());
+    const confirm = screen.getByRole("dialog", { name: "确认开启自动清理" });
+    expect(checkbox()).toHaveProperty("checked", false);
+    await user.click(within(confirm).getByRole("button", { name: "取消" }));
+    expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+    await user.click(checkbox());
+    await user.click(screen.getByRole("button", { name: "开启" }));
+    await waitFor(() => expect(checkbox()).toHaveProperty("checked", true));
+    await user.click(checkbox());
+    await waitFor(() => expect(checkbox()).toHaveProperty("checked", false));
+    expect(vi.mocked(local.configureWorktreeCleanup).mock.calls).toEqual([
+      [room.id, true, room.createdAt],
+      [room.id, false, room.createdAt],
+    ]);
+    expect(submitRenameRoom).not.toHaveBeenCalled();
+  });
+
+  it.each(["再次点击开关", "长按 Esc"])("%s 后只取消确认，保留未保存的房间草稿", async (action) => {
+    const user = userEvent.setup();
+    const local = client();
+    const closeRoomDialog = vi.fn();
+    dialog({
+      local,
+      closeRoomDialog,
+      roomDialogName: "未保存的名称",
+      roomDialogWorkspace: "/draft",
+    });
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    await user.click(checkbox());
+    if (action === "再次点击开关") {
+      await user.click(checkbox());
+      expect(document.activeElement).toBe(checkbox());
+    }
+    const confirm = () => screen.queryByRole("dialog", { name: "确认开启自动清理" });
+    expect(confirm()).toBeTruthy();
+    const outer = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeRoomDialog();
+    };
+    window.addEventListener("keydown", outer);
+    try {
+      await user.keyboard("{Escape>}");
+      if (action === "长按 Esc")
+        fireEvent.keyDown(document.activeElement!, { key: "Escape", repeat: true });
+      await user.keyboard("{/Escape}");
+      expect(confirm()).toBeNull();
+      expect(document.activeElement).toBe(checkbox());
+      expect(closeRoomDialog).not.toHaveBeenCalled();
+      expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+      expect(screen.getByDisplayValue("未保存的名称")).toBeTruthy();
+      expect(screen.getByRole("textbox", { name: "工作区" })).toHaveProperty("value", "/draft");
+      await user.keyboard("{Escape}");
+      expect(closeRoomDialog).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("keydown", outer);
+    }
+  });
+
+  it.each(["{Enter}", " "])(
+    "工作区后用 Tab 聚焦开关，按 %j 只打开确认，Tab 和 Esc 不提交或关闭房间草稿",
+    async (key) => {
+      const user = userEvent.setup();
+      const local = client();
+      const submitRenameRoom = vi.fn();
+      const closeRoomDialog = vi.fn();
+      dialog({
+        local,
+        submitRenameRoom,
+        closeRoomDialog,
+        roomDialogName: "未保存的名称",
+        roomDialogWorkspace: "/draft",
+      });
+      await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+      const workspace = screen.getByRole("textbox", { name: "工作区" });
+      workspace.focus();
+      await user.tab();
+      expect(document.activeElement).toBe(checkbox());
+      await user.keyboard(key);
+      expect(submitRenameRoom).not.toHaveBeenCalled();
+      const confirm = within(screen.getByRole("dialog", { name: "确认开启自动清理" }));
+      const enable = confirm.getByRole("button", { name: "开启" });
+      const cancel = confirm.getByRole("button", { name: "取消" });
+      expect(document.activeElement).toBe(enable);
+      await user.tab();
+      expect(document.activeElement).toBe(cancel);
+      await user.tab({ shift: true });
+      expect(document.activeElement).toBe(enable);
+      await user.tab();
+      // App 在 window 上监听 Esc 来关闭房间设置。
+      const outer = (event: KeyboardEvent) => {
+        if (event.key === "Escape") closeRoomDialog();
+      };
+      window.addEventListener("keydown", outer);
+      try {
+        await user.keyboard("{Escape}");
+      } finally {
+        window.removeEventListener("keydown", outer);
+      }
+      expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+      expect(document.activeElement).toBe(checkbox());
+      expect(workspace).toHaveProperty("value", "/draft");
+      expect(screen.getByDisplayValue("未保存的名称")).toBeTruthy();
+      expect(closeRoomDialog).not.toHaveBeenCalled();
+      expect(submitRenameRoom).not.toHaveBeenCalled();
+      expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+    },
+  );
+
+  it("新建房间和访客不读取开关，只读设备不能改动", async () => {
+    const local = client();
+    const { rerender } = dialog({ local, roomDialog: { mode: "create" } });
+    expect(screen.queryByRole("checkbox", { name })).toBeNull();
+    rerender(<RoomDialog {...dialogProps({ local, isOwner: false })} />);
+    expect(screen.queryByRole("checkbox", { name })).toBeNull();
+    expect(local.worktrees).not.toHaveBeenCalled();
+    vi.mocked(local.worktrees).mockResolvedValue({ worktrees: [], autoCleanup: true });
+    rerender(<RoomDialog {...dialogProps({ local: { ...local, canManage: false } })} />);
+    await waitFor(() => expect(checkbox()).toHaveProperty("checked", true));
+    expect(checkbox()).toHaveProperty("disabled", true);
+    expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+  });
+
+  it("换房后忽略原房间迟到的开关值", async () => {
+    const local = client();
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(local.worktrees).mockImplementationOnce(async () => {
+      await delayed;
+      return { worktrees: [], autoCleanup: true };
+    });
+    const { rerender } = dialog({ local });
+    const other = { ...room, id: "dev", name: "开发" };
+    rerender(
+      <RoomDialog {...dialogProps({ local, roomDialog: { mode: "manage", room: other } })} />,
+    );
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    expect(local.worktrees).toHaveBeenLastCalledWith(other.id, { notice: true });
+    await act(async () => {
+      release();
+      await delayed;
+    });
+    expect(checkbox()).toHaveProperty("checked", false);
+    expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+  });
+
+  it("读取失败后可重试，按服务端的值恢复，不触发保存", async () => {
+    const local = client();
+    vi.mocked(local.worktrees)
+      .mockRejectedValueOnce(new Error("读取失败"))
+      .mockResolvedValue({ worktrees: [], autoCleanup: true });
+    const submitRenameRoom = vi.fn();
+    dialog({ local, submitRenameRoom });
+    await userEvent.click(await screen.findByRole("button", { name: "重试" }));
+    await waitFor(() => expect(checkbox()).toHaveProperty("checked", true));
+    expect(checkbox()).toHaveProperty("disabled", false);
+    expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+    expect(submitRenameRoom).not.toHaveBeenCalled();
+  });
+
+  it("保存回执丢失且回读失败时禁用开关，重试只读不重复写", async () => {
+    const local = client();
+    const user = userEvent.setup();
+    vi.mocked(local.worktrees)
+      .mockResolvedValueOnce({ worktrees: [], autoCleanup: true })
+      .mockRejectedValueOnce(new Error("网络中断"))
+      .mockResolvedValue({ worktrees: [], autoCleanup: false });
+    vi.mocked(local.configureWorktreeCleanup).mockRejectedValueOnce(new Error("保存响应丢失"));
+    dialog({ local });
+    await waitFor(() => expect(checkbox()).toHaveProperty("checked", true));
+    await user.click(checkbox());
+    await screen.findByText("网络中断");
+    expect(checkbox()).toHaveProperty("disabled", true);
+    expect(checkbox()).toHaveProperty("indeterminate", true);
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    expect(checkbox()).toHaveProperty("checked", false);
+    expect(local.configureWorktreeCleanup).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("房间设置 → 飞书群的「更新授权」", () => {
   afterEach(() => {
     cleanup();
@@ -211,6 +426,7 @@ describe("删除房间", () => {
       enabled: true,
       canManage,
       roomDeletePreview: async () => preview,
+      worktrees: () => new Promise(() => undefined),
       // 「消息保留」那块自己去取占用：这里不关心，一直取不回来就不显示
       roomStorage: () => new Promise(() => undefined),
     }) as unknown as LocalAgentsState;

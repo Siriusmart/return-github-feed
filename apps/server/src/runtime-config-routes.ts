@@ -235,7 +235,10 @@ export function registerRuntimeConfigRoutes(
     async (request, reply) => {
       const ok = begin(request, reply);
       if (!ok) return reply;
-      return supervisor.runtimeModels(ok.provider, request.query.refresh === "1");
+      const list = await supervisor.runtimeModels(ok.provider, request.query.refresh === "1");
+      return ok.provider === "codex"
+        ? { ...list, configuredModel: ok.store.configuredCodexModel() }
+        : list;
     },
   );
 
@@ -247,7 +250,11 @@ export function registerRuntimeConfigRoutes(
       const body = updateRuntimeConfigFieldsRequestSchema.safeParse(request.body);
       if (!body.success || !Object.keys(body.data.values).length) return badRequest(reply);
       try {
-        const changed = ok.store.updateFields(ok.provider, body.data.values);
+        const changed = ok.store.updateFields(
+          ok.provider,
+          body.data.values,
+          body.data.expectedModel,
+        );
         // 模型、provider 改了：模型列表（和它标的默认模型）按新配置重新拉
         supervisor.forgetModels(ok.provider);
         audit(request, "update", ok.provider, changed);

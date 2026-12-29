@@ -287,6 +287,38 @@
 .plugin-access small {
   color: var(--text-secondary);
 }
+.plugin-batch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 8px 10px;
+  gap: 6px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+}
+.plugin-batch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  border-bottom: 1px solid var(--border-light);
+  padding-bottom: 6px;
+}
+.plugin-batch-list {
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.plugin-batch-list label {
+  min-height: 30px;
+  padding: 3px 2px;
+}
+.plugin-batch-list small {
+  margin-left: auto;
+}
+.plugin-batch label:not(:has(:disabled)) {
+  cursor: pointer;
+}
 .plugin-row,
 .plugin-list,
 .plugin-facts dd {
@@ -368,6 +400,7 @@ body:has(.plugin-access) .select-filter-list {
 
 .plugin-tabs-tools {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -401,6 +434,7 @@ body:has(.plugin-access) .select-filter-list {
   font-size: var(--text-sm);
 }
 
+.plugin-open-banner,
 .plugin-update-banner {
   display: flex;
   flex-wrap: wrap;
@@ -411,6 +445,11 @@ body:has(.plugin-access) .select-filter-list {
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   font-size: var(--text-sm);
+}
+
+.plugin-open-banner {
+  background: var(--success-soft);
+  color: var(--text);
 }
 
 .plugin-badge {
@@ -679,6 +718,7 @@ body:has(.plugin-access) .select-filter-list {
 .plugin-custom-import {
   display: flex;
   flex-direction: column;
+  margin-bottom: 12px;
   gap: 10px;
   padding: 12px 14px;
   border: 1px solid var(--border-light);

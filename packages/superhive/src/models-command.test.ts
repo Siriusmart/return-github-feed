@@ -32,10 +32,13 @@ describe("listModels", () => {
           supportedReasoningEfforts: [
             { reasoningEffort: "low", description: "Fast" },
             { reasoningEffort: "xhigh", description: "Deep" },
+            { reasoningEffort: "ultra" },
+            { reasoningEffort: "persistent" },
           ],
           defaultReasoningEffort: "xhigh",
         },
         { id: "gpt-b", model: "gpt-b", displayName: "gpt-b", hidden: false },
+        { id: "fixed", supportedReasoningEfforts: [] },
         { id: "gpt-secret", model: "gpt-secret", hidden: true },
       ],
     }));
@@ -48,12 +51,13 @@ describe("listModels", () => {
           id: "gpt-a",
           label: "GPT A",
           isDefault: true,
-          efforts: ["low", "xhigh"],
+          efforts: ["low", "xhigh", "ultra", "persistent"],
           defaultEffort: "xhigh",
         },
         { id: "gpt-b" },
+        { id: "fixed", efforts: [] },
       ],
-      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     });
     expect(listCodex).toHaveBeenCalledWith("codex");
   });
@@ -97,7 +101,7 @@ describe("listModels", () => {
         efforts: ["off", "low", "high", "max", "auto"],
         contextWindow: 204800,
       },
-      { id: "zhipu/flat" },
+      { id: "zhipu/flat", efforts: [] },
     ]);
     expect(
       (await listModels({ provider: "opencode", run, configuredDefault: () => undefined })).efforts,
@@ -556,6 +560,8 @@ describe("listModels", () => {
                 ],
               },
             },
+            { modelId: "fixed", _meta: { reasoningEfforts: [] } },
+            { modelId: "unknown" },
           ],
         },
       },
@@ -580,6 +586,8 @@ describe("listModels", () => {
           efforts: ["low", "high"],
           defaultEffort: "high",
         },
+        { id: "fixed", efforts: [] },
+        { id: "unknown" },
       ],
       efforts: ["low", "medium", "high", "xhigh"],
     });
@@ -594,7 +602,12 @@ describe("listModels", () => {
       source: "preset",
       error: "Grok Build 还没登录，在终端运行 grok login",
     });
-    expect(signedOut.models.map((model) => model.id)).toEqual(["grok-4.7", "grok-4.5"]);
+    expect(signedOut.models.map((model) => model.id)).toEqual([
+      "grok-4.7",
+      "grok-4.5",
+      "fixed",
+      "unknown",
+    ]);
 
     const failed = await listModels({
       provider: "grok",

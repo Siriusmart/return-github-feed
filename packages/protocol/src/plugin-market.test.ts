@@ -60,6 +60,30 @@ describe("plugin-market protocol", () => {
     expect(parsed.plugins[0]!.id).toBe("kanban");
   });
 
+  it("accepts the registry publisher's exact package limits and rejects the first excess file or byte", () => {
+    const MiB = 1024 * 1024;
+    const files = Array.from({ length: 64 }, (_, i) => ({
+      path: i === 0 ? "superhive-plugin.json" : `${i}.txt`,
+      bytes: i < 5 ? MiB : 0,
+      sha256: "a".repeat(64),
+    }));
+    const accepts = (entries: typeof files) =>
+      pluginRegistrySchema.safeParse({
+        ...validRegistry,
+        plugins: [
+          {
+            ...validRegistry.plugins[0],
+            files: entries,
+            totalBytes: entries.reduce((sum, file) => sum + file.bytes, 0),
+          },
+        ],
+      }).success;
+    expect(accepts(files)).toBe(true);
+    expect(accepts([...files, { ...files[63]!, path: "extra.js" }])).toBe(false);
+    expect(accepts([{ ...files[0]!, bytes: MiB + 1 }])).toBe(false);
+    expect(accepts([...files.slice(0, 5), { ...files[5]!, bytes: 1 }])).toBe(false);
+  });
+
   it("rejects duplicate plugin ids, path traversal, hidden files, and unsafe extensions", () => {
     expect(
       pluginRegistrySchema.safeParse({

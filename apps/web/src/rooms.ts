@@ -1,5 +1,17 @@
 import type { RoomSummary } from "@superhive/protocol";
 import { storedRoomKey } from "./app-storage";
+import { t } from "./i18n";
+
+/** 房间 ID 还在，用户打开设置时的那个房间却可能已经不存在了。 */
+export function isRoomChanged(error: unknown): boolean {
+  return !!error && typeof error === "object" && "code" in error && error.code === "ROOM_CHANGED";
+}
+
+export function roomChangedError() {
+  return Object.assign(new Error(t("原房间已删除或重建，请重新打开当前房间的设置。")), {
+    code: "ROOM_CHANGED",
+  });
+}
 
 export const roomIdPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const sessionHashIdPattern =

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pluginManifestSchema, satisfiesEngine } from "./plugin-manifest.js";
+import { pluginApprovalSchema, pluginManifestSchema, satisfiesEngine } from "./plugin-manifest.js";
 
 const base = {
   id: "dice",
@@ -47,6 +47,23 @@ describe("pluginManifestSchema", () => {
     };
     expect(pluginManifestSchema.safeParse(manifest).success).toBe(false);
   });
+});
+
+it("审批必须携带清单摘要、审批版本和上次授权时间，不能自行附加权限", () => {
+  const approval = { revision: "current", approvalVersion: "reviewed", previous: null };
+  expect(pluginApprovalSchema.parse(approval)).toEqual(approval);
+  for (const invalid of [
+    undefined,
+    { approvalVersion: "reviewed", previous: null },
+    { revision: "current", approvalVersion: "reviewed" },
+    { revision: "current", previous: null },
+    { ...approval, approvalVersion: "" },
+    { ...approval, revision: "" },
+    { ...approval, permissions: ["room:read"] },
+    { ...approval, rooms: null },
+  ]) {
+    expect(pluginApprovalSchema.safeParse(invalid).success).toBe(false);
+  }
 });
 
 describe("satisfiesEngine", () => {

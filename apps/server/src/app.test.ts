@@ -3726,6 +3726,170 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       return { ...room, alice, helper, trigger, helperMcp, ask, read, reply, finish };
     }
 
+    async function queueForHelper(alice: TestPeer, helper: TestPeer, content: string) {
+      const clientMessageId = randomUUID();
+      alice.send({ type: "message.send", clientMessageId, content });
+      const event = await helper.next(
+        (e) => e.type === "agent.mentioned" && e.message.clientMessageId === clientMessageId,
+      );
+      if (event.type !== "agent.mentioned") throw new Error("Missing queued message");
+      helper.send({ type: "invocation.report", messageId: event.message.id, status: "received" });
+      return event.message;
+    }
+
+    it("主 Agent 的补充指令还在排队时，首次调用也先核对，不发卡、不挂起、不消费排队任务", async () => {
+      const { app, alice, helper, helperMcp, ask, trigger, finish } = await askRoom();
+      try {
+        const headers = { authorization: "Bearer test-token" };
+        const lead = await app.inject({
+          method: "PATCH",
+          url: "/api/rooms/general",
+          headers,
+          payload: { leadAgent: "helper" },
+        });
+        expect(lead.statusCode).toBe(200);
+        const next = await queueForHelper(alice, helper, "自行排查，先不要发布");
+        expect(next.mentions).toEqual([]);
+        const { data, result } = await ask("是否发布？");
+        expect(data).toMatchObject({
+          asked: false,
+          status: "running",
+          queueVersion: expect.any(String),
+          queuedMessages: [{ id: next.id, seq: next.seq, content: next.content }],
+        });
+        expect(data).not.toHaveProperty("questionMessageId");
+        expect(JSON.stringify(result.content)).toContain("未发出提问");
+        expect(
+          alice.drain((e) => e.type === "message.created" && e.message.kind === "question"),
+        ).toEqual([]);
+        await finish("completed");
+        const response = await app.inject({ url: "/api/rooms/general/invocations", headers });
+        const tasks = response.json().invocations as Invocation[];
+        expect(tasks.find((i) => i.messageId === trigger.id)?.status).toBe("completed");
+        expect(tasks.find((i) => i.messageId === next.id)?.status).toBe("queued");
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("工具已附过消息也须核对，重试不能跳过新补充，已发的同一提问仍幂等", async () => {
+      const { alice, helper, helperMcp, ask, read } = await askRoom();
+      try {
+        const inbox = () => helperMcp.client.callTool({ name: "hive_members_list", arguments: {} });
+        await inbox();
+        const first = await queueForHelper(alice, helper, "@helper 允许反复验证测试环境");
+        expect((await inbox()).structuredContent).toMatchObject({
+          inbox: { messages: [{ id: first.id }] },
+        });
+        const question = "要给新账号授权吗？";
+        const input = { clientMessageId: "account", options: ["授权", "暂不"] };
+        const initial = (await ask(question, input)).data;
+        expect(initial).toMatchObject({ asked: false, queuedMessages: [{ id: first.id }] });
+        expect((await ask(question, input)).data).toMatchObject({
+          asked: false,
+          queueVersion: initial.queueVersion,
+        });
+        const next = await queueForHelper(
+          alice,
+          helper,
+          "@helper " + "查".repeat(500) + "只查日志",
+        );
+        const changed = (
+          await ask(question, { ...input, reviewedQueueVersion: initial.queueVersion })
+        ).data;
+        expect(changed).toMatchObject({
+          asked: false,
+          queuedMessages: [
+            { id: first.id },
+            { id: next.id, contentTruncated: true, nextOffset: 500 },
+          ],
+        });
+        expect(changed.queueVersion).not.toBe(initial.queueVersion);
+        expect(await read(next.id)).toMatchObject({ content: next.content });
+        const sent = (await ask(question, { ...input, reviewedQueueVersion: changed.queueVersion }))
+          .data;
+        expect(sent).toMatchObject({ asked: true, status: "waiting_human" });
+        await queueForHelper(alice, helper, "@helper 先做别的事");
+        expect((await ask(question, input)).data).toMatchObject({
+          asked: true,
+          questionMessageId: sent.questionMessageId,
+        });
+        expect(
+          alice.drain((e) => e.type === "message.created" && e.message.kind === "question"),
+        ).toHaveLength(1);
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("撤回排队的补充后旧核对结果失效，新的必要提问可正常发出", async () => {
+      const { alice, helper, helperMcp, ask } = await askRoom();
+      try {
+        const item = await queueForHelper(alice, helper, "@helper 已处理");
+        const { data } = await ask("需要你扫码登录");
+        expect(data.asked).toBe(false);
+        alice.send({ type: "message.delete", messageId: item.id });
+        await helper.next((e) => e.type === "message.deleted" && e.message.id === item.id);
+        const stale = await ask("需要你扫码登录", { reviewedQueueVersion: data.queueVersion });
+        expect(stale.data).toMatchObject({ asked: false, queuedMessages: [] });
+        expect(JSON.stringify(stale.result)).not.toContain(item.content);
+        expect((await ask("需要你扫码登录")).data.asked).toBe(true);
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("一条补充已经并入本轮时，仍核对夹在两次触发之间的排队消息", async () => {
+      const { alice, helper, helperMcp, ask, trigger } = await askRoom();
+      try {
+        const waiting = await queueForHelper(alice, helper, "@helper 先不要发布");
+        const joined = await queueForHelper(alice, helper, "@helper 补一份测试结果");
+        helper.send({
+          type: "agent.typing",
+          active: true,
+          turn: [trigger, joined].map((m) => ({ messageId: m.id, attempt: 1 })),
+        });
+        helper.send({ type: "invocation.report", messageId: joined.id, status: "running" });
+        await alice.next(
+          (e) =>
+            e.type === "invocation.updated" &&
+            e.invocation.messageId === joined.id &&
+            e.invocation.status === "running",
+        );
+        expect((await ask("准备发布？")).data).toMatchObject({
+          asked: false,
+          queuedMessages: [{ id: waiting.id }],
+        });
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("长队列只预览最近 20 条，更早的消息仍参与核对且不推进工具收件箱", async () => {
+      const { alice, helper, helperMcp, ask } = await askRoom();
+      try {
+        const inbox = () => helperMcp.client.callTool({ name: "hive_board_read", arguments: {} });
+        await inbox();
+        const first = await queueForHelper(alice, helper, "@helper 先不要发布");
+        for (let i = 0; i < 20; i++) await queueForHelper(alice, helper, "@helper 补充 " + i);
+        const { data } = await ask("需要发布吗？");
+        expect(data.asked).toBe(false);
+        expect(data.queuedMessages).toHaveLength(20);
+        expect(data.note).toContain(`afterSeq=${first.seq - 1}`);
+        expect((await inbox()).structuredContent).toMatchObject({
+          inbox: { messages: expect.arrayContaining([expect.objectContaining({ id: first.id })]) },
+        });
+        alice.send({ type: "message.delete", messageId: first.id });
+        await helper.next((e) => e.type === "message.deleted" && e.message.id === first.id);
+        const changed = await ask("需要发布吗？", { reviewedQueueVersion: data.queueVersion });
+        expect(changed.data.asked).toBe(false);
+        expect(changed.data.queueVersion).not.toBe(data.queueVersion);
+        expect(changed.data.queuedMessages).toEqual(data.queuedMessages);
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
     it("调研先发完整答复，再发提问卡和等待通知，秒答后仍能回读", async () => {
       const { app, alice, helper, helperMcp, ask, read, reply, finish } = await askRoom(
         "@helper 现有插件接口够用吗？帮忙评估一下提案",
@@ -3734,10 +3898,15 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       const { tools } = await helperMcp.client.listTools();
       const description = tools.find((tool) => tool.name === "hive_ask_human")?.description;
       for (const guidance of [rules.body, description]) {
+        expect(guidance).toContain("同一任务");
+        expect(guidance).toContain("自行排查");
+        expect(guidance).toContain("新增账号权限");
+        expect(guidance).toContain("asked=false");
         expect(guidance).toContain("是否启动新工作");
         expect(guidance).toContain("已授权");
         expect(guidance).toContain("只问一次");
         expect(guidance).toContain("afterReply");
+        expect(guidance).toContain("deferred=true 表示已登记");
       }
 
       const { data } = await ask("插件缺少共享记录。要先补这项能力吗？", {
@@ -3818,6 +3987,106 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       expect(await read(data.questionMessageId)).not.toHaveProperty("replyMessageId");
       await helperMcp.client.close();
     });
+
+    it("登记调研提问前也核对排队补充，核对后才登记，登记过的重试不再核对", async () => {
+      const { alice, helper, helperMcp, ask, reply, finish } = await askRoom("@helper 评估一下");
+      const cards = () =>
+        alice.drain((e) => e.type === "message.created" && e.message.kind === "question");
+      const input = { afterReply: true, clientMessageId: "plan", options: ["实施", "暂不做"] };
+      try {
+        const queued = await queueForHelper(alice, helper, "@helper 先只看成本");
+        const { data: blocked } = await ask("要实施吗？", input);
+        expect(blocked).toMatchObject({ asked: false, queuedMessages: [{ id: queued.id }] });
+        expect(blocked).not.toHaveProperty("deferred");
+        expect(blocked).not.toHaveProperty("questionMessageId");
+        // 没登记就没有可收回的卡，旧版本号也不能放行后来的补充
+        const later = await queueForHelper(alice, helper, "@helper 再看看工期");
+        const stale = await ask("要实施吗？", {
+          ...input,
+          reviewedQueueVersion: blocked.queueVersion,
+        });
+        expect(stale.data).toMatchObject({
+          asked: false,
+          queuedMessages: [{ id: queued.id }, { id: later.id }],
+        });
+        const { data } = await ask("要实施吗？", {
+          ...input,
+          reviewedQueueVersion: stale.data.queueVersion,
+        });
+        expect(data).toMatchObject({ asked: false, deferred: true, status: "running" });
+        await queueForHelper(alice, helper, "@helper 顺便看看风险");
+        expect((await ask("要实施吗？", input)).data).toMatchObject({
+          deferred: true,
+          questionMessageId: data.questionMessageId,
+        });
+        expect(cards()).toHaveLength(0);
+        const report = await reply("成本和工期分析", true);
+        await finish("completed", report.id);
+        expect(cards()).toMatchObject([
+          { message: { id: data.questionMessageId, seq: report.seq + 1 } },
+        ]);
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("登记被排队补充拦下时，正常交付答复不会带出提问卡", async () => {
+      const { app, alice, helper, helperMcp, ask, reply, finish, trigger } = await askRoom();
+      try {
+        await queueForHelper(alice, helper, "@helper 已决定不做");
+        expect((await ask("要实施吗？", { afterReply: true })).data).not.toHaveProperty("deferred");
+        const report = await reply("分析", true);
+        await finish("completed", report.id);
+        expect(
+          alice.drain((e) => e.type === "message.created" && e.message.kind === "question"),
+        ).toHaveLength(0);
+        const response = await app.inject({
+          url: "/api/rooms/general/invocations",
+          headers: { authorization: "Bearer test-token" },
+        });
+        const tasks = response.json().invocations as Invocation[];
+        expect(tasks.find((i) => i.messageId === trigger.id)?.status).toBe("completed");
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("即时提问被排队补充拦下时，已登记的调研提问仍随答复发出", async () => {
+      const { alice, helper, helperMcp, ask, reply } = await askRoom();
+      try {
+        const { data } = await ask("要实施吗？", { afterReply: true });
+        await queueForHelper(alice, helper, "@helper 测试账号已经登录好了");
+        expect((await ask("请先登录")).data).toMatchObject({
+          asked: false,
+          queuedMessages: [expect.objectContaining({ content: "@helper 测试账号已经登录好了" })],
+        });
+        await reply("完整分析", true);
+        const card = await alice.next(
+          (e) => e.type === "message.created" && e.message.kind === "question",
+        );
+        expect(card).toMatchObject({ message: { id: data.questionMessageId } });
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it.each([true, false])(
+      "首条触发撤回后，夹在引导之间的排队补充仍要核对（afterReply=%s）",
+      async (afterReply) => {
+        const room = await askRoom();
+        const { alice, helper, helperMcp, ask, trigger } = room;
+        try {
+          const waiting = await queueForHelper(alice, helper, "@helper 先不要发布");
+          await addSteer(room, "一起");
+          await recallTrigger(room, alice, trigger.id, false);
+          const { data } = await ask("准备发布？", { afterReply });
+          expect(data).toMatchObject({ asked: false, queuedMessages: [{ id: waiting.id }] });
+          expect(data).not.toHaveProperty("deferred");
+        } finally {
+          await helperMcp.client.close();
+        }
+      },
+    );
 
     it("调研登记与最终发送都能重试，进度不提前发卡，两个窗口顺序相同", async () => {
       const { alice, helper, helperMcp, trigger, ask, join, finish } = await askRoom();
@@ -5278,7 +5547,13 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
           replyToMessageId: first.data.questionMessageId,
         });
         await helper.next((event) => event.type === "agent.mentioned");
-        const second = await ask("还要提醒其他人吗？");
+        // 回答已送达，但 Bridge 还没确认把它并入正在执行的一轮。
+        const check = await ask("还要提醒其他人吗？");
+        expect(check.data).toMatchObject({ asked: false, queuedMessages: [{ content: "同意" }] });
+        const second = await ask("还要提醒其他人吗？", {
+          reviewedQueueVersion: check.data.queueVersion,
+        });
+        expect(second.data.asked).toBe(true);
         expect(second.data.invocationId).toBe(first.data.invocationId);
         const { data } = await withdraw(second.data.questionMessageId, "已收到补充");
         expect(data.status).toBe("running");

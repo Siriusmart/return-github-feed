@@ -164,11 +164,13 @@
   display: flex;
   flex: none;
   flex-wrap: wrap;
+  max-width: 100%;
   gap: 8px;
   align-items: center;
 }
 
 .runtime-save-status {
+  overflow-wrap: anywhere;
   color: var(--text-tertiary);
   font-size: var(--text-xs);
 }

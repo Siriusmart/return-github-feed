@@ -64,15 +64,11 @@ seed.createLocalAgent({
   cwd: repo,
   model: null,
 });
+const manager = new WorktreeManager({ database: seed, activeInvocations: () => [] });
+manager.setAutoCleanup("general", false);
 if (!createWithModel) {
   const actor = seed.upsertParticipant({ roomId: "general", username: "writer", type: "agent" });
-  await new WorktreeManager({ database: seed, activeInvocations: () => [] }).create(
-    repo,
-    actor,
-    "SmokeOwner",
-    [],
-    { slug: "sandbox-proof" },
-  );
+  await manager.create(repo, actor, "SmokeOwner", [], { slug: "sandbox-proof" });
 }
 seed.close();
 const token = randomBytes(24).toString("hex");

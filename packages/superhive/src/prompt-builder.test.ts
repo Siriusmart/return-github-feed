@@ -354,15 +354,26 @@ describe("buildDeveloperInstructions", () => {
     expect(rules).toContain("界面上做不到的，说清界面还缺这一块、提出补上");
   });
 
-  it("要人在外部系统操作、给凭据或拍板高风险操作时必须立刻提问，长任务开工先报进度", () => {
+  it("完全访问也要按任务核对授权，先自行排查，需要本人操作或扩大范围时立即问", () => {
     const rules = buildDeveloperInstructions({
       agentName: "agent-a",
       persona: "协作 Agent",
-      serverRules: "server rules",
+      access: "full",
+      serverRules: "",
     });
-    expect(rules).toContain("20. 以下情况必须立刻用 hive_ask_human 找人");
+    expect(rules).toContain("浏览器和终端排查");
+    expect(rules).toContain("完全访问不扩大任务授权");
+    expect(rules).toContain("提问前先核对本会话最新消息、排队补充和同一任务的原问答");
+    expect(rules).toContain("用 hive_room_read 补读");
+    expect(rules).toContain("自行排查");
+    expect(rules).toContain("授权范围内的跟进、返修和复测直接继续");
+    expect(rules).toContain("不自行加「仅限一次」");
+    expect(rules).toContain("次数、费用和期限");
+    expect(rules).toContain("授权撤销或失效后不得沿用");
+    expect(rules).toContain("新增账号权限、扩大对外操作范围");
+    expect(rules).toContain("必须立刻用 hive_ask_human 找人");
     expect(rules).toContain("扫码、登录、接管页面、确认验证码");
-    expect(rules).toContain("这条优先于「能自己判断的不要问」");
+    expect(rules).toContain("asked=false 表示未发出提问");
     expect(rules).toContain("开工先用 hive_message_send 加 progress=true 发一条进度");
     // 提过的问题不用回答了要马上收回，免得人再点一次又执行一遍
     expect(rules).toContain("hive_ask_human、hive_question_withdraw、");

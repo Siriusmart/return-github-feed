@@ -160,6 +160,7 @@ import { adaptGeminiToolList } from "./gemini-tool-schema.js";
 import {
   createHiveMcpServer,
   observeMcpToolList,
+  type AskHumanInput,
   type AttachmentReadResult,
   type CreateSessionResult,
   type InboxDigest,
@@ -188,7 +189,12 @@ import {
   PluginRecords,
   type PluginActor,
 } from "./plugin-records.js";
-import { PluginRegistry, registerPluginRoomRoutes, type PluginMarketService } from "./plugins.js";
+import {
+  PluginRegistry,
+  registerPluginRoomRoutes,
+  type PluginMarketService,
+  type PluginRegistryRoom,
+} from "./plugins.js";
 import { PluginMarket } from "./plugin-market.js";
 import { readOnlyGit, resolveInside } from "./workspace-files.js";
 import {
@@ -1106,13 +1112,13 @@ async function configureApp(
         ),
         onChange: pushPluginsChanged,
         // 不用 listRooms，避免每次操作都聚合全库的消息。
-        rooms: () =>
+        rooms: (includeArchived = false) =>
           database
             .connection()
             .prepare(
-              "SELECT id,name,created_at AS createdAt FROM rooms WHERE archived_at IS NULL ORDER BY created_at,id",
+              "SELECT id,name,created_at AS createdAt,archived_at AS archivedAt FROM rooms WHERE archived_at IS NULL OR ? ORDER BY created_at,id",
             )
-            .all() as Pick<RoomSummary, "id" | "name" | "createdAt">[],
+            .all(Number(includeArchived)) as PluginRegistryRoom[],
         checkSchema: (manifest, rooms) => checkPluginSchema(database.connection(), manifest, rooms),
       })
     : undefined;
@@ -2522,6 +2528,14 @@ async function configureApp(
     return deleted;
   }
 
+  /** 房间设置和任务目录都属于原房间。同一 ID 的新房间不能接收旧弹窗的写入。 */
+  function requireRoomInstance(roomId: string, expectedCreatedAt?: string) {
+    const room = database.getRoom(roomId);
+    if (!room || (expectedCreatedAt !== undefined && room.createdAt !== expectedCreatedAt))
+      throw new HiveError("ROOM_CHANGED", serverText("error.room.notFound"));
+    return room;
+  }
+
   /** 房间里登记的一条任务线；别的房间的一律当不存在 */
   function roomWorktree(roomId: string, id: string) {
     const workspace = database.getRoom(roomId)?.workspace;
@@ -2827,22 +2841,32 @@ async function configureApp(
     },
     worktrees: {
       list: async (roomId, options) => {
-        const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: false };
+        const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
+        if (!workspace)
+          return { worktrees: [], roomCreatedAt, autoCleanup: worktrees.autoCleanup(roomId) };
         const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
+        // 清单查询期间同一 ID 可能已被新房间占用，不把旧清单和新设置拼在一起。
+        requireRoomInstance(roomId, roomCreatedAt);
         const batches = worktrees.roomBatches(roomId, statuses);
         return {
           worktrees: statuses,
+          roomCreatedAt,
           autoCleanup: worktrees.autoCleanup(roomId),
           cleanupBatch: batches[0] ? { id: batches[0].id, count: batches[0].items.length } : null,
         };
       },
       notice: (roomId) => {
-        const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: false, cleanupBatch: null };
-        return { worktrees: [], ...worktrees.roomCleanupNotice(roomId) };
+        const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
+        if (!workspace)
+          return {
+            worktrees: [],
+            roomCreatedAt,
+            autoCleanup: worktrees.autoCleanup(roomId),
+            cleanupBatch: null,
+          };
+        return { worktrees: [], roomCreatedAt, ...worktrees.roomCleanupNotice(roomId) };
       },
       cleanup: async (roomId, input) => {
         const workspace = database.getRoom(roomId)?.workspace;
@@ -2863,7 +2887,9 @@ async function configureApp(
           try {
             const result = await worktrees.remove(workspace, {
               path: record.path,
+              expected: record,
               expectedCommit: selection.headCommit,
+              legacyCheckout: selection.legacyCheckout,
               deleteBranch: input.deleteBranch,
             });
             results.push({ id: selection.id, ...result });
@@ -2892,18 +2918,20 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.discardPreview(workspace, record.path);
       },
-      discard: async (roomId, id, headCommit, by) => {
+      discard: async (roomId, id, headCommit, by, legacyCheckout, confirmation) => {
         const { workspace, record } = roomWorktree(roomId, id);
         const result = await worktrees.discard(workspace, {
           path: record.path,
+          expected: record,
           expectedCommit: headCommit,
+          confirmation,
+          legacyCheckout,
           by,
         });
         return { ...result, branch: record.branch };
       },
-      configure: (roomId, enabled) => {
-        if (!database.getRoom(roomId))
-          throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+      configure: (roomId, enabled, expectedCreatedAt) => {
+        requireRoomInstance(roomId, expectedCreatedAt);
         worktrees.setAutoCleanup(roomId, enabled);
       },
       request: (roomId, batchId) => {
@@ -4487,13 +4515,25 @@ async function configureApp(
     agent: Participant,
     batch?: Invocation[],
     sessionScope?: string,
-    purpose: "message" | "question" = "message",
   ): ChatMessage | undefined {
+    return executingTriggers(agent, batch, sessionScope).parent;
+  }
+
+  /** 合批或引导后，回复挂靠的消息可能晚于本轮首次触发。 */
+  function executingTriggers(
+    agent: Participant,
+    batch?: Invocation[],
+    sessionScope?: string,
+    purpose: "message" | "question" = "message",
+  ) {
     const resolved = batch ?? executingBatch(agent, sessionScope);
     let best: ChatMessage | undefined;
+    let firstSeq = Infinity;
     for (const invocation of resolved ?? []) {
       const trigger = database.getMessage(invocation.messageId);
       if (!trigger || trigger.roomId !== agent.roomId) continue;
+      // 首条触发被撤回或停止后不再挂提问，但它之后排队的补充仍要核对，所以先记序号再跳过。
+      firstSeq = Math.min(firstSeq, trigger.seq);
       // 提问与 Bridge 交付正文时的 liveMessages 对齐。其他工具仍沿完整调用链计算预算。
       if (purpose === "question" && (trigger.deletedAt || database.questionStopped(invocation)))
         continue;
@@ -4505,7 +4545,7 @@ async function configureApp(
         best = trigger;
       }
     }
-    return best;
+    return { parent: best, firstSeq };
   }
 
   /**
@@ -5212,17 +5252,7 @@ async function configureApp(
    * hive_ask_human：执行中受阻时立即提问。调研待决策时只登记，正式交付后才发卡。
    * 这一轮照常结束、不占进程；人回复提问后由服务端以回答重新唤醒它，等待期间不算卡住。
    */
-  function askHuman(
-    agent: Participant,
-    input: {
-      question: string;
-      clientMessageId: string;
-      options?: string[];
-      multiple?: boolean;
-      afterReply?: boolean;
-    },
-    sessionScope?: string,
-  ) {
+  function askHuman(agent: Participant, input: AskHumanInput, sessionScope?: string) {
     const labels = (input.options ?? []).map((label) => label.replace(/\s+/g, " ").trim());
     if (labels.length > 0) {
       if (labels.length < 2 || labels.length > LIMITS.maxQuestionOptions) {
@@ -5250,7 +5280,7 @@ async function configureApp(
           multiple: input.multiple === true,
         }
       : undefined;
-    const parent = inferExecutingParent(agent, undefined, sessionScope, "question");
+    const { parent, firstSeq } = executingTriggers(agent, undefined, sessionScope, "question");
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.agent.askOutsideTask"));
@@ -5279,6 +5309,23 @@ async function configureApp(
         database.setDeferredQuestion(pending.source, previous, input.clientMessageId);
         return { invocation: pending.source, deferredId: previous.id };
       }
+    }
+    // 已发出的请求沿用下方的幂等和旧卡校验。新问题在写入、广播、推送前同步核对，
+    // 版本只表示 Agent 核对过哪批消息，不授予权限，也不把排队任务并入当前轮。
+    if (!database.findMessageByClientId(agent.id, input.clientMessageId)) {
+      // 旧 Bridge 不上报 turn，手上几条 running 未必属于同一轮，按实际挂靠的触发消息划界。
+      const afterSeq = onlineAgent(agent.roomId, agent.username)?.turn ? firstSeq : parent.seq;
+      const queued = database.queuedHumanMessages(agent, afterSeq, parent.sessionId);
+      const queueVersion = queued.length
+        ? createHash("sha256")
+            .update(JSON.stringify([invocation.id, invocation.attempts, queued]))
+            .digest("hex")
+        : undefined;
+      if (input.reviewedQueueVersion !== queueVersion) {
+        return { invocation, queued, queueVersion };
+      }
+    }
+    if (input.afterReply) {
       const draft = { ...request, id: randomUUID() };
       database.setDeferredQuestion(invocation, draft);
       return { invocation, deferredId: draft.id };
@@ -13069,21 +13116,23 @@ async function configureApp(
         code: "ROOM_LEAD_INVALID",
       });
     }
-    // 主 Agent 只能是这个房间里的 Agent；按房间里的大小写存
-    let leadAgent = body.data.leadAgent;
-    if (leadAgent) {
-      const agent = database.findParticipant(params.data.roomId, leadAgent);
-      if (!agent || agent.type !== "agent" || agent.roomBlocked) {
-        return reply.code(400).send({
-          ...errorText(serverText("error.room.leadInvalid", { agent: leadAgent })),
-          code: "ROOM_LEAD_INVALID",
-        });
-      }
-      leadAgent = agent.username;
-    }
     try {
-      const { leadMode, agentChanges, ...patch } = body.data;
+      const { expectedCreatedAt, leadMode, agentChanges, ...patch } = body.data;
       const names = database.connection().transaction(() => {
+        if (expectedCreatedAt !== undefined)
+          requireRoomInstance(params.data.roomId, expectedCreatedAt);
+        // 主 Agent 只能是这个房间里的 Agent；按房间里的大小写存
+        let leadAgent = patch.leadAgent;
+        if (leadAgent) {
+          const agent = database.findParticipant(params.data.roomId, leadAgent);
+          if (!agent || agent.type !== "agent" || agent.roomBlocked) {
+            throw new HiveError(
+              "ROOM_LEAD_INVALID",
+              serverText("error.room.leadInvalid", { agent: leadAgent }),
+            );
+          }
+          leadAgent = agent.username;
+        }
         database.updateRoom(params.data.roomId, {
           ...patch,
           ...(body.data.workspace ? { workspace: roomWorkspace(body.data.workspace) } : {}),
@@ -13105,7 +13154,12 @@ async function configureApp(
       if (error instanceof HiveError && error.code === "ROOM_NOT_FOUND") {
         return reply.code(404).send(hiveErrorBody(error));
       }
-      if (error instanceof HiveError && error.code === "ROOM_PROTECTED") {
+      if (error instanceof HiveError && error.code === "ROOM_CHANGED")
+        return reply.code(409).send(hiveErrorBody(error));
+      if (
+        error instanceof HiveError &&
+        (error.code === "ROOM_PROTECTED" || error.code === "ROOM_LEAD_INVALID")
+      ) {
         return reply.code(400).send(hiveErrorBody(error));
       }
       if (error instanceof HiveError && error.code === "AGENT_ROOM_BUSY")

@@ -484,6 +484,8 @@ async function seedWorktrees(database, repo) {
   const room = "web";
   const codex = database.upsertParticipant({ roomId: room, username: "codex", type: "agent" });
   const manager = new WorktreeManager({ database, activeInvocations: () => [] });
+  // 演示手动确认清理，保留已合入的示例和提醒。
+  manager.setAutoCleanup(room, false);
   const merged = await manager.create(repo, codex, OWNER, [], { slug: "coupon-negative" });
   commit(merged.worktree.path, "codex", "fix: 优惠券叠加后金额不再变负", 3 * HOUR + 20 * MINUTE, {
     "src/checkout/coupon.ts":
