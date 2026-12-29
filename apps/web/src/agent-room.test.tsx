@@ -116,6 +116,43 @@ describe("3D 房间投影", () => {
     }
   });
 
+  it.each([
+    [6, 0],
+    [12, 0],
+    [12, 3],
+    [12, 6],
+    [12, 12],
+  ])("横屏 %i 人中 %i 人围桌，名牌避开其它工位中心和姓名", (count, group) => {
+    const { seats } = roomScene(workingRoom(count));
+    const tables = group ? [{ id: "task", seats: seats.slice(0, group) }] : [];
+    const level = floorPlan(tables, seats.slice(group)).levels[0]!;
+    // 按横屏起草时最小的 240px 画幅，取紧凑名牌的最大宽度和实际行高（含边框）。
+    const scale = 240 / 1000;
+    const height = 12;
+    const stations = [...level.stations, ...level.meetings.flatMap((table) => table.stations)];
+    const boxes = stations.map(({ spot: [x, y, size] }) => ({
+      x: x * scale,
+      center: (y - size / 2) * scale,
+      bottom: (y - size * 0.82) * scale,
+      width: size * 0.94 * scale,
+    }));
+    for (const tag of boxes) {
+      for (const other of boxes) {
+        if (tag === other) continue;
+        const distance = Math.abs(tag.x - other.x);
+        if (distance < (tag.width + other.width) / 2) {
+          expect(Math.abs(tag.bottom - other.bottom)).toBeGreaterThanOrEqual(height);
+        }
+        // 触屏坐标取整时，两个方向都有最多半个像素的偏差。
+        if (distance < tag.width / 2 + 0.5) {
+          expect(Math.abs(tag.bottom - height / 2 - other.center)).toBeGreaterThan(
+            height / 2 + 0.5,
+          );
+        }
+      }
+    }
+  });
+
   it("只显示当前房间可见的 Agent 和当前会话的任务，不用房间级忙碌覆盖其它会话", () => {
     const scene = roomScene(
       data(

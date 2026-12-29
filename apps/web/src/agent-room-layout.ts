@@ -48,10 +48,10 @@ const full: Spot[] = [
   [603, 369, 103],
   // 两翼的前席放在后排两个屏幕之间，缩到横屏全景时名牌仍能点到本人。
   [180, 439, 110],
-  [304, 405, 101],
+  [286, 415, 101],
   [242, 520, 104],
   [820, 439, 105],
-  [696, 391, 103],
+  [707, 415, 103],
   [758, 520, 100],
   [401, 475, 98],
   [502, 471, 99],
@@ -66,13 +66,13 @@ const clusters: Spot[] = [
 const sideSeats: Spot[] = [
   [215, 459, 115],
   [771, 451, 116],
-  [277, 377, 99],
-  [715, 373, 101],
+  [285, 377, 99],
+  [700, 373, 101],
   [317, 514, 100],
   [675, 514, 100],
 ];
 
-function around({ seats, speech }: Table, table: Spot): Meeting {
+function around({ seats, speech }: Table, table: Spot, compact = false): Meeting {
   const [x, y, size] = table;
   if (seats.length >= 4) {
     // 大圆桌前后各摆一对座位，左右留给靠走道的两只蜂。
@@ -93,7 +93,9 @@ function around({ seats, speech }: Table, table: Spot): Meeting {
   const stations = seats.map((seat, i): Station => {
     // 中间的蜂在圆桌后方，左右两席相向而坐。
     const side = seats.length === 1 ? 0 : i === 0 ? -1 : i === 1 ? 1 : 0;
-    const spot: Spot = [x + side * size * 0.466, y - size * (side ? 0.108 : 0.375), size * 0.644];
+    // 小圆桌的后席再向后挪一点，避开左右两席的名牌。
+    const depth = side ? 0.108 : compact ? 0.48 : 0.375;
+    const spot: Spot = [x + side * size * 0.466, y - size * depth, size * 0.644];
     return { seat, spot, mirror: side > 0 };
   });
   return { table, stations, speech };
@@ -125,6 +127,7 @@ function studio(groups: Table[], members: Seat[]): Level {
       around(
         table,
         smallGroup ? (members.length ? [500, 377, 181] : [500, 418, 245]) : clusters[j]!,
+        !smallGroup,
       ),
     ),
     stations: members.map((seat, j) => place(seat, spots[j]!)),

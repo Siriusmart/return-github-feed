@@ -754,6 +754,26 @@
   }
 }
 
+/* 横屏编辑时，前排名牌贴近自己的工位，给后排电脑留出点击位置。 */
+@container loft (max-width: 380px) {
+  .agent-room[data-hall="false"][data-directory="false"]:not(
+      [data-desks="1"],
+      [data-desks="2"],
+      [data-desks="3"],
+      [data-desks="4"]
+    )
+    .office-tag {
+    bottom: 82%;
+    padding: 0 1px;
+    line-height: 1;
+
+    /* 同名前缀的成员保留末尾编号。bdi 保持姓名本身的阅读方向。 */
+    b[data-numbered] {
+      direction: rtl;
+    }
+  }
+}
+
 /* 窄屏隐藏名牌时，将提醒和发言标记收到本席右上角。 */
 @container loft (max-width: 650px) {
   .agent-room[data-labels="false"] {

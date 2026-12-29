@@ -315,7 +315,9 @@ function place([x, bottom, size]: Spot) {
 function nameTag({ agent, label }: Pick<Seat, "agent" | "label">) {
   return (
     <>
-      <b>{agent.username}</b>
+      <b data-numbered={/\D\d+$/.test(agent.username) || undefined}>
+        <bdi>{agent.username}</bdi>
+      </b>
       <span className="office-state">{label}</span>
     </>
   );
@@ -629,7 +631,9 @@ function fitOverview(area: HTMLElement) {
       const art = station.querySelector(".office-art")?.getBoundingClientRect();
       if (!art?.height) continue;
       const tag = station.querySelector(".office-tag")?.getBoundingClientRect();
-      top = Math.min(top, art.top, tag?.height ? tag.top : art.top);
+      // 名牌收紧时仍为电脑上方留出一行空间，避免整排电脑移到原先的名牌处。
+      const clearance = tag?.height && station.getAttribute("data-mode") === "desk" ? 15 : 0;
+      top = Math.min(top, art.top - clearance, tag?.height ? tag.top : art.top);
       bottom = Math.max(bottom, art.bottom);
     }
     area.scrollTop = Math.max(0, Math.min(top - 3, (top + bottom - height) / 2) - origin);

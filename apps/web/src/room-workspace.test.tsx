@@ -416,6 +416,50 @@ describe("RoomWorkspace", () => {
     }
   });
 
+  it.each([0, 40])("从 3D 输出跳回原文，焦点跟到目标消息并保留草稿（相隔 %i 条）", async (gap) => {
+    Element.prototype.scrollIntoView = noOp;
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { out, container, findByText } = mount(LOCAL);
+      const first = {
+        ...message("general", 1, "待核对的原文"),
+        id: "00000000-0000-4000-8000-000000000001",
+      };
+      const bot = { ...person("general", "Helper"), type: "agent", status: "busy" };
+      const answer: ChatMessage = {
+        ...message("general", gap + 2, `[回到原文](#message/${first.id}/1)`),
+        senderId: bot.id,
+        senderName: bot.username,
+        senderType: "agent",
+      };
+      const history = Array.from({ length: gap }, (_, i) =>
+        message("general", i + 2, "中间消息 " + i),
+      );
+      const socket = connect("general", [first, ...history, answer]);
+      act(() => {
+        socket.receive({ type: "presence.changed", participant: bot });
+        out.current!.workspace.composer.setDraft("保留这份草稿");
+      });
+      act(() => container.querySelector<HTMLButtonElement>(".room-view-toggle")!.click());
+      await findByText("工作中", { selector: ".office-state" });
+      act(() => container.querySelector<HTMLButtonElement>(".office-screen")!.click());
+      const dialog = within(document.querySelector<HTMLElement>(".office-output")!);
+      const link = await dialog.findByRole("button", { name: "回到原文" });
+      link.focus();
+      fireEvent.click(link);
+      await settle();
+      const root = container.querySelector(".message-list")!.shadowRoot!;
+      const article = root.querySelector(`article[data-message-id="${first.id}"]`)!;
+      expect(article.classList.contains("highlighted")).toBe(true);
+      expect(root.activeElement).toBe(article);
+      expect(container.querySelector("textarea")?.value).toBe("保留这份草稿");
+      expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
+    } finally {
+      canvas.mockRestore();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
   it("3D 房间只收起空输入栏，展开或起草时恢复工具栏，切回对话保留编辑器和未发草稿", async () => {
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
