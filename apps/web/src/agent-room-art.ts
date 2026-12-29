@@ -1,0 +1,117 @@
+import type { Seat } from "./agent-room-state";
+
+// Blender 固定机位烘焙的六列动作图集。工作、休息、离线、围桌各用自己的姿态，
+// 最后一格是圆桌。房间只解码当前光照的一份图集，不需要 WebGL 上下文。
+function tile(c: CanvasRenderingContext2D, atlas: HTMLImageElement, row: number, col: number) {
+  const side = atlas.naturalWidth / 6;
+  c.drawImage(atlas, col * side + 1, row * side + 1, side - 2, side - 2, 0, 0, 1, 1);
+}
+
+function ground(c: CanvasRenderingContext2D, mode: Seat["mode"]) {
+  c.save();
+  c.translate(0.5, mode === "desk" ? 0.811 : 0.864);
+  c.scale(mode === "meeting" ? 0.26 : 0.52, mode === "desk" ? 0.2 : 0.142);
+  const shade = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+  shade.addColorStop(0, "#48240e88");
+  shade.addColorStop(0.6, "#6535164a");
+  shade.addColorStop(1, "#6b3b2000");
+  c.fillStyle = shade;
+  c.fillRect(-1, -1, 2, 2);
+  c.restore();
+}
+
+export function drawTable(c: CanvasRenderingContext2D, atlas: HTMLImageElement | undefined) {
+  if (atlas) tile(c, atlas, 7, 5);
+}
+
+const code = ["#ffd6a1", "#a3d6fd", "#70efca", "#fff5de", "#ebaeec"];
+// 将显示内容投到模型的屏幕四角。小屏只表示状态，实际输出始终由弹窗按权限显示。
+function terminal(c: CanvasRenderingContext2D, tick: number, symbol: string, mirror: boolean) {
+  c.save();
+  c.transform(0.235, 0.083, 0, 0.171, 0.566, 0.366);
+  c.fillStyle = symbol ? "#563527" : "#18334a";
+  c.fillRect(0, 0, 1, 1);
+  if (symbol) {
+    if (mirror) {
+      c.translate(1, 0);
+      c.scale(-1, 1);
+    }
+    c.scale(0.005, 0.007);
+    c.font = "bold 128px sans-serif";
+    c.textAlign = "center";
+    c.fillStyle = "#ffda73";
+    c.fillText(symbol, 100, 118);
+  } else {
+    for (let i = 0; i < 5; i++) {
+      const n = i + Math.floor(tick / 5);
+      c.fillStyle = code[n % code.length]!;
+      const indent = n % 3 ? 0.2 : 0.09;
+      const width = 0.36 + ((n * 13) % 5) * 0.081;
+      const end = i === 4 ? width * (((tick % 5) + 1) / 5) : width;
+      c.fillRect(indent, 0.1 + i * 0.18, end, 0.077);
+      if (i === 4) c.fillRect(indent + end + 0.031, 0.804, 0.045, 0.11);
+    }
+  }
+  c.restore();
+}
+
+const cycle = [0, 1, 2, 1, 0, 5, 4, 5];
+const talking = [0, 1, 2, 1, 0, 4, 0, 4];
+const listening = [1, 2, 3, 2, 1, 5, 4, 5];
+export function drawSeat(
+  c: CanvasRenderingContext2D,
+  atlas: HTMLImageElement | undefined,
+  {
+    name,
+    mode,
+    attention,
+    speaker,
+    error,
+    mirror,
+    nearSide,
+    working,
+  }: Pick<Seat, "mode" | "attention" | "speaker" | "error" | "working"> & {
+    name: string;
+    mirror: boolean;
+    nearSide: boolean;
+  },
+) {
+  if (!atlas) return;
+  let seed = 0;
+  for (const ch of name) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  // 图集第六行第一格是盖毯睡觉，剩余五格留给圆桌近侧朝向桌心的听众。
+  const facingAway = nearSide && !speaker;
+  const rows = {
+    desk: seed % 3,
+    lounge: 3 + (seed % 2),
+    offline: 5,
+    meeting: speaker ? 7 : facingAway ? 5 : 6,
+  };
+  const row = rows[mode];
+  const frames = speaker ? talking : facingAway ? listening : cycle;
+  const speed = working || speaker ? 8 : 3.6;
+  let last = -1;
+  const draw = (seconds: number) => {
+    const time = seconds + (seed % 317) / 37;
+    const tick = working ? Math.floor(time * 7) : 0;
+    const blink = !facingAway && seconds > 0 && time % 4.33 < 0.164;
+    const pose =
+      mode === "offline" ? 0 : blink ? 3 : frames[Math.floor(time * speed) % frames.length]!;
+    const key = tick * 6 + pose;
+    if (key === last) return;
+    if (last !== -1) c.clearRect(0, 0, 1, 1);
+    last = key;
+    c.save();
+    if (mirror) {
+      c.translate(1, 0);
+      c.scale(-1, 1);
+    }
+    ground(c, mode);
+    tile(c, atlas, row, pose);
+    if (mode === "desk")
+      terminal(c, tick, attention ? "?" : error ? "!" : working ? "" : "…", mirror);
+    c.restore();
+  };
+  draw(0);
+  return mode === "offline" ? undefined : draw;
+}

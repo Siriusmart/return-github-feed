@@ -22,7 +22,7 @@ import { Pressable } from "./pressable";
 export type AppDialogSize = "sm" | "md" | "lg" | "xl" | "full";
 
 const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), details > summary:first-of-type, [tabindex]:not([tabindex="-1"])';
 
 export function AppDialog({
   size,
@@ -151,9 +151,11 @@ export function trapTab(
   tabThroughButtons = false,
 ) {
   if (!dialog || !(event.target instanceof Node) || !dialog.contains(event.target)) return;
-  // 未选中的页签也是 button，但只能用方向键切过去，不能成为 Tab 循环的首尾。
+  // 未选中的页签、收起的折叠块内部控件不参与循环。折叠标题始终可达。
   const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (element) => element.tabIndex >= 0 && !element.closest("[inert], [hidden]"),
+    (element) =>
+      element.tabIndex >= 0 &&
+      !element.closest("[inert], [hidden], details:not([open]) > :not(summary)"),
   );
   if (items.length === 0) return;
   const first = items[0]!;
@@ -161,6 +163,11 @@ export function trapTab(
   const active = document.activeElement;
   // macOS WebKit 默认跳过按钮。只有输入框和按钮的弹窗里，Tab 可能直接离开弹窗。
   if (tabThroughButtons && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    if (active === dialog) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return;
+    }
     const index = items.findIndex((item) => item === active);
     if (index >= 0) {
       event.preventDefault();

@@ -6,6 +6,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppDialog } from "./app-dialog";
+import { Button } from "./button";
+import { Disclosure } from "./disclosure";
 
 afterEach(cleanup);
 
@@ -198,6 +200,33 @@ describe("AppDialog", () => {
     dialog.focus();
     fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(last);
+  });
+
+  it("逐项 Tab 时可停在折叠标题，只在展开后进入里面的按钮", () => {
+    render(
+      <AppDialog size="sm" title="执行过程" tabThroughButtons onClose={vi.fn()}>
+        <Disclosure summary="读取两个文件">
+          <Button>查看文件</Button>
+        </Disclosure>
+      </AppDialog>,
+    );
+    const dialog = screen.getByRole("dialog");
+    const close = dialog.querySelector<HTMLElement>(".app-dialog-close")!;
+    const summary = screen.getByText("读取两个文件");
+    const tab = (to: Element, shiftKey = false) => {
+      fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey });
+      expect(document.activeElement).toBe(to);
+    };
+    tab(close);
+    tab(summary);
+    tab(close);
+    tab(summary, true);
+    fireEvent.click(summary);
+    const file = screen.getByRole("button", { name: "查看文件" });
+    tab(file);
+    tab(close);
+    tab(file, true);
+    tab(summary, true);
   });
 
   it("面板自己处理了按键（preventDefault）或输入法正在选字时，Esc 不关弹窗", () => {
