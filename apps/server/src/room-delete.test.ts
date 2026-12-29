@@ -353,6 +353,21 @@ describe("彻底删除房间", () => {
       now,
     );
     insert(
+      "INSERT INTO github_connections(id, repository_id, repository) VALUES('gh', 1, 'org/repo')",
+    );
+    insert(`INSERT INTO github_grants(id,connection_id,room_id,room_created_at)
+      SELECT id, 'gh', id, created_at FROM rooms WHERE id IN ('scratch','keep')`);
+    // 仍在等待的 Actions 跟踪必须跟随原消息删除，避免之后继续查询或发回执。
+    insert(
+      `INSERT INTO actions_watches(id, room_id, scope, requester_id, agent_id, origin_id, run_key, data, next_at, grant_id)
+       VALUES(?, 'scratch', 'main', ?, ?, ?, '1/2/1', '{}', ?, 'scratch')`,
+      randomUUID(),
+      mention.senderId,
+      running.agentId,
+      mention.id,
+      Date.now() + 3_600_000,
+    );
+    insert(
       `INSERT INTO agent_usage(turn_key, invocation_id, room_id, message_id, agent_id, agent_name, usage, created_at)
        VALUES(?, ?, 'scratch', ?, ?, 'worker', '{}', ?)`,
       randomUUID(),
@@ -595,9 +610,11 @@ describe("彻底删除房间", () => {
     expect(tables.sort()).toEqual(
       [
         "access_sessions",
+        "actions_watches",
         "agent_tunnels",
         "agent_usage",
         "attachments",
+        "github_grants",
         "im_connections",
         "im_deliveries",
         "im_external_rooms",
@@ -634,6 +651,7 @@ describe("彻底删除房间", () => {
         ).count,
       ]),
     );
+    expect(after.prepare("SELECT room_id FROM github_grants").all()).toEqual([{ room_id: "keep" }]);
     expect(left).toEqual({
       ...Object.fromEntries(tables.map((name) => [name, 0])),
       // 删除日志只剩这一条；已批准的规则对所有 Agent 生效，不属于这个房间

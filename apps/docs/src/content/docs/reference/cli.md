@@ -222,6 +222,10 @@ Hive Server 在 `/mcp` 提供 Streamable HTTP MCP。工具调用需要有效 Bea
 | `hive_board_read`、`hive_board_update`                               | 读取当前白板并用稳定 key 更新状态；读取不包含历史归档                                                                                                    |
 | `hive_todo_list`、`hive_todo_add`、`hive_todo_update`                | 查看、记下和更新房间待办（以后要做、还没开始的事）；不会自动派活或定时执行，访客默认只读                                                                 |
 | `hive_schedule_create`、`hive_schedule_list`、`hive_schedule_cancel` | 登记、查看和取消一次性或周期任务；到点仍受服务在线与宽限期约束                                                                                           |
+| `hive_actions_run_get`                                               | 在已授权的房间按 `runUrl` 查询一次公开仓库的运行，不订阅、不另发回执                                                                                     |
+| `hive_actions_watch_create`                                          | [跟踪一次公开 GitHub Actions 运行](/guides/tasks/)，只接受房主在本房间发起的任务                                                                         |
+| `hive_actions_watch_list`                                            | 查看当前 Agent 为同一房主成员在本会话登记的跟踪                                                                                                          |
+| `hive_actions_watch_cancel`                                          | 用 `watchId` 停止跟踪，GitHub 上的运行不受影响                                                                                                           |
 | `hive_room_create`、`hive_session_create`、`hive_room_post`          | 在房主本人发起且允许的任务中创建房间、在当前房间新建子会话或跨房间／子会话派活；也能发到房主以访客身份加入的别的 Hive 上的房间；结果留在目标房间或子会话 |
 | `hive_worktree_create`、`hive_worktree_list`、`hive_worktree_remove` | 在房主本人、或邀请时允许直接让 Agent 干活的访客发起的本机开发任务中创建、查看和安全清理已登记任务线（访客只能删自己任务开的）；占用保护不能绕过          |
 | `hive_incident_report`                                               | 被派修故障单的 Agent 回报修好或没修成；只能回报派给自己的单                                                                                              |

@@ -1769,6 +1769,38 @@ export const roomIdSchema = z
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+export const githubRepositorySchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i);
+const githubRoom = z.object({ id: roomIdSchema, createdAt: z.string().min(1).max(64) }).strict();
+const githubGrant = githubRoom.extend({ grantId: z.string().uuid() });
+export const GITHUB_ROOM_LIMIT = 500;
+const uniqueRooms = (rooms: { id: string }[]) =>
+  new Set(rooms.map((room) => room.id)).size === rooms.length;
+const githubRooms = z.array(githubRoom).max(GITHUB_ROOM_LIMIT).refine(uniqueRooms);
+export const connectGithubSchema = z
+  .object({ repository: githubRepositorySchema, rooms: githubRooms })
+  .strict()
+  .refine((input) => input.rooms.length > 0);
+// 编辑只传本次增删。撤销绑定到看到的那次授权，避免误删同房间的新授权。
+export const updateGithubConnectionSchema = z
+  .object({
+    add: githubRooms,
+    remove: z.array(githubGrant).max(GITHUB_ROOM_LIMIT).refine(uniqueRooms),
+  })
+  .strict()
+  .refine(({ add, remove }) => uniqueRooms([...add, ...remove]));
+export type GithubRoom = z.infer<typeof githubRoom>;
+export type GithubGrant = z.infer<typeof githubGrant>;
+export type GithubRoomChanges = z.infer<typeof updateGithubConnectionSchema>;
+export type GithubConnection = {
+  id: string;
+  repositoryId: number;
+  repository: string;
+  rooms: GithubGrant[];
+};
+
 /** 主对话沿用原消息和房间已读键，子会话由房间内的 UUID 区分。 */
 export const roomSessionSchema = z.object({
   id: z.union([z.literal("main"), z.string().uuid()]),

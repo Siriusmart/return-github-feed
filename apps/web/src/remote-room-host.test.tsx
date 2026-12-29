@@ -445,6 +445,159 @@ describe("用本机界面看别人的房间", () => {
     delete (Element.prototype as Partial<Element>).scrollIntoView;
   });
 
+  it("3D 房间的远端工位和讨论桌都遵守未知消息类型的展示限制", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const start = message("general", 1, "开始讨论");
+      const agents = ["Bee", "Pollen"].map((username, i) => ({
+        ...person("general", username),
+        id: "bee-" + i,
+        type: "agent",
+      }));
+      const unknown = message("general", 2, "新版正文", {
+        senderId: agents[0]!.id,
+        senderName: "Bee",
+        senderType: "agent",
+        kind: "hologram",
+        traceId: start.traceId,
+      });
+      const { socket, container } = await open({}, [start, unknown]);
+      act(() => {
+        for (const agent of agents) {
+          socket.receive({ type: "presence.changed", participant: agent });
+          socket.receive({
+            type: "invocation.updated",
+            invocation: {
+              id: "task-" + agent.id,
+              agentId: agent.id,
+              agentName: agent.username,
+              roomId: "general",
+              messageId: start.id,
+              status: "running",
+              requesterName: "小明",
+              requesterType: "human",
+              attempts: 1,
+              createdAt: start.createdAt,
+              updatedAt: start.createdAt,
+            },
+          });
+        }
+      });
+      expect(timeline().getByText("这条消息要新版 SuperHive 才能看")).toBeTruthy();
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      const station = await screen.findByRole("button", { name: /查看 Bee 的输出/ });
+      expect(container.querySelectorAll(".office-meeting .office-screen")).toHaveLength(2);
+      expect(container.querySelector(".office-speech")).toBeNull();
+      fireEvent.click(station);
+      expect(screen.getByRole("dialog").textContent).not.toContain("新版正文");
+      expect(screen.getByText("（暂无输出）")).toBeTruthy();
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
+  it("远端收回执行过程查看权限时，工位隐藏步骤，Esc 仍可关闭并回焦", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const roomId = "general";
+      const start = message(roomId, 1, "开始执行");
+      const agent = { ...person(roomId, "Bee"), id: "bee", type: "agent" };
+      const { socket, container } = await open({}, [start]);
+      const trace = {
+        type: "invocation.trace",
+        roomId,
+        invocationId: "task",
+        steps: [
+          {
+            id: "step",
+            kind: "text",
+            text: "第一行\n第二行\n第三行\n第四行",
+            startedAt: start.createdAt,
+          },
+        ],
+      };
+      act(() => {
+        socket.receive({ type: "presence.changed", participant: agent });
+        socket.receive({
+          type: "invocation.updated",
+          invocation: {
+            id: trace.invocationId,
+            roomId,
+            agentId: agent.id,
+            agentName: agent.username,
+            messageId: start.id,
+            status: "running",
+            requesterName: "小明",
+            requesterType: "human",
+            attempts: 1,
+            createdAt: start.createdAt,
+            updatedAt: start.createdAt,
+          },
+        });
+        socket.receive(trace);
+      });
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      const station = await screen.findByRole("button", { name: /查看 Bee 的输出/ });
+      station.focus();
+      fireEvent.click(station);
+      const dialog = screen.getByRole("dialog");
+      const expand = within(dialog).getByRole("button", { name: "展开全文" });
+      expand.focus();
+      expect(document.activeElement).toBe(expand);
+      act(() =>
+        socket.receive({
+          type: "presence.changed",
+          participant: {
+            ...person(roomId, "rd"),
+            access: {
+              kind: "guest",
+              sessionId: "00000000-0000-4000-8000-0000000000aa",
+              expiresAt: null,
+              showTrace: false,
+            },
+          },
+        }),
+      );
+      expect(dialog.textContent).not.toContain("第一行");
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      act(() => socket.receive(trace));
+      expect(dialog.querySelector(".trace-log")).toBeNull();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(station);
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
+  it("切到 3D 房间不把遮住的新消息记已读，返回对话流再更新", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { socket, container } = await open();
+      const toggle = container.querySelector<HTMLButtonElement>(".room-view-toggle")!;
+      fireEvent.click(toggle);
+      await screen.findByText("房间里还没有 Agent");
+      const puts = () =>
+        (fetchMock.mock.calls as Array<[RequestInfo | URL, RequestInit?]>)
+          .filter(
+            ([url, init]) => String(url).endsWith("/api/read-state") && init?.method === "PUT",
+          )
+          .map(([, init]) => JSON.parse(String(init?.body)).rooms.general);
+      vi.useFakeTimers();
+      act(() =>
+        socket.receive({ type: "message.created", message: message("general", 2, "新消息") }),
+      );
+      act(() => vi.advanceTimersByTime(1000));
+      expect(puts()).not.toContain(2);
+      fireEvent.click(toggle);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(puts()).toContain(2);
+    } finally {
+      vi.useRealTimers();
+      canvas.mockRestore();
+    }
+  });
+
   it("看着的时候把读到的位置写回对方（经本机转接）", async () => {
     await open({}, [message("general", 1, "早"), message("general", 2, "午")]);
     await act(async () => {

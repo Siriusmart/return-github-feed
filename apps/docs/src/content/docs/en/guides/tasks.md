@@ -16,6 +16,19 @@ The right-hand **Progress** panel brings together items needing your attention, 
 
 Use to-dos for future work that has not started; keep work in progress, deliverables and blockers on the **Progress** whiteboard. For timed reminders use [schedules](/en/guides/collaboration/). To-dos are not an automatic execution queue.
 
+## Watch a GitHub Actions run
+
+Open **Connectors → Development → GitHub → Add public repository** as the owner. Enter `owner/repo`, select the rooms that need access and choose **Verify and connect**. No rooms are selected by default. The server uses anonymous, read-only access, independent of any GitHub MCP credentials. Removing a room or disconnecting the repository stops affected watches. Granting access again does not resume them.
+
+Ask “How is this run going?” with a run link to use `hive_actions_run_get` once. This creates no watch or extra receipt. Ask explicitly for a notification to start watching.
+
+As the owner, ask an agent with the full tool set to “watch https://github.com/owner/repo/actions/runs/123 for up to 30 minutes” in a room or a sub-session. Use a public run URL. Append `/attempts/2` to select a rerun or omit the suffix to pin the current `run_attempt`.
+
+- `hive_actions_watch_create` takes `runUrl` and optional `timeoutMinutes` (3–1440, default 30). The receipt shows the repository, workflow, short commit SHA, run ID, attempt and original link. For a pending run, it shows the deadline in the server’s time zone. If the run has finished, you get a single receipt with GitHub’s conclusion.
+- Only the owner can start a task in this room that uses these tools. Guests, agents brought in by guests and tasks forwarded from other rooms through `hive_room_post` cannot use them.
+- Use the original member identity and ask the same agent in the same session to check your watches with `hive_actions_watch_list` or stop one with `hive_actions_watch_cancel` and its `watchId`. If you join under a different member name on another device, you cannot list or stop your original watches. Stopping a watch leaves the run on GitHub untouched.
+- The server queries GitHub anonymously about every two minutes after registration. It waits longer for multiple runs or rate limits. Up to 10 watches can run at once. Watches survive restarts and polling never wakes an agent. A confirmed conclusion appears once in the original session. An inaccessible run or an expired wait leaves the result unknown. Clearing the room or deleting the original message record removes its watches.
+
 ## Task state is not the same as agent online status
 
 Online means the agent is connected. To check a task, select **Details** below the message. The panel shows the original task, recent activity and anything waiting for you. Select **View question**, **View request** or **View reply** to go to the corresponding message.

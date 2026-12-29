@@ -1,0 +1,510 @@
+.agent-room {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  container: hive / size;
+  --paper: #fffaf1;
+  --ink: #493421;
+  --rim: #84522e40;
+  --muted: #80624f;
+  --shadow: #79543930;
+  background: radial-gradient(ellipse at 45% 30%, #fffefb 32%, #f9f4ea);
+}
+:root[data-theme="dark"] .agent-room {
+  --paper: #312d39;
+  --ink: #ffedd5;
+  --rim: #ffeacf30;
+  --muted: #dec7bb;
+  --shadow: #0b0a2166;
+  background: radial-gradient(ellipse at 48% 35%, #353147, #191d2d 82%);
+}
+.office-tools,
+.office-camera,
+.office-retry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.office-tools {
+  flex-wrap: wrap;
+  padding: 8px 12px 0;
+  position: relative;
+  z-index: 1;
+}
+.office-tools .control {
+  min-width: 96px;
+  width: clamp(100px, 22cqw, 176px);
+  flex: 0 1 auto;
+}
+.office-camera {
+  gap: 2px;
+  margin-left: auto;
+}
+.office-retry {
+  justify-content: center;
+  color: var(--danger);
+  padding: 6px;
+  font-size: var(--text-sm);
+}
+.office-tools .icon {
+  flex: none;
+}
+@container hive (max-width: 510px) {
+  .office-tools {
+    padding: 5px 6px 0;
+    gap: 4px;
+  }
+  .office-tools .control {
+    flex: 1 1 102px;
+  }
+  .office-camera {
+    gap: 0;
+  }
+}
+.office-floor {
+  container: floor / size;
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  contain: layout paint;
+}
+.office-levels {
+  --room-ratio: 0.72;
+  --caption-height: 14px;
+  margin: auto;
+  width: min(99cqw, max(66cqw, 635px, calc((100cqh - var(--caption-height)) / var(--room-ratio))));
+  flex: none;
+}
+.office-levels:has(.office-speech) {
+  --caption-height: 50px;
+}
+.agent-room[data-zoom="1"] .office-levels {
+  width: max(140cqw, 660px);
+}
+.agent-room[data-dense="true"][data-zoom="1"] .office-levels {
+  min-width: 820px;
+}
+.agent-room[data-zoom="2"] .office-levels {
+  width: max(185cqw, 920px);
+}
+.agent-room[data-zoom="3"] .office-levels {
+  width: max(240cqw, 1300px);
+}
+.office-level {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-bottom: 12px;
+  position: relative;
+}
+.office-level + .office-level {
+  margin-top: 20px;
+  border-top: 1px solid var(--rim);
+}
+.office-layout {
+  position: relative;
+  width: 100%;
+
+  isolation: isolate;
+  container: loft / inline-size;
+  user-select: none;
+}
+.office-house {
+  grid-column: 1/-1;
+  width: 100%;
+  aspect-ratio: 1000 / 720;
+  background-size: 100% 100%;
+  filter: drop-shadow(0 6px 7px var(--shadow));
+}
+.agent-room:not([data-zoom="0"]) .office-house {
+  cursor: grab;
+}
+.agent-room:not([data-zoom="0"]) .office-house:active {
+  cursor: grabbing;
+}
+.office-station,
+.office-coffee {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  width: var(--size);
+  aspect-ratio: 1;
+  pointer-events: none;
+}
+.office-screen {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: none;
+  color: inherit;
+  padding: 0;
+  border: 0;
+  pointer-events: auto;
+}
+.office-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+/* 工位本身不建层叠上下文。座位图像、点击区和圆桌按深度排列。 */
+.office-coffee,
+.office-screen .office-art,
+.office-screen::before {
+  z-index: var(--order);
+}
+.agent-room[data-directory="false"] {
+  .office-screen::before,
+  .office-screen:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .office-tag {
+    z-index: calc(var(--order) + 1);
+  }
+  /* 只把 base.css 的键盘标记画到前面，不拦截相邻工位的提醒。 */
+  .office-screen::after {
+    z-index: 1000;
+    background: inherit;
+    outline: inherit;
+    outline-offset: inherit;
+    pointer-events: none;
+  }
+}
+.office-tag {
+  position: absolute;
+  z-index: 1;
+  bottom: 99%;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: max-content;
+  max-width: 94%;
+  border-radius: 12px;
+  padding: 3px 7px;
+  font-size: clamp(10px, 1.3cqw, 13px);
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--rim);
+  box-shadow: 0 2px 4px #49292224;
+  pointer-events: auto;
+}
+.office-tag::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #3f9f76;
+}
+.office-tag b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: var(--weight-semibold);
+}
+.office-state {
+  display: none;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.office-station:not([data-mode="desk"]) .office-tag {
+  bottom: 88%;
+}
+.office-station[data-mode="offline"] .office-tag::before {
+  background: #939198;
+}
+.office-station[data-mode="desk"] .office-tag::before {
+  background: #2787cc;
+}
+.office-station[data-mode="meeting"] .office-tag::before {
+  background: #d69b3b;
+}
+.office-station[data-state="speaker"] .office-tag {
+  background: #226967;
+  color: white;
+}
+.office-station[data-state="attention"] .office-tag {
+  background: #ffcc52;
+  color: #552d06;
+  border-color: #fff0c9;
+  box-shadow: 0 2px 3px #60382144;
+}
+.office-station[data-state="error"] .office-tag {
+  color: var(--danger);
+}
+.office-station[data-state] .office-tag::before {
+  display: none;
+}
+.office-station[data-state="attention"] .office-tag::before,
+.office-station[data-state="error"] .office-tag::before {
+  display: inline;
+  color: inherit;
+  content: "!";
+  background: none;
+  font-weight: 800;
+  width: auto;
+  height: auto;
+}
+/* 名牌的命中范围和座位层级保持不变，否则经过前排时会挡住后排的屏幕。
+   完整姓名和状态由工位自带的 Tooltip 显示。 */
+.agent-room[data-labels="false"]
+  .office-station:not([data-state="attention"], [data-state="speaker"])
+  .office-tag {
+  display: none;
+}
+.office-speech {
+  max-width: min(74%, 90cqw);
+  position: sticky;
+  left: 5cqw;
+  margin: 6px auto 0;
+}
+.office-speech span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.office-speech b {
+  margin-right: 5px;
+}
+.office-empty {
+  position: absolute;
+  align-self: center;
+  bottom: clamp(4px, 3cqh, 18px);
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--rim);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  pointer-events: none;
+}
+.office-caption {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+.office-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-message);
+  line-height: 1.65;
+  margin: 6px 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .office-screen .office-art {
+    transition: transform 180ms var(--ease-out);
+  }
+  :root:not([data-reduce-motion="true"]) .office-screen:is(:hover, :focus-visible) .office-art {
+    transform: translateY(-2px);
+  }
+}
+
+/* 竖屏下房间保留全景。名牌移到画面下，按钮和画布仍是同一个控件。 */
+.office-meeting {
+  display: contents;
+}
+.agent-room[data-directory="true"] {
+  .office-layout {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 8px;
+  }
+  .office-house {
+    margin-bottom: 12px;
+  }
+  .office-station {
+    position: static;
+    display: flex;
+    align-items: stretch;
+    margin: 0 6px;
+    width: auto;
+    aspect-ratio: auto;
+    min-width: 0;
+    border-bottom: 1px solid var(--rim);
+  }
+  .office-screen {
+    position: static;
+    display: flex;
+    align-items: center;
+    height: 44px;
+    min-width: 0;
+    width: auto;
+    order: -1;
+  }
+  .office-station:not([data-state="attention"]) .office-screen {
+    flex: 1;
+  }
+  .office-avatar {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 36px;
+  }
+  .office-avatar svg {
+    width: 19px;
+    height: 19px;
+  }
+  .office-station .office-art {
+    pointer-events: auto;
+    inset: auto;
+    left: var(--x);
+    top: var(--y);
+    width: var(--size);
+    height: var(--size);
+  }
+  .office-station .office-tag {
+    position: static;
+    flex: 1;
+    min-width: 0;
+    max-width: none;
+    transform: none;
+    width: auto;
+    padding: 2px 6px;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    font-size: var(--text-sm);
+    color: var(--ink);
+    flex-direction: column;
+    align-items: start;
+    justify-content: center;
+    gap: 0;
+    text-align: left;
+  }
+  .office-tag b,
+  .office-state {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: block;
+    line-height: 1.45;
+  }
+  .office-tag::before {
+    display: none;
+  }
+  .office-station[data-state="attention"] .office-tag {
+    align-self: center;
+    margin: 2px 0;
+    background: #ffd679;
+    color: #552d06;
+  }
+  .office-station[data-state] .office-state {
+    color: inherit;
+  }
+  .office-station[data-state="error"] .office-state {
+    color: var(--danger);
+  }
+  .office-station[data-state="speaker"] .office-state {
+    color: var(--accent);
+  }
+}
+.agent-room[data-scenery="error"] {
+  .office-house,
+  .office-art {
+    display: none;
+  }
+  .office-levels {
+    width: min(100%, 700px);
+  }
+}
+.agent-room[data-hall="true"] .office-house {
+  aspect-ratio: 1000/850;
+}
+.agent-room[data-hall="true"] .office-levels {
+  --room-ratio: 0.85;
+}
+.agent-room[data-hall="true"]:not([data-directory="true"]) .office-tag {
+  padding: 2px 5px;
+  gap: 3px;
+  font-size: clamp(10px, 1.2cqw, 12px);
+}
+.agent-room[data-dense="true"]:not([data-directory="true"]) .office-tag {
+  max-width: 6.48cqw;
+  font-size: clamp(9px, 1.06cqw, 12px);
+  padding: 1px 4px;
+  bottom: 90%;
+}
+.agent-room[data-dense="true"]:not([data-directory="true"]) .office-tag::before {
+  display: none;
+}
+
+.office-loading {
+  position: absolute;
+  inset: 50% 0 auto;
+  text-align: center;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  pointer-events: none;
+}
+.agent-room[data-scenery="loading"] .office-floor {
+  visibility: hidden;
+}
+.agent-room[data-directory="true"] .office-station[data-state="error"] .office-tag::before,
+.agent-room[data-directory="true"] .office-station[data-state="attention"] .office-tag::before {
+  display: none;
+}
+.agent-room[data-labels="false"] .office-station[data-state="attention"] .office-tag::before {
+  display: inline;
+}
+@container floor (max-height:224px) {
+  .agent-room[data-zoom="0"]:not([data-directory="true"]) .office-levels {
+    width: min(99cqw, 420cqh, 735px);
+  }
+  .agent-room[data-hall="true"][data-zoom="0"]:not([data-directory="true"]) .office-levels {
+    width: min(99cqw, 735px);
+  }
+  .agent-room:not([data-directory="true"]) .office-station .office-tag {
+    padding: 1px 3px;
+    gap: 3px;
+    font-size: 10px;
+  }
+  .office-tag::before {
+    display: none;
+  }
+}
+
+/* 窄屏隐藏名牌时，将提醒和发言标记收到本席右上角。 */
+@container loft (max-width: 650px) {
+  .agent-room[data-labels="false"] {
+    .office-station:is([data-state="attention"], [data-state="speaker"]) .office-tag {
+      left: 82%;
+      bottom: 72%;
+      width: min(16px, 64%);
+      height: min(16px, 64%);
+      justify-content: center;
+      padding: 0;
+      font-size: clamp(8px, 2.5cqw, 11px);
+      line-height: 1;
+    }
+    .office-station[data-state="speaker"] .office-tag {
+      border-bottom-left-radius: 1px;
+    }
+    .office-station[data-state="speaker"] .office-tag::before {
+      display: block;
+      width: 2px;
+      height: 2px;
+      background: currentColor;
+      box-shadow:
+        -3px 0,
+        3px 0;
+    }
+    .office-station .office-tag > * {
+      display: none;
+    }
+  }
+}
