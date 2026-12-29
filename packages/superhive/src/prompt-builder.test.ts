@@ -373,7 +373,9 @@ describe("buildDeveloperInstructions", () => {
     expect(rules).toContain("新增账号权限、扩大对外操作范围");
     expect(rules).toContain("必须立刻用 hive_ask_human 找人");
     expect(rules).toContain("扫码、登录、接管页面、确认验证码");
-    expect(rules).toContain("asked=false 表示未发出提问");
+    // 登记成功也是 asked=false，不说清会被当成没发出去再问一次
+    expect(rules).toContain("返回 deferred=true 表示已登记，答复交付后自动发卡，不用再问");
+    expect(rules).toContain("只返回 asked=false 表示未发出提问");
     expect(rules).toContain("开工先用 hive_message_send 加 progress=true 发一条进度");
     // 提过的问题不用回答了要马上收回，免得人再点一次又执行一遍
     expect(rules).toContain("hive_ask_human、hive_question_withdraw、");
@@ -395,6 +397,9 @@ describe("buildDeveloperInstructions", () => {
     expect(rule).toContain("已授权");
     expect(rule).toContain("普通咨询");
     expect(rule).toContain("调研结论和依据");
+    expect(rule).toContain("afterReply=true");
+    expect(rule).toContain("先发正文，再发提问卡");
+    expect(rule).toContain("遇阻仍立即提问");
   });
 
   describe("代码改动交给谁 review", () => {

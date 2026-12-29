@@ -50,7 +50,7 @@ import type { ImGroupPostResult } from "./im/im-hub.js";
 const BOARD_READ_PER_SLOT = 50;
 
 const AFTER_ASK =
-  "中途受阻就简述进展和在等什么，调研已完成就正常交付调研结论和依据。然后结束本轮，不要轮询。人回答后服务端会重新唤醒你。后来不用回答了，马上用 hive_question_withdraw 收回并写明原因。";
+  "中途受阻就简述进展和在等什么。然后结束本轮，不要轮询。人回答后服务端会重新唤醒你。后来不用回答了，马上用 hive_question_withdraw 收回并写明原因。";
 
 /** 本来就要等的工具（等子任务、等新房间的 Agent 进来）：耗时不算慢操作 */
 const UNTIMED_TOOLS = new Set(["hive_wait", "hive_room_post", "hive_session_create"]);
@@ -112,6 +112,8 @@ export type AskHumanInput = {
   clientMessageId: string;
   options?: string[];
   multiple?: boolean;
+  /** 调研完成待决策：先登记，正式答复交付后才发卡 */
+  afterReply?: boolean;
   reviewedQueueVersion?: string;
 };
 
@@ -199,20 +201,26 @@ export type HiveMcpContext = {
     /** 对方现在为什么是这个状态：离线、排在谁后面等，一句话 */
     targetState?: string;
   }>;
-  /** 有待核对的排队消息时先交给 Agent，实际发出提问才转为等人回答。 */
+  /**
+   * 有待核对的排队消息时先交给 Agent。默认立即提问，实际发出才转为等人回答。
+   * 调研完成时可暂存，随本轮正式答复发出。
+   */
   askHuman: (input: AskHumanInput) =>
     | { invocation: Invocation; message: ChatMessage }
+    | { invocation: Invocation; deferredId: string }
     | {
         invocation: Invocation;
         queued: Array<{ id: string; seq: number }>;
         queueVersion: string | undefined;
       };
   /** 收回自己提过、现在不用再回答的问题：只改卡片状态、结束等着的调用，不发新消息、不唤醒谁 */
-  withdrawQuestion: (input: { questionMessageId: string; reason: string }) => {
-    question: ChatMessage;
-    invocation?: Invocation;
-    already: boolean;
-  };
+  withdrawQuestion: (input: { questionMessageId: string; reason: string }) =>
+    | { deferred: true; invocation: Invocation; already: boolean }
+    | {
+        question: ChatMessage;
+        invocation?: Invocation;
+        already: boolean;
+      };
   /** 服务端当前时间与时区：写进定时工具的说明，Agent 据此把「今晚」换算成具体日期 */
   now: () => number;
   timeZone: string;
@@ -792,6 +800,12 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
           .optional()
           .describe("可选的候选答案，每项一句话；不传就是自由回答"),
         multiple: z.boolean().optional().describe("true=允许多选；默认单选"),
+        afterReply: z
+          .boolean()
+          .optional()
+          .describe(
+            "仅调研完成待决策时传 true。先登记，Bridge 交付完整答复后才发卡。执行中受阻、登录或授权时省略，立即提问。",
+          ),
         reviewedQueueVersion: z
           .string()
           .min(1)
@@ -808,15 +822,29 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
           .describe("可选幂等键；重试同一次提问时复用"),
       },
     },
-    async ({ question, clientMessageId, options, multiple, reviewedQueueVersion }) => {
+    async ({ question, clientMessageId, options, multiple, afterReply, reviewedQueueVersion }) => {
       try {
         const result = context.askHuman({
           question,
           clientMessageId: clientMessageId ?? randomUUID(),
           ...(options ? { options } : {}),
           ...(multiple !== undefined ? { multiple } : {}),
+          ...(afterReply ? { afterReply } : {}),
           ...(reviewedQueueVersion ? { reviewedQueueVersion } : {}),
         });
+        if ("deferredId" in result) {
+          return toolResult(
+            {
+              asked: false,
+              deferred: true,
+              questionMessageId: result.deferredId,
+              invocationId: result.invocation.id,
+              status: result.invocation.status,
+              note: "已登记，尚未发卡。现在直接在最终回复中交付完整调研结论和依据，Bridge 会先发正文再发提问卡。不要用 hive_message_send 代发，也不要静默结束。分析已经用它发过的，先用 hive_question_withdraw 收回，再省略 afterReply 直接提问。若已有决定，收回即可。",
+            },
+            context.takeInbox(),
+          );
+        }
         if ("queued" in result) {
           const { queued, queueVersion, invocation } = result;
           // 不消费工具收件箱，也不把未发卡当作错误交给客户端自动重试。
@@ -833,7 +861,8 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
                 : "") +
               (queueVersion
                 ? "正文截断时，用 hive_room_read 传 messageId=id 和 offset=nextOffset 补读。已有有效决定就不再问。仍需人决定才将本次 queueVersion 填入 reviewedQueueVersion 再问。"
-                : "排队消息已变化，重新核对后如仍需提问，请省略 reviewedQueueVersion。"),
+                : "排队消息已变化，重新核对后如仍需提问，请省略 reviewedQueueVersion。") +
+              (afterReply ? "调研提问再问时仍要传 afterReply=true。" : ""),
             queuedMessages: queued
               .slice(-INBOX_LIMIT)
               .map(({ id }) => previewMessage(context.readMessage(id), 500)),
@@ -861,12 +890,12 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
     {
       title: "Withdraw a question you asked",
       description:
-        "收回你用 hive_ask_human 提过、现在不用再回答的问题：人在别处已经交代了，或者你换了路子已经办完，就马上收回并写明原因，免得人再点一次又执行一遍。只能收回你自己在本房间提的、还在等回答的问题；在本房间的别的任务里也能收回，别的房间提的要到那个房间里收回（questionMessageId 用当初 hive_ask_human 返回的，或房间消息里那条提问的 id）。收回后提问卡片显示「已收回：原因」，人再点选或回复都会被拒，等着的那次调用直接结束；不唤醒任何 Agent，不往飞书、微信推消息，也不用另发消息说明。",
+        "收回你用 hive_ask_human 提过、现在不用再回答的问题：人在别处已经交代了，或者你换了路子已经办完，就马上收回并写明原因，免得人再点一次又执行一遍。暂存的调研问题也能收回，收回后继续正常交付分析。只能收回你自己在本房间暂存或还在等回答的问题；在本房间的别的任务里也能收回，别的房间提的要到那个房间里收回（questionMessageId 用当初 hive_ask_human 返回的，或房间消息里那条提问的 id）。收回后提问卡片显示「已收回：原因」，人再点选或回复都会被拒，等着的那次调用直接结束；不唤醒任何 Agent，不往飞书、微信推消息，也不用另发消息说明。",
       inputSchema: {
         questionMessageId: z
           .string()
           .uuid()
-          .describe("要收回的那条提问的消息 ID（hive_ask_human 返回的 questionMessageId）"),
+          .describe("已发出或暂存的提问 ID（hive_ask_human 返回的 questionMessageId）"),
         reason: z
           .string()
           .trim()
@@ -880,6 +909,20 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
     async ({ questionMessageId, reason }) => {
       try {
         const result = context.withdrawQuestion({ questionMessageId, reason });
+        if ("deferred" in result) {
+          return toolResult(
+            {
+              withdrawn: true,
+              questionMessageId,
+              reason,
+              ...(result.already ? { already: true } : {}),
+              invocationId: result.invocation.id,
+              status: result.invocation.status,
+              note: "已取消暂存的提问。请正常交付答复，不会再发这张卡。",
+            },
+            context.takeInbox(),
+          );
+        }
         return toolResult(
           {
             withdrawn: true,

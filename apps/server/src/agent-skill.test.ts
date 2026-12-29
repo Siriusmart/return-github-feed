@@ -50,7 +50,9 @@ describe("skills/superhive/SKILL.md", () => {
       .split("\n")
       .find((line) => line.includes("是否启动新工作"));
     expect(rule).toContain("负责向人汇总");
-    expect(rule).toContain("答复前用 hive_ask_human");
+    expect(rule).toContain("hive_ask_human 传 afterReply=true");
+    expect(rule).toContain("先发正文，再发提问卡");
+    expect(rule).toContain("遇阻仍立即提问");
     expect(rule).toContain("先核对最新消息");
     expect(rule).toContain("只问一次");
     expect(rule).toContain("最先被点名的在线 Agent");

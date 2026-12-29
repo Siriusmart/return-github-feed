@@ -465,6 +465,8 @@ export type CreateMessageInput = {
   sessionId?: string;
   content: string;
   clientMessageId: string;
+  /** 服务端暂存调研问题时预留的 ID，发卡前也能据此收回 */
+  reservedQuestionId?: string;
   replyToMessageId?: string;
   parentMessageId?: string;
   /** 只由服务端设置（开启新话题、清空房间、委派与回执），客户端的普通消息没有 kind */
@@ -492,6 +494,39 @@ export type CreateMessageInput = {
   /** 与写消息在同一事务里执行（把附件绑定到这条消息）；抛错则整条消息不写入 */
   onInsert?: (messageId: string) => void;
 };
+
+/** 尚未公开的调研问题。只跟随本次执行，不进入 Invocation 或房间快照。 */
+export type DeferredQuestion = {
+  id: string;
+  clientMessageId: string;
+  question: string;
+  spec?: QuestionSpec;
+};
+// 每轮至多一张待发卡。已收回的各张卡只保留 ID 和幂等键，直到这一轮结束。
+type WithdrawnDraft = Pick<DeferredQuestion, "id" | "clientMessageId"> & { withdrawn: true };
+type QuestionDraft = (DeferredQuestion | WithdrawnDraft) & { retryKeys?: string[] };
+type QuestionState = { drafts: QuestionDraft[]; stopped?: true };
+
+function hasDraftKey(item: QuestionDraft, key: string) {
+  return item.clientMessageId === key || item.retryKeys?.includes(key);
+}
+
+function readQuestionState(value: string | null): QuestionState {
+  if (!value) return { drafts: [] };
+  const state = JSON.parse(value) as QuestionState | QuestionDraft | QuestionDraft[];
+  // 兼容升级前正在执行的调用，原先只存了单张卡或卡片列表。
+  if (Array.isArray(state)) return { drafts: state };
+  return "drafts" in state ? state : { drafts: [state] };
+}
+
+function retiredDraft(item: QuestionDraft): QuestionDraft {
+  return {
+    id: item.id,
+    clientMessageId: item.clientMessageId,
+    ...(item.retryKeys ? { retryKeys: item.retryKeys } : {}),
+    withdrawn: true,
+  };
+}
 
 /**
  * hive_room_post 替房主转到别的房间的派活：转发时那边的调用源头是 Agent，靠这条记录在那个房间也算房主本人发起。
@@ -1305,6 +1340,8 @@ export class HiveDatabase {
       this.db.exec("ALTER TABLE invocations ADD COLUMN question_message_id TEXT");
       this.db.exec("ALTER TABLE invocations ADD COLUMN question_seq INTEGER");
     }
+    if (!invocationColumns.some((column) => column.name === "deferred_question"))
+      this.db.exec("ALTER TABLE invocations ADD COLUMN deferred_question TEXT");
     if (!invocationColumns.some((column) => column.name === "on_behalf_of_id")) {
       // 这件活实际替谁做（见 Invocation.onBehalfOf）：新调用建时写入，老数据按同样的规则补一遍
       this.db.exec("ALTER TABLE invocations ADD COLUMN on_behalf_of_id TEXT");
@@ -2602,6 +2639,8 @@ export class HiveDatabase {
       .prepare("SELECT * FROM messages WHERE sender_id = ? AND client_message_id = ?")
       .get(sender.id, input.clientMessageId) as MessageRow | undefined;
     if (existing) return { message: mapMessage(existing), created: false };
+    if (sender.type === "agent" && !input.reservedQuestionId)
+      this.checkQuestionReservation(sender.id, input.clientMessageId);
 
     let parent: ChatMessage | undefined;
     if (sender.type === "agent" && input.parentMessageId) {
@@ -2667,7 +2706,7 @@ export class HiveDatabase {
       quoted && quoted.roomId === sender.roomId && !quoted.deletedAt
         ? { messageId: quoted.id, seq: quoted.seq, senderName: quoted.senderName }
         : undefined;
-    const id = randomUUID();
+    const id = input.reservedQuestionId ?? randomUUID();
     // 话题分隔只是界面上的分界线，不唤醒任何人
     const mentions = input.kind === "topic" ? [] : parseMentions(content);
     const createdAt = new Date().toISOString();
@@ -3493,6 +3532,85 @@ export class HiveDatabase {
     return rows.map(mapInvocation);
   }
 
+  /** 发言幂等键属于发送者，不能让另一个会话抢占，导致本轮最终答复也无法提交。 */
+  private checkQuestionReservation(agentId: string, clientMessageId: string): void {
+    const rows = this.db
+      .prepare(
+        `SELECT deferred_question FROM invocations WHERE agent_id = ? AND deferred_question IS NOT NULL
+         AND (status IN ('running', 'cancelling')
+           OR (status = 'waiting_human' AND finished_at IS NULL)
+           OR (status = 'timed_out' AND resolution_kind IS NULL))`,
+      )
+      .all(agentId) as { deferred_question: string }[];
+    for (const row of rows) {
+      if (
+        readQuestionState(row.deferred_question).drafts.some((item) =>
+          hasDraftKey(item, clientMessageId),
+        )
+      )
+        throw new HiveError("CLIENT_MESSAGE_ID_IN_USE", serverText("error.request.invalid"));
+    }
+  }
+
+  private questionState(id: string, attempt?: number): QuestionState {
+    const row = this.db
+      .prepare("SELECT attempts, deferred_question FROM invocations WHERE id = ?")
+      .get(id) as { attempts: number; deferred_question: string | null } | undefined;
+    if (!row || (attempt !== undefined && row.attempts !== attempt))
+      return { stopped: true, drafts: [] };
+    return readQuestionState(row.deferred_question);
+  }
+
+  questionStopped(invocation: Invocation): boolean {
+    return (
+      invocation.status === "cancelling" ||
+      !!this.questionState(invocation.id, invocation.attempts).stopped
+    );
+  }
+
+  deferredQuestion(invocation: Invocation): DeferredQuestion | undefined {
+    const state = this.questionState(invocation.id, invocation.attempts);
+    if (state.stopped || invocation.status !== "running") return;
+    return state.drafts.find((item): item is DeferredQuestion => "question" in item);
+  }
+
+  setDeferredQuestion(
+    invocation: Invocation,
+    draft: DeferredQuestion,
+    key = draft.clientMessageId,
+  ): void {
+    const state = this.questionState(invocation.id, invocation.attempts);
+    if (state.stopped || invocation.status !== "running")
+      throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+    const { drafts } = state;
+    const existing = drafts.find((item) => item.id === draft.id);
+    if (existing && hasDraftKey(existing, key)) return;
+    this.checkQuestionReservation(invocation.agentId, key);
+    // 不同客户端可能为同一道题生成不同的键。共用一张卡，收回时所有键同时失效。
+    if (existing) (existing.retryKeys ??= []).push(key);
+    else drafts.push(draft);
+    this.db
+      .prepare(
+        "UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ? AND status = 'running'",
+      )
+      .run(JSON.stringify(state), invocation.id, invocation.attempts);
+  }
+
+  /** 收回、被即时提问替代或跟随引导移到新父消息时，旧调用均不再带出这张卡。 */
+  retireDeferredQuestion(invocation: Invocation, id: string): { already: boolean } | undefined {
+    const state = this.questionState(invocation.id, invocation.attempts);
+    const { drafts } = state;
+    const index = drafts.findIndex((item) => item.id === id);
+    const item = drafts[index];
+    if (!item) return undefined;
+    if ("withdrawn" in item) return { already: true };
+    drafts[index] = retiredDraft(item);
+    this.db
+      .prepare("UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ?")
+      .run(JSON.stringify(state), invocation.id, invocation.attempts);
+    return { already: false };
+  }
+
   updateInvocation(id: string, patch: InvocationPatch): Invocation {
     const columns: Record<Exclude<keyof InvocationPatch, "failure">, string> = {
       status: "status",
@@ -3512,6 +3630,19 @@ export class HiveDatabase {
     };
     const assignments: string[] = ["updated_at = ?"];
     const values: unknown[] = [new Date().toISOString()];
+    // 停止一条消息时，合批里的其他消息可能仍在执行。stopDeferred 和随后的心跳
+    // 会恢复 running，不能再把提问挂回这条消息，或让迟到的旧键转给同批的其他人。
+    if (
+      (patch.status && TERMINAL_INVOCATION_STATUSES.includes(patch.status)) ||
+      patch.finishedAt ||
+      patch.attempts !== undefined
+    ) {
+      assignments.push("deferred_question = NULL");
+    } else if (patch.status === "cancelling") {
+      const { drafts } = this.questionState(id);
+      assignments.push("deferred_question = ?");
+      values.push(JSON.stringify({ stopped: true, drafts: drafts.map(retiredDraft) }));
+    }
     // 状态一变（重试、迟到的结果等），之前的「已忽略 / 已被取代」就不再成立
     if (patch.status !== undefined) {
       assignments.push(

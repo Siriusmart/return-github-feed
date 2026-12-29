@@ -367,6 +367,87 @@ describe("Agent 自主创建子会话与跨子会话派活", () => {
 });
 
 describe("同一 Agent 跨子会话并发时的 MCP 归属、停止与单会话换新", () => {
+  it("主对话和子会话各自登记调研提问，反向交付也只关联本轮分析", async () => {
+    const { app, join, connectMcp } = await setup();
+    const { peer: owner } = await join("rd", "human");
+    const { peer: worker } = await join("worker", "agent", "general", [
+      AGENT_FEATURES.roomSessions,
+      AGENT_FEATURES.concurrentSessions,
+      AGENT_FEATURES.activeTurn,
+    ]);
+    const sub = (
+      await app.inject({
+        method: "POST",
+        url: "/api/rooms/general/sessions",
+        headers: { Authorization: "Bearer join-token" },
+        payload: { title: "调研" },
+      })
+    ).json().id as string;
+    const tasks = [];
+    for (const scope of ["main", sub]) {
+      owner.send({
+        type: "message.send",
+        clientMessageId: scope,
+        content: "@worker 评估一下",
+        ...(scope === "main" ? {} : { sessionId: scope }),
+      });
+      const event = await worker.next((e) => e.type === "agent.mentioned");
+      if (event.type !== "agent.mentioned") throw new Error("Missing trigger");
+      const messageId = event.message.id;
+      worker.send({ type: "invocation.report", messageId, status: "running" });
+      tasks.push({ scope, messageId, ...(await connectMcp("worker", "general", scope)) });
+    }
+    const turns = tasks.map(({ messageId }) => ({ messageId, attempt: 1 }));
+    worker.send({
+      type: "agent.typing",
+      active: true,
+      turn: turns,
+      turnsBySession: { main: [turns[0]], [sub]: [turns[1]] },
+    });
+    const [main, other] = tasks;
+    const register = (clientMessageId: string) => ({
+      question: "下一步做吗？",
+      clientMessageId,
+      afterReply: true,
+    });
+    const first = await main!.call("hive_ask_human", register("decision"));
+    expect(first.structuredContent?.deferred).toBe(true);
+    expect((await other!.call("hive_ask_human", register("decision"))).isError).toBe(true);
+    expect(
+      (
+        await other!.call("hive_question_withdraw", {
+          questionMessageId: first.structuredContent!.questionMessageId,
+          reason: "不属于这个会话",
+        })
+      ).isError,
+    ).toBe(true);
+    const second = await other!.call("hive_ask_human", register("other"));
+    for (const [task, registration] of [
+      [other!, second],
+      [main!, first],
+    ] as const) {
+      worker.send({
+        type: "message.send",
+        clientMessageId: "final-" + task.scope,
+        parentMessageId: task.messageId,
+        content: "分析",
+        requireActiveParent: true,
+      });
+      const card = await owner.next(
+        (event) => event.type === "message.created" && event.message.kind === "question",
+      );
+      if (card.type !== "message.created") throw new Error("Missing question");
+      expect(card.message.id).toBe(registration.structuredContent!.questionMessageId);
+      expect(card.message.sessionId ?? "main").toBe(task.scope);
+      expect(card.message.parentMessageId).toBe(task.messageId);
+      expect(
+        await owner.next((e) => e.type === "message.created" && e.message.content === "分析"),
+      ).toMatchObject({
+        message: { id: card.message.replyToMessageId, parentMessageId: task.messageId },
+      });
+    }
+  });
+
   it("并发活跃时按 X-Hive-Session 精确归属读写/提问/进度/委派，缺少头直接拒绝", async () => {
     const { app, port, join, connectMcp } = await setup();
     const rd = await join("rd", "human");

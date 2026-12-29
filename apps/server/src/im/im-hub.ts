@@ -677,6 +677,15 @@ export class ImHub {
       kept.unshift(item);
       length = next;
     }
+    // 微信合并补发只容得下提问、放不下它紧前面的分析时，整组留到网页查看。
+    const first = kept[0];
+    const before = items[items.length - kept.length - 1];
+    if (
+      first?.check?.kind === "question" &&
+      before?.messageId &&
+      this.deps.getMessage(first.check.messageId)?.replyToMessageId === before.messageId
+    )
+      kept.shift();
     const dropped = items.length - kept.length;
     const text = this.clip(
       connection,
@@ -1774,7 +1783,7 @@ export class ImHub {
       const card = this.cardsEnabled(connection) && !quiet;
       if (card) {
         // 自动分过去的：进度卡片上写明分到了哪、「…」里有「改投」，不另发提示
-        const rich = this.taskRich(connection, posted, tasks);
+        const rich = this.taskRich(connection, message.chatId, posted, tasks);
         this.deps.store.enqueue({
           connectionId: connection.id,
           eventKey: `task:${posted.id}`,
@@ -1850,6 +1859,8 @@ export class ImHub {
     // 引用普通说明只续接普通问答，不把它当成权限审批。
     if (question?.kind !== "question" || question.approval || !this.deps.isWaiting(question.id))
       return undefined;
+    // 调研题明确引用本轮的分析，即使与重试开始同毫秒也能按该分析作答。
+    if (question.replyToMessageId === quoted.id) return question;
     // 重试沿用原触发消息。旧轮的说明也不能作为新题的答案入口；同毫秒用提问序号兜底。
     if (
       invocation.attempts > 1 &&
@@ -3898,10 +3909,30 @@ export class ImHub {
 
   private taskRich(
     connection: StoredConnection,
+    chatId: string,
     message: ChatMessage,
     tasks: Invocation[],
   ): ImRich {
     const steps = tasks.map((task) => {
+      // 调研正文或提问在重试时，房间已可查看，但这里还不能提示人作答。
+      if (
+        task.status === "waiting_human" &&
+        task.questionMessageId &&
+        task.replyMessageId &&
+        this.deps.getMessage(task.questionMessageId)?.replyToMessageId === task.replyMessageId
+      ) {
+        const delivery = this.deps.store.deliveryByKey(
+          connection.id,
+          `msg:${task.questionMessageId}`,
+        );
+        if (delivery?.chatId === chatId && delivery.status !== "sent") {
+          return {
+            label: task.agentName,
+            state: "running" as const,
+            detail: this.t(connection, "im.link.viewAll"),
+          };
+        }
+      }
       const state: NonNullable<ImRich["steps"]>[number]["state"] =
         task.status === "queued"
           ? "queued"
@@ -4005,8 +4036,7 @@ export class ImHub {
   }
 
   /** 进度变化时更新卡片（同一张卡片 2 秒内最多改一次，结束状态立即改）并收尾表情 */
-  private trackTask(connection: StoredConnection, invocation: Invocation): void {
-    const messageId = invocation.messageId;
+  private trackTask(connection: StoredConnection, messageId: string): void {
     if (!this.inboundExternalId(connection, messageId)) return;
     const message = this.deps.getMessage(messageId);
     if (!message) return;
@@ -4031,7 +4061,12 @@ export class ImHub {
       this.taskTimers.delete(key);
       const delivery = this.deps.store.deliveryByKey(connection.id, `task:${messageId}`);
       if (!delivery) return;
-      const rich = this.taskRich(connection, message, this.deps.invocationsFor(messageId));
+      const rich = this.taskRich(
+        connection,
+        delivery.chatId,
+        message,
+        this.deps.invocationsFor(messageId),
+      );
       if (delivery.status === "pending") {
         this.deps.store.setRich(delivery.id, rich, rich.summary);
         return;
@@ -6381,16 +6416,6 @@ export class ImHub {
     return { rich: delivery.rich };
   }
 
-  /** 这条 Agent 消息所在的任务是不是房主自己派的（沿委派链找到源头的人） */
-  private isOwnersTask(connection: StoredConnection, message: ChatMessage): boolean {
-    const owner = this.ownerOf(connection, message.roomId);
-    if (!owner || !message.parentMessageId) return false;
-    const invocation = this.deps
-      .invocationsFor(message.parentMessageId)
-      .find((item) => item.agentId === message.senderId);
-    return Boolean(invocation && this.rootRequesterId(invocation) === owner.id);
-  }
-
   /** 这条调用最初是谁派的：沿委派链走到最上游 */
   private rootRequesterId(invocation: Invocation): string | undefined {
     const chain = this.deps.invocationAncestors(invocation.id);
@@ -6833,8 +6858,8 @@ export class ImHub {
     return this.deps.store.dropTransient(`${TRANSIENT_EVENT_PREFIX}${key}:`);
   }
 
-  /** 房间里有新消息：按每个连接的档位决定推不推 */
-  onMessageCreated(message: ChatMessage): void {
+  /** 房间里有新消息：按每个连接的档位决定推不推。调研正文附带紧随其后的提问所属调用。 */
+  onMessageCreated(message: ChatMessage, beforeQuestion?: Invocation): void {
     // 群里没 @ 机器人、只同步进房间的消息：不推回任何 IM（群里本来就看得到），也不算回答了提问
     if (message.via?.passive) return;
     this.resetBotWakes(message);
@@ -6854,19 +6879,19 @@ export class ImHub {
       if (this.posting === connection.id) continue;
       // 群里发起的任务：由下面按群的档位推回群里，不再推房主私聊；权限申请例外，只有房主能批
       if (!message.approval && this.groupOrigin(connection, message)) continue;
-      const decision = this.decide(connection, message);
+      const decision = this.decide(connection, message, beforeQuestion);
       if (decision === "skip") {
         if (message.senderType === "agent") this.deps.store.countFiltered(connection.id);
         continue;
       }
       this.enqueueMessage(connection, message, {
-        ...(decision === "batch" ? { batch: true } : {}),
+        ...(decision === "batch" && !beforeQuestion ? { batch: true } : {}),
         ...(message.kind === "question"
           ? { check: { kind: "question" as const, messageId: message.id } }
           : {}),
       });
     }
-    this.pushToGroups(message);
+    this.pushToGroups(message, Boolean(beforeQuestion));
     this.schedulePump();
   }
 
@@ -6908,7 +6933,7 @@ export class ImHub {
   }
 
   /** 按每个绑定群自己的档位推（和房主私聊档位无关）；去重规则见设计说明 */
-  private pushToGroups(message: ChatMessage): void {
+  private pushToGroups(message: ChatMessage, beforeQuestion: boolean): void {
     if (message.senderType !== "agent") return;
     for (const group of this.deps.store.groupsOfRoom(message.roomId)) {
       const connection = this.requireConnection(group.connectionId);
@@ -6928,9 +6953,11 @@ export class ImHub {
         reportsBack: this.reportsBackMessage(message, parent),
       });
       if (decision === "skip") continue;
-      const at = fromGroup
-        ? this.requesterAt(connection, message.roomId, this.requesterOf(message))
-        : [];
+      // 调研正文之后的提问才 @ 发起人，避免连着提醒两次。
+      const at =
+        fromGroup && !beforeQuestion
+          ? this.requesterAt(connection, message.roomId, this.requesterOf(message))
+          : [];
       this.enqueueGroupMessage(connection, group, message, {
         // 群里发起的：和私聊用同一个去重键，同一条只推一个地方；其余的每个群各推一次
         eventKey: groupEventKey(group, message, fromGroup),
@@ -7276,15 +7303,36 @@ export class ImHub {
     }
   }
 
-  private decide(connection: StoredConnection, message: ChatMessage): "now" | "batch" | "skip" {
+  private decide(
+    connection: StoredConnection,
+    message: ChatMessage,
+    beforeQuestion?: Invocation,
+  ): "now" | "batch" | "skip" {
     const owner = this.ownerOf(connection, message.roomId);
+    const task =
+      beforeQuestion ??
+      (owner && message.parentMessageId
+        ? this.deps
+            .invocationsFor(message.parentMessageId)
+            .find((item) => item.agentId === message.senderId)
+        : undefined);
+    const ownersTask = Boolean(owner && task && this.rootRequesterId(task) === owner.id);
+    // 「与我相关」通常等任务完成才推最终结果。调研答复已交付但任务还在等回答，
+    // 这里按 onInvocationUpdated 的最终结果范围提前推，同一条仍按 msg:id 去重。
+    if (
+      beforeQuestion &&
+      connection.level !== "im" &&
+      owner &&
+      this.finalForOwner(beforeQuestion, owner.id, ownersTask)
+    )
+      return "now";
     const parent = message.parentMessageId
       ? this.deps.getMessage(message.parentMessageId)
       : undefined;
     return decideImDelivery(connection, message, {
       ownerId: owner?.id,
       mentionsOwner: this.mentionsOwner(message, connection),
-      ownersTask: this.isOwnersTask(connection, message),
+      ownersTask,
       fromIm: Boolean(this.originOf(message, connection.id)),
       mentionsAgent: message.mentions.some(
         (name) => this.deps.findParticipant(message.roomId, name)?.type === "agent",
@@ -7306,6 +7354,10 @@ export class ImHub {
     return root?.requesterType === "human" && root.agentId === invocation.agentId;
   }
 
+  private finalForOwner(invocation: Invocation, ownerId: string, ownersTask: boolean): boolean {
+    return invocation.requesterId === ownerId || (ownersTask && this.reportsBack(invocation));
+  }
+
   /** 这条 Agent 消息挂在回执下，是回执唤醒的那一轮交给人的汇报（见 reportsBack） */
   private reportsBackMessage(message: ChatMessage, parent: ChatMessage | undefined): boolean {
     if (message.senderType !== "agent" || parent?.kind !== "receipt") return false;
@@ -7323,7 +7375,7 @@ export class ImHub {
     const { all, push } = this.connectionsFor(invocation.roomId);
     for (const connection of all) {
       // 飞书派的任务：进度卡片、处理中/完成表情；已发出的提醒卡片随状态改成已处理
-      this.trackTask(connection, invocation);
+      this.trackTask(connection, invocation.messageId);
       this.settleNotices(connection, invocation);
     }
     // 房主停止了等人回答的任务：推出去的提问卡片改成已停止，免得还能点（收回的由收回那边改）
@@ -7346,7 +7398,7 @@ export class ImHub {
       if (
         invocation.status === "completed" &&
         invocation.replyMessageId &&
-        (invocation.requesterId === owner.id || (ownTask && this.reportsBack(invocation)))
+        this.finalForOwner(invocation, owner.id, ownTask)
       ) {
         if (withdrawn) continue;
         // 群里发起的：结果由群的推送回到群里
@@ -8170,6 +8222,22 @@ export class ImHub {
       return false;
     });
     if (!live.length) return;
+    // 调研正文可能发失败后在退避。只等同一会话实际入队的正文，不能越过它先发选项。
+    // 档位过滤掉正文时保持原提问策略；正文最终失败时也不单发这张题。
+    const question =
+      first.check?.kind === "question" && !first.copyOf
+        ? this.deps.getMessage(first.check.messageId)
+        : undefined;
+    if (question?.replyToMessageId) {
+      const reply = this.deps.store.deliveryByKey(
+        connection.id,
+        `msg:${question.replyToMessageId}`,
+      );
+      if (reply && reply.chatId === first.chatId && reply.status !== "sent") {
+        if (reply.status !== "pending") this.deps.store.markSkipped(first.id);
+        return;
+      }
+    }
     await this.learnChatType(connection, transport, first.chatId);
     const joined = live.map((item) => item.text).join("\n\n———\n\n");
     const text = this.isPrivateChat(connection, first.chatId) ? joined : redactForGroup(joined);
@@ -8224,6 +8292,13 @@ export class ImHub {
         });
       }
       for (const item of live) this.moveOlderCopies(connection, transport, item, externalId);
+      // 重试成功不会再改变房间里的任务状态，主动刷新来源会话的进度卡。
+      if (
+        question?.replyToMessageId &&
+        question.parentMessageId &&
+        this.deps.isWaiting(question.id)
+      )
+        this.trackTask(connection, question.parentMessageId);
       // 附件真的发过去：单条推送发没放进卡片的文件、图片；图片没能放进卡片时也补发（合并推送只补图片）。
       // 副本不再发一遍文件（原卡片那时已经发过）
       const withFiles = ready.filter(
