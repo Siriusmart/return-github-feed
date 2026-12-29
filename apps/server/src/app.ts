@@ -5473,6 +5473,8 @@ async function configureApp(
       );
       return { card, waiting };
     })();
+    // 这条答复不会再经过「已完成」，IM 按最终结果推它的时机就在这里：排在提问卡前面，同一条按消息去重
+    if (reply) imHub.onMessageCreated(reply, waiting);
     publishMessage(agent, card);
     return emitInvocation(waiting);
   }
