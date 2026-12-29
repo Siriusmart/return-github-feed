@@ -1,5 +1,6 @@
 import { sessionReadKey } from "@superhive/protocol";
 import "./styles/agent-room-shell.css";
+import { prepareActors, type PreparedActors } from "./agent-room-scenery";
 import type { StudioDesks } from "./agent-room-members";
 import { RoomCache, type RoomScrollPosition } from "./room-cache";
 import { SessionSummary, SessionTitle } from "./room-sessions";
@@ -197,6 +198,7 @@ export function useRoomWorkspace({
   const sessionId = sessionNav?.id;
   const [roomView, setRoomView] = useState<{
     key: string;
+    initialActors: PreparedActors;
     chatHeight: number;
     chatWidth: number;
   }>();
@@ -969,6 +971,7 @@ export function useRoomWorkspace({
     source,
     sourceRoomKey,
     AgentRoom,
+    initialActors: roomView?.initialActors,
     roomViewOpen,
     // 工作室会收起两侧栏和忙碌名单。保持原阅读宽高，避免重新换行或吸到底部。
     coveredWidth: roomViewOpen ? roomView.chatWidth : undefined,
@@ -982,6 +985,7 @@ export function useRoomWorkspace({
         open
           ? {
               key: viewKey,
+              initialActors: prepareActors(),
               chatHeight: rect?.height ?? 0,
               chatWidth: rect?.width ?? 0,
             }
@@ -1592,6 +1596,7 @@ export function RoomWorkspace({
               {roomViewOpen &&
                 (AgentRoom ? (
                   <AgentRoom
+                    initialActors={workspace.initialActors}
                     roomId={currentRoomId}
                     activityScope={workspace.sourceRoomKey}
                     activityHistory={{

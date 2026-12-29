@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { useRef, useState } from "react";
-import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, MetaResponse, Participant } from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
@@ -447,6 +447,43 @@ describe("RoomWorkspace", () => {
       expect(out.current!.workspace.roomViewOpen).toBe(false);
     } finally {
       canvas.mockRestore();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  it("点击进入 3D 时先并行预载角色图集，房间挂载后直接复用，不再重复请求", async () => {
+    Element.prototype.scrollIntoView = noOp;
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const created: HTMLImageElement[] = [];
+    vi.stubGlobal(
+      "Image",
+      class {
+        constructor() {
+          const image = document.createElement("img");
+          created.push(image);
+          return image;
+        }
+      },
+    );
+    try {
+      const { container } = mount(LOCAL);
+      connect("general", [message("general", 1, "预载")]);
+      const toggle = container.querySelector<HTMLButtonElement>(".room-view-toggle")!;
+      const actors = () => created.filter((image) => /actors/.test(image.src));
+      expect(actors()).toHaveLength(0);
+      act(() => toggle.click());
+      // 房间模块还在下载，图集请求已经发出。
+      expect(actors()).toHaveLength(1);
+      await waitFor(() => expect(container.querySelector(".agent-room")).toBeTruthy());
+      // 房间只另取背景图，角色图集沿用预载的那一张。
+      expect(actors()).toHaveLength(1);
+      expect(created).toHaveLength(2);
+      expect(
+        created.some((image) => /actors/.test(image.src) && /day|night|hall/.test(image.src)),
+      ).toBe(false);
+    } finally {
+      canvas.mockRestore();
+      vi.unstubAllGlobals();
       delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });

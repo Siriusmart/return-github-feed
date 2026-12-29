@@ -227,3 +227,33 @@ it("limits small hall seats to at most two atlas samples per visible update", ()
   });
   expect(new Set(counts)).toEqual(new Set([0, 1, 2]));
 });
+
+it("首次停在原始姿态时只画整格和屏幕内容，从其它姿态开始才逐层重贴", () => {
+  const find = (from: number) =>
+    Array.from({ length: 300 }, (_, i) => "Bot" + i).find(
+      (name) => seatMotion("typing", name)(0).from === from,
+    )!;
+  const seat = (name: string) => ({
+    name,
+    mode: "desk" as const,
+    working: true,
+    nearSide: false,
+    mirror: false,
+    attention: false,
+    speaker: false,
+    error: false,
+  });
+  for (const width of [334, 160]) {
+    const neutral = drawing(width);
+    drawSeat(neutral.context, atlas, seat(find(0)))!;
+    expect(neutral.drawImage).toHaveBeenCalledTimes(1);
+    expect(neutral.clear).not.toHaveBeenCalled();
+    // 屏幕上的代码行照常画出来，接触阴影都在原点左侧。
+    expect(neutral.fillRect.mock.calls.some(([x]) => x >= 0)).toBe(true);
+    expect(neutral.fillRect.mock.calls.filter(([x]) => x < 0).length).toBeGreaterThan(0);
+    const posed = drawing(width);
+    drawSeat(posed.context, atlas, seat(find(1)))!;
+    expect(posed.drawImage.mock.calls.length).toBe(width > 160 ? 4 : 2);
+    expect(posed.clear).toHaveBeenCalledTimes(width > 160 ? 3 : 1);
+  }
+});

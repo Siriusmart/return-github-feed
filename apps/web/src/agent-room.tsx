@@ -30,8 +30,9 @@ import hall from "./agent-loft/hall.webp";
 import duskHall from "./agent-loft/hall-dusk.webp";
 import daylight from "./agent-loft/day.webp";
 import night from "./agent-loft/night.webp";
-import bees from "./agent-loft/actors.webp";
-import duskBees from "./agent-loft/actors-dusk.webp";
+import { actorAsset, darkTheme, loadSceneryImage, type PreparedActors } from "./agent-room-scenery";
+import { createArtObserver, deskSize } from "./agent-room-viewport";
+import { MODAL_SELECTOR } from "./desktop-titlebar";
 import { Button, IconButton } from "./button";
 import {
   ContextMenu,
@@ -76,6 +77,7 @@ import roomStyles from "./styles/agent-room.css?inline";
 
 type MemberPoint = ReturnType<typeof contextMenuPoint> & { id: string };
 type RoomProps = RoomSceneData & {
+  initialActors?: PreparedActors;
   memberActions?: (member: Seat["agent"]) => ContextMenuItem[];
   activityScope?: string;
   activityHistory?: ActivityHistory;
@@ -88,7 +90,6 @@ type RoomProps = RoomSceneData & {
   onTask: (task: Invocation, dialog?: JumpDialog) => void;
 };
 
-const darkTheme = () => document.documentElement.dataset.theme === "dark";
 const visibleText = (message: ChatMessage) => stripLeadingQuote(messageBodyContent(message));
 
 // 每个房间一只时钟，用可见的动态席位数限频。进度事件和打字不经过动画循环。
@@ -131,43 +132,8 @@ const allowMotion = () =>
   document.documentElement.dataset.reduceMotion !== "true" &&
   window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
 
-// HTTP 200 也可能缓存了无法解码的图片。只给失败的素材换地址，退出房间再进也沿用新地址。
-const sceneryRequests = new Map<string, { retry: number }>();
-function loadSceneryImage(
-  image: HTMLImageElement,
-  asset: string,
-  ready: () => void,
-  fail: () => void,
-) {
-  const request = { retry: sceneryRequests.get(asset)?.retry ?? 0 };
-  sceneryRequests.set(asset, request);
-  const url = new URL(asset, document.baseURI);
-  if (request.retry) url.searchParams.set("retry", String(request.retry));
-  const failed = () => {
-    image.onload = image.onerror = null;
-    // 退出后仍要记住损坏的缓存，但旧请求不能覆盖同一素材的新结果。
-    if (sceneryRequests.get(asset) === request) {
-      request.retry = Math.max(request.retry + 1, Date.now());
-    }
-    fail();
-  };
-  image.onerror = failed;
-  image.onload = async () => {
-    image.onload = image.onerror = null;
-    // 截断的 WebP 也可能触发 load，等整张图可以绘制再切换。
-    try {
-      if (image.decode) await image.decode();
-    } catch {
-      failed();
-      return;
-    }
-    ready();
-  };
-  image.src = url.href;
-}
-
-// 资源只从按需模块引用。一次只解码一种光照，切主题时保留上一帧直到两张图都准备好。
-function useScenery(dark: boolean, large: boolean) {
+// 一次只解码一种光照，切主题时保留上一帧直到两张图都准备好。
+function useScenery(dark: boolean, large: boolean, initialActors: PreparedActors | undefined) {
   const [revision, retry] = useState(0);
   const [images, setImages] = useState<{
     room: HTMLImageElement;
@@ -178,7 +144,7 @@ function useScenery(dark: boolean, large: boolean) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     const room = new Image();
-    const atlas = new Image();
+    let atlas: HTMLImageElement;
     let active = true;
     let loaded = 0;
     const ready = () => {
@@ -189,25 +155,73 @@ function useScenery(dark: boolean, large: boolean) {
     };
     setFailed(false);
     loadSceneryImage(room, large ? (dark ? duskHall : hall) : dark ? night : daylight, ready, fail);
-    loadSceneryImage(atlas, dark ? duskBees : bees, ready, fail);
+    const asset = actorAsset(dark);
+    const initial = initialActors?.(asset);
+    if (initial) {
+      void initial.then((image) => {
+        if (!image) return fail();
+        atlas = image;
+        ready();
+      });
+    } else {
+      atlas = new Image();
+      loadSceneryImage(atlas, asset, ready, fail);
+    }
     return () => {
       active = false;
     };
-  }, [dark, large, revision]);
+  }, [dark, large, revision, initialActors]);
   return { scene, failed, retry: () => retry((n) => n + 1) };
 }
 
+// 搜索、设置和侧栏的遮罩位于房间外。只在弹层进出时重查，避免每条消息都遍历整个页面。
+const coverSelector = MODAL_SELECTOR + ", .panel-scrim, .chat-main[inert]";
+function containsCover(nodes: NodeList) {
+  return Array.from(nodes).some(
+    (node) =>
+      node instanceof Element && (node.matches(coverSelector) || node.querySelector(coverSelector)),
+  );
+}
+
 function useRoomLighting(covered: boolean) {
+  const [observe] = useState(createArtObserver);
+  const [masked, setMasked] = useState(false);
+  const [density, setDensity] = useState(window.devicePixelRatio);
   const [clock] = useState(createClock);
   const [dark, setDark] = useState(darkTheme);
   const [motion, setMotion] = useState(allowMotion);
   const [hidden, setHidden] = useState(document.hidden);
+  useLayoutEffect(() => {
+    if (covered || hidden || !motion) return;
+    const refresh = () => setMasked(document.querySelector(coverSelector) !== null);
+    const covers = new MutationObserver((changes) => {
+      if (
+        changes.some(
+          (change) =>
+            change.type === "attributes" ||
+            containsCover(change.addedNodes) ||
+            containsCover(change.removedNodes),
+        )
+      )
+        refresh();
+    });
+    covers.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open", "aria-modal", "inert"],
+    });
+    refresh();
+    return () => covers.disconnect();
+  }, [covered, hidden, motion]);
   useEffect(() => {
     const update = () => {
       setDark(darkTheme());
       setMotion(allowMotion());
       setHidden(document.hidden);
     };
+    const resize = () => setDensity(window.devicePixelRatio);
+    window.addEventListener("resize", resize);
     const theme = new MutationObserver(update);
     theme.observe(document.documentElement, {
       attributes: true,
@@ -218,17 +232,26 @@ function useRoomLighting(covered: boolean) {
     document.addEventListener("visibilitychange", update);
     update();
     return () => {
+      window.removeEventListener("resize", resize);
       theme.disconnect();
       media?.removeEventListener?.("change", update);
       document.removeEventListener("visibilitychange", update);
     };
   }, []);
-  return { dark, hidden, animate: !covered && motion ? clock : undefined };
+  return {
+    dark,
+    hidden,
+    observe,
+    density,
+    animate: !covered && !masked && motion ? clock : undefined,
+  };
 }
 
 type Light = ReturnType<typeof useRoomLighting> & { atlas?: HTMLImageElement };
 const Artwork = memo(function Artwork({
   part,
+  observe,
+  density,
   atlas,
   hidden,
   animate,
@@ -269,10 +292,29 @@ const Artwork = memo(function Artwork({
     const canvas = ref.current;
     if (!canvas || hidden) return;
     let stop: (() => void) | undefined;
-    let disposed = false;
-    let observer: IntersectionObserver | undefined;
-    const paint = () => {
-      if (disposed || document.hidden) return;
+    let visible = false;
+    const show = (next: boolean, width: number) => {
+      if (!next || document.hidden) {
+        stop?.();
+        stop = undefined;
+        visible = false;
+        return;
+      }
+      const nativeSize = atlas
+        ? Math.max(1, atlas.naturalWidth / LOOK_COUNT / (part === "meeting" ? 2 : 1) - 2)
+        : 1;
+      // 工位按显示像素分档；圆桌席位和桌面沿用原来的固定尺寸。
+      const size = !atlas
+        ? 1
+        : part === "desk"
+          ? deskSize(width * density, small, nativeSize)
+          : small
+            ? 160
+            : nativeSize;
+      if (visible && canvas.width === size) return;
+      visible = true;
+      stop?.();
+      stop = undefined;
       const key = [
         part,
         atlas?.src,
@@ -286,41 +328,37 @@ const Artwork = memo(function Artwork({
         name,
         appearance,
       ].join("/");
-      if (painted.current?.key === key) return;
-      const c = canvas.getContext("2d");
-      if (!c) return;
-      // 多人大厅的席位只占画面宽度的 5%。放大时仍沿用同一块位图。
-      // 大工位与 tile 去掉一圈边距后的原始像素对齐，避免二次插值。
-      const size = atlas
-        ? small
-          ? 160
-          : Math.max(1, atlas.naturalWidth / LOOK_COUNT / (part === "meeting" ? 2 : 1) - 2)
-        : 1;
-      canvas.width = canvas.height = size;
-      c.scale(size, size);
-      if (part === "table") {
-        drawTable(c, atlas);
-        painted.current = { key };
-      } else {
-        const draw = drawSeat(c, atlas, {
-          name,
-          appearance,
-          mode: part,
-          attention,
-          speaker,
-          error,
-          mirror,
-          nearSide,
-          working,
-        });
-        painted.current = { key, draw };
+      const same = painted.current?.key === key;
+      if (!same || canvas.width !== size) {
+        // 每席都是独立的小位图。提示浏览器优先使用内存画布，避免每次击键都同步数十个 GPU 表面。
+        const c = canvas.getContext("2d", { willReadFrequently: true });
+        if (!c) return;
+        canvas.width = canvas.height = size;
+        c.scale(size, size);
+        if (part === "table") {
+          drawTable(c, atlas);
+          painted.current = { key };
+        } else {
+          const elapsed = same ? painted.current?.elapsed : undefined;
+          const draw = drawSeat(
+            c,
+            atlas,
+            {
+              name,
+              appearance,
+              mode: part,
+              attention,
+              speaker,
+              error,
+              mirror,
+              nearSide,
+              working,
+            },
+            elapsed,
+          );
+          painted.current = { key, draw, elapsed };
+        }
       }
-    };
-    const show = (visible: boolean) => {
-      stop?.();
-      stop = undefined;
-      if (!visible || disposed || document.hidden) return;
-      paint();
       const paintedSeat = painted.current;
       const draw = paintedSeat?.draw;
       if (paintedSeat && draw && animate) {
@@ -334,19 +372,14 @@ const Artwork = memo(function Artwork({
         });
       }
     };
-    // 第一次进视口才分配像素，滚出视口就从时钟取消订阅。
-    if (typeof IntersectionObserver !== "undefined") {
-      observer = new IntersectionObserver(([entry]) => show(Boolean(entry?.isIntersecting)), {
-        root: canvas.closest(".office-floor"),
-      });
-      observer.observe(canvas);
-    } else show(true);
+    const unobserve = observe(canvas, show);
     return () => {
-      disposed = true;
-      observer?.disconnect();
+      unobserve();
       stop?.();
     };
   }, [
+    observe,
+    density,
     part,
     atlas,
     small,
@@ -1025,7 +1058,7 @@ export default function AgentRoom(props: RoomProps) {
   });
   const { large, dense, levels } = floorPlan(visibleTables, filtered);
   const span = large ? 0 : studioSpan(levels[0]!);
-  const { scene, failed, retry } = useScenery(lighting.dark, large);
+  const { scene, failed, retry } = useScenery(lighting.dark, large, props.initialActors);
   const {
     floor,
     canvasAgent,
