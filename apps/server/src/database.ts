@@ -1377,6 +1377,12 @@ export class HiveDatabase {
     if (!roomColumns.some((column) => column.name === "attachment_quota_bytes")) {
       this.db.exec("ALTER TABLE rooms ADD COLUMN attachment_quota_bytes INTEGER");
     }
+    if (!roomColumns.some((column) => column.name === "attachment_rolling")) {
+      this.db.exec("ALTER TABLE rooms ADD COLUMN attachment_rolling INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!roomColumns.some((column) => column.name === "attachment_notice")) {
+      this.db.exec("ALTER TABLE rooms ADD COLUMN attachment_notice TEXT");
+    }
     if (!roomColumns.some((column) => column.name === "retention")) {
       // 消息保留（JSON：days、scope）；NULL 表示没手动改过，按默认值走（见 protocol 的 DEFAULT_ROOM_RETENTION）
       this.db.exec("ALTER TABLE rooms ADD COLUMN retention TEXT");

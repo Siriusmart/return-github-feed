@@ -1197,6 +1197,20 @@ export const roomAttachmentQuotaRequestSchema = z
   })
   .strict();
 
+export const roomAttachmentRollingRequestSchema = z.object({ enabled: z.boolean() }).strict();
+export const roomAttachmentDismissRequestSchema = z.object({ id: z.string().uuid() }).strict();
+
+/** 只发给房主页面。提醒按房间去重，从预警升级为存不下时换一个 id。 */
+export const roomAttachmentSpaceSchema = z.object({
+  roomId: z.string().min(1).max(64),
+  attachments: z.number().int().nonnegative(),
+  attachmentBytes: z.number().int().nonnegative(),
+  attachmentQuotaBytes: z.number().int().nonnegative(),
+  attachmentRolling: z.boolean(),
+  notice: z.object({ id: z.string().uuid(), level: z.enum(["warning", "full"]) }).optional(),
+});
+export type RoomAttachmentSpace = z.infer<typeof roomAttachmentSpaceSchema>;
+
 /** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
 export const roomAttachmentPreviewRequestSchema = z
   .object({
@@ -1264,6 +1278,8 @@ export const roomStorageSchema = z.object({
   /** 附件上限（满了以后图片存不下） */
   attachmentQuotaBytes: z.number().int().nonnegative(),
   defaultAttachmentQuotaBytes: z.number().int().nonnegative().optional(),
+  /** 未开启时不自动清附件。旧服务器不提供此字段。 */
+  attachmentRolling: z.boolean().optional(),
   oldestAt: z.string().datetime().optional(),
   /** 最近一次自动删除 */
   lastRun: z
@@ -1564,6 +1580,7 @@ export const clientEventSchema = z.discriminatedUnion("type", [
 
 export const roomSnapshotEventSchema = z.object({
   type: z.literal("room.snapshot"),
+  attachmentSpace: roomAttachmentSpaceSchema.optional(),
   /** Agent 重连时的当前主 Agent。null 表示未设置，旧服务端省略。 */
   leadAgent: z.string().max(32).nullable().optional(),
   /** 仅当重连的房主 Agent 给出的请求编号与最后采用的额度相符时回传。 */
@@ -2076,6 +2093,7 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   roomClearedEventSchema,
   messagesPrunedEventSchema,
   attachmentsPrunedEventSchema,
+  z.object({ type: z.literal("attachments.space"), space: roomAttachmentSpaceSchema }),
   agentMentionedEventSchema,
   agentCancelEventSchema,
   agentShutdownEventSchema,

@@ -128,6 +128,17 @@ describe("附件", () => {
     };
   }
 
+  async function ownerHeaders(app: Awaited<ReturnType<typeof buildApp>>) {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
+    return { "x-hive-owner": session.owner.ownerToken };
+  }
+
   const created = (event: ServerEvent): ChatMessage => {
     if (event.type !== "message.created")
       throw new Error(`expected message.created: ${JSON.stringify(event)}`);
@@ -408,14 +419,7 @@ describe("附件", () => {
   it("只有房主可调整本房间额度，按文件实际大小计算，扩容后原图能重传", async () => {
     const { app, upload, download, guest } = await start({ roomAttachmentQuotaBytes: PNG.length });
     const other = await guest("visitor", "other");
-    const session = (
-      await app.inject({
-        method: "GET",
-        url: "/api/local/session",
-        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
-      })
-    ).json();
-    const headers = { "x-hive-owner": session.owner.ownerToken };
+    const headers = await ownerHeaders(app);
     const url = "/api/local/rooms/general/attachment-quota";
     const mb = 1024 * 1024;
     const change = (quotaBytes: number | null) =>
@@ -464,14 +468,7 @@ describe("附件", () => {
     const owner = await join("rd", "human");
     const other = await guest("visitor", "other");
     const shared = await upload("shared.png", PNG, other.headers, "other");
-    const session = (
-      await app.inject({
-        method: "GET",
-        url: "/api/local/session",
-        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
-      })
-    ).json();
-    const headers = { "x-hive-owner": session.owner.ownerToken };
+    const headers = await ownerHeaders(app);
     const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     const sql = db.connection();
     const sent = async (age: number, content: string) => {
@@ -556,6 +553,139 @@ describe("附件", () => {
     expect((await download(old.fileId)).status).toBe(404);
     expect((await download(fresh.fileId)).status).toBe(200);
     expect((await download(shared.body.id, other.headers)).status).toBe(200);
+  });
+
+  it("仅房主收到八成预警，跨窗口暂缓，存不下时升级，空间恢复后旧卡失效", async () => {
+    const { app, base, upload, guest, join, advance } = await start({
+      roomAttachmentQuotaBytes: 100,
+    });
+    const headers = await ownerHeaders(app);
+    const owner = await join("rd", "human");
+    const agent = await join("worker", "agent");
+    const visitor = await guest("visitor");
+    const other = await join("visitor", "human", visitor.token);
+    const next = async (who: Peer = owner) => {
+      const event = await who.next((e) => e.type === "attachments.space");
+      if (event.type !== "attachments.space") throw new Error("missing owner event");
+      return event.space;
+    };
+    const dismiss = (id: string, auth: Record<string, string> = headers) =>
+      app.inject({
+        method: "POST",
+        url: "/api/local/rooms/general/attachment-notice/dismiss",
+        headers: auth,
+        payload: { id },
+      });
+    expect((await upload("first", "a".repeat(79))).status).toBe(201);
+    expect((await next()).notice).toBeUndefined();
+    const last = await upload("last", "b");
+    const warning = (await next()).notice!;
+    expect(warning.level).toBe("warning");
+    expect([401, 403]).toContain((await dismiss(warning.id, visitor.headers)).statusCode);
+    const second = await join("owner2", "human");
+    expect((await dismiss(warning.id)).statusCode).toBe(200);
+    expect((await next()).notice).toBeUndefined();
+    expect((await next(second)).notice).toBeUndefined();
+    expect((await upload("extra", "c".repeat(21))).status).toBe(413);
+    const full = (await next()).notice!;
+    expect(full.level).toBe("full");
+    expect(full.id).not.toBe(warning.id);
+    expect((await dismiss(warning.id)).statusCode).toBe(409);
+    expect((await upload("retry", "d".repeat(21))).status).toBe(413);
+    expect((await next()).notice).toEqual(full);
+    expect((await dismiss(full.id)).statusCode).toBe(200);
+    expect((await next()).notice).toBeUndefined();
+    advance(86400000);
+    expect((await upload("retry", "e".repeat(21))).status).toBe(413);
+    expect((await next()).notice?.id).not.toBe(full.id);
+    const removed = await fetch(base + "/api/attachments/" + last.body.id, {
+      method: "DELETE",
+      headers: OWNER,
+    });
+    expect(removed.status).toBe(204);
+    expect((await next()).notice).toBeUndefined();
+    for (const peer of [agent, other])
+      expect(peer.events.some((e) => e.type === "attachments.space")).toBe(false);
+  });
+
+  it("滚动清理须先开启，实收后按最早的消息整组回收，保护在用、最近、访客和不足以腾出空间的情况", async () => {
+    const kb = 1024;
+    const { app, upload, download, join, guest, sendMessage } = await start({
+      roomAttachmentQuotaBytes: 300 * kb,
+      roomRetention: false,
+    });
+    const headers = await ownerHeaders(app);
+    const owner = await join("rd", "human");
+    const visitor = await guest("visitor");
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const sql = db.connection();
+    const toggle = (enabled: unknown, auth: Record<string, string> = headers) =>
+      app.inject({
+        method: "PUT",
+        url: "/api/local/rooms/general/attachment-rolling",
+        headers: auth,
+        payload: { enabled },
+      });
+    const sent = async (age: number, ...sizes: number[]) => {
+      const ids: string[] = [];
+      for (const size of sizes) ids.push((await upload("test.txt", "a".repeat(size * kb))).body.id);
+      const message = created(
+        await sendMessage(owner, { content: "正文", clientMessageId: ids[0], attachmentIds: ids }),
+      );
+      sql
+        .prepare("UPDATE messages SET created_at=? WHERE id=?")
+        .run(new Date(Date.now() - age * 86400000).toISOString(), message.id);
+      return message;
+    };
+    const locked = await sent(90, 35);
+    db.createInvocation({
+      message: locked,
+      agent: db.upsertParticipant({ roomId: "general", type: "agent", username: "bot" }),
+      status: "queued",
+    });
+    const keep = await sent(8, 45);
+    const oldest = await sent(20, 60, 30);
+    const fresh = await sent(6, 100);
+    const incoming = "n".repeat(110 * kb);
+    expect((await upload("no.txt", incoming)).status).toBe(413);
+    expect([401, 403]).toContain((await toggle(true, visitor.headers)).statusCode);
+    expect((await toggle("true")).statusCode).toBe(400);
+    expect((await toggle(true)).json()).toMatchObject({ attachmentRolling: true, attachments: 5 });
+    expect((await upload("guest.txt", incoming, visitor.headers)).status).toBe(413);
+    expect((await upload("too-big", "z".repeat(175 * kb))).status).toBe(413);
+    expect((await upload("larger-than-quota", "z".repeat(301 * kb))).status).toBe(413);
+    sql.exec(
+      "CREATE TRIGGER fail_upload BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT, 'no write'); END",
+    );
+    expect((await upload("failed", incoming)).status).toBeGreaterThanOrEqual(400);
+    sql.exec("DROP TRIGGER fail_upload");
+    expect(
+      sql.prepare("SELECT COUNT(*) FROM attachments WHERE revoked_at IS NOT NULL").pluck().get(),
+    ).toBe(0);
+    expect(owner.events.some((e) => e.type === "attachments.pruned")).toBe(false);
+    const result = await upload("ok", incoming);
+    expect(result.status).toBe(201);
+    expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
+      seqs: [oldest.seq],
+    });
+    // 之前被拒绝的大文件不再决定本次滚动成功后的提醒级别。
+    expect(
+      await owner.next(
+        (e) => e.type === "attachments.space" && e.space.attachmentBytes === 290 * kb,
+      ),
+    ).toMatchObject({
+      space: { notice: { level: "warning" } },
+    });
+    expect(db.getMessage(oldest.id)).toMatchObject({ content: "正文", attachmentsCleared: true });
+    for (const file of oldest.attachments!) expect((await download(file.id)).status).toBe(410);
+    for (const message of [locked, keep, fresh])
+      expect((await download(message.attachments![0]!.id)).status).toBe(200);
+    expect((await toggle(false)).json()).toMatchObject({
+      attachmentRolling: false,
+      attachmentBytes: 290 * kb,
+    });
+    expect((await upload("off", "x".repeat(20 * kb))).status).toBe(413);
+    expect((await download(keep.attachments![0]!.id)).status).toBe(200);
   });
 
   it("超出房间配额与单文件上限时拒绝", async () => {

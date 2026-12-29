@@ -13,6 +13,7 @@ import type {
   Participant,
   QuestionSpec,
   RemoteMention,
+  RoomAttachmentSpace,
   ServerText,
   WireServerText,
 } from "@superhive/protocol";
@@ -30,6 +31,8 @@ import {
 } from "@superhive/protocol";
 import { HiveError, type CreateMessageInput } from "../database.js";
 import type { WorktreeCleanupBatch } from "../worktrees.js";
+import type { AttachmentSpace } from "../attachment-space.js";
+import { attachmentCard, AttachmentCardActions } from "./attachment-card.js";
 import {
   TRANSIENT_EVENT_PREFIX,
   publicConnection,
@@ -139,6 +142,7 @@ import {
 } from "./im-mentions.js";
 
 export type ImHubDeps = {
+  attachmentSpace?: AttachmentSpace;
   requestWorktreeCleanup?: (batchId: string, ownerName: string) => boolean;
   store: ImStore;
   drivers: Partial<Record<ImChannel, ImChannelDriver>>;
@@ -203,6 +207,7 @@ export type ImHubDeps = {
   saveFiles(
     owner: Participant,
     files: Array<{ name: string; data: Buffer }>,
+    guest: boolean,
   ): Promise<
     Pick<CreateMessageInput, "attachments" | "onInsert"> & {
       failed?: Array<{ index: number; error: unknown }>;
@@ -434,6 +439,7 @@ function plain(text: string): string {
  * - 出站：先入持久化队列再发，失败按退避重试，重启后继续；自己发出的消息不会再被收回来。
  */
 export class ImHub {
+  private readonly attachmentActions = new AttachmentCardActions();
   private readonly transports = new Map<string, ImTransport>();
   private readonly logins = new Map<string, LoginSession>();
   private pumpTimer: NodeJS.Timeout | undefined;
@@ -1588,7 +1594,7 @@ export class ImHub {
     this.afterInbound(connection, message, posted, notAnswer);
   }
 
-  /** 带图片 / 文件的消息：先下载存成附件，再以房主身份发进房间 */
+  /** 带图片 / 文件的消息：房主和群访客都走这里，只有房主上传可以触发滚动清理。 */
   private async inboundWithFiles(
     connection: StoredConnection,
     owner: Participant,
@@ -1632,7 +1638,7 @@ export class ImHub {
     let unsaved: UnsavedFile[] = [];
     try {
       const { failed, ...attachments } = downloaded.length
-        ? await this.deps.saveFiles(owner, downloaded)
+        ? await this.deps.saveFiles(owner, downloaded, message.senderId !== connection.ownerActorId)
         : {};
       unsaved = (failed ?? []).map(({ index, error }) => ({
         kind: downloaded[index]?.kind ?? "file",
@@ -2935,7 +2941,7 @@ export class ImHub {
     let posted: ChatMessage;
     try {
       const { failed, ...attachments } = downloaded.length
-        ? await this.deps.saveFiles(sender, downloaded)
+        ? await this.deps.saveFiles(sender, downloaded, !isOwner)
         : {};
       // 图存不下（房间附件满了）、没下载下来：文字照样记进房间，写一句为什么没有图；存下了几个就带几个
       const unsaved: UnsavedFile[] = (failed ?? []).map(({ index, error }) => ({
@@ -5142,6 +5148,40 @@ export class ImHub {
       this.audit(connection, "action_denied", { op: op ?? "" }, action.chatId, action.operatorId);
       return { toast: { type: "error", text: t("im.toast.notOwner") } };
     }
+    if (action.value.do === "storage") {
+      const delivery = this.deps.store.deliveryByExternal(connection.id, action.externalId);
+      const storage = this.deps.attachmentSpace;
+      const stale = { toast: { type: "warning" as const, text: t("im.space.stale") } };
+      if (!storage || !this.cardsEnabled(connection) || delivery?.status !== "sent") return stale;
+      const space = this.currentAttachmentSpace(connection, delivery);
+      if (!space) return stale;
+      const locale = this.localeOf(connection);
+      try {
+        return this.attachmentActions.handle(
+          storage,
+          space,
+          delivery.id,
+          locale,
+          action.value,
+          this.now(),
+          (detail) =>
+            this.audit(
+              connection,
+              "attachment_space",
+              {
+                room: space.roomId,
+                op: action.value.op!,
+                ...detail,
+              },
+              delivery.chatId,
+              action.operatorId,
+            ),
+        );
+      } catch (error) {
+        this.deps.log("attachment space action failed", error);
+        return { ...stale, rich: attachmentCard(space, locale, true).rich };
+      }
+    }
     // 群和群成员的处理卡片只发房主私聊，和房间无关
     if (action.value.do === "group") return this.groupFromCard(connection, action);
     if (action.value.do === "guest") return this.guestFromCard(connection, action);
@@ -6687,6 +6727,49 @@ export class ImHub {
     });
   }
 
+  /** 房间、收件人和提醒编号都按私聊投递记录核对，不能用回调里传来的房间或当前选中的房间。 */
+  private currentAttachmentSpace(connection: StoredConnection, item: OutboxItem) {
+    const roomId = item.roomId;
+    if (
+      !roomId ||
+      connection.channel !== "feishu" ||
+      connection.status === "paused" ||
+      item.chatId !== USER_TARGET + connection.ownerActorId ||
+      !this.liveRoom(roomId) ||
+      !this.ownerOf(connection, roomId) ||
+      (connection.roomId !== roomId && this.scopeOf(connection) !== "all")
+    )
+      return;
+    const space = this.deps.attachmentSpace?.snapshot(roomId);
+    if (space?.notice && item.eventKey === "storage:" + space.notice.id) return space;
+  }
+
+  notifyAttachmentSpace(space: RoomAttachmentSpace): void {
+    const { roomId, notice } = space;
+    if (!notice) return;
+    for (const connection of this.connectionsFor(roomId).push) {
+      if (connection.channel !== "feishu" || !this.ownerOf(connection, roomId)) continue;
+      const eventKey = "storage:" + notice.id;
+      if (this.deps.store.deliveryByKey(connection.id, eventKey)) continue;
+      const { text, rich } = attachmentCard(
+        space,
+        this.localeOf(connection),
+        this.cardsEnabled(connection),
+      );
+      if (
+        this.deps.store.enqueue({
+          connectionId: connection.id,
+          roomId,
+          eventKey,
+          chatId: USER_TARGET + connection.ownerActorId,
+          text,
+          ...(this.richCapable(connection) ? { rich } : {}),
+        })
+      )
+        this.schedulePump();
+    }
+  }
+
   notifyWorktreeCleanup(batch: WorktreeCleanupBatch): void {
     if (batch.state === "expired") return;
     for (const connection of this.ownerConnections(
@@ -7835,6 +7918,10 @@ export class ImHub {
 
   /** 发送前复核：问题已被回答、调用已经变了状态，就不再发过时的提醒 */
   private stillRelevant(item: OutboxItem): boolean {
+    if (item.eventKey.startsWith("storage:")) {
+      const connection = this.deps.store.getConnection(item.connectionId);
+      return Boolean(connection && this.currentAttachmentSpace(connection, item));
+    }
     const check = item.check;
     if (!check) return true;
     if (check.kind === "question") return this.deps.isWaiting(check.messageId);

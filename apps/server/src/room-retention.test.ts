@@ -12,6 +12,7 @@ import {
   type RoomRetention,
 } from "@superhive/protocol";
 import { AttachmentStore } from "./attachment-store.js";
+import { AttachmentSpace } from "./attachment-space.js";
 import { HiveDatabase } from "./database.js";
 import { ImStore } from "./im/im-store.js";
 import { SecretBox } from "./im/secret-box.js";
@@ -940,6 +941,48 @@ function legacyDatabase(
   raw.close();
   return () => new HiveDatabase(file);
 }
+
+it("旧库升级不自动清理，滚动开关、提醒和暂缓决定分房间跨重启保留", () => {
+  const open = legacyDatabase(
+    (db) => {
+      db.ensureRoom("lab", "rd");
+      db.ensureRoom("other", "rd");
+    },
+    (raw) =>
+      raw.exec(
+        "ALTER TABLE rooms DROP COLUMN attachment_rolling; ALTER TABLE rooms DROP COLUMN attachment_notice",
+      ),
+  );
+  function start() {
+    const t = setup({ database: open() });
+    const space = new AttachmentSpace({
+      database: t.database,
+      attachments: t.attachments,
+      pruner: t.pruner,
+      now: Date.now,
+      publish: vi.fn(),
+      pruned: vi.fn(),
+    });
+    return { ...t, space };
+  }
+  const first = start();
+  expect(first.service.storage("lab").attachmentRolling).toBe(false);
+  first.space.setRolling("lab", true);
+  const full = first.space.refresh("lab", { blocked: 2 * 1024 * 1024 });
+  expect(full.notice?.level).toBe("full");
+  first.database.close();
+  const second = start();
+  expect(second.space.snapshot("lab")).toEqual(full);
+  expect(second.space.snapshot("other").attachmentRolling).toBe(false);
+  expect(second.space.snapshot("other").notice).toBeUndefined();
+  second.space.dismiss("lab", full.notice!.id);
+  second.database.close();
+  const third = start();
+  expect(third.space.snapshot("lab").notice).toBeUndefined();
+  expect(third.attachments.rollingEnabled("lab")).toBe(true);
+  third.db.exec("UPDATE rooms SET attachment_rolling=2,attachment_notice='invalid' WHERE id='lab'");
+  expect(third.space.snapshot("lab").attachmentRolling).toBe(false);
+});
 
 it("旧库迁移后单房间上限跨重启保留，恢复默认后继续跟随服务器", () => {
   const open = legacyDatabase(

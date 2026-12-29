@@ -264,6 +264,7 @@ import {
   type ResolvedSession,
 } from "./access-store.js";
 import { AttachmentStore, publicAttachment, type StoredAttachment } from "./attachment-store.js";
+import { AttachmentSpace } from "./attachment-space.js";
 import {
   RoomPruner,
   RoomRetentionService,
@@ -1367,7 +1368,21 @@ async function configureApp(
         : options.publicUrlDetected,
     );
   const attachmentRoot = tempRoot ?? path.dirname(databasePath);
-  const attachments = new AttachmentStore(database.connection(), {
+  const attachments: AttachmentStore = new AttachmentStore(database.connection(), {
+    roll: (roomId, needed, keep) => roomPruner.rollAttachments(roomId, needed, keep),
+    onSpace: (roomId, change) => {
+      // 附件已经提交（或已确定拒绝）。提醒失败不能把上传结果改成失败。
+      try {
+        if (change.rolled) {
+          broadcastAttachmentsPruned(roomId, change.rolled.seqs);
+          app.log.info({ roomId, count: change.rolled.count }, "rolling attachment cleanup");
+        }
+        const space = attachmentSpace.refresh(roomId, change);
+        if (space.notice) imHub.notifyAttachmentSpace(space);
+      } catch (error) {
+        app.log.warn({ err: error, roomId }, "attachment space notice failed");
+      }
+    },
     dir: options.attachmentsDir ?? path.join(attachmentRoot, "attachments"),
     ...(options.roomAttachmentQuotaBytes !== undefined
       ? { roomQuotaBytes: options.roomAttachmentQuotaBytes }
@@ -2226,6 +2241,21 @@ async function configureApp(
     now: clock,
     log: app.log,
   });
+  function broadcastAttachmentsPruned(roomId: string, seqs: number[]) {
+    broadcastRoomReaders(roomId, { type: "attachments.pruned", roomId, seqs });
+  }
+  const attachmentSpace = new AttachmentSpace({
+    database,
+    attachments,
+    pruner: roomPruner,
+    now: clock,
+    pruned: broadcastAttachmentsPruned,
+    publish: (space) => {
+      for (const viewer of connections)
+        if (isOwnerPage(viewer) && viewer.participant?.roomId === space.roomId)
+          send(viewer.socket, { type: "attachments.space", space });
+    },
+  });
   const roomRetention = new RoomRetentionService({
     pruner: roomPruner,
     database,
@@ -2266,6 +2296,7 @@ async function configureApp(
   }
   /** 删了一批旧消息：正在看这个房间的网页从已载入的消息里去掉。Agent 不用管（只往后读） */
   function broadcastPruned(roomId: string, outcome: PruneOutcome): void {
+    if (outcome.attachments) attachmentSpace.refresh(roomId);
     broadcastRoomReaders(roomId, {
       type: "messages.pruned",
       roomId,
@@ -2920,13 +2951,17 @@ async function configureApp(
     storage: {
       room: roomStorage,
       setAttachmentQuota: (roomId, quotaBytes) => {
-        attachments.setRoomQuota(roomId, quotaBytes);
+        attachmentSpace.setQuota(roomId, quotaBytes);
         return roomStorage(roomId);
       },
+      setAttachmentRolling: (roomId, enabled) => {
+        attachmentSpace.setRolling(roomId, enabled);
+        return roomStorage(roomId);
+      },
+      dismissAttachmentNotice: (roomId, id) => attachmentSpace.dismiss(roomId, id),
       previewAttachments: (roomId, days) => roomPruner.previewAttachments(roomId, days),
       pruneAttachments: (roomId, input) => {
-        const { seqs, count } = roomPruner.pruneAttachments(roomId, input);
-        if (seqs.length) broadcastRoomReaders(roomId, { type: "attachments.pruned", roomId, seqs });
+        const count = attachmentSpace.prune(roomId, input);
         return { count, storage: roomStorage(roomId) };
       },
       setRetention: (roomId, retention) => {
@@ -6557,12 +6592,14 @@ async function configureApp(
       }
       return item;
     });
+    const keepMessages = new Set(sources.map((item) => item.messageId!));
     const copies: string[] = [];
     for (const item of sources) {
       const copy = await attachments.save({
         roomId: agent.roomId,
         uploader,
         name: item.name,
+        keepMessages,
         stream: userFs.createReadStream(item.filePath),
         truncated: () => false,
       });
@@ -7811,7 +7848,8 @@ async function configureApp(
    */
   function recallMessage(actor: Participant, messageId: string, stop: boolean): ChatMessage {
     const message = database.deleteMessage(actor, messageId);
-    attachments.revokeForMessages(actor.roomId, [message.id]);
+    if (attachments.revokeForMessages(actor.roomId, [message.id]))
+      attachmentSpace.refresh(actor.roomId);
     broadcast(actor.roomId, { type: "message.deleted", message });
     for (const invocation of database.invocationsForMessage(message.id)) {
       broadcastAll({ type: "invocation.updated", invocation });
@@ -8719,6 +8757,7 @@ async function configureApp(
   const logHubIssue = (message: string, detail?: unknown) =>
     app.log.warn({ detail: safeLogDetail(detail) }, message);
   const imHub = new ImHub({
+    attachmentSpace,
     requestWorktreeCleanup: (batchId, ownerName) => {
       const accepted = worktrees.requestCleanup(batchId, ownerName);
       if (accepted)
@@ -8799,7 +8838,7 @@ async function configureApp(
     // IM 收到的文件存成房主（本机管理员）的待发附件，随这条消息一起认领。
     // 存不下的（房间附件满了、超过一条消息的件数和总量）跳过并交回原因，存下了几个就带几个：
     // 一张图存不下不能连文字一起丢
-    saveFiles: async (owner, files) => {
+    saveFiles: async (owner, files, guest) => {
       const ids: string[] = [];
       const failed: Array<{ index: number; error: unknown }> = [];
       let total = 0;
@@ -8825,6 +8864,7 @@ async function configureApp(
           const stored = await attachments.save({
             roomId: owner.roomId,
             uploader: "admin",
+            guest,
             name: file.name,
             stream: Readable.from(file.data),
             truncated: () => false,
@@ -10780,12 +10820,14 @@ async function configureApp(
     const principal = guard(request, reply);
     if (!principal) return;
     const id = z.string().uuid().safeParse(request.params.id);
-    if (!id.success || !attachments.discardPending(id.data, uploaderOf(principal))) {
+    const pending = id.success && attachments.get(id.data);
+    if (!pending || !attachments.discardPending(pending.id, uploaderOf(principal))) {
       return reply.code(404).send({
         ...errorText(serverText("error.attachment.pendingNotFound")),
         code: "ATTACHMENT_NOT_FOUND",
       });
     }
+    attachmentSpace.refresh(pending.roomId);
     return reply.code(204).send();
   });
 
@@ -11798,6 +11840,7 @@ async function configureApp(
         return reply.code(404).send(errorText(serverText("error.room.notFoundOrArchived")));
       try {
         roomPruner.deleteSession(roomId, sessionId, body.data.latestSeq);
+        attachmentSpace.refresh(roomId);
       } catch (error) {
         if (error instanceof HiveError)
           return reply
@@ -13035,6 +13078,7 @@ async function configureApp(
         : (item: Participant) => item;
       send(socket, {
         type: "room.snapshot",
+        ...(isOwnerPage(connection) ? { attachmentSpace: attachmentSpace.snapshot(roomId) } : {}),
         // 离线期间可能错过 rooms.changed，当前 review 方独立于每条消息原来的接话人。
         ...(agent ? { leadAgent: room.leadAgent ?? null } : {}),
         // 只向原 Bridge 核对编号，不把历史额度放进 Agent 的快照。
@@ -14158,7 +14202,14 @@ async function configureApp(
   const attachmentTimer = setInterval(
     () => {
       try {
-        attachments.sweep();
+        if (attachments.sweep().removedRows) {
+          const rooms = database
+            .connection()
+            .prepare("SELECT id FROM rooms WHERE attachment_notice IS NOT NULL")
+            .pluck()
+            .all() as string[];
+          for (const roomId of rooms) attachmentSpace.refresh(roomId);
+        }
       } catch (error) {
         app.log.warn({ err: error }, "attachment sweep failed");
       }
