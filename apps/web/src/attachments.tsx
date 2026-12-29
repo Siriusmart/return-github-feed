@@ -5,9 +5,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { serverError } from "./server-text";
@@ -22,6 +24,7 @@ import { createClientMessageId } from "./client-id";
 import { OfficePreview } from "./office-preview/office-preview";
 import { officeKind } from "./office-preview/office-kind";
 import { Tooltip } from "./tooltip";
+import { trapTab } from "./app-dialog";
 import { Button, IconButton } from "./button";
 import { Pressable } from "./pressable";
 
@@ -536,7 +539,7 @@ function ImageAttachment({
   attachment: Attachment;
   base: string;
   token: string | undefined;
-  onOpen: (url: string) => void;
+  onOpen: (trigger: HTMLButtonElement) => void;
 }) {
   const { url, error } = useAttachmentUrl(base, token, attachment.id, true);
   const ratio =
@@ -548,7 +551,7 @@ function ImageAttachment({
         style={ratio ? { aspectRatio: `${Math.min(Math.max(ratio, 0.5), 3)}` } : undefined}
         onClick={(event) => {
           event.stopPropagation();
-          if (url) onOpen(url);
+          if (url) onOpen(event.currentTarget);
         }}
         disabled={!url}
         aria-label={t("查看图片 {0}", { 0: attachment.name })}
@@ -767,6 +770,28 @@ function codeFence(name: string, text: string): string {
   return `${fence}${language}\n${text}\n${fence}`;
 }
 
+/** 从 3D 消息详情打开的预览位于独立的 portal，不能让 Tab 回到下层消息。 */
+function usePreviewFocus(trigger: HTMLButtonElement | undefined) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!trigger) return;
+    const close = closeRef.current;
+    const dialog = close?.closest('[role="dialog"]');
+    close?.focus({ preventScroll: true });
+    return () => {
+      const active = document.activeElement;
+      if (trigger.isConnected && (active === document.body || dialog?.contains(active)))
+        trigger.focus({ preventScroll: true });
+    };
+  }, [trigger]);
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key === "Tab" && !event.defaultPrevented && !event.nativeEvent.isComposing)
+      trapTab(event, event.currentTarget, true, true);
+  };
+  // 点击正文或图片空白处时，焦点落在预览本身。下次 Tab 仍从这层开始。
+  return { closeRef, dialogProps: trigger ? { tabIndex: -1, onKeyDown } : undefined };
+}
+
 /**
  * 文件预览：默认是盖住页面的弹窗；docked 时改成对话区右边的一栏，对话和输入框照常能用，
  * 可以一边看文件一边让 Agent 改。弹窗顶部的「在右侧栏打开」由 onDock 提供，
@@ -777,6 +802,7 @@ export function FilePreview({
   base,
   token,
   onClose,
+  returnFocus,
   docked = false,
   onDock,
   onUndock,
@@ -788,6 +814,7 @@ export function FilePreview({
   base: string;
   token: string | undefined;
   onClose: () => void;
+  returnFocus?: HTMLButtonElement | undefined;
   docked?: boolean;
   onDock?: () => void;
   onUndock?: () => void;
@@ -860,7 +887,7 @@ export function FilePreview({
   const localOpen = useLocalOpen(
     useCallback((_: Attachment, message: string) => setDownloadError(message), []),
   );
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const { closeRef, dialogProps } = usePreviewFocus(docked ? undefined : returnFocus);
 
   // 音视频、PDF：按正确的 MIME 重新包一层 blob 再交给播放器 / PDF 查看器（Safari 不认
   // application/octet-stream；PDF 不是这个类型 iframe 会变成下载）
@@ -896,7 +923,7 @@ export function FilePreview({
   useEffect(() => {
     // 停靠在侧栏时不抢焦点、不接管 Esc：输入框里按 Esc 不该把侧栏关掉
     if (docked) return;
-    closeRef.current?.focus();
+    if (!returnFocus) closeRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       // 幻灯片全屏放映时 Esc 只退出全屏，不连预览一起关
@@ -907,7 +934,7 @@ export function FilePreview({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [docked, onClose]);
+  }, [docked, onClose, returnFocus, closeRef]);
 
   function startDownload() {
     if (!token) return;
@@ -1154,6 +1181,7 @@ export function FilePreview({
       aria-modal="true"
       aria-label={t("预览 {0}", { 0: attachment.name })}
       onClick={onClose}
+      {...dialogProps}
     >
       {panel}
     </div>,
@@ -1166,17 +1194,19 @@ function FileAttachment({
   base,
   token,
   onDock,
+  studio,
 }: {
   attachment: Attachment;
   base: string;
   token: string | undefined;
   onDock?: (attachment: Attachment) => void;
+  studio: boolean;
 }) {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [previewing, setPreviewing] = useState(false);
+  const [previewing, setPreviewing] = useState<HTMLButtonElement>();
   const previewable = previewKind(attachment) !== undefined;
-  const closePreview = useCallback(() => setPreviewing(false), []);
+  const closePreview = useCallback(() => setPreviewing(undefined), []);
   async function download() {
     if (!token || busy) return;
     setBusy(true);
@@ -1201,7 +1231,7 @@ function FileAttachment({
             event.stopPropagation();
             if (!previewable) void download();
             else if (onDock && loadPreviewDocked()) onDock(attachment);
-            else setPreviewing(true);
+            else setPreviewing(event.currentTarget);
           }}
           aria-label={label}
         >
@@ -1227,10 +1257,11 @@ function FileAttachment({
           base={base}
           token={token}
           onClose={closePreview}
+          returnFocus={studio ? previewing : undefined}
           onDock={
             onDock &&
             (() => {
-              setPreviewing(false);
+              closePreview();
               onDock(attachment);
             })
           }
@@ -1268,6 +1299,7 @@ export function Lightbox({
   token,
   onIndex,
   onClose,
+  returnFocus,
   actions,
   src,
 }: {
@@ -1277,6 +1309,7 @@ export function Lightbox({
   token: string | undefined;
   onIndex: (index: number) => void;
   onClose: () => void;
+  returnFocus?: HTMLButtonElement | undefined;
   /** 工具栏右侧的额外按钮（产物面板放「下载」「定位到消息」） */
   actions?: (current: LightboxImage) => ReactNode;
   /** 待发图片或工作区文件已有预览地址时，不按附件 id 拉取。 */
@@ -1290,6 +1323,7 @@ export function Lightbox({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number; ox: number; oy: number } | undefined>(undefined);
   const rootRef = useRef<HTMLDivElement>(null);
+  const { closeRef, dialogProps } = usePreviewFocus(returnFocus);
   const stageRef = useRef<HTMLDivElement>(null);
   const [wheeling, setWheeling] = useState(false);
   const wheelTimer = useRef<number | undefined>(undefined);
@@ -1392,6 +1426,7 @@ export function Lightbox({
       aria-modal="true"
       aria-label={current.name}
       onClick={onClose}
+      {...dialogProps}
     >
       <div className="attachment-lightbox-stage" ref={stageRef}>
         {url ? (
@@ -1501,7 +1536,12 @@ export function Lightbox({
         </Tooltip>
         {actions?.(current)}
       </div>
-      <Pressable className="attachment-lightbox-close" aria-label={t("关闭")} onClick={onClose}>
+      <Pressable
+        ref={closeRef}
+        className="attachment-lightbox-close"
+        aria-label={t("关闭")}
+        onClick={onClose}
+      >
         ×
       </Pressable>
     </div>,
@@ -1514,14 +1554,16 @@ export function MessageAttachments({
   base,
   token,
   onDock,
+  studio = false,
 }: {
   attachments: Attachment[];
   base: string;
   token: string | undefined;
   /** 给了就在文件预览顶部显示「在右侧栏打开」 */
   onDock?: (attachment: Attachment) => void;
+  studio?: boolean;
 }): ReactNode {
-  const [open, setOpen] = useState<number>();
+  const [open, setOpen] = useState<{ index: number; trigger: HTMLButtonElement }>();
   const images = attachments.filter((item) => item.kind === "image");
   const files = attachments.filter((item) => item.kind !== "image");
   const close = useCallback(() => setOpen(undefined), []);
@@ -1535,21 +1577,29 @@ export function MessageAttachments({
               attachment={item}
               base={base}
               token={token}
-              onOpen={() => setOpen(index)}
+              onOpen={(trigger) => setOpen({ index, trigger })}
             />
           ))}
         </div>
       )}
       {files.map((item) => (
-        <FileAttachment key={item.id} attachment={item} base={base} token={token} onDock={onDock} />
-      ))}
-      {open !== undefined && images[open] && (
-        <Lightbox
-          images={images}
-          index={open}
+        <FileAttachment
+          key={item.id}
+          attachment={item}
           base={base}
           token={token}
-          onIndex={setOpen}
+          onDock={onDock}
+          studio={studio}
+        />
+      ))}
+      {open && images[open.index] && (
+        <Lightbox
+          images={images}
+          index={open.index}
+          base={base}
+          token={token}
+          onIndex={(index) => setOpen({ ...open, index })}
+          returnFocus={studio ? open.trigger : undefined}
           onClose={close}
         />
       )}

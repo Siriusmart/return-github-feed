@@ -435,7 +435,17 @@ export function StudioChat({ chat, roomId, sessionId, messages, ...other }: Prop
       <h2>{chat.title}</h2>
     </>
   );
-  const feed = <ChatFeed rows={rows} {...other} />;
+  const feed = (
+    <ChatFeed
+      rows={rows}
+      {...other}
+      onLocate={
+        chat.wide
+          ? other.onLocate
+          : (target, dialog) => other.onLocate(target, { ...dialog, onLocated: chat.close })
+      }
+    />
+  );
   if (!chat.wide)
     return createPortal(
       <AppDialog

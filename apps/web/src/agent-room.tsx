@@ -76,6 +76,7 @@ import roomStyles from "./styles/agent-room.css?inline";
 
 type MemberPoint = ReturnType<typeof contextMenuPoint> & { id: string };
 type RoomProps = RoomSceneData & {
+  messageOpen?: boolean;
   memberActions?: (member: Seat["agent"]) => ContextMenuItem[];
   activityScope?: string;
   activityHistory?: ActivityHistory;
@@ -657,6 +658,9 @@ function Output({
     setNotice(undefined);
     return () => lookup.current?.abort();
   }, [output?.id, task?.id, request?.id]);
+  // 稳定定位回调，等待补载时不能因父组件刷新而重建聚焦的原文链接。
+  const closeRef = useRef(close);
+  closeRef.current = close;
   const beginLookup = useCallback((): JumpDialog => {
     lookup.current?.abort();
     const controller = new AbortController();
@@ -665,6 +669,7 @@ function Output({
     setNotice({ origin });
     return {
       signal: controller.signal,
+      onLocated: () => closeRef.current(),
       onError: (error) => {
         if (!controller.signal.aborted) setNotice({ origin, error });
       },
@@ -675,8 +680,10 @@ function Output({
     [onLocateMessage, beginLookup],
   );
   function viewTask() {
-    if (request) onMessage(request);
-    else if (task) onTask(task, beginLookup());
+    if (request) {
+      close();
+      onMessage(request);
+    } else if (task) onTask(task, beginLookup());
   }
   // 撤回消息、替换步骤或收回查看权限都可能移除焦点所在的控件。
   useLayoutEffect(() => {
@@ -978,7 +985,9 @@ export default function AgentRoom(props: RoomProps) {
   const activityButton = useRef<HTMLButtonElement>(null);
   const activityOrigin = useRef<HTMLButtonElement | null>(null);
   const lighting = useRoomLighting(
-    Boolean(id || resultId || activityOpen || editing || (chat.open && !chat.wide)),
+    Boolean(
+      props.messageOpen || id || resultId || activityOpen || editing || (chat.open && !chat.wide),
+    ),
   );
   const [pendingOpen, setPendingOpen] = useState(false);
   const pendingButton = useRef<HTMLButtonElement>(null);
@@ -1026,7 +1035,7 @@ export default function AgentRoom(props: RoomProps) {
     }
   }, [seats, waiting, pendingOpen, selected, activityOpen, editing, completed, restoreFailed]);
   const openedFrom = useReturnFocusOnClose(
-    pendingOpen || activityOpen || Boolean(selected || editing),
+    pendingOpen || activityOpen || Boolean(selected || editing || props.messageOpen),
     (agent) =>
       (agent === "activity"
         ? activityOrigin.current?.isConnected
@@ -1038,7 +1047,8 @@ export default function AgentRoom(props: RoomProps) {
         (el) => el.dataset.agentId === agent,
       ) ??
       pendingButton.current ??
-      floor.current?.querySelector<HTMLElement>(".office-screen") ??
+      // 从待处理列表打开的请求结束后，别因聚焦无关工位把镜头拉走。
+      (agent ? floor.current?.querySelector<HTMLElement>(".office-screen") : null) ??
       floor.current?.parentElement?.querySelector<HTMLElement>(
         ".office-camera button:enabled, .office-retry button",
       ) ??

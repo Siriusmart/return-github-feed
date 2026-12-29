@@ -34,7 +34,7 @@ import { agentAvatarKey } from "./avatar";
 import { previewGone, useRoomSide } from "./room-side-state";
 import { usePendingMessages, type PendingMessages } from "./pending-messages";
 import type { ContextMenuItem } from "./context-menu";
-import { ShareBar, useShareSelection } from "./share-bar";
+import { ShareBar, StudioShareDialog, useShareSelection } from "./share-bar";
 import { WorkspacePanel, workspaceApi, type WorkspaceFocus } from "./workspace-panel";
 import { RefResolver, type RefTarget } from "./workspace-refs";
 import { reportTelemetryFeature } from "./telemetry";
@@ -87,6 +87,9 @@ import type { useAttention } from "./attention-alerts";
 
 /** 本机房间的来源编号 */
 export const LOCAL_SOURCE_ID = "local";
+
+// 收回访客权限后，对话流和 3D 消息详情都不能继续显示已缓存的执行步骤。
+const EMPTY_TRACES: RoomData["traces"] = new Map();
 
 /**
  * 右边那一块（对话流、输入框、右侧成员和白板、任务卡片，以及盖在上面的代码、产物、任务目录面板）
@@ -196,12 +199,12 @@ export function useRoomWorkspace({
   } = room;
   const sessionId = sessionNav?.id;
   const [roomView, setRoomView] = useState<{
-    key: string;
+    sourceId: string;
     chatHeight: number;
     chatWidth: number;
   }>();
-  const viewKey = sessionReadKey(sourceRoomKey, sessionId);
-  const roomViewOpen = active && roomView?.key === viewKey;
+  // 同一来源中只有顶部按钮切换视图。换房或话题只重置场景和详情。
+  const roomViewOpen = active && roomView?.sourceId === source.id;
   if (roomView !== undefined && !roomViewOpen) setRoomView(undefined);
   const showConversation = useCallback(() => setRoomView(undefined), []);
   // 按需下载，首次进入不等 Suspense 的占位界面停留时间。切走后迟到的结果不能打开房间。
@@ -486,6 +489,7 @@ export function useRoomWorkspace({
     currentRoomId,
     currentRoomName,
     captureShareScroll: scroll.captureShareScroll,
+    studioScope: roomViewOpen ? sessionReadKey(sourceRoomKey, sessionId) : undefined,
   });
   const earlierMessages = useEarlierMessages({
     sessionId: session?.id ?? sessionId,
@@ -617,7 +621,7 @@ export function useRoomWorkspace({
     setGotoNotice(undefined);
   }
   const jump = useMessageJump({
-    onNavigate: showConversation,
+    studio: roomViewOpen,
     sessionId,
     ...(sessionNav &&
     (currentRoom?.sessions?.length ||
@@ -929,7 +933,6 @@ export function useRoomWorkspace({
    */
   const enterRoom = useCallback(
     (roomId: string, nextSourceId?: string) => {
-      showConversation();
       if (sessionNav) {
         rememberScroll();
         sessionNav.select(undefined);
@@ -955,7 +958,6 @@ export function useRoomWorkspace({
     },
     [
       room.activateRoom,
-      showConversation,
       enteringRoom,
       scroll.restoreRoomScroll,
       visibleLimit,
@@ -974,6 +976,7 @@ export function useRoomWorkspace({
     coveredWidth: roomViewOpen ? roomView.chatWidth : undefined,
     coveredHeight: roomViewOpen ? roomView.chatHeight : undefined,
     setRoomViewOpen: (open: boolean) => {
+      beginNavigation(currentRoomId);
       if (open) closeMobilePanel(false);
       // 阅读历史时也固定首条消息，避免在房间里收信后上方的消息被滑动窗口裁掉。
       if (open && !nearBottomRef.current) messageWindow.holdWindow();
@@ -981,7 +984,7 @@ export function useRoomWorkspace({
       setRoomView(
         open
           ? {
-              key: viewKey,
+              sourceId: source.id,
               chatHeight: rect?.height ?? 0,
               chatWidth: rect?.width ?? 0,
             }
@@ -1342,6 +1345,7 @@ export function RoomWorkspace({
   } = workspace;
   const { appendMention } = composer;
   const { roomViewOpen, setRoomViewOpen, AgentRoom } = workspace;
+  const SharePanel = roomViewOpen ? StudioShareDialog : ShareBar;
   const studioRosterOpen = roomViewOpen && mobilePanel === "members" && sidePanelTab === "members";
   const [studioDesks, setStudioDesks] = useState<StudioDesks>();
   const openDeskRef = useRef<((id: string) => boolean) | null>(null);
@@ -1529,7 +1533,7 @@ export function RoomWorkspace({
                 win={messageWindow}
                 earlier={earlierMessages}
                 jump={jump}
-                share={share}
+                share={roomViewOpen && share.shareMode ? { ...share, shareMode: false } : share}
                 composer={composer}
                 actions={actions}
                 messages={messages}
@@ -1552,7 +1556,7 @@ export function RoomWorkspace({
                 connectionState={connectionState}
                 participants={participants}
                 invocations={invocations}
-                traces={room.traces}
+                traces={workspace.canShowRoomTrace ? room.traces : EMPTY_TRACES}
                 pendingApprovals={room.pendingApprovals}
                 agentAvatarByName={agentAvatarByName}
                 timeFormat={timeFormat}
@@ -1592,6 +1596,8 @@ export function RoomWorkspace({
               {roomViewOpen &&
                 (AgentRoom ? (
                   <AgentRoom
+                    key={sessionReadKey(workspace.sourceRoomKey, sessionNav?.id)}
+                    messageOpen={Boolean(jump.studioMessage || share.shareMode)}
                     roomId={currentRoomId}
                     activityScope={workspace.sourceRoomKey}
                     activityHistory={{
@@ -1633,7 +1639,7 @@ export function RoomWorkspace({
                   </div>
                 ))}
             </div>
-            <ShareBar
+            <SharePanel
               share={share}
               messages={messages}
               currentRoomName={currentRoomName}
@@ -1729,11 +1735,13 @@ export function RoomWorkspace({
             setArtifactsOpen(false);
             void locateMessage(item);
           }}
-          onDock={(item) => {
-            // 关掉铺满的产物面板，露出对话，文件停在右侧栏
-            setArtifactsOpen(false);
-            dockPreview(item, { senderId: item.senderId, seq: item.messageSeq });
-          }}
+          {...(!roomViewOpen && {
+            onDock: (item) => {
+              // 关掉铺满的产物面板，露出对话，文件停在右侧栏
+              setArtifactsOpen(false);
+              dockPreview(item, { senderId: item.senderId, seq: item.messageSeq });
+            },
+          })}
           onClose={() => {
             setArtifactsOpen(false);
             window.requestAnimationFrame(() => artifactsButtonRef.current?.focus());

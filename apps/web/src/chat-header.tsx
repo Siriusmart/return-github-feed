@@ -143,7 +143,6 @@ export function ChatHeader({
   const newTopicDisabled = messages.length === 0 || messages.at(-1)?.kind === "topic";
   const shareLabel = shareMode ? t("退出分享模式") : t("分享对话");
   const toggleShare = () => {
-    roomView?.setOpen(false);
     if (shareMode) exitShareMode();
     else setShareMode(true);
   };

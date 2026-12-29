@@ -36,7 +36,11 @@ export type FlashTargets = {
 const EMPTY_FLASH: FlashTargets = { messageIds: new Set(), invocationIds: new Set() };
 
 /** 在弹窗里补拉原文时，保留焦点和失败提示，关闭弹窗即取消本次定位。 */
-export type JumpDialog = { signal: AbortSignal; onError: (message: string) => void };
+export type JumpDialog = {
+  signal: AbortSignal;
+  onError: (message: string) => void;
+  onLocated?: () => void;
+};
 type JumpOptions = { focus?: boolean; decisionId?: string; dialog?: JumpDialog | undefined };
 type JumpTarget = { id: string; options?: JumpOptions };
 type Navigation = { roomId: string };
@@ -57,7 +61,7 @@ function focusMessage(target: HTMLElement) {
 }
 
 /** 长委派展开后，操作行可能在几屏之外；同一条消息派给多个 Agent 时只对准这一次调用。 */
-function jumpAnchor(target: HTMLElement, decisionId?: string) {
+export function jumpAnchor(target: HTMLElement, decisionId?: string) {
   return decisionId
     ? target.querySelector<HTMLElement>(`.invocation-chip[data-invocation-id="${decisionId}"]`)
     : target.querySelector<HTMLElement>(".question-options");
@@ -192,7 +196,7 @@ export function useMessageWindow({
 
 /** 跳到某条消息：扩大渲染窗口、补拉还没载入的更早消息、切房间后再定位，滚过去并短暂高亮 */
 export function useMessageJump({
-  onNavigate,
+  studio = false,
   sessionId,
   switchSession,
   messages,
@@ -217,8 +221,8 @@ export function useMessageJump({
   timeline,
   prunedThrough,
 }: {
-  /** 搜索、提醒、成员和消息链接的定位都要先露出对话流。 */
-  onNavigate?: () => void;
+  /** 工作室在原地展示目标，不改变背后对话流的阅读窗口。 */
+  studio?: boolean;
   messages: ChatMessage[];
   messagesLoaded: boolean;
   sessionId?: string | undefined;
@@ -247,6 +251,21 @@ export function useMessageJump({
   const { messageListRef, bottomAnimationRef, detachAnimationCancelRef, releaseBottomPin } = scroll;
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const [pendingJump, setPendingJump] = useState<JumpTarget>();
+  const [studioMessage, setStudioMessage] = useState<{
+    roomId: string;
+    sessionId: string | undefined;
+    id: string;
+    decisionId: string | undefined;
+  }>();
+  if (
+    studioMessage &&
+    (!studio ||
+      studioMessage.roomId !== currentRoomId ||
+      studioMessage.sessionId !== sessionId ||
+      !messages.some((m) => m.id === studioMessage.id))
+  ) {
+    setStudioMessage(undefined);
+  }
   const [decisionId, setDecisionId] = useState<string>();
   /** 先补拉消息，载入后再跳。等你决定的提醒还要记着是哪条操作行。 */
   const [pendingLocate, setPendingLocate] = useState<JumpTarget & { navigation: Navigation }>();
@@ -270,21 +289,17 @@ export function useMessageJump({
 
   // 手动切换或发起另一次定位时，旧请求和已排队的跳转一起失效。即使切回原会话也不能恢复旧请求。
   const navigationRef = useRef<Navigation>({ roomId: currentRoomId });
-  const beginNavigation = useCallback(
-    (roomId: string, dialog?: JumpDialog) => {
-      if (!dialog) onNavigate?.();
-      searchAbortRef.current?.abort();
-      searchAbortRef.current = undefined;
-      const navigation = { roomId };
-      navigationRef.current = navigation;
-      setPendingJump(undefined);
-      setPendingLocate(undefined);
-      setAttentionJump(undefined);
-      setCrossRoomTarget(undefined);
-      return navigation;
-    },
-    [onNavigate],
-  );
+  const beginNavigation = useCallback((roomId: string) => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = undefined;
+    const navigation = { roomId };
+    navigationRef.current = navigation;
+    setPendingJump(undefined);
+    setPendingLocate(undefined);
+    setAttentionJump(undefined);
+    setCrossRoomTarget(undefined);
+    return navigation;
+  }, []);
   useEffect(() => () => searchAbortRef.current?.abort(), []);
   // 从提醒或搜索结果跨房间跳转时，目标会先于新房间快照登记，保留这一次定位。
   const enteringRoom = useCallback(
@@ -320,7 +335,7 @@ export function useMessageJump({
 
   function locateAttention(invocation: Invocation, triggerSeq?: number, options?: JumpOptions) {
     if (window.matchMedia?.("(max-width: 1100px)").matches) closeMobilePanel(false);
-    const navigation = beginNavigation(invocation.roomId, options?.dialog);
+    const navigation = beginNavigation(invocation.roomId);
     setAttentionJump({
       navigation,
       invocation,
@@ -590,13 +605,25 @@ export function useMessageJump({
         options.dialog.onError(t("这条消息已经不在了，可能被撤回或房间被清空。"));
         return;
       }
-      // 找到目标后再离开弹窗。跨会话定位不能被弹窗卸载时的取消信号打断。
+      // 只在找到目标后交接弹窗。跨会话定位不能被原弹窗卸载时的取消信号打断。
+      options.dialog.onLocated?.();
       options = { ...options, dialog: undefined };
     }
     const navigation = beginNavigation(currentRoomIdRef.current);
     if (switchSession && message.sessionId !== activeSessionId) {
       switchSession(message.sessionId);
       setPendingLocate({ id: messageId, options, navigation });
+      return;
+    }
+    if (studio) {
+      if (message.sessionId !== activeSessionId || message.roomId !== currentRoomIdRef.current)
+        return;
+      setStudioMessage({
+        roomId: message.roomId,
+        sessionId: activeSessionId,
+        id: messageId,
+        decisionId: options?.decisionId,
+      });
       return;
     }
     const visible = currentMessages.filter((item) => item.sessionId === activeSessionId);
@@ -625,6 +652,8 @@ export function useMessageJump({
    * 返回 false，由调用方决定退回到哪里
    */
   function jumpToProcess(invocationId: string, origin?: { invocationIds?: string[] }): boolean {
+    // 让调用方按过程卡的宿主消息打开详情，不滚动背后的对话流。
+    if (studio) return false;
     const list = messageListRef.current;
     const root = list?.shadowRoot ?? list;
     const card = root?.querySelector<HTMLElement>(
@@ -685,7 +714,7 @@ export function useMessageJump({
       return;
     }
     const roomId = currentRoomIdRef.current;
-    const navigation = beginNavigation(roomId, dialog);
+    const navigation = beginNavigation(roomId);
     const valid = () =>
       !dialog?.signal.aborted &&
       navigationRef.current === navigation &&
@@ -888,6 +917,11 @@ export function useMessageJump({
   }
 
   return {
+    studioMessage,
+    closeStudioMessage() {
+      beginNavigation(currentRoomId);
+      setStudioMessage(undefined);
+    },
     highlightedMessageId,
     setHighlightedMessageId,
     pendingJumpId: pendingJump?.id,

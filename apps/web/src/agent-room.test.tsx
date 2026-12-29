@@ -327,7 +327,10 @@ describe("3D 房间投影", () => {
   });
 });
 
-type RoomInput = RoomSceneData & { traces?: ReadonlyMap<string, TraceStep[]> };
+type RoomInput = RoomSceneData & {
+  traces?: ReadonlyMap<string, TraceStep[]>;
+  messageOpen?: boolean;
+};
 function renderRoom(input: RoomInput) {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     scale: vi.fn(),
@@ -1045,6 +1048,19 @@ describe("3D 房间操作与绘制", () => {
     expect(document.activeElement).toBe(search);
     view.update(data([], [], { participants }));
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "隐藏名牌" }));
+  });
+  it("最后一项处理完还有工位时，关掉消息回到工具栏，不把焦点移给其它人", () => {
+    const participants = [bot("Bot"), bot("Bee1")];
+    const rest = data([job("Bee1")], [], { participants });
+    const view = renderRoom(
+      data([job("Bot", { status: "waiting_human" }), job("Bee1")], [], { participants }),
+    );
+    fireEvent.click(screen.getByText("1 个待处理"));
+    screen.getByRole("button", { name: "Bot · 待回答" }).focus();
+    view.update({ ...rest, messageOpen: true });
+    view.update(rest);
+    expect(view.container.querySelector(".office-screen")).toBeTruthy();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "隐藏名牌" }));
   });
   it("点空白收起待处理后回焦，点其它按钮不阻止它获取焦点", () => {
