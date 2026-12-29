@@ -3999,6 +3999,7 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
         expect(blocked).toMatchObject({ asked: false, queuedMessages: [{ id: queued.id }] });
         expect(blocked).not.toHaveProperty("deferred");
         expect(blocked).not.toHaveProperty("questionMessageId");
+        expect(blocked.note).toContain("afterReply=true");
         // 没登记就没有可收回的卡，旧版本号也不能放行后来的补充
         const later = await queueForHelper(alice, helper, "@helper 再看看工期");
         const stale = await ask("要实施吗？", {
@@ -4046,6 +4047,111 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
         });
         const tasks = response.json().invocations as Invocation[];
         expect(tasks.find((i) => i.messageId === trigger.id)?.status).toBe("completed");
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("登记后不能用工具代发分析，免得最后静默时丢掉提问；进度和旧消息重试照常能发", async () => {
+      const { alice, helper, helperMcp, ask, reply, trigger } = await askRoom();
+      const send = (args: Record<string, unknown>) =>
+        helperMcp.client.callTool({ name: "hive_message_send", arguments: args });
+      const posted = () =>
+        alice
+          .drain((e) => e.type === "message.created" && e.message.senderType === "agent")
+          .map((e) => (e.type === "message.created" ? e.message.content : ""));
+      try {
+        // 真实 Bridge 会报运行时：工具发的消息不结束这一轮
+        helper.send({
+          type: "invocation.report",
+          messageId: trigger.id,
+          status: "running",
+          runtime: { provider: "claude" },
+        });
+        const early = { content: "先说一声", clientMessageId: "early" };
+        expect((await send(early)).isError).not.toBe(true);
+        const { data } = await ask("要实施吗？", { afterReply: true });
+        expect(data).toMatchObject({ deferred: true });
+        await alice.next(
+          (e) => e.type === "message.created" && e.message.content === early.content,
+        );
+        for (const extra of [{}, { parentMessageId: trigger.id }]) {
+          const refused = await send({ content: "完整分析", ...extra });
+          expect(refused.isError).toBe(true);
+          const text = JSON.stringify(refused.content);
+          expect(text).toContain("最终回复");
+          expect(text).toContain(data.questionMessageId);
+        }
+        expect((await send(early)).isError).not.toBe(true);
+        expect((await send({ content: "还在查", progress: true })).isError).not.toBe(true);
+        // 被拒的分析、重试的旧消息都排在这条进度之前，没出现就是没发出
+        await alice.next((e) => e.type === "message.created" && e.message.content === "还在查");
+        expect(posted()).toEqual([]);
+        const report = await reply("完整分析", true);
+        const card = await alice.next(
+          (e) => e.type === "message.created" && e.message.kind === "question",
+        );
+        expect(card).toMatchObject({
+          message: { id: data.questionMessageId, seq: report.seq + 1 },
+        });
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("收回登记后可以用工具发分析，再直接提问", async () => {
+      const { alice, helperMcp, ask } = await askRoom();
+      try {
+        const { data } = await ask("要实施吗？", { afterReply: true });
+        const changed = await ask("换一个问题？", { afterReply: true });
+        expect(changed.result.isError).toBe(true);
+        expect(JSON.stringify(changed.result.content)).toContain(data.questionMessageId);
+        await helperMcp.client.callTool({
+          name: "hive_question_withdraw",
+          arguments: { questionMessageId: data.questionMessageId, reason: "改用工具发" },
+        });
+        expect((await ask("要实施吗？")).data).toMatchObject({ asked: true });
+        const sent = await helperMcp.client.callTool({
+          name: "hive_message_send",
+          arguments: { content: "完整分析" },
+        });
+        expect(sent.isError).not.toBe(true);
+        await alice.next((e) => e.type === "message.created" && e.message.content === "完整分析");
+      } finally {
+        await helperMcp.client.close();
+      }
+    });
+
+    it("最终回复只带附件、没有正文时，也带出登记的提问", async () => {
+      const { port, alice, helper, helperMcp, ask, trigger } = await askRoom();
+      try {
+        const form = new FormData();
+        form.append("file", new Blob(["完整分析"]), "report.md");
+        const upload = await fetch(`http://127.0.0.1:${port}/api/rooms/general/attachments`, {
+          method: "POST",
+          headers: { Authorization: "Bearer test-token" },
+          body: form,
+        });
+        const file = (await upload.json()) as { id: string };
+        const { data } = await ask("要实施吗？", { afterReply: true });
+        helper.send({
+          type: "message.send",
+          clientMessageId: "file-only",
+          parentMessageId: trigger.id,
+          content: "",
+          attachmentIds: [file.id],
+          requireActiveParent: true,
+        });
+        const report = await alice.next(
+          (e) => e.type === "message.created" && e.message.clientMessageId === "file-only",
+        );
+        if (report.type !== "message.created") throw new Error("Missing reply");
+        const card = await alice.next(
+          (e) => e.type === "message.created" && e.message.kind === "question",
+        );
+        expect(card).toMatchObject({
+          message: { id: data.questionMessageId, replyToMessageId: report.message.id },
+        });
       } finally {
         await helperMcp.client.close();
       }

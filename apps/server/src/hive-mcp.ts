@@ -840,7 +840,7 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
               questionMessageId: result.deferredId,
               invocationId: result.invocation.id,
               status: result.invocation.status,
-              note: "已登记，尚未发卡。现在直接在最终回复中交付完整调研结论和依据，Bridge 会先发正文再发提问卡。不要用 hive_message_send 代发，也不要静默结束。若已有决定，先用 hive_question_withdraw 收回。",
+              note: "已登记，尚未发卡。现在直接在最终回复中交付完整调研结论和依据，Bridge 会先发正文再发提问卡。不要用 hive_message_send 代发，也不要静默结束。分析已经用它发过的，先用 hive_question_withdraw 收回，再省略 afterReply 直接提问。若已有决定，收回即可。",
             },
             context.takeInbox(),
           );
@@ -861,7 +861,8 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
                 : "") +
               (queueVersion
                 ? "正文截断时，用 hive_room_read 传 messageId=id 和 offset=nextOffset 补读。已有有效决定就不再问。仍需人决定才将本次 queueVersion 填入 reviewedQueueVersion 再问。"
-                : "排队消息已变化，重新核对后如仍需提问，请省略 reviewedQueueVersion。"),
+                : "排队消息已变化，重新核对后如仍需提问，请省略 reviewedQueueVersion。") +
+              (afterReply ? "调研提问再问时仍要传 afterReply=true。" : ""),
             queuedMessages: queued
               .slice(-INBOX_LIMIT)
               .map(({ id }) => previewMessage(context.readMessage(id), 500)),

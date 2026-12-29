@@ -4647,7 +4647,7 @@ async function configureApp(
     const answered = answeredQuestion(participant, input);
     const final = options.finalFor;
     const pending =
-      final?.status === "running" && input.content.trim()
+      final?.status === "running" && (input.content.trim() || input.attachments?.length)
         ? pendingResearch(participant, final)
         : undefined;
     const pair = final && pending ? deliverResearch(participant, input, final, pending) : undefined;
@@ -5304,7 +5304,7 @@ async function configureApp(
           JSON.stringify(previous.spec) !== JSON.stringify(spec)
         )
           throw new ToolInputError(
-            "已登记调研提问。需要更换时，请先用 hive_question_withdraw 收回原问题。",
+            `已登记调研提问（questionMessageId=${previous.id}）。需要更换时，请先用 hive_question_withdraw 收回原问题。`,
           );
         database.setDeferredQuestion(pending.source, previous, input.clientMessageId);
         return { invocation: pending.source, deferredId: previous.id };
@@ -11558,6 +11558,16 @@ async function configureApp(
         const sent = database.findMessageByClientId(participant.id, input.clientMessageId);
         if (sent && trigger && sent.sessionId !== sessionId)
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
+        // 提问卡只跟着最终回复发出。分析改用这个工具发、最后静默，登记的提问会不声不响地丢掉
+        if (!sent && !progress) {
+          for (const invocation of batch ?? []) {
+            const draft = database.deferredQuestion(invocation);
+            if (draft)
+              throw new ToolInputError(
+                `这条没有发出。已登记调研提问（questionMessageId=${draft.id}），提问卡只随最终回复发出，请把完整分析直接写进最终回复。中途进度传 progress=true。确实要先用本工具发，就先用 hive_question_withdraw 收回登记，发完再提问。`,
+              );
+          }
+        }
         const files =
           !sent && attachmentIds?.length
             ? await reattachForAgent(participant, mcpUploader(), attachmentIds)
