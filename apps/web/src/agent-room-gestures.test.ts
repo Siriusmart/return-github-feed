@@ -11,20 +11,97 @@ afterEach(() => {
 
 function setup() {
   const area = document.createElement("div");
+  const room = document.createElement("section");
+  room.className = "agent-room";
+  room.append(area);
   const house = document.createElement("div");
   house.className = "office-house";
   area.append(house);
-  document.body.append(area);
+  document.body.append(room);
   const ref = { current: area };
   const reset = vi.fn();
   const hook = renderHook(
-    ({ query, fallback }) => useRoomZoom(ref, reset, query, false, fallback),
-    { initialProps: { query: "", fallback: false } },
+    ({ query, fallback, min }) => useRoomZoom(ref, reset, query, false, fallback, min),
+    { initialProps: { query: "", fallback: false, min: 0 } },
   );
-  return { ...hook, area, house, reset };
+  return { ...hook, room, area, house, reset };
 }
 
 describe("3D 房间镜头", () => {
+  it("桌面从全景开始可以双向捏合，缩到下限立即能反向，切到窄屏恢复全景", () => {
+    const { house, result, rerender } = setup();
+    const shrink = { ctrlKey: true, deltaY: 18 };
+    rerender({ query: "", fallback: false, min: -1 });
+    expect(result.current.zoom).toBe(0);
+    fireEvent.wheel(house, shrink);
+    expect(result.current.zoom).toBeLessThan(0);
+    expect(result.current.zoom).toBeGreaterThan(-1);
+    for (let i = 0; i < 4; i++) fireEvent.wheel(house, shrink);
+    expect(result.current.zoom).toBe(-1);
+    fireEvent.wheel(house, { ...shrink, deltaY: -3 });
+    expect(result.current.zoom).toBeGreaterThan(-1);
+    rerender({ query: "", fallback: false, min: 0 });
+    expect(result.current.zoom).toBe(0);
+    fireEvent.wheel(house, shrink);
+    expect(result.current.zoom).toBe(0);
+  });
+  it("房间两边的空白接收捏合，对话、工具栏和普通滚动保持默认", () => {
+    const { room, result } = setup();
+    const wheel = { ctrlKey: true, deltaY: -14 };
+    for (const className of ["studio-chat", "office-tools"]) {
+      const panel = document.createElement("div");
+      panel.className = className;
+      room.append(panel);
+      expect(fireEvent.wheel(panel, wheel)).toBe(true);
+    }
+    expect(fireEvent.wheel(room, { deltaY: 15 })).toBe(true);
+    expect(result.current.zoom).toBe(0);
+    expect(fireEvent.wheel(room, wheel)).toBe(false);
+    expect(result.current.zoom).toBeGreaterThan(0);
+  });
+  it("同幅度张合精确回到全景，上下留白的轻微捏合不会把画面拉到指针处", () => {
+    const { area, house, result, rerender } = setup();
+    rerender({ query: "", fallback: false, min: -1 });
+    vi.spyOn(house, "getBoundingClientRect").mockReturnValue(new DOMRect(3, 191, 634, 456));
+    for (const clientY of [20, 800]) {
+      for (const deltaY of [12, -12, 18, -18]) {
+        const wheel = { ctrlKey: true, clientX: 320, clientY, deltaY };
+        fireEvent.wheel(area, wheel);
+        expect(area.scrollTop).toBeCloseTo(0);
+        fireEvent.wheel(area, { ...wheel, deltaY: -deltaY });
+        expect(result.current.zoom).toBe(0);
+      }
+    }
+  });
+  it("连续捏合跨过居中留白，仍对准开始时的工位；普通滚动后重取锚点", () => {
+    const { area, house } = setup();
+    const wheel = { ctrlKey: true, deltaY: -12, clientX: 600, clientY: 180 };
+    // 800 宽的视口里，600 宽居中的场景先铺满，再超出。铺满之前横向无法滚动。
+    let left = 0;
+    let width = 600;
+    Object.defineProperty(area, "scrollLeft", {
+      get: () => left,
+      set: (value) => {
+        left = Math.max(0, Math.min(width - 800, value));
+      },
+    });
+    vi.spyOn(house, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(Math.max(0, (800 - width) / 2) - left, 0, width, 400),
+    );
+    act(() => {
+      fireEvent.wheel(house, wheel);
+      width = 800;
+    });
+    act(() => {
+      fireEvent.wheel(house, wheel);
+      width = 1320;
+    });
+    expect(area.scrollLeft).toBeCloseTo(500);
+    fireEvent.wheel(house, { deltaY: 9 });
+    area.scrollLeft = 60;
+    fireEvent.wheel(house, wheel);
+    expect(area.scrollLeft).toBe(60);
+  });
   it("只接管房间内的捏合，普通滚动、面板外 Ctrl 滚轮和卸载后的事件保持默认行为", () => {
     const { area, result, unmount } = setup();
     const wheel = { ctrlKey: true, deltaY: -9 };
@@ -66,9 +143,9 @@ describe("3D 房间镜头", () => {
     fireEvent.doubleClick(house);
     expect(result.current.zoom).toBe(0);
     fireEvent.doubleClick(house);
-    rerender({ query: "abc", fallback: false });
+    rerender({ query: "abc", fallback: false, min: 0 });
     expect(result.current.zoom).toBe(0);
-    rerender({ query: "abc", fallback: true });
+    rerender({ query: "abc", fallback: true, min: 0 });
     expect(fireEvent.wheel(area, { ctrlKey: true, deltaY: -12 })).toBe(true);
     expect(result.current.zoom).toBe(0);
   });

@@ -20,7 +20,7 @@ function pinchPoint(event: TouchEvent, area: HTMLElement) {
 
 // 锚点相对当前楼层的背景记录，不能用整个滚动区的百分比：
 // 放大后楼层间距不变，窄屏的名单还会收回场景里。
-function findAnchor(area: HTMLElement, from: Point, to: Point): Anchor | undefined {
+function findAnchor(area: HTMLElement, from: Point, to = from): Anchor | undefined {
   const houses = area.querySelectorAll<HTMLElement>(".office-house");
   for (const [i, house] of houses.entries()) {
     const rect = house.getBoundingClientRect();
@@ -29,8 +29,9 @@ function findAnchor(area: HTMLElement, from: Point, to: Point): Anchor | undefin
     return {
       house,
       x: (from.clientX - rect.left) / rect.width,
-      y: Math.max(0, Math.min(1, (from.clientY - rect.top) / rect.height)),
-      to,
+      // 指针可以落在上下留白。强行截到楼层边缘会在第一帧把整层拉到指针处。
+      y: (from.clientY - rect.top) / rect.height,
+      to: { clientX: to.clientX, clientY: to.clientY },
     };
   }
 }
@@ -41,16 +42,19 @@ export function useRoomZoom(
   query: string,
   large: boolean,
   fallback: boolean,
+  minZoom = 0,
 ) {
   const [zoom, setZoom] = useState(0);
   // 同一帧多次滚轮事件会在重新布局之前到达，按最新值累积。
   const requested = useRef(0);
   const anchor = useRef<Anchor | undefined>(undefined);
   const changeZoom = useCallback(
-    (step: number, from?: Point, to = from) => {
+    (step: number, from?: Point, to = from, origin?: Anchor) => {
       const area = floor.current;
       if (!area || !Number.isFinite(step)) return;
-      const next = Math.max(0, Math.min(step, 3));
+      // 等幅捏合往返的浮点尾差不应占掉下一次按钮点击。
+      const nearest = Math.round(step) || 0;
+      const next = Math.max(minZoom, Math.min(Math.abs(step - nearest) < 1e-9 ? nearest : step, 3));
       if (!next) {
         anchor.current = undefined;
         if (requested.current === 0 && !from) fitOverview(area);
@@ -60,18 +64,19 @@ export function useRoomZoom(
           area.scrollTop += from.clientY - to.clientY;
         }
         return;
+      } else if (from) {
+        anchor.current = origin ?? findAnchor(area, from, to);
       } else {
         const rect = area.getBoundingClientRect();
-        const point = from ?? {
+        anchor.current = findAnchor(area, {
           clientX: rect.left + area.clientWidth / 2,
           clientY: rect.top + area.clientHeight / 2,
-        };
-        anchor.current = findAnchor(area, point, to ?? point);
+        });
       }
       requested.current = next;
       setZoom(next);
     },
-    [floor, fitOverview],
+    [floor, fitOverview, minZoom],
   );
 
   useLayoutEffect(() => {
@@ -80,29 +85,67 @@ export function useRoomZoom(
     setZoom(0);
   }, [query, large, fallback]);
   useLayoutEffect(() => {
+    if (requested.current < minZoom) changeZoom(minZoom);
+  }, [minZoom, changeZoom]);
+  useLayoutEffect(() => {
     const area = floor.current;
     const target = anchor.current;
+    const levels = area?.querySelector<HTMLElement>(".office-levels");
+    levels?.style.removeProperty("--room-pan-x");
+    levels?.style.removeProperty("--room-pan-y");
     if (!area || !target || !target.house.isConnected) return;
     anchor.current = undefined;
     const rect = target.house.getBoundingClientRect();
-    area.scrollLeft += rect.left + target.x * rect.width - target.to.clientX;
-    area.scrollTop += rect.top + target.y * rect.height - target.to.clientY;
-  }, [zoom, floor]);
+    const dx = rect.left + target.x * rect.width - target.to.clientX;
+    const dy = rect.top + target.y * rect.height - target.to.clientY;
+    area.scrollLeft += dx;
+    area.scrollTop += dy;
+    // 画面比视口小时不能滚动，利用剩余留白对齐指针。
+    if (levels && minZoom < 0) {
+      const spareX = levels.offsetWidth < area.clientWidth;
+      const spareY = levels.offsetHeight < area.clientHeight;
+      if (spareX) levels.style.setProperty("--room-pan-x", -dx + "px");
+      if (spareY) levels.style.setProperty("--room-pan-y", -dy + "px");
+    }
+  }, [zoom, floor, minZoom]);
 
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area || fallback) return;
+    const room = area.closest<HTMLElement>(".agent-room") ?? area;
+    // 工具栏和对话也在房间里。只额外接管画面两侧由房间本身绘制的留白。
+    const inScene = (event: Event) => event.target === room || area.contains(event.target as Node);
     let pinch: ReturnType<typeof pinchPoint>;
     let safariScale = 0;
-    // 原来的四个按钮档之间连续缩放。只在场景里接管捏合，普通滚轮和单指沿用原生滚动。
+    let origin: Anchor | undefined;
+    let lastWheel = 0;
     function scale(factor: number, from: Point, to = from) {
-      changeZoom(requested.current + Math.log(factor) / Math.log(1.4), from, to);
+      changeZoom(requested.current + Math.log(factor) / Math.log(1.4), from, to, origin);
     }
-    function wheel(event: WheelEvent) {
-      if (!event.ctrlKey || event.defaultPrevented) return;
+    const release = () => {
+      origin = undefined;
+    };
+    const wheel = (event: WheelEvent) => {
+      if (!event.ctrlKey || event.defaultPrevented || !inScene(event)) {
+        release();
+        return;
+      }
       event.preventDefault();
-      if (!safariScale && !pinch) scale(wheelZoomFactor(event), event);
-    }
+      if (safariScale || pinch || !event.deltaY) return;
+      // Electron 把捏合送成一串 Ctrl+wheel，没有开始/结束事件。居中留白尚不能滚动时，
+      // 每帧重取锚点会把鼠标下的工位换掉。保留同一串手势开始时的楼层坐标。
+      const { clientX, clientY, timeStamp } = event;
+      if (
+        !origin?.house.isConnected ||
+        timeStamp - lastWheel > 200 ||
+        origin.to.clientX !== clientX ||
+        origin.to.clientY !== clientY
+      ) {
+        origin = findAnchor(area, event);
+      }
+      lastWheel = timeStamp;
+      scale(wheelZoomFactor(event), event);
+    };
     function toggle(event: MouseEvent) {
       if (event.button !== 0 || !(event.target instanceof HTMLElement)) return;
       if (!event.target.matches(".office-house, .office-floor, .office-level, .office-levels"))
@@ -111,6 +154,7 @@ export function useRoomZoom(
       changeZoom(requested.current ? 0 : 1, event);
     }
     const touch = (event: TouchEvent) => {
+      release();
       const previous = pinch;
       pinch = pinchPoint(event, area);
       if (!pinch) return;
@@ -120,22 +164,28 @@ export function useRoomZoom(
     // Safari 触控板使用累计的 gesture.scale；触屏若同时发两类事件，优先用真实触点。
     const gesture = (event: Event) => {
       const e = event as MouseEvent & { scale: number };
-      event.preventDefault();
       if (event.type === "gestureend") {
+        if (safariScale) event.preventDefault();
+        release();
         safariScale = 0;
         return;
       }
+      if (!inScene(event)) return;
+      event.preventDefault();
+      if (!pinch && event.type === "gesturestart") origin = findAnchor(area, e);
       if (!pinch && safariScale && event.type === "gesturechange") scale(e.scale / safariScale, e);
       safariScale = e.scale;
     };
     const controller = new AbortController();
     const options = { passive: false, signal: controller.signal };
-    area.addEventListener("wheel", wheel, options);
+    room.addEventListener("wheel", wheel, options);
+    room.addEventListener("pointerdown", release, options);
+    room.addEventListener("keydown", release, options);
     area.addEventListener("dblclick", toggle, options);
     for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"] as const)
       area.addEventListener(type, touch, options);
     for (const type of ["gesturestart", "gesturechange", "gestureend"])
-      area.addEventListener(type, gesture, options);
+      room.addEventListener(type, gesture, { ...options, capture: true });
     return () => controller.abort();
   }, [floor, changeZoom, fallback, query, large]);
   return { zoom, changeZoom };

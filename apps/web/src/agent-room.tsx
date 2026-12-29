@@ -866,7 +866,8 @@ function useCamera(
   const floor = useRef<HTMLDivElement>(null);
   const canvasAgent = useRef<string | undefined>(undefined);
   const [layout, setLayout] = useState<"wide" | "compact" | "short">("wide");
-  const { zoom, changeZoom } = useRoomZoom(floor, fitOverview, query, large, fallback);
+  const [minZoom, setMinZoom] = useState(0);
+  const { zoom, changeZoom } = useRoomZoom(floor, fitOverview, query, large, fallback, minZoom);
   const overview = zoom === 0;
   const [showLabels, setLabels] = useState(true);
   const labels = fallback || showLabels;
@@ -880,20 +881,26 @@ function useCamera(
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
+    const pointer = window.matchMedia?.("(any-pointer: fine)");
     const fit = () => {
       const short = area.clientHeight < 225;
       const compact = area.clientWidth < (large ? 640 : 500);
+      // 桌面全景两侧都留出缩放空间。小画幅和纯触屏保留原下限，避免缩小工位点击区。
+      setMinZoom(pointer?.matches && !short && area.clientWidth >= 640 ? -1 : 0);
       setLayout(short ? "short" : compact ? "compact" : "wide");
       if (overview) fitOverview(area);
       revealStation(area, "restore", canvasAgent.current);
     };
     fit();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(fit);
-    observer.observe(area);
-    return () => observer.disconnect();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
+    observer?.observe(area);
+    pointer?.addEventListener?.("change", fit);
+    return () => {
+      observer?.disconnect();
+      pointer?.removeEventListener?.("change", fit);
+    };
   }, [query, large, directory, fallback, overview, span, labels]);
-  return { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag };
+  return { floor, canvasAgent, zoom, minZoom, changeZoom, directory, labels, setLabels, drag };
 }
 
 export default function AgentRoom(props: RoomProps) {
@@ -995,16 +1002,17 @@ export default function AgentRoom(props: RoomProps) {
   const { large, dense, levels } = floorPlan(visibleTables, filtered);
   const span = large ? 0 : studioSpan(levels[0]!);
   const { scene, failed, retry } = useScenery(lighting.dark, large);
-  const { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag } = useCamera(
-    visibleTables.length
-      ? visibleTables.length === 1 && !filtered.length && visibleTables[0]!.seats.length <= 3
-      : filtered.length <= 4,
-    span,
-    key,
-    large,
-    dense,
-    failed && !scene,
-  );
+  const { floor, canvasAgent, zoom, minZoom, changeZoom, directory, labels, setLabels, drag } =
+    useCamera(
+      visibleTables.length
+        ? visibleTables.length === 1 && !filtered.length && visibleTables[0]!.seats.length <= 3
+        : filtered.length <= 4,
+      span,
+      key,
+      large,
+      dense,
+      failed && !scene,
+    );
   const result = resultId ? completed.find((s) => s.task.id === resultId) : undefined;
   const selected = resultId ? result : id ? details.get(id) : undefined;
   const recent = completed[0];
@@ -1255,7 +1263,7 @@ export default function AgentRoom(props: RoomProps) {
             <IconButton
               size="sm"
               label={t("缩小")}
-              disabled={zoom === 0}
+              disabled={zoom === minZoom}
               onClick={() => changeZoom(Math.ceil(zoom) - 1)}
             >
               <Icon name="minus" size={16} />
