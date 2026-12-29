@@ -151,7 +151,11 @@ export function useRoomActivity(
       running.add(agent.id);
       if (!details.has(agent.id)) {
         // 离线事件可能早于终态到达。只保留已有的跟踪，不为离线成员补开工位。
-        if (current.pending.has(key)) pending.add(key);
+        if (current.pending.has(key)) {
+          pending.add(key);
+          const prior = current.seen.get(key);
+          if (prior) seen.set(key, prior);
+        }
         continue;
       }
       pending.add(key);
@@ -193,8 +197,12 @@ export function useRoomActivity(
   for (const { key, task, agent, replyId } of deliveries) {
     // 前后两次推送可能先到完成状态、再到回复。只认这一轮实际交付的消息。
     const output = index.byId.get(replyId) ?? records?.get(replyId);
-    if (output === "gone") continue;
-    if (!output || output === "error") {
+    const live = current.seen.get(key);
+    if (output === "gone" || (output === "missing" && !live)) continue;
+    if (!output || output === "error" || output === "missing") {
+      // 在场时终态可能先于回复到达，查询暂时 404 也要等同一条推送。
+      // 刷新后的旧记录没有在办标记，可直接丢弃失效链接。
+      if (live) seen.set(key, live);
       pending.add(key);
       continue;
     }

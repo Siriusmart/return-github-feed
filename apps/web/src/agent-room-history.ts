@@ -11,7 +11,7 @@ export type ActivityHistory = {
 };
 
 type Access = { base: string; authToken: string; roomId: string; sessionId?: string };
-type RecordResult = ChatMessage | "gone" | "error";
+type RecordResult = ChatMessage | "missing" | "gone" | "error";
 type Snapshot = { access: Access; records: Map<string, RecordResult>; denied?: boolean };
 
 // 只读取调用明确交付的那一条，不向聊天时间线插入孤立旧消息，也不从头翻页。
@@ -33,7 +33,7 @@ async function readReply(
       },
     );
     if (response.status === 401 || response.status === 403) return "denied";
-    if (response.status === 404) return "gone";
+    if (response.status === 404) return "missing";
     if (!response.ok) return "error";
     const { messages } = await response.json();
     const parsed = chatMessageSchema.safeParse(messages?.[0]);

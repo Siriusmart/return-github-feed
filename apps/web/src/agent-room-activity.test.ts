@@ -529,6 +529,22 @@ describe("3D 未读结果的单条历史补载", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, false])(
+    "先离线 %s，终态先到、补载暂时 404、推送晚到时仍保留这一轮结果",
+    async (offline) => {
+      const fetcher = mock().mockResolvedValueOnce(new Response(null, { status: 404 }));
+      const view = mount(stored([job]));
+      if (offline)
+        view.rerender(stored([job], [], { participants: [{ ...person, status: "offline" }] }));
+      view.rerender(stored([done]));
+      await waitFor(() => expect(view.result.current.restoring).toBe(false));
+      expect(view.result.current.completed).toHaveLength(0);
+      view.rerender(stored([done], [old]));
+      expect(view.result.current.completed.map((s) => s.output)).toEqual([old]);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("同一批最多四个请求，新消息先到时采用时间线的最新正文", async () => {
     const jobs = Array.from({ length: 5 }, (_, i) => ({ ...job, id: "job-" + i }));
     const items = jobs.map((_, i) => ({ ...old, id: uuid(i + 10), seq: 21 + i }));
