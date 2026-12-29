@@ -67,6 +67,39 @@ function size(width = 1280, height = 560) {
       resize();
     });
 }
+// 模拟消息按当前 DOM 顺序排版。长文撤回或滚出最近 60 条时，余下各行的实际位置会变。
+function chatLayout(list: HTMLElement, heights: Record<string, number>) {
+  const height = (row: Element) => heights[row.getAttribute("data-message-id")!] ?? 80;
+  const before = (row?: Element) => {
+    let y = 0;
+    for (const child of list.children) {
+      if (child === row) break;
+      y += height(child);
+    }
+    return y;
+  };
+  let top = 0;
+  Object.defineProperties(list, {
+    scrollHeight: { get: () => before() },
+    scrollTop: {
+      get: () => top,
+      set: (value: number) => {
+        top = Math.max(0, Math.min(value, list.scrollHeight - list.clientHeight));
+      },
+    },
+  });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.parentElement === list
+      ? new DOMRect(0, before(this) - top, 300, height(this))
+      : new DOMRect(0, 0, 300, list.clientHeight);
+  });
+  return (key: string) => {
+    fireEvent.keyDown(document.activeElement!, { key });
+    fireEvent.scroll(list);
+  };
+}
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -268,6 +301,67 @@ describe("工作室房间对话", () => {
     key("ArrowUp");
     expect(document.activeElement).toBe(first);
     expect(top).toBe(2 * height + 80);
+  });
+  it.each(["第 61 条到来", "撤回首条并补进更早消息"])("%s，下一条保留键盘焦点并可见", (mode) => {
+    size();
+    const withdraw = mode.startsWith("撤回");
+    const messages = Array.from({ length: 60 }, (_, i) => msg(i + 1));
+    if (withdraw) messages.unshift(msg(0));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const key = chatLayout(list, { m0: 1120, m1: 1680 });
+    const second = list.children[1] as HTMLElement;
+    act(() => second.focus());
+    key("Home");
+    for (let n = 0; n < 4; n++) key("ArrowDown");
+    expect(document.activeElement).toBe(second);
+    const y = second.getBoundingClientRect().top;
+    expect(y).toBe(list.clientHeight - 80);
+    const next = withdraw
+      ? messages.map((m) => (m.seq === 1 ? msg(1, { deletedAt: stamp }) : m))
+      : [...messages, msg(61)];
+    view.rerender(<Room messages={next} />);
+    expect(list.childElementCount).toBe(60);
+    expect(document.activeElement).toBe(second);
+    expect(second.getBoundingClientRect().top).toBe(withdraw ? y : 0);
+    if (!withdraw)
+      expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("1");
+  });
+  it("唯一可见的长文被挤出时从剩余消息顶部继续读", () => {
+    size();
+    const messages = Array.from({ length: 60 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    chatLayout(list, { m1: 1680 });
+    fireEvent.scroll(list, { target: { scrollTop: 560 } });
+    view.rerender(<Room messages={[...messages, msg(61)]} />);
+    expect(list.scrollTop).toBe(0);
+    expect(list.firstElementChild?.getAttribute("data-message-id")).toBe("m2");
+  });
+  it.each([545, 575])("焦点行高 %i，读到末尾时显示下一条短消息，连续来信保留末段", (height) => {
+    size();
+    const messages = Array.from({ length: 9 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages.slice(0, 1)} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const key = chatLayout(list, { m1: height });
+    const first = list.firstElementChild as HTMLElement;
+    act(() => first.focus());
+    key("End");
+    const append = (n: number) => view.rerender(<Room messages={messages.slice(0, n)} />);
+    append(2);
+    expect(first.getBoundingClientRect().bottom).toBe(list.clientHeight - 80);
+    expect(list.lastElementChild?.getBoundingClientRect().bottom).toBe(list.clientHeight);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
+    append(7);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
+    append(8);
+    const y = first.getBoundingClientRect().bottom;
+    expect(y).toBeGreaterThanOrEqual(72);
+    expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("1");
+    append(9);
+    expect(first.getBoundingClientRect().bottom).toBe(y);
+    expect(document.activeElement).toBe(first);
+    expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("2");
   });
   it.each(["End", "ArrowDown"])("用 %s 到末条时清掉提示并跟随下一条消息", (key) => {
     size();

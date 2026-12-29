@@ -196,12 +196,12 @@ function measureRow(list: HTMLElement, row: Element) {
 function useChatScroll(rows: readonly ChatMessage[]) {
   const list = useRef<HTMLDivElement>(null);
   const [reading, setReading] = useState<number>();
-  const anchor = useRef<{ id: string; top: number } | undefined>(undefined);
+  const anchors = useRef<{ node: Element; top: number }[] | undefined>(undefined);
   const previousLatest = useRef(rows.at(-1)?.seq);
   function follow() {
     const el = list.current;
     if (el) el.scrollTop = el.scrollHeight;
-    anchor.current = undefined;
+    anchors.current = undefined;
     setReading(undefined);
   }
   function remember() {
@@ -209,16 +209,16 @@ function useChatScroll(rows: readonly ChatMessage[]) {
     if (!el) return;
     if (el.scrollHeight - el.clientHeight - el.scrollTop <= 5) {
       setReading(undefined);
-      anchor.current = undefined;
+      anchors.current = undefined;
       return;
     }
-    const top = el.getBoundingClientRect().top;
+    // 满 60 条时首条会被挤出，也可能被撤回。记住每条可见消息，按顺序接替。
+    const { top, bottom } = el.getBoundingClientRect();
+    anchors.current = [];
     for (const node of el.children) {
       const rect = node.getBoundingClientRect();
-      if (rect.bottom > top) {
-        anchor.current = { id: (node as HTMLElement).dataset.messageId!, top: rect.top - top };
-        break;
-      }
+      if (rect.top >= bottom) break;
+      if (rect.bottom > top) anchors.current.push({ node, top: rect.top - top });
     }
     const through = previousLatest.current;
     setReading((prev) => prev ?? through);
@@ -228,15 +228,18 @@ function useChatScroll(rows: readonly ChatMessage[]) {
     if (!el) return;
     function align() {
       if (!el) return;
-      const held = anchor.current;
+      const held = anchors.current;
       if (!held) {
         el.scrollTop = el.scrollHeight;
         // 连续来信不能把仍可用回车打开的焦点行推到视口上方。
         const focused = document.activeElement;
-        if (focused?.parentElement === el && focused !== el.lastElementChild) {
-          // 放不下一整条时只保留尾部两三行，让下一条短消息仍能跟进来。
-          const { start, tailGap, tall } = measureRow(el, focused);
-          const gap = tall ? tailGap : start;
+        if (focused?.parentElement === el && focused.nextElementSibling) {
+          // 焦点行单独放得下，也可能和下一条放不下。此时保留末段，让下一条仍能跟进来。
+          const { start, tailGap, height } = measureRow(el, focused);
+          const pairHeight =
+            focused.nextElementSibling.getBoundingClientRect().bottom -
+            focused.getBoundingClientRect().top;
+          const gap = pairHeight > height ? Math.max(start, tailGap) : start;
           if (gap < -0.5) {
             el.scrollTop += gap;
             remember();
@@ -244,11 +247,11 @@ function useChatScroll(rows: readonly ChatMessage[]) {
         }
         return;
       }
-      const i = rows.findIndex((m) => m.id === held.id);
-      const node = el.children[i];
-      if (node)
+      const anchor = held.find(({ node }) => node.parentElement === el);
+      if (anchor)
         el.scrollTop +=
-          node.getBoundingClientRect().top - el.getBoundingClientRect().top - held.top;
+          anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+      else el.scrollTop = 0;
       remember();
     }
     align();
