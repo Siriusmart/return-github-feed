@@ -165,7 +165,7 @@ export function DiscardReview({
 }: {
   preview: Pick<
     WorktreeDiscardPreview,
-    "commits" | "total" | "equivalent" | "unmatched" | "unverified" | "apart"
+    "commits" | "total" | "equivalent" | "unmatched" | "unverified" | "unproven"
   >;
 }) {
   const equivalent = preview.equivalent ?? 0;
@@ -178,10 +178,10 @@ export function DiscardReview({
           {t("没能逐个核对这些提交是不是已经在主分支上，下面按全部会丢来列。删之前请自己确认。")}
         </p>
       )}
-      {preview.apart && (
+      {preview.unproven && (
         <p className="worktree-caution">
           {t(
-            "这些改动在主分支上都出现过，但从来没有在同一个版本里一起出现：有的可能后来又撤掉了，合起来的样子只在这条分支上。",
+            "每个提交在主分支上都找得到，但证明不了最后的样子也合进去了：可能从来没有一起出现过，也可能后来又变了。",
           )}
         </p>
       )}

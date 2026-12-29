@@ -180,8 +180,8 @@ export const worktreeDiscardPreviewSchema = z.object({
   confirmation: z.string(),
   /** 提交太多，或者有认不出来的文件名：没能逐个核对是不是已经在主分支上，commits 按全部会丢列 */
   unverified: z.literal(true).optional(),
-  /** 改动在主分支上都出现过，但从来没有在同一个版本里一起出现：没有哪个提交要列，合起来的样子却只在这条分支上 */
-  apart: z.literal(true).optional(),
+  /** 每个提交在主分支上都找得到，却证明不了最后的样子也合进去了：没有哪个提交要列，但还不能当成已合入 */
+  unproven: z.literal(true).optional(),
   /** 改动太多、或含有比不了的二进制文件时没有这一项 */
   unmatched: worktreeUnmatchedSchema.optional(),
   leftovers: worktreeLeftoversSchema.optional(),

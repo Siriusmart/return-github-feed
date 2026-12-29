@@ -1,4 +1,5 @@
 import path from "node:path";
+import { branchName, foldName } from "./git-names.js";
 import { userFsPromises } from "./user-fs.js";
 
 type Git = typeof import("./worktrees.js").worktreeGit;
@@ -59,4 +60,46 @@ export async function removalBranchState(
   } catch {
     return "unknown";
   }
+}
+
+const missing = (error: NodeJS.ErrnoException) => {
+  if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  return [];
+};
+
+/**
+ * 分支刚删掉以后，还有没有别名（符号引用）指着它。这时别名已经悬空，git 的各种列表都不列，只能自己翻引用文件。
+ * reftable 没有这些文件，也不用翻：删除前的检查和删除在同一把锁里，中间加不进别名
+ */
+export async function aliasLeft(commonDir: string, branch: string): Promise<boolean> {
+  const { lstat, readdir, readFile, readlink } = userFsPromises;
+  const isBranch = (ref: string) => {
+    const name = branchName(ref);
+    return name !== undefined && foldName(name) === foldName(branch);
+  };
+  const own = foldName(path.join(commonDir, "refs/heads", branch));
+  const pointsAtIt = async (file: string): Promise<boolean> => {
+    if ((await lstat(file)).isSymbolicLink()) {
+      const link = await readlink(file);
+      return isBranch(link) || foldName(path.resolve(path.dirname(file), link)) === own;
+    }
+    const target = /^ref:\s*(.*?)\s*$/s.exec(await readFile(file, "utf8"))?.[1];
+    return target !== undefined && isBranch(target);
+  };
+  const linked = await readdir(path.join(commonDir, "worktrees")).catch(missing);
+  for (const gitDir of [commonDir, ...linked.map((id) => path.join(commonDir, "worktrees", id))]) {
+    // HEAD、ORIG_HEAD 这类放在最外层，其余的都在 refs 里
+    const top = (await readdir(gitDir, { withFileTypes: true }).catch(missing)).filter(
+      (entry) => !entry.isDirectory() && /^[A-Z_-]+$/.test(entry.name),
+    );
+    const files = top.map((entry) => path.join(gitDir, entry.name));
+    const pending = [path.join(gitDir, "refs")];
+    for (let directory = pending.pop(); directory; directory = pending.pop())
+      for (const entry of await readdir(directory, { withFileTypes: true }).catch(missing))
+        (entry.isDirectory() ? pending : files).push(path.join(directory, entry.name));
+    for (const file of files)
+      if (await pointsAtIt(file).catch((error: NodeJS.ErrnoException) => missing(error).length > 0))
+        return true;
+  }
+  return false;
 }

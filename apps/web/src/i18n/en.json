@@ -345,7 +345,7 @@
   "可能是别的 Hive 建的": "Possibly created by another Hive",
   "里面有没有那边的任务在跑，这里看不到": "Tasks running there can't be seen from here",
   "它带着 Hive 的标记，却不在这个 Hive 的登记里，可能是另一个 Hive 建的。先到那边确认没有任务在用它，再删。": "It carries a Hive marker but isn't registered in this Hive, so another Hive may have created it. Make sure no task there is using it before deleting.",
-  "这些改动在主分支上都出现过，但从来没有在同一个版本里一起出现：有的可能后来又撤掉了，合起来的样子只在这条分支上。": "The main branch has had all of these changes, but never together in one version: some may have been reverted later, so only this branch has the combined result.",
+  "每个提交在主分支上都找得到，但证明不了最后的样子也合进去了：可能从来没有一起出现过，也可能后来又变了。": "Every commit can be found on the main branch, but there is no proof that the final result was merged too: the changes may never have been there together, or they may have changed again since.",
   "没能逐个核对这些提交是不是已经在主分支上，下面按全部会丢来列。删之前请自己确认。": "These commits couldn't be checked one by one against the main branch, so all of them are listed as lost. Please confirm yourself before deleting.",
   "目录和分支 {0} 一起删掉。": "The directory and branch {0} are both deleted.",
   "还没认出已合入，这些提交会跟着丢掉：": "Not recognized as merged. These commits will be lost:",

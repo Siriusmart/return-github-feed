@@ -413,11 +413,15 @@ describe("WorktreePanel", () => {
     client.worktreeDiscardPreview.mockResolvedValueOnce({ ...preview, unverified: true });
     fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
     await screen.findByText(/没能逐个核对这些提交/);
-    expect(screen.queryByText(/从来没有在同一个版本里一起出现/)).toBeNull();
+    expect(screen.queryByText(/证明不了最后的样子也合进去了/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    client.worktreeDiscardPreview.mockResolvedValueOnce({ ...preview, commits: [], apart: true });
+    client.worktreeDiscardPreview.mockResolvedValueOnce({
+      ...preview,
+      commits: [],
+      unproven: true,
+    });
     fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
-    await screen.findByText(/从来没有在同一个版本里一起出现/);
+    await screen.findByText(/证明不了最后的样子也合进去了/);
   });
 
   describe("directories Hive did not create", () => {

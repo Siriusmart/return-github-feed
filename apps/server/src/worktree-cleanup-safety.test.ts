@@ -129,6 +129,7 @@ describe("what cleaning up worktrees must never delete", () => {
     });
   });
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await manager.close();
     database.close();
@@ -413,6 +414,120 @@ describe("what cleaning up worktrees must never delete", () => {
       expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
     });
 
+    /** 按顺序把一个文件改成这些样子，每次一个提交 */
+    const steps = async (cwd: string, ...contents: string[]) => {
+      const commits: string[] = [];
+      for (const content of contents)
+        commits.push(await commitFile(cwd, "first.txt", `${content}\n`, `make it ${content}`));
+      return commits;
+    };
+
+    it.each([
+      ["as often as the branch", ["B", "first", "B"]],
+      ["more often than the branch", ["B", "first", "B", "first", "B"]],
+      ["not at all", []],
+    ])("notices the last edit is missing when main had that content %s", async (_, before) => {
+      const record = await create();
+      const picked = await steps(record.path, "B", "C", "B");
+      await moveMain();
+      await steps(repo, ...before);
+      if (before.length) await steps(repo, "first");
+      await git(repo, "cherry-pick", picked[0]!, picked[1]!);
+      expect(readFileSync(path.join(repo, "first.txt"), "utf8")).toBe("C\n");
+      await survivesCleanup(record, picked[2]!);
+      expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+        commits: [{ hash: picked[2] }],
+      });
+      await git(repo, "cherry-pick", picked[2]!);
+      expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+    });
+
+    it.each(["on main", "on another branch"])(
+      "notices the last edit is missing when it had been mixed with other edits %s",
+      async (where) => {
+        await commitFile(repo, "long.txt", text());
+        const record = await create();
+        const picked: string[] = [];
+        for (const line of ["B", "C", "B"])
+          picked.push(await commitFile(record.path, "long.txt", text({ 3: line }), line));
+        await moveMain();
+        await git(repo, "cherry-pick", picked[0]!);
+        const start = await git(repo, "rev-parse", "HEAD");
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+        await commitFile(repo, "long.txt", text({ 3: "B", 30: "D" }));
+        const pick = (cwd: string) => git(cwd, "cherry-pick", picked[1]!);
+        if (where === "on main") await pick(repo);
+        else await mergeSide(start, pick);
+        expect(readFileSync(path.join(repo, "long.txt"), "utf8")).toBe(text({ 3: "C", 30: "D" }));
+        await survivesCleanup(record, picked[2]!);
+      },
+    );
+
+    it("does not mind what main does next once it has taken every step", async () => {
+      const record = await create();
+      const picked = [
+        ...(await steps(record.path, "B", "C", "B")),
+        await commitFile(record.path, "added.txt", "added\n"),
+      ];
+      await moveMain();
+      await git(repo, "cherry-pick", ...picked);
+      await steps(repo, "D", "first");
+      await git(repo, "rm", "--quiet", "added.txt");
+      await git(repo, "commit", "-m", "not needed anymore");
+      expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+      // 又从头摘了一遍，这回少最后一步：分不清前面那遍是谁的，留着
+      await git(repo, "cherry-pick", ...picked.slice(0, 2));
+      await survivesCleanup(record, picked[3]!);
+    });
+
+    it("notices the last edit is missing when a merge on the branch made it", async () => {
+      const record = await create();
+      const picked = await steps(record.path, "B", "first");
+      const side = await manualWorktree("side", "-b", "side");
+      await commitFile(side, "first.txt", "B\n", "the same edit elsewhere");
+      await git(record.path, "merge", "--no-edit", "side");
+      const tip = await git(record.path, "rev-parse", "HEAD");
+      expect(readFileSync(path.join(record.path, "first.txt"), "utf8")).toBe("B\n");
+      await git(repo, "worktree", "remove", side);
+      await git(repo, "branch", "-D", "side");
+      await moveMain();
+      await git(repo, "cherry-pick", ...picked);
+      expect(readFileSync(path.join(repo, "first.txt"), "utf8")).toBe("first\n");
+      await survivesCleanup(record, tip);
+      const { commits } = await manager.discardPreview(repo, record.path);
+      expect(commits.map(({ hash }) => hash)).toContain(tip);
+    });
+
+    it.each(["added", "changed"])(
+      "notices a file %s and taken back is still on main",
+      async (how) => {
+        await commitFile(repo, "kept.txt", "1\n");
+        if (how === "changed") await commitFile(repo, "temporary.txt", "1\n");
+        const record = await create();
+        const picked = [
+          await commitFile(record.path, "temporary.txt", "debug\n"),
+          await commitFile(record.path, "kept.txt", "2\n"),
+        ];
+        if (how === "added") await git(record.path, "rm", "--quiet", "temporary.txt");
+        else writeFileSync(path.join(record.path, "temporary.txt"), "1\n");
+        await git(record.path, "commit", "-a", "-m", "take it back");
+        const tip = await git(record.path, "rev-parse", "HEAD");
+        await moveMain();
+        for (const order of [picked, [...picked].reverse()]) {
+          await git(repo, "cherry-pick", ...order);
+          expect(readFileSync(path.join(repo, "temporary.txt"), "utf8")).toBe("debug\n");
+          await survivesCleanup(record, tip);
+          expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+            equivalent: 2,
+            commits: [{ hash: tip }],
+          });
+          if (order === picked) await git(repo, "reset", "--quiet", "--hard", "HEAD~2");
+        }
+        await git(repo, "cherry-pick", tip);
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+      },
+    );
+
     it("says so when main never had all the changes together", async () => {
       await commitFile(repo, "one.txt", "1\n");
       await commitFile(repo, "two.txt", "1\n");
@@ -426,13 +541,13 @@ describe("what cleaning up worktrees must never delete", () => {
       await git(repo, "cherry-pick", tip);
       await survivesCleanup(record, tip);
       const preview = await manager.discardPreview(repo, record.path);
-      expect(preview).toMatchObject({ total: 2, equivalent: 2, commits: [], apart: true });
+      expect(preview).toMatchObject({ total: 2, equivalent: 2, commits: [], unproven: true });
       expect(preview.confirmation).not.toBe(confirmation);
       const directory = path.join(root, "by-hand");
       await git(repo, "worktree", "add", "--quiet", "-b", "fix/by-hand", directory, tip);
       expect(await manager.manualPreview(repo, directory)).toMatchObject({
         merged: false,
-        apart: true,
+        unproven: true,
       });
     });
 
@@ -793,6 +908,58 @@ esac`,
         expect(await git(other, "symbolic-ref", "HEAD")).toBe(`refs/heads/${branch}`);
         expect(await git(other, "rev-parse", "HEAD")).toBe(tip);
         expect(await git(other, "status", "--porcelain")).toBe("");
+      },
+    );
+
+    it.each([
+      ["a tag", "refs/tags/pin"],
+      ["another branch name", "refs/heads/master"],
+      ["a ref private to another worktree", "worktrees/other/refs/worktree/pin"],
+      ["something it can't read", "refs/closed"],
+    ])(
+      "puts the branch back when %s starts to point at it just before the deletion",
+      async (_, at) => {
+        await manualWorktree("other", "--detach");
+        const record = await create();
+        const tip = await commitFile(record.path, "feature.txt", "done\n");
+        await git(repo, "merge", "--ff-only", record.branch);
+        const alias = path.join(repo, ".git", at);
+        const closed = at === "refs/closed";
+        // 所有检查都过了、正要提交这次引用更新的时候
+        const filter = path.join(root, "filter.pl");
+        writeFileSync(
+          filter,
+          `$| = 1; $/ = "\\0";
+while (<STDIN>) {
+  if (/^commit/) { system("sh", "${root}/alias.sh"); }
+  print;
+}`,
+        );
+        writeFileSync(
+          path.join(root, "alias.sh"),
+          closed
+            ? `mkdir '${alias}' && chmod 000 '${alias}'`
+            : `mkdir -p '${path.dirname(alias)}' && echo 'ref: refs/heads/${record.branch}' > '${alias}'`,
+        );
+        const restore = wrapGit(
+          (real) => `
+case "$*" in *" update-ref --stdin"*)
+  perl '${filter}' | '${real}' "$@"
+  exit
+esac`,
+        );
+        try {
+          expect(await manager.remove(repo, { path: record.path })).toMatchObject({
+            removed: true,
+            branchDeleted: false,
+            branchError: expect.stringContaining(record.branch),
+          });
+        } finally {
+          restore();
+          if (closed) chmodSync(alias, 0o755);
+        }
+        expect(existsSync(alias)).toBe(true);
+        expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
       },
     );
 
@@ -1563,6 +1730,176 @@ esac`,
       },
     );
 
+    it.each([
+      ["cleaning up", "moved into its place"],
+      ["cleaning up", "linked from its place"],
+      ["discarding", "moved into its place"],
+      ["discarding", "linked from its place"],
+    ])(
+      "never touches another clone when, while %s, it is %s before the final checks",
+      async (action, how) => {
+        ignore("dist/");
+        const record = await create();
+        const tip = await commitFile(record.path, "feature.txt", "done\n");
+        if (action === "cleaning up") await git(repo, "merge", "--ff-only", record.branch);
+        const clone = path.join(root, "clone");
+        await git(root, "clone", "--quiet", "--branch", record.branch, repo, clone);
+        writeFileSync(path.join(clone, ".git/info/exclude"), "dist/\n");
+        for (const [cwd, file] of [
+          [record.path, "built.js"],
+          [clone, "keep.js"],
+        ] as const) {
+          mkdirSync(path.join(cwd, "dist"));
+          writeFileSync(path.join(cwd, "dist", file), "x\n");
+        }
+        const preview =
+          action === "discarding" ? await manager.discardPreview(repo, record.path) : undefined;
+        const moved = path.join(root, "moved");
+        const target = internals<{ changes: (...args: unknown[]) => Promise<unknown> }>();
+        const changes = target.changes.bind(manager);
+        let swapped = false;
+        vi.spyOn(target, "changes").mockImplementation(async (...args) => {
+          if (args[2] === true && !swapped) {
+            swapped = true;
+            renameSync(record.path, moved);
+            if (how === "moved into its place") renameSync(clone, record.path);
+            else symlinkSync(clone, record.path);
+          }
+          return changes(...args);
+        });
+        const removal = preview
+          ? manager.discard(repo, {
+              path: record.path,
+              expectedCommit: tip,
+              confirmation: preview.confirmation,
+              by: "Alice",
+            })
+          : manager.remove(repo, { path: record.path });
+        await expect(removal).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(swapped).toBe(true);
+        expect(existsSync(path.join(record.path, "dist/keep.js"))).toBe(true);
+        expect(existsSync(path.join(record.path, ".git/HEAD"))).toBe(true);
+        expect(existsSync(path.join(moved, "dist/built.js"))).toBe(true);
+        expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+      },
+    );
+
+    describe("build output that becomes somebody else's while it is being deleted", () => {
+      const names = Array.from({ length: 10 }, (_, index) => `00${index}.js`);
+      const fill = (directory: string, content: string) => {
+        mkdirSync(directory, { recursive: true });
+        for (const name of names) writeFileSync(path.join(directory, name), content);
+      };
+      const mine = (directory: string) =>
+        names.filter((name) => {
+          const file = path.join(directory, name);
+          return existsSync(file) && readFileSync(file, "utf8") === "mine\n";
+        });
+      const init = (directory: string) =>
+        execFileSync("git", ["init", "--quiet", directory], { stdio: "ignore" });
+
+      /** 已合入的任务线，output 里是能重新生成的文件。listed：里面还跟踪着一个文件，git 只能逐个列出其余的 */
+      async function built(output: string, listed: boolean) {
+        ignore("dist/**/*.js", ...(listed ? [] : ["dist/"]));
+        const record = await create();
+        if (listed) {
+          mkdirSync(path.join(record.path, "dist"));
+          await commitFile(record.path, "dist/anchor.txt", "tracked\n");
+          await git(repo, "merge", "--ff-only", record.branch);
+        }
+        fill(path.join(record.path, output), "built\n");
+        return { record, inside: path.join(record.path, output) };
+      }
+      async function stopped(record: ManagedWorktree, change: () => unknown) {
+        const fired = whenDeleting(change);
+        await expect(manager.remove(repo, { path: record.path })).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        expect(fired()).toBe(true);
+        expect(await branchExists(record.branch)).toBe(true);
+        expect(manager.allRecords()).toMatchObject([{ id: record.id, phase: "ready" }]);
+      }
+
+      it.each([true, false])(
+        "leaves a directory put in its place alone (listed: %s)",
+        async (listed) => {
+          const { record, inside } = await built("dist", listed);
+          const other = path.join(root, "other");
+          const saved = path.join(root, "saved");
+          fill(other, "mine\n");
+          await stopped(record, () => {
+            renameSync(inside, saved);
+            renameSync(other, inside);
+          });
+          expect(mine(inside)).toHaveLength(10);
+          expect(readdirSync(saved).filter((name) => name.endsWith(".js"))).toHaveLength(9);
+        },
+      );
+
+      it.each([
+        ["dist", "dist", true],
+        ["dist", "dist", false],
+        ["dist/deep", "dist", true],
+        ["dist/deep", "dist", false],
+      ])(
+        "stops when files in %s now belong to a repository in %s (listed: %s)",
+        async (at, top, listed) => {
+          const { record, inside } = await built(at, listed);
+          await stopped(record, () => {
+            init(path.join(record.path, top));
+            for (const name of readdirSync(inside).filter((item) => names.includes(item)))
+              writeFileSync(path.join(inside, name), "mine\n");
+          });
+          expect(mine(inside)).toHaveLength(9);
+        },
+      );
+
+      it("leaves a directory it has not come to yet alone when it was replaced", async () => {
+        const { record, inside } = await built("dist/a", false);
+        const later = path.join(record.path, "dist/z");
+        fill(later, "built\n");
+        await stopped(record, () => {
+          rmSync(later, { recursive: true });
+          fill(later, "mine\n");
+        });
+        expect(existsSync(inside)).toBe(false);
+        expect(mine(later)).toHaveLength(10);
+      });
+
+      it("still finishes with names macOS can spell in two ways", async () => {
+        const { record } = await built("dist/caf\u00e9/e\u0301t\u00e9", false);
+        fill(path.join(record.path, "dist/cafe\u0301/more"), "built\n");
+        expect(await manager.remove(repo, { path: record.path })).toMatchObject({ removed: true });
+        expect(existsSync(record.path)).toBe(false);
+      });
+
+      it.each(["dist/Cookies", "dist/Cache", "node_modules/p/Cache"])(
+        "keeps all of %s when it is opened as a database at that moment",
+        async (name) => {
+          ignore("dist/", "node_modules/");
+          const record = await create();
+          const file = path.join(record.path, name);
+          mkdirSync(path.dirname(file), { recursive: true });
+          writeFileSync(path.join(path.dirname(file), "000.js"), "x\n");
+          const live = new Database(file);
+          try {
+            live.exec("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('before')");
+            await stopped(record, () => {
+              live.pragma("journal_mode = WAL");
+              live.exec("INSERT INTO notes VALUES ('while deleting')");
+            });
+            for (const suffix of ["", "-wal", "-shm"]) expect(existsSync(file + suffix)).toBe(true);
+          } finally {
+            live.close();
+          }
+          const reopened = new Database(file, { readonly: true });
+          const count = reopened.prepare("SELECT count(*) AS count FROM notes").get();
+          reopened.close();
+          expect(count).toEqual({ count: 2 });
+        },
+      );
+    });
+
     it("does not change the working directory the whole server shares", async () => {
       ignore("dist/", "vendor/");
       const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
@@ -1762,6 +2099,53 @@ esac`,
       expect(manager.allRecords()).toMatchObject([
         { id: record.id, phase: "error", pendingRemoval: { branch: record.branch } },
       ]);
+    });
+
+    it.each([
+      ["Git can't be started", "merged"],
+      ["Git can't be started", "unmerged"],
+      ["Git is killed before it deletes anything", "merged"],
+      ["Git is killed before it deletes anything", "unmerged"],
+    ])("does not blame the cleanup for files missing later when %s (%s)", async (how, kind) => {
+      const record = await create();
+      const tip = await commitFile(record.path, "feature.txt", "done\n");
+      if (kind === "merged") await git(repo, "merge", "--ff-only", record.branch);
+      const { confirmation } = await manager.discardPreview(repo, record.path);
+      const removal = () =>
+        kind === "merged"
+          ? manager.remove(repo, { path: record.path })
+          : manager.discard(repo, {
+              path: record.path,
+              expectedCommit: tip,
+              confirmation,
+              by: "Alice",
+            });
+      const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+      const original = target.removeCheckout.bind(manager);
+      const spy = vi.spyOn(target, "removeCheckout").mockImplementation(async (...args) => {
+        const started = args[5] as () => void;
+        args[5] = () => {
+          started();
+          if (how === "Git can't be started") vi.stubEnv("PATH", path.join(root, "nothing"));
+          else wrapGit(() => `case "$*" in *" worktree remove "*) kill -9 $$; esac`);
+        };
+        return original(...args);
+      });
+      await expect(removal()).rejects.toMatchObject({ code: "WORKTREE_GIT_FAILED" });
+      vi.unstubAllEnvs();
+      spy.mockRestore();
+      // 确认过一次的丢弃不能重复用，所以多了一个新的凭据；别的都和没动过一样
+      const revision = kind === "unmerged" ? { discardRevision: expect.any(String) } : {};
+      expect(manager.allRecords()).toEqual([{ ...record, ...revision }]);
+      // 房主后来自己删的，不能被当成清理删到一半补回来，更不能接着删完
+      rmSync(path.join(record.path, "first.txt"));
+      writeFileSync(path.join(record.path, "feature.txt"), "still working\n");
+      manager.setAutoCleanup("general", true);
+      await manager.scan();
+      await manager.scan();
+      expect(existsSync(path.join(record.path, "first.txt"))).toBe(false);
+      expect(readFileSync(path.join(record.path, "feature.txt"), "utf8")).toBe("still working\n");
+      expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
     });
 
     it("goes back to usable when a resumed cleanup is stopped by a new task, then finishes", async () => {

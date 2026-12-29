@@ -185,8 +185,26 @@ class CommitGraph {
   }
 }
 
-/** 一组改动：每个文件改之前（说不清是哪个版本时没有）和改之后的样子 */
-type Wanted = ReadonlyMap<string, { before?: string; after: string }>;
+/** 整条分支从分叉到最后的净改动：每个文件改之前（说不清是哪个版本时没有）和改之后的样子 */
+type Net = ReadonlyMap<string, { before?: string; after: string }>;
+
+/** 一个文件在分支上走过的路 */
+type Course = {
+  before?: string;
+  /** 最后的样子。说不清时没有，那就证明不了它合入过 */
+  after?: string;
+  /** 除了最后的样子，还有过哪些，包括分叉时的 */
+  old: ReadonlySet<string>;
+  /** 到过最后的样子又改走、后来才改回来的，改了又全撤回的也算：光看样子分不清是哪一次 */
+  departs: boolean;
+  /** 有哪个样子出现过不止一次 */
+  repeats: boolean;
+  /** 沿第一个父提交走，一步步是怎么从分叉时改到最后的 */
+  route: readonly string[];
+  /** 分支上所有提交改它的每一步，不在 route 上的也算 */
+  steps: ReadonlySet<string>;
+};
+type Wanted = ReadonlyMap<string, Course>;
 
 type Compare = {
   /** 从一个提交到另一个，哪些文件不一样 */
@@ -196,49 +214,66 @@ type Compare = {
   manual(merge: Revision): Promise<ReadonlySet<string> | undefined>;
 };
 
+/** 从哪个样子改到哪个样子 */
+const step = (before: string | undefined, after: string) => `${before}>${after}`;
+
 /**
- * 分支自己有几次把文件改成最后的样子，只写超过一次的。改走又改回来的，目标分支也得有同样多次：
- * 少一次的话，对上的是前面那几次，最后这次并没有合进去。分头改、再合到一起的只算一次
+ * 分支碰过的每个文件都要看，净改动里没有的也算：改了又撤回的，目标分支可能只有前一半。
+ * remade 是合并提交里和每个父提交都不一样的文件，别的提交可能没碰过它。
  */
-function repeats(
+function courses(
   own: Revision[],
   changes: ReadonlyMap<string, Change[]>,
-  wanted: Wanted,
-): Map<string, number> {
-  const at = new Map(own.map(({ hash }, index) => [hash, index]));
-  const edits = own.map(({ hash, parents }) => ({
-    parents: parents.map((parent) => at.get(parent) ?? -1),
-    after: new Map(changes.get(hash)?.map((change) => [change.path, change.after])),
-  }));
-  const times = new Map<string, number>();
-  for (const { after } of edits)
-    for (const [path, version] of after)
-      if (wanted.get(path)?.after === version) times.set(path, (times.get(path) ?? 0) + 1);
-  const result = new Map<string, number>();
-  for (const [path, most] of times) {
-    if (most < 2) continue;
-    // 每个提交走到这里时：是不是最后的样子，一路上变成过几次。不在分支上的上级（-1）按不是算，宁可多数一次
-    const final = new Uint8Array(own.length);
-    const counts = new Int32Array(own.length);
-    for (const [index, { parents, after }] of edits.entries()) {
-      let inherited = 0;
-      for (const parent of parents) {
-        if (parent < 0) continue;
-        inherited |= final[parent]!;
-        counts[index] = Math.max(counts[index]!, counts[parent]!);
-      }
-      const version = after.get(path);
-      if (version === undefined) final[index] = final[parents[0] ?? -1] ?? 0;
-      else if (version === wanted.get(path)!.after) {
-        final[index] = 1;
-        if (!inherited) counts[index]!++;
-      }
+  net: Net,
+  remade: Iterable<string>,
+  tip: string,
+): Wanted {
+  const paths = new Set([...net.keys(), ...remade]);
+  const revisions = new Map(own.map((revision) => [revision.hash, revision]));
+  for (const { hash, parents } of own)
+    if (parents.length < 2) for (const { path } of changes.get(hash) ?? []) paths.add(path);
+  // 沿第一个父提交往回走，最近一次碰它的提交改成什么样，现在就是什么样
+  const finals = new Map<string, string>();
+  const routes = new Map<string, string[]>();
+  for (let at = revisions.get(tip); at; at = revisions.get(at.parents[0] ?? ""))
+    for (const { path, before, after } of changes.get(at.hash) ?? []) {
+      if (!finals.has(path)) finals.set(path, after);
+      routes.set(path, [step(before, after), ...(routes.get(path) ?? [])]);
     }
-    // 父提交在前，最后一个就是分支现在的位置
-    const count = counts[own.length - 1]!;
-    if (count > 1) result.set(path, count);
+  type Growing = Course & Record<"old" | "steps" | "made", Set<string>>;
+  const wanted = new Map<string, Growing>();
+  for (const path of paths) {
+    const known = net.get(path);
+    const before = known?.before;
+    const after = known?.after ?? finals.get(path);
+    wanted.set(path, {
+      ...(before === undefined ? {} : { before }),
+      ...(after === undefined ? {} : { after }),
+      old: new Set(before === undefined ? [] : [before]),
+      made: new Set(before === undefined ? [] : [before]),
+      departs: false,
+      repeats: false,
+      route: routes.get(path) ?? [],
+      steps: new Set(),
+    });
   }
-  return result;
+  for (const { hash, parents } of own)
+    for (const { path, before, after } of changes.get(hash) ?? []) {
+      const course = wanted.get(path);
+      if (!course) continue;
+      course.old.add(before).add(after);
+      course.steps.add(step(before, after));
+      course.departs ||= before === course.after;
+      // 合并只是把别处的样子带过来
+      if (parents.length > 1) continue;
+      course.repeats ||= course.made.has(after);
+      course.made.add(after);
+    }
+  for (const course of wanted.values()) {
+    if (course.after !== undefined) course.old.delete(course.after);
+    course.repeats ||= course.departs;
+  }
+  return wanted;
 }
 
 /** 一份内容有没有真的在目标分支（主线）上出现过 */
@@ -257,64 +292,101 @@ class Landing {
   }
 
   /**
-   * 分支改过的文件，哪些最后的样子在主线上出现过；together 是全部在同一刻出现过。
+   * 主线上有没有过一个版本，分支碰过的每个文件都和分支最后的样子一致。之后主线再怎么改是它自己的事。
+   *
+   * departs 的文件例外：最后的样子分支早先也有过，主线上那个可能只是前一次的，后来才摘来的提交又把它改走了。
+   * 所以要看主线有没有照着分支的 route 一步步走到最后：走到了，之后的改动才不管；没走到，或者走到以后又把分支
+   * 走过的哪一步重来了一遍，再有变化就不算。
+   *
+   * exact 是在主线上；aside 是在别的线上、再合进主线时和主线自己的改动混到了一起，不再一模一样。
+   * paths 是最后的样子出现过、也没见退回去的文件，给房主看缺什么时用。
    * 只看分叉点进了主线以后：在那之前就是这个样子的，是分支后来改回去的，主线并没有跟着改。
-   * times 里的文件要在主线上第几次变成这个样子才算，见 repeats()。
    */
   async of(
     tip: string,
     wanted: Wanted,
-    times: ReadonlyMap<string, number>,
-  ): Promise<{ together: boolean; paths: Set<string> }> {
-    const paths = new Set<string>();
-    let together = false;
-    const add = (found: ReadonlySet<string>) => {
-      for (const path of found) paths.add(path);
-      together ||= found.size === wanted.size;
-    };
-    const same = async (commit: string) => {
-      const differs = await this.between(tip, commit);
-      return new Set([...wanted.keys()].filter((path) => !differs.has(path)));
-    };
-
+  ): Promise<{ exact: boolean; aside: boolean; paths: ReadonlySet<string> }> {
     const { commits } = this.graph.main;
     const start = commits.findIndex(({ hash }) => this.descended.has(hash));
-    if (start >= 0) {
-      const now = new Set<string>();
-      const seen = new Map<string, number>();
-      const arrive = (path: string) => {
-        const count = (seen.get(path) ?? 0) + 1;
-        seen.set(path, count);
-        if (count < (times.get(path) ?? 1)) return false;
-        now.add(path);
-        return true;
-      };
-      for (const path of await same(commits[start]!.hash)) arrive(path);
-      add(now);
-      for (const { hash } of commits.slice(start + 1)) {
-        let arrived = false;
-        for (const [path, after] of this.edits.get(hash)!.after) {
-          const want = wanted.get(path);
-          if (!want) continue;
-          if (after !== want.after) now.delete(path);
-          else if (arrive(path)) arrived = true;
-        }
-        if (arrived) add(now);
-      }
+    if (start < 0 || !wanted.size) return { exact: false, aside: false, paths: new Set() };
+    const known = [...wanted].filter(([, course]) => course.after !== undefined);
+    const same = async (commit: string) => {
+      const differs = await this.between(tip, commit);
+      return new Set(known.flatMap(([path]) => (differs.has(path) ? [] : [path])));
+    };
+    const entering = new Map<string, Line[]>();
+    for (const line of this.graph.lines) {
+      const entry = this.entry(line)?.hash;
+      if (entry) entering.set(entry, [...(entering.get(entry) ?? []), line]);
     }
+
+    const now = await same(commits[start]!.hash);
+    const paths = new Set(now);
+    let exact = false;
+    // departs 的文件现在是什么样，照着 route 走到了第几步。从起点改之前算起，起点自己可能就是第一步
+    const versions = new Map<string, string>();
+    const progress = new Map<string, number>();
+    const parent = commits[start]!.parents[0];
+    if (parent && known.some(([, course]) => course.departs)) {
+      const before = await this.between(tip, parent);
+      for (const [path, { departs, after }] of known)
+        if (departs) versions.set(path, before.get(path)?.after ?? after!);
+    }
+    const arrived = (path: string, { route }: Course) => progress.get(path) === route.length;
+    const back = (path: string) => {
+      progress.delete(path);
+      paths.delete(path);
+      exact = false;
+    };
+    for (const { hash } of commits.slice(start)) {
+      const changed = this.edits.get(hash)!.after;
+      // 分支的前几步可能是在别的线上重来的，合进来时和主线自己的改动混到了一起。没动到主线上这个文件的不算
+      for (const line of entering.get(hash) ?? [])
+        for (const commit of line.commits)
+          for (const [path, after] of this.edits.get(commit.hash)!.after) {
+            const course = wanted.get(path);
+            if (course?.departs && course.old.has(after) && changed.has(path)) back(path);
+          }
+      for (const [path, after] of changed) {
+        const course = wanted.get(path);
+        if (!course) continue;
+        if (course.departs) {
+          const taken = step(versions.get(path), after);
+          versions.set(path, after);
+          if (arrived(path, course) && course.steps.has(taken)) back(path);
+          if (!arrived(path, course)) {
+            exact = false;
+            if (course.old.has(after)) paths.delete(path);
+            const next = progress.get(path) ?? 0;
+            if (course.route[next] === taken) progress.set(path, next + 1);
+          }
+        }
+        if (after === course.after) now.add(path);
+        else now.delete(path);
+      }
+      for (const path of now) paths.add(path);
+      exact ||= now.size === wanted.size;
+    }
+    if (exact) return { exact, aside: false, paths };
+
+    let aside = false;
+    const plainly = ![...wanted.values()].some((course) => course.repeats);
     const unchanged = (path: string, _: string, version: string) =>
       wanted.get(path)?.before === version;
     for (const line of this.graph.lines) {
-      if (together) break;
       if (!this.descended.has(this.entry(line)?.hash ?? "")) continue;
-      const touched = line.commits.some(({ hash }) =>
-        [...this.edits.get(hash)!.after].some(([path, after]) => wanted.get(path)?.after === after),
+      const touched = line.commits.some((commit) =>
+        [...this.edits.get(commit.hash)!.after].some(
+          ([path, after]) => wanted.get(path)?.after === after,
+        ),
       );
       if (!touched) continue;
-      const once = [...(await same(line.tip))].filter((path) => !times.has(path));
-      add(await this.carried(line, new Set(once), unchanged));
+      const once = [...(await same(line.tip))].filter((path) => !wanted.get(path)!.repeats);
+      const kept = await this.carried(line, new Set(once), unchanged);
+      for (const path of kept) paths.add(path);
+      aside ||= plainly && kept.size === wanted.size;
     }
-    return { together, paths };
+    return { exact, aside, paths };
   }
 
   /**
@@ -446,8 +518,9 @@ class Landing {
 /**
  * 判断一条分支的改动是不是已经在目标分支上。判成已合入的会被自动删掉，所以只认能证明的：
  * - 是目标分支的祖先；
- * - 目标分支上有过一个版本，分支改过的每个文件都和分支最后的样子逐字节相同；
- * - 或者那个版本在别的分支上，一路原样、或自动合并进了目标分支（见 carried）。
+ * - 目标分支上有过一个版本，分支碰过的每个文件（改了又撤回的也算）都和分支最后的样子逐字节相同。
+ *   分支改走又改回来的，还得说得清那是最后一次（见 Landing.of）；
+ * - 或者那个版本在别的分支上，一路原样、或自动合并进了目标分支（见 carried），分支的每个提交也都对得上。
  *
  * 看的是目标分支真正有过的内容，不看提交说明、补丁长得像不像：提交能对上，不等于内容留下来了。
  * 代价是目标分支先改过同一个文件的认不出来，那种交给房主看过再丢弃。
@@ -471,40 +544,37 @@ export class MergeHistory {
     if (bases.includes(tip)) return { merged: true, mergeMethod: "ancestor" };
     if (!own.length || own.length > HISTORY_LIMIT || history.length > HISTORY_LIMIT)
       return { merged: false };
-    const wanted = await this.net(repository.repo, bases, tip);
+    const { net, changes, wanted } = await this.wanted(scope, tip);
     const landing = await this.landing(scope, target);
-    const changes = await this.changes(repository.repo, own);
-    const times = repeats(own, changes, wanted);
-    if (wanted.size && !(await landing.of(tip, wanted, times)).together) return { merged: false };
+    const { exact, aside } = await landing.of(tip, wanted);
+    if (!exact && !aside) return { merged: false };
     const plain = own.filter((item) => item.parents.length < 2);
     const patches =
       plain.some((item) => changes.get(item.hash)?.length) &&
       !(await landing.unmatched(plain, changes)).length;
-    if (wanted.size) return { merged: true, mergeMethod: patches ? "patches" : "squash" };
-    // 改了又全改回去的，最后什么都没剩下。只有每个提交都能对上才算
-    return patches && plain.length === own.length
-      ? { merged: true, mergeMethod: "patches" }
-      : { merged: false };
+    if (patches && (net.size || plain.length === own.length))
+      return { merged: true, mergeMethod: "patches" };
+    // 混到一起的内容对不出来，全改回去的最后什么都没剩下：这两种都要每个提交都对得上才算
+    return exact && net.size ? { merged: true, mergeMethod: "squash" } : { merged: false };
   }
 
   /**
    * 分支上有哪些提交的改动没进过目标分支，以及是哪些文件。空提交不算。
    * 提交太多、或者有写不出来的文件名时返回 undefined：核对不全，不能说剩下的都有。
-   * apart：每个文件最后的样子都出现过，但从来没有在同一个版本里一起出现
+   * unproven：没有哪个提交缺，却还是没判成已合入：这些改动从来没有一起出现过，或者出现以后又变了
    */
   async missing(
     repository: Repository,
     tip: string,
     target: string,
-  ): Promise<{ commits: Map<string, string[]>; apart: boolean } | undefined> {
+  ): Promise<{ commits: Map<string, string[]>; unproven: boolean } | undefined> {
     const scope = await this.scope(repository, tip, target);
-    const { bases, own, history } = scope;
+    const { own, history } = scope;
     if (own.length > HISTORY_LIMIT || history.length > HISTORY_LIMIT) return undefined;
-    const changes = await this.changes(repository.repo, own);
+    const { changes, wanted } = await this.wanted(scope, tip);
     const landing = await this.landing(scope, target);
-    const wanted = await this.net(repository.repo, bases, tip);
-    const { together, paths } = await landing.of(tip, wanted, repeats(own, changes, wanted));
-    // 最后的样子没在目标分支上出现过的文件，记在最后碰它的那个提交上。提交都对得上时也可能这样：
+    const { paths } = await landing.of(tip, wanted);
+    // 最后的样子没在目标分支上出现过、或者又退回去了的文件，记在最后碰它的那个提交上。提交都对得上时也可能这样：
     // 几处改动是在分支自己的合并里凑到一起的，或者改走又改回来、目标分支只有前一次
     const missing = new Map<string, Set<string>>();
     const recent = [...own].reverse();
@@ -521,7 +591,46 @@ export class MergeHistory {
     for (const hash of await landing.unmatched(plain, changes, missing))
       missing.set(hash, new Set(changes.get(hash)!.map((change) => change.path)));
     const commits = readable(missing);
-    return commits && { commits, apart: wanted.size > 0 && !together && !commits.size };
+    if (!commits) return undefined;
+    const unproven = !commits.size && !(await this.check(repository, tip, target)).merged;
+    return { commits, unproven };
+  }
+
+  /** 分支碰过的每个文件走过哪些样子 */
+  private async wanted(
+    { repository: { repo }, bases, own }: Awaited<ReturnType<MergeHistory["scope"]>>,
+    tip: string,
+  ) {
+    const [net, changes, remade] = await Promise.all([
+      this.net(repo, bases, tip),
+      this.changes(repo, own),
+      this.remade(
+        repo,
+        own.filter(({ parents }) => parents.length > 1),
+      ),
+    ]);
+    return { net, changes, wanted: courses(own, changes, net, remade, tip) };
+  }
+
+  /** 这些合并提交里，有哪些文件和每个父提交都不一样 */
+  private async remade(repo: string, merges: Revision[]): Promise<Set<string>> {
+    const paths = new Set<string>();
+    for (let start = 0; start < merges.length; start += BATCH) {
+      const output = await this.git(
+        repo,
+        [...EXACT_DIFF, "-c", "--stdin"],
+        merges
+          .slice(start, start + BATCH)
+          .map(({ hash }) => `${hash}\n`)
+          .join(""),
+        "latin1",
+      );
+      const parts = output.split("\0");
+      // 有几个父提交就有几个冒号开头，后面跟着文件名
+      for (let index = 0; index < parts.length; index++)
+        if (parts[index]!.startsWith("::")) paths.add(parts[++index] ?? "");
+    }
+    return paths;
   }
 
   /** without 里没有的合并提交中，自己带着改动的，以及改了哪些文件。认不出来时返回 undefined */
@@ -557,7 +666,7 @@ export class MergeHistory {
   }
 
   /** 整条分支从分叉到最后改了什么。有好几个分叉点时，和哪个不一样都算，也说不清改之前是哪个版本 */
-  private async net(repo: string, bases: string[], tip: string): Promise<Wanted> {
+  private async net(repo: string, bases: string[], tip: string): Promise<Net> {
     const wanted = new Map<string, { before?: string; after: string }>();
     for (const base of bases)
       for (const [path, { before, after }] of await this.between(repo, base, tip))

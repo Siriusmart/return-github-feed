@@ -91,6 +91,8 @@ const disposableScreenshot = (relative: string) =>
   screenshotArtifact(path.posix.basename(relative)) && !isLocalOnly(relative);
 
 const REPOSITORY_NAMES = new Set([".git", ".hg", ".jj", ".svn"]);
+/** 裸仓库没有 .git，自己就是这几样 */
+const BARE_REPOSITORY = ["HEAD", "objects", "refs"];
 /** macOS、Windows 上 .Git 和 .git 是同一个文件，Git 照样认 */
 const isRepositoryName = (name: string) => REPOSITORY_NAMES.has(foldName(name));
 
@@ -98,7 +100,7 @@ const isRepositoryName = (name: string) => REPOSITORY_NAMES.has(foldName(name));
 function isRepository(names: string[]): boolean {
   if (names.some(isRepositoryName)) return true;
   const folded = new Set(names.map(foldName));
-  return ["head", "objects", "refs"].every((name) => folded.has(name));
+  return BARE_REPOSITORY.every((name) => folded.has(foldName(name)));
 }
 
 /** SQLite、DuckDB 放在数据库旁边的几个文件 */
@@ -109,6 +111,12 @@ function databaseName(name: string): string {
   const suffix = DATABASE_COMPANIONS.find((item) => name.endsWith(item));
   return suffix ? name.slice(0, -suffix.length) : name;
 }
+
+/** 同一个数据库的几个文件，不管现在有没有 */
+const databaseFiles = (base: string) => [
+  base,
+  ...DATABASE_COMPANIONS.map((suffix) => base + suffix),
+];
 
 /** 数据库和它旁边的文件算一份，只留下其中一个等于毁了它。旁边有这些文件的，不管叫什么都当成数据库 */
 function byDatabase(names: string[]): Map<string, string[]> {
@@ -429,7 +437,18 @@ const SLICE_MS = 8;
  * 任务目录里的一个目录，和看到它时的身份。real 是软链都解开以后的位置；
  * at 是动它里面的文件时用的路径，能认准目录本身的话就不认名字（见 pinned）
  */
-export type Place = { relative: string; real: string; dev: bigint; ino: bigint; at: string };
+type Place = {
+  relative: string;
+  real: string;
+  dev: bigint;
+  ino: bigint;
+  at: string;
+  parent?: Place;
+};
+/** 任务目录自己。link 是它的 .git 文件当时的样子：原地换成一个独立的仓库，目录还是同一个 */
+export type Checkout = Place & { link: string | undefined };
+/** 核对里面的内容之前，每个目录是哪一个 */
+export type Directories = ReadonlyMap<string, string>;
 /** 依赖、构建产物和截图按名字认；其余只删房主看过、样子没变的 */
 type Rule = "generated" | "screenshots" | "reviewed";
 /** 中间可以停下来让一让的一段活；要等的（读主工作区那一份）交出去等 */
@@ -437,6 +456,10 @@ type Work<T = void> = Generator<Promise<boolean> | undefined, T, boolean | undef
 type Found = { name: string; relative: string; info: BigIntStats };
 
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const identityOf = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}/${ino}`;
+/** macOS 上组合字符的两种写法是同一个目录：git 给的是一种，列目录看到的可能是另一种 */
+const directoryKey = (relative: string) =>
+  process.platform === "darwin" ? relative.normalize("NFC") : relative;
 const join = (parent: Place, name: string) =>
   parent.relative ? `${parent.relative}/${name}` : name;
 
@@ -455,11 +478,68 @@ function pinned(dev: bigint, ino: bigint): string | undefined {
   }
 }
 
-/** 记下任务目录现在是哪一个。要在核对里面的内容之前记：核对完它可能整个被换成别的 */
-export function identify(checkout: string): Place {
+/** 不跟随软链；没有这个文件时返回 undefined */
+const lstatSync = (file: string) => userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+
+/** 只问在不在。每删一个文件要问十几次，路径直接拼、不取大整数，省一半时间 */
+const has = (at: string, name: string) =>
+  userFs.lstatSync(`${at}/${name}`, { throwIfNoEntry: false }) !== undefined;
+
+function linkOf(at: string): string | undefined {
+  const info = lstatSync(`${at}/.git`);
+  return info && stampOf(info);
+}
+
+/** 记下任务目录现在是哪一个。要在做任何核对之前记：核对完它可能整个被换成别的 */
+export function identify(checkout: string): Checkout {
   const real = userFs.realpathSync.native(checkout);
   const { dev, ino } = userFs.statSync(real, { bigint: true });
-  return { relative: "", real, dev, ino, at: pinned(dev, ino) ?? real };
+  const at = pinned(dev, ino) ?? real;
+  return { relative: "", real, dev, ino, at, link: linkOf(at) };
+}
+
+/**
+ * 记下 ignored（git 给的忽略路径）里外每个目录现在是哪一个。要在看里面有什么之前记：
+ * 删的时候只进这些目录，看过以后才换上来的一律不碰
+ */
+export async function surveyDirectories(checkout: string, ignored: string[]): Promise<Directories> {
+  const found = new Map<string, string>();
+  const outside = new Set<string>();
+  const inside = new Set<string>();
+  for (const entry of ignored) {
+    const top = entry.replace(/\/$/, "");
+    if (entry.endsWith("/")) inside.add(top);
+    for (let up = path.posix.dirname(top); up !== "."; up = path.posix.dirname(up)) outside.add(up);
+  }
+  /** 记下这一个，返回里面的目录 */
+  const record = async (relative: string, deeper: boolean): Promise<string[]> => {
+    const directory = path.join(checkout, relative);
+    try {
+      const info = await userFsPromises.lstat(directory, { bigint: true });
+      if (!info.isDirectory()) return [];
+      found.set(directoryKey(relative), identityOf(info));
+      if (!deeper) return [];
+      const children = await userFsPromises.readdir(directory, { withFileTypes: true });
+      return children.flatMap((child) => (child.isDirectory() ? `${relative}/${child.name}` : []));
+    } catch (error) {
+      // 正在打包时目录会来来去去。没记下的，删的时候碰到就停
+      if (!["ENOENT", "ENOTDIR"].includes(codeOf(error) ?? "")) throw error;
+      return [];
+    }
+  };
+  for (const [directories, deeper] of [
+    [outside, false],
+    [inside, true],
+  ] as const) {
+    const pending = [...directories];
+    while (pending.length) {
+      const batch = pending.splice(-STAT_CONCURRENCY);
+      const children = await Promise.all(batch.map((relative) => record(relative, deeper)));
+      // 外层和里层的可能都列了出来，不重复走
+      for (const child of children.flat()) if (!inside.has(child)) pending.push(child);
+    }
+  }
+  return found;
 }
 
 /**
@@ -482,26 +562,26 @@ function present(place: Place): boolean {
   }
 }
 
-/** 任务目录还是核对过的那一个，不是就抛 UnexpectedFile */
-export function assertInPlace(root: Place): void {
-  if (!present(root)) throw new UnexpectedFile("");
+/** 任务目录还是核对过的那一个，.git 也没换过，不是就抛 UnexpectedFile */
+export function assertInPlace(root: Checkout): void {
+  if (!present(root) || linkOf(root.at) !== root.link) throw new UnexpectedFile("");
 }
 
 /**
- * 在任务目录里删东西。路径中间哪一层随时可能被换成软链（打包时常把 dist 整个换掉），删掉的就是别处的文件。
- * 所以动每一个文件之前都认一遍它所在的目录，认完立刻同步动手。不切换进程的工作目录：那是整个 Server 共用的。
+ * 在任务目录里删东西。路径中间哪一层随时可能被换成软链或者别的目录（打包时常把 dist 整个换掉），也可能刚刚
+ * 成了一个仓库，删掉的就是别人的文件。所以只进核对之前记下的那些目录，动每一个文件之前再认一遍它所在的目录和
+ * 每一层上级，认完立刻同步动手。不切换进程的工作目录：那是整个 Server 共用的。
  *
  * 删了找不回来的（房主看过的）先放在一边，等能重新生成的都删完、确认它们一个都没变，再一起删。
  */
 class Remover {
   /** 放在一边的：数据库的几个文件算一份 */
   private readonly aside = new Map<string, { parent: Place; base: string }>();
-  /** 看过不是别的仓库的上级目录 */
-  private readonly ordinary = new Set<string>();
 
   constructor(
     private readonly checkout: string,
-    private readonly root: Place,
+    private readonly root: Checkout,
+    private readonly directories: Directories,
     private readonly reviewed: ReviewedFiles,
     private readonly main: Main,
   ) {}
@@ -525,22 +605,16 @@ class Remover {
   }
 
   *remove(entry: string, rule: Rule): Work {
-    let parent = this.root;
+    let parent: Place = this.root;
     const parts = entry.replace(/\/$/, "").split("/");
     const name = parts.pop()!;
     for (const part of parts) {
       const next = this.directory(parent, part);
       if (!next) return;
       parent = next;
-      if (this.ordinary.has(parent.relative)) continue;
-      if (isRepository(this.names(parent))) throw new UnexpectedFile(`${parent.relative}/`);
-      this.ordinary.add(parent.relative);
     }
     if (entry.endsWith("/")) yield* this.removeDirectory(parent, name, rule);
-    else {
-      const database = this.group(parent, databaseName(name)).length > 1;
-      yield* this.removeFile(parent, name, rule, database);
-    }
+    else yield* this.removeFile(parent, name, rule);
   }
 
   /** 放在一边的那些：先全部认一遍，有一个变了就一个都不删；数据库正在写的话，几个文件都还在 */
@@ -591,38 +665,34 @@ class Remover {
     );
     if (isRepository(children.map((child) => child.name)))
       throw new UnexpectedFile(`${directory.relative}/`);
-    const groups = byDatabase(children.map((child) => child.name));
     let emptied = true;
     for (const child of children) {
       yield;
       const removed = child.isDirectory()
         ? yield* this.removeDirectory(directory, child.name, rule)
-        : yield* this.removeFile(
-            directory,
-            child.name,
-            rule,
-            groups.get(databaseName(child.name))!.length > 1,
-          );
+        : yield* this.removeFile(directory, child.name, rule);
       emptied &&= removed;
     }
     return emptied;
   }
 
-  /** database：旁边还有同一个数据库的别的文件，不能只看名字 */
-  private *removeFile(parent: Place, name: string, rule: Rule, database: boolean): Work<boolean> {
+  private *removeFile(parent: Place, name: string, rule: Rule): Work<boolean> {
     const file = this.look(parent, name);
     if (!file) return true;
     if (file.info.isDirectory()) throw new UnexpectedFile(file.relative);
+    const base = databaseName(name);
+    // 旁边还有同一个数据库的别的文件时，不能只看名字。数据库可能刚刚才打开，所以现看，不用列目录时的
+    const alone = () =>
+      databaseFiles(base).every((other) => other === name || !has(parent.at, other));
     if (
       SCREENSHOT_NOISE.has(name) ||
-      (!database &&
-        ((rule === "generated" && regenerable(file.relative)) ||
-          (rule === "screenshots" && file.info.isFile() && disposableScreenshot(file.relative))))
+      (((rule === "generated" && regenerable(file.relative)) ||
+        (rule === "screenshots" && file.info.isFile() && disposableScreenshot(file.relative))) &&
+        alone())
     ) {
       this.unlink(parent, file);
       return true;
     }
-    const base = databaseName(name);
     const key = join(parent, base);
     if (this.aside.has(key)) return false;
     const files = this.group(parent, base);
@@ -653,13 +723,28 @@ class Remover {
 
   /** 这个数据库现在的几个文件；普通文件就是它自己 */
   private group(parent: Place, base: string): Found[] {
-    return [base, ...DATABASE_COMPANIONS.map((suffix) => base + suffix)].flatMap(
-      (name) => this.look(parent, name) ?? [],
-    );
+    return databaseFiles(base).flatMap((name) => this.look(parent, name) ?? []);
+  }
+
+  /**
+   * 所在的目录和每一层上级，现在都不是别的仓库。原地 git init 的话目录还是同一个，只看身份看不出来。
+   * 上级只看 .git，别的几种进目录的时候看过：路径可能很深，每个文件都要看一遍
+   */
+  private assertOrdinary(parent: Place): void {
+    if (
+      parent.parent &&
+      ([...REPOSITORY_NAMES].some((name) => has(parent.at, name)) ||
+        BARE_REPOSITORY.every((name) => has(parent.at, name)))
+    )
+      throw new UnexpectedFile(`${parent.relative}/`);
+    for (let up = parent.parent; up?.parent; up = up.parent)
+      if (has(up.at, ".git")) throw new UnexpectedFile(`${up.relative}/`);
+    if (linkOf(this.root.at) !== this.root.link) throw new UnexpectedFile("");
   }
 
   /** 紧接着 look 调用：所在的目录刚认过 */
   private unlink(parent: Place, { name, info }: Found): void {
+    this.assertOrdinary(parent);
     const file = path.join(parent.at, name);
     try {
       userFs.unlinkSync(file);
@@ -674,12 +759,13 @@ class Remover {
     }
   }
 
-  /** 里面的一个目录。换成了软链的话，里面就是别处的东西 */
+  /** 里面的一个目录。不是核对之前记下的那一个，或者换成了软链的话，里面就是别处的东西 */
   private directory(parent: Place, name: string): Place | undefined {
     const file = this.look(parent, name);
     if (!file) return undefined;
     const { relative, info } = file;
-    if (!info.isDirectory()) throw new UnexpectedFile(relative);
+    if (!info.isDirectory() || this.directories.get(directoryKey(relative)) !== identityOf(info))
+      throw new UnexpectedFile(relative);
     let real: string;
     try {
       real = userFs.realpathSync.native(path.join(parent.real, name));
@@ -689,13 +775,9 @@ class Remover {
     }
     if (path.dirname(real) !== parent.real) throw new UnexpectedFile(relative);
     const { dev, ino } = info;
-    return { relative, real, dev, ino, at: pinned(dev, ino) ?? real };
-  }
-
-  private names(directory: Place): string[] {
-    return present(directory)
-      ? this.attempt(directory, () => userFs.readdirSync(directory.at))
-      : [];
+    const directory = { relative, real, dev, ino, at: pinned(dev, ino) ?? real, parent };
+    this.assertOrdinary(directory);
+    return directory;
   }
 
   private look(parent: Place, name: string): Found | undefined {
@@ -703,9 +785,7 @@ class Remover {
       if (parent === this.root) throw new UnexpectedFile("");
       return undefined;
     }
-    const info = this.attempt(parent, () =>
-      userFs.lstatSync(path.join(parent.at, name), { bigint: true, throwIfNoEntry: false }),
-    );
+    const info = this.attempt(parent, () => lstatSync(path.join(parent.at, name)));
     return info && { name, relative: join(parent, name), info };
   }
 
@@ -725,18 +805,19 @@ class Remover {
 }
 
 /**
- * 逐个删掉忽略文件（ignored 是 git 给的路径，root 是核对之前记下的任务目录）。git 不拦忽略文件，
+ * 逐个删掉忽略文件（ignored 是 git 给的路径，root 和 directories 是核对之前记下的）。git 不拦忽略文件，
  * 整个交给 `git worktree remove`，核对之后才冒出来的 .env 会被一起带走。所以自己删，删每一个之前当场再认一次，
  * 遇到不认识的就停下，抛 UnexpectedFile。不跟随软链，也不会删到任务目录外面（见 Remover）。
  */
 export async function removeIgnored(
   checkout: string,
-  root: Place,
+  root: Checkout,
+  directories: Directories,
   ignored: string[],
   reviewed: ReviewedFiles,
   main: Main,
 ): Promise<void> {
-  const remover = new Remover(checkout, root, reviewed, main);
+  const remover = new Remover(checkout, root, directories, reviewed, main);
   // 里层的先删：外层目录可能只是个容器，除了里面那些忽略文件不该再有别的
   const entries = [...ignored].sort((left, right) => right.length - left.length);
   const sweep = async () => {
