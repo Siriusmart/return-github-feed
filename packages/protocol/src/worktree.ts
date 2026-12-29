@@ -44,13 +44,18 @@ export const managedWorktreeSchema = z.object({
   invocationIds: z.array(z.string().uuid()),
   createdAt: z.string().datetime(),
   phase: z.enum(["creating", "ready", "removing", "error"]),
+  /**
+   * 清理正在删忽略文件，还没让 git 删目录：跟踪的文件一个没动，这时停下（包括 Server 退出）就回到这个阶段。
+   * 之后缺的文件是别人删的，不能当成清理留下的补回去
+   */
+  clearing: z.enum(["ready", "error"]).optional(),
   /** 该登记的 id 已写入当前工作树独有的 Git 管理目录。旧版登记没有此字段。 */
   checkoutMarked: z.literal(true).optional(),
   /** 仅表示房主确认的丢弃在移除目录时失败。允许重新预览和确认，不能自动重试。 */
   discardFailed: z.literal(true).optional(),
   /** 每次动手丢弃时换新。之前打开的确认框和在途请求随之失效，重启后也一样。 */
   discardRevision: z.string().uuid().optional(),
-  /** 仅在通过全部检查、即将执行清理时记录。仅凭 error 或 removing 无法区分创建失败、丢弃和清理中断。 */
+  /** 仅在通过全部检查、即将让 git 删目录时记录。仅凭 error 或 removing 无法区分创建失败、丢弃和清理中断。 */
   pendingRemoval: z
     .object({
       roomId: z.string(),
@@ -175,6 +180,8 @@ export const worktreeDiscardPreviewSchema = z.object({
   confirmation: z.string(),
   /** 提交太多，或者有认不出来的文件名：没能逐个核对是不是已经在主分支上，commits 按全部会丢列 */
   unverified: z.literal(true).optional(),
+  /** 改动在主分支上都出现过，但从来没有在同一个版本里一起出现：没有哪个提交要列，合起来的样子却只在这条分支上 */
+  apart: z.literal(true).optional(),
   /** 改动太多、或含有比不了的二进制文件时没有这一项 */
   unmatched: worktreeUnmatchedSchema.optional(),
   leftovers: worktreeLeftoversSchema.optional(),

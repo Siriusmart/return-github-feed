@@ -35,3 +35,12 @@ export function unquoteName(name: string): string {
 export function foldName(name: string): string {
   return name.normalize("NFD").toUpperCase().toLowerCase().normalize("NFC");
 }
+
+/**
+ * refs/heads/ 后面的分支名，不是分支时没有。macOS、Windows 上写成 refs/HEADS/x 也是分支 x：
+ * git 照样认，worktree list 也原样列出来
+ */
+export function branchName(ref: string | undefined): string | undefined {
+  const [refs, heads, ...name] = ref?.split("/") ?? [];
+  return name.length && foldName(`${refs}/${heads}`) === "refs/heads" ? name.join("/") : undefined;
+}

@@ -101,6 +101,27 @@ function isRepository(names: string[]): boolean {
   return ["head", "objects", "refs"].every((name) => folded.has(name));
 }
 
+/** SQLite、DuckDB 放在数据库旁边的几个文件 */
+const DATABASE_COMPANIONS = ["-wal", "-shm", "-journal", ".wal"];
+
+/** 这个文件属于哪个数据库；不是旁边那几个文件时就是它自己 */
+function databaseName(name: string): string {
+  const suffix = DATABASE_COMPANIONS.find((item) => name.endsWith(item));
+  return suffix ? name.slice(0, -suffix.length) : name;
+}
+
+/** 数据库和它旁边的文件算一份，只留下其中一个等于毁了它。旁边有这些文件的，不管叫什么都当成数据库 */
+function byDatabase(names: string[]): Map<string, string[]> {
+  const groups = new Map<string, string[]>();
+  for (const name of names) {
+    const base = databaseName(name);
+    const group = groups.get(base);
+    if (group) group.push(name);
+    else groups.set(base, [name]);
+  }
+  return groups;
+}
+
 /** 一个文件现在的样子。换成同名、同大小、同修改时间的另一个文件，inode 或 ctime 也会不一样 */
 function stampOf(info: BigIntStats): string {
   return [info.mode, info.size, info.mtimeNs, info.ctimeNs, info.dev, info.ino].join("/");
@@ -138,10 +159,17 @@ async function keptInMain(checkout: string, main: Main, relative: string): Promi
   }
 }
 
-/** 依赖和构建产物里，删了找不回来的文件 */
-async function precious(checkout: string, relative: string, main: Main): Promise<boolean> {
-  if (regenerable(relative)) return false;
-  return !(inDependencies(relative) && (await keptInMain(checkout, main, relative)));
+/** 依赖和构建产物里，删了找不回来的文件。同一个数据库的几个文件，有一个是就都是 */
+async function precious(checkout: string, names: string[], main: Main): Promise<string[]> {
+  const found: string[] = [];
+  for (const group of byDatabase(names).values())
+    for (const relative of group) {
+      if (regenerable(relative)) continue;
+      if (inDependencies(relative) && (await keptInMain(checkout, main, relative))) continue;
+      found.push(...group);
+      break;
+    }
+  return found;
 }
 
 /**
@@ -149,13 +177,11 @@ async function precious(checkout: string, relative: string, main: Main): Promise
  * 别的 Git 仓库，藏在哪一层都要找出来。entries 是 git 给的忽略路径，返回其中要让房主看到的；不跟随软链。
  */
 async function preciousInside(checkout: string, entries: string[], main: Main) {
-  const found: string[] = [];
-  for (const entry of entries) {
+  const isDirectory = (entry: string) => entry.endsWith("/");
+  const single = entries.filter((entry) => !isDirectory(entry));
+  const found = await precious(checkout, single, main);
+  for (const entry of entries.filter(isDirectory)) {
     const top = entry.replace(/\/$/, "");
-    if (!entry.endsWith("/")) {
-      if (await precious(checkout, top, main)) found.push(entry);
-      continue;
-    }
     const inside: string[] = [];
     const pending = [top];
     let scanned = 0;
@@ -178,11 +204,10 @@ async function preciousInside(checkout: string, entries: string[], main: Main) {
           inside.push(`${relative}/`);
           continue;
         }
-        for (const child of children) {
-          const name = `${relative}/${child.name}`;
-          if (child.isDirectory()) pending.push(name);
-          else if (await precious(checkout, name, main)) inside.push(name);
-        }
+        const files: string[] = [];
+        for (const child of children)
+          (child.isDirectory() ? pending : files).push(`${relative}/${child.name}`);
+        inside.push(...(await precious(checkout, files, main)));
       }
     }
     found.push(...(pending.length ? [entry] : inside));
@@ -201,6 +226,63 @@ export function preciousDependencies(
     ignored.filter((entry) => disposableIgnored(entry) && inDependencies(entry)),
     main,
   );
+}
+
+/** `.git` 是文件时，它指着的真正的仓库在哪 */
+async function linkedGitDir(directory: string): Promise<string | undefined> {
+  try {
+    const link = await userFsPromises.readFile(path.join(directory, ".git"), "utf8");
+    if (!link.startsWith("gitdir: ")) return undefined;
+    return await userFsPromises.realpath(path.resolve(directory, link.slice(8).trim()));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 目录里别的 Git 仓库，路径带 `/`。外层跟踪着里面的文件时，git 只逐个列出其余的忽略文件；内外都干净时什么都不列。
+ * 两种都看不出那是另一个仓库，里面的提交会跟着目录一起没了，所以自己走一遍。不跟随软链；
+ * ignored 里整个被忽略的目录另外有地方看，不重复走。登记过的子模块不算，git 自己就不让删，另有说明。
+ */
+export async function nestedRepositories(checkout: string, ignored: string[]): Promise<string[]> {
+  const bare = (entry: string) => entry.replace(/\/$/, "");
+  const skipped = new Set(ignored.filter((entry) => entry.endsWith("/")).map(bare));
+  const listed = new Set(ignored.map((entry) => path.posix.dirname(bare(entry))));
+  const found: string[] = [];
+  const pending = [""];
+  while (pending.length) {
+    const batch = await Promise.all(
+      pending.splice(-STAT_CONCURRENCY).map(async (relative) => ({
+        relative,
+        children: await userFsPromises
+          .readdir(path.join(checkout, relative), { withFileTypes: true })
+          .catch((error: NodeJS.ErrnoException) => {
+            if (!gone(error)) throw error;
+            return [];
+          }),
+      })),
+    );
+    for (const { relative, children } of batch) {
+      const names = children.map((child) => child.name);
+      // 根目录的 .git 是任务目录自己的。整个提交在外层里的裸仓库（测试用的样例）丢不了，有忽略文件的才算
+      if (
+        relative &&
+        (names.some(isRepositoryName) || (listed.has(relative) && isRepository(names)))
+      ) {
+        const own = await linkedGitDir(path.join(checkout, relative));
+        const modules = own && (await linkedGitDir(checkout));
+        if (!modules || !own.startsWith(path.join(modules, "modules") + path.sep))
+          found.push(`${relative}/`);
+        continue;
+      }
+      for (const child of children) {
+        const name = relative ? `${relative}/${child.name}` : child.name;
+        if (child.isDirectory() && !skipped.has(name) && (relative || child.name !== ".git"))
+          pending.push(name);
+      }
+    }
+  }
+  return found;
 }
 
 /**
@@ -343,55 +425,100 @@ const EMPTY_ATTEMPTS = 3;
 /** 一口气最多删多久就让一让：删文件是同步的，别的请求要等它 */
 const SLICE_MS = 8;
 
-/** 任务目录里的一个目录，和看到它时的身份 */
-type Place = { relative: string; dev: bigint; ino: bigint };
+/**
+ * 任务目录里的一个目录，和看到它时的身份。real 是软链都解开以后的位置；
+ * at 是动它里面的文件时用的路径，能认准目录本身的话就不认名字（见 pinned）
+ */
+export type Place = { relative: string; real: string; dev: bigint; ino: bigint; at: string };
 /** 依赖、构建产物和截图按名字认；其余只删房主看过、样子没变的 */
 type Rule = "generated" | "screenshots" | "reviewed";
 /** 中间可以停下来让一让的一段活；要等的（读主工作区那一份）交出去等 */
 type Work<T = void> = Generator<Promise<boolean> | undefined, T, boolean | undefined>;
+type Found = { name: string; relative: string; info: BigIntStats };
 
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
+const join = (parent: Place, name: string) =>
+  parent.relative ? `${parent.relative}/${name}` : name;
 
 /**
- * 在任务目录里删东西。按完整路径删的话，路径中间哪一层随时可能被换成软链（打包时常把 dist 整个换掉），
- * 删掉的就是别处的文件。所以先把进程的工作目录切进要删的那一层，确认还是当初看到的那个目录，再只用文件名操作：
- * 这时外面怎么改名、换软链，动的都还是它。工作目录是整个进程共用的，因此进去以后全是同步操作，出来之前切回去。
+ * macOS 能按设备号和 inode 打开目录：核对完到动手之间，它被改名、原处换成了别的，动的都还是它。
+ * 别的系统和不支持的磁盘没有这种写法，用完整路径
+ */
+function pinned(dev: bigint, ino: bigint): string | undefined {
+  if (process.platform !== "darwin") return undefined;
+  const at = `/.vol/${dev}/${ino}`;
+  try {
+    const info = userFs.statSync(at, { bigint: true });
+    return info.dev === dev && info.ino === ino ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 记下任务目录现在是哪一个。要在核对里面的内容之前记：核对完它可能整个被换成别的 */
+export function identify(checkout: string): Place {
+  const real = userFs.realpathSync.native(checkout);
+  const { dev, ino } = userFs.statSync(real, { bigint: true });
+  return { relative: "", real, dev, ino, at: pinned(dev, ino) ?? real };
+}
+
+/**
+ * 还是当初看到的那个目录，也还在原来的位置。已经没了返回 false；换成了别的目录，或者被挪到外面、
+ * 再用软链指回来的（那是有人要留着它），抛 UnexpectedFile
+ */
+function present(place: Place): boolean {
+  try {
+    const { dev, ino } = userFs.statSync(place.real, { bigint: true });
+    if (
+      dev !== place.dev ||
+      ino !== place.ino ||
+      userFs.realpathSync.native(place.real) !== place.real
+    )
+      throw new UnexpectedFile(place.relative);
+    return true;
+  } catch (error) {
+    if (codeOf(error) === "ENOENT") return false;
+    throw codeOf(error) === "ENOTDIR" ? new UnexpectedFile(place.relative) : error;
+  }
+}
+
+/** 任务目录还是核对过的那一个，不是就抛 UnexpectedFile */
+export function assertInPlace(root: Place): void {
+  if (!present(root)) throw new UnexpectedFile("");
+}
+
+/**
+ * 在任务目录里删东西。路径中间哪一层随时可能被换成软链（打包时常把 dist 整个换掉），删掉的就是别处的文件。
+ * 所以动每一个文件之前都认一遍它所在的目录，认完立刻同步动手。不切换进程的工作目录：那是整个 Server 共用的。
  *
- * Windows 上工作目录的路径不能太长，那里改成每动一个文件之前确认一遍所在的目录。
+ * 删了找不回来的（房主看过的）先放在一边，等能重新生成的都删完、确认它们一个都没变，再一起删。
  */
 class Remover {
-  private readonly root: Place;
-  /** 任务目录真正的位置，软链都解开以后的 */
-  private base: string | undefined;
-  /** 现在在哪个目录里，已经确认过 */
-  private here: Place | undefined;
-  private left = false;
+  /** 放在一边的：数据库的几个文件算一份 */
+  private readonly aside = new Map<string, { parent: Place; base: string }>();
+  /** 看过不是别的仓库的上级目录 */
+  private readonly ordinary = new Set<string>();
 
   constructor(
     private readonly checkout: string,
+    private readonly root: Place,
     private readonly reviewed: ReviewedFiles,
     private readonly main: Main,
-  ) {
-    const { dev, ino } = userFs.statSync(checkout, { bigint: true });
-    this.root = { relative: "", dev, ino };
+  ) {}
+
+  get waiting(): boolean {
+    return this.aside.size > 0;
   }
 
-  async run(work: Work): Promise<void> {
+  async run(work: Work<unknown>): Promise<void> {
     let answer: boolean | undefined;
     for (;;) {
       const until = performance.now() + SLICE_MS;
-      let step: IteratorResult<Promise<boolean> | undefined, void>;
-      const home = workingDirectory();
-      try {
-        do {
-          step = work.next(answer);
-          answer = undefined;
-        } while (!step.done && !step.value && performance.now() < until);
-      } finally {
-        this.here = undefined;
-        if (this.left) returnTo(home ?? path.parse(this.checkout).root);
-        this.left = false;
-      }
+      let step: IteratorResult<Promise<boolean> | undefined, unknown>;
+      do {
+        step = work.next(answer);
+        answer = undefined;
+      } while (!step.done && !step.value && performance.now() < until);
       if (step.done) return;
       answer = await (step.value ?? setImmediate(undefined));
     }
@@ -405,69 +532,143 @@ class Remover {
       const next = this.directory(parent, part);
       if (!next) return;
       parent = next;
+      if (this.ordinary.has(parent.relative)) continue;
+      if (isRepository(this.names(parent))) throw new UnexpectedFile(`${parent.relative}/`);
+      this.ordinary.add(parent.relative);
     }
     if (entry.endsWith("/")) yield* this.removeDirectory(parent, name, rule);
-    else yield* this.removeFile(parent, name, rule);
+    else {
+      const database = this.group(parent, databaseName(name)).length > 1;
+      yield* this.removeFile(parent, name, rule, database);
+    }
   }
 
-  private *removeDirectory(parent: Place, name: string, rule: Rule): Work {
+  /** 放在一边的那些：先全部认一遍，有一个变了就一个都不删；数据库正在写的话，几个文件都还在 */
+  *removeAside(): Work {
+    const groups = [...this.aside.values()];
+    const unchanged = ({ parent, base }: { parent: Place; base: string }) => {
+      const files = this.group(parent, base);
+      const strange = files.find((file) => !this.wasReviewed(file));
+      if (strange) throw new UnexpectedFile(strange.relative);
+      return files;
+    };
+    for (const group of groups) {
+      yield;
+      unchanged(group);
+    }
+    for (const group of groups) {
+      yield;
+      for (const file of unchanged(group)) this.unlink(group.parent, file);
+    }
+    this.aside.clear();
+  }
+
+  /** 删不删得空：里面还有放在一边的，就先留着这个目录 */
+  private *removeDirectory(parent: Place, name: string, rule: Rule): Work<boolean> {
     for (let attempt = 0; attempt < EMPTY_ATTEMPTS; attempt++) {
       const directory = this.directory(parent, name);
-      if (!directory) return;
-      yield* this.empty(directory, rule);
-      if (!this.enter(parent)) return;
+      if (!directory) return true;
+      if (!(yield* this.empty(directory, rule))) return false;
+      if (!present(parent)) return true;
       try {
         // 只删得掉空目录：列完以后又冒出来的会留在里面，再来一遍就看得到
-        return userFs.rmdirSync(this.at(name));
+        userFs.rmdirSync(path.join(parent.at, name));
+        return true;
       } catch (error) {
         const code = codeOf(error);
-        if (code === "ENOENT") return;
+        if (code === "ENOENT") return true;
         if (code === "ENOTDIR") throw new UnexpectedFile(directory.relative);
-        if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+        if (code !== "ENOTEMPTY" && code !== "EEXIST") throw this.readable(error, parent);
       }
     }
     throw new UnexpectedFile(`${join(parent, name)}/`);
   }
 
-  private *empty(directory: Place, rule: Rule): Work {
-    if (!this.enter(directory)) return;
-    const children = userFs.readdirSync(this.at("."), { withFileTypes: true });
+  private *empty(directory: Place, rule: Rule): Work<boolean> {
+    if (!present(directory)) return true;
+    const children = this.attempt(directory, () =>
+      userFs.readdirSync(directory.at, { withFileTypes: true }),
+    );
     if (isRepository(children.map((child) => child.name)))
       throw new UnexpectedFile(`${directory.relative}/`);
+    const groups = byDatabase(children.map((child) => child.name));
+    let emptied = true;
     for (const child of children) {
       yield;
-      if (child.isDirectory()) yield* this.removeDirectory(directory, child.name, rule);
-      else yield* this.removeFile(directory, child.name, rule);
+      const removed = child.isDirectory()
+        ? yield* this.removeDirectory(directory, child.name, rule)
+        : yield* this.removeFile(
+            directory,
+            child.name,
+            rule,
+            groups.get(databaseName(child.name))!.length > 1,
+          );
+      emptied &&= removed;
     }
+    return emptied;
   }
 
-  private *removeFile(parent: Place, name: string, rule: Rule): Work {
-    const relative = join(parent, name);
-    const looks = this.look(parent, name);
-    if (!looks) return;
-    if (looks.isDirectory()) throw new UnexpectedFile(relative);
-    const byName =
+  /** database：旁边还有同一个数据库的别的文件，不能只看名字 */
+  private *removeFile(parent: Place, name: string, rule: Rule, database: boolean): Work<boolean> {
+    const file = this.look(parent, name);
+    if (!file) return true;
+    if (file.info.isDirectory()) throw new UnexpectedFile(file.relative);
+    if (
       SCREENSHOT_NOISE.has(name) ||
-      (rule === "generated" && regenerable(relative)) ||
-      (rule === "screenshots" && looks.isFile() && disposableScreenshot(relative));
-    const stamp = stampOf(looks);
-    if (!byName && this.reviewed.get(relative) !== stamp) {
-      const copied =
-        rule === "generated" &&
-        inDependencies(relative) &&
-        (yield keptInMain(this.checkout, this.main, relative));
-      // 等的时候可能又变了，那就不是刚才比过的那一份
-      const now = copied && this.look(parent, name);
-      if (!now || stampOf(now) !== stamp) throw new UnexpectedFile(relative);
+      (!database &&
+        ((rule === "generated" && regenerable(file.relative)) ||
+          (rule === "screenshots" && file.info.isFile() && disposableScreenshot(file.relative))))
+    ) {
+      this.unlink(parent, file);
+      return true;
     }
-    const file = this.at(name);
+    const base = databaseName(name);
+    const key = join(parent, base);
+    if (this.aside.has(key)) return false;
+    const files = this.group(parent, base);
+    const strange = files.find((item) => !this.wasReviewed(item));
+    if (!strange) {
+      this.aside.set(key, { parent, base });
+      return false;
+    }
+    for (const { relative } of files)
+      if (
+        rule !== "generated" ||
+        !inDependencies(relative) ||
+        !(yield keptInMain(this.checkout, this.main, relative))
+      )
+        throw new UnexpectedFile(strange.relative);
+    // 等的时候可能又变了，那就不是刚才比过的那一份
+    const now = this.group(parent, base);
+    const stamps = (list: Found[]) => list.map((item) => `${item.name}\0${stampOf(item.info)}`);
+    if (stamps(now).join("\n") !== stamps(files).join("\n"))
+      throw new UnexpectedFile(strange.relative);
+    for (const item of now) this.unlink(parent, item);
+    return true;
+  }
+
+  private wasReviewed({ relative, info }: Found): boolean {
+    return this.reviewed.get(relative) === stampOf(info);
+  }
+
+  /** 这个数据库现在的几个文件；普通文件就是它自己 */
+  private group(parent: Place, base: string): Found[] {
+    return [base, ...DATABASE_COMPANIONS.map((suffix) => base + suffix)].flatMap(
+      (name) => this.look(parent, name) ?? [],
+    );
+  }
+
+  /** 紧接着 look 调用：所在的目录刚认过 */
+  private unlink(parent: Place, { name, info }: Found): void {
+    const file = path.join(parent.at, name);
     try {
       userFs.unlinkSync(file);
     } catch (error) {
       if (codeOf(error) === "ENOENT") return;
       // Windows 删不掉只读文件，目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身
-      if (process.platform !== "win32" || codeOf(error) !== "EPERM") throw error;
-      if (looks.isSymbolicLink()) return userFs.rmdirSync(file);
+      if (process.platform !== "win32" || codeOf(error) !== "EPERM")
+        throw this.readable(error, parent);
+      if (info.isSymbolicLink()) return userFs.rmdirSync(file);
       userFs.chmodSync(file, 0o666);
       userFs.unlinkSync(file);
     }
@@ -475,93 +676,82 @@ class Remover {
 
   /** 里面的一个目录。换成了软链的话，里面就是别处的东西 */
   private directory(parent: Place, name: string): Place | undefined {
-    const info = this.look(parent, name);
-    if (!info) return undefined;
-    const relative = join(parent, name);
+    const file = this.look(parent, name);
+    if (!file) return undefined;
+    const { relative, info } = file;
     if (!info.isDirectory()) throw new UnexpectedFile(relative);
-    return { relative, dev: info.dev, ino: info.ino };
-  }
-
-  private look(parent: Place, name: string): BigIntStats | undefined {
-    if (!this.enter(parent)) return undefined;
-    return userFs.lstatSync(this.at(name), { bigint: true, throwIfNoEntry: false });
-  }
-
-  /**
-   * 走进这个目录。已经没了返回 false；同一个路径上换成了别的目录就停下。还是那个目录，但被挪到外面、
-   * 再用软链指回来的，也停下：那是有人要留着它
-   */
-  private enter(directory: Place): boolean {
-    if (this.here === directory && pinned) return true;
-    this.here = undefined;
-    const absolute = path.join(this.checkout, directory.relative);
+    let real: string;
     try {
-      if (pinned) {
-        process.chdir(absolute);
-        this.left = true;
-      }
-      const { dev, ino } = userFs.statSync(pinned ? "." : absolute, { bigint: true });
-      const real = pinned ? process.cwd() : userFs.realpathSync.native(absolute);
-      if (directory === this.root) this.base ??= real;
-      if (
-        dev !== directory.dev ||
-        ino !== directory.ino ||
-        real !== path.join(this.base!, directory.relative)
-      )
-        throw new UnexpectedFile(directory.relative);
+      real = userFs.realpathSync.native(path.join(parent.real, name));
     } catch (error) {
-      if (codeOf(error) === "ENOENT") return false;
-      throw codeOf(error) === "ENOTDIR" ? new UnexpectedFile(directory.relative) : error;
+      if (codeOf(error) === "ENOENT") return undefined;
+      throw error;
     }
-    this.here = directory;
-    return true;
+    if (path.dirname(real) !== parent.real) throw new UnexpectedFile(relative);
+    const { dev, ino } = info;
+    return { relative, real, dev, ino, at: pinned(dev, ino) ?? real };
   }
 
-  private at(name: string): string {
-    return pinned ? name : path.join(this.checkout, this.here!.relative, name);
+  private names(directory: Place): string[] {
+    return present(directory)
+      ? this.attempt(directory, () => userFs.readdirSync(directory.at))
+      : [];
   }
-}
 
-const pinned = process.platform !== "win32";
-const join = (parent: Place, name: string) =>
-  parent.relative ? `${parent.relative}/${name}` : name;
-
-/** 启动 Server 的那个目录可能已经被删了 */
-function workingDirectory(): string | undefined {
-  try {
-    return process.cwd();
-  } catch {
-    return undefined;
+  private look(parent: Place, name: string): Found | undefined {
+    if (!present(parent)) {
+      if (parent === this.root) throw new UnexpectedFile("");
+      return undefined;
+    }
+    const info = this.attempt(parent, () =>
+      userFs.lstatSync(path.join(parent.at, name), { bigint: true, throwIfNoEntry: false }),
+    );
+    return info && { name, relative: join(parent, name), info };
   }
-}
 
-function returnTo(home: string): void {
-  try {
-    process.chdir(home);
-  } catch {
-    process.chdir(path.parse(home).root);
+  private attempt<T>(place: Place, action: () => T): T {
+    try {
+      return action();
+    } catch (error) {
+      throw this.readable(error, place);
+    }
+  }
+
+  /** 报错里写平常的路径，不写按 inode 打开的那种 */
+  private readable(error: unknown, { at, real }: Place): unknown {
+    if (error instanceof Error) error.message = error.message.replaceAll(at, real);
+    return error;
   }
 }
 
 /**
- * 逐个删掉忽略文件（ignored 是 git 给的路径）。git 不拦忽略文件，整个交给 `git worktree remove`，
- * 核对之后才冒出来的 .env 会被一起带走。所以自己删，删每一个之前当场再认一次，遇到不认识的就停下，
- * 抛 UnexpectedFile。不跟随软链，也不会删到任务目录外面（见 Remover）。
+ * 逐个删掉忽略文件（ignored 是 git 给的路径，root 是核对之前记下的任务目录）。git 不拦忽略文件，
+ * 整个交给 `git worktree remove`，核对之后才冒出来的 .env 会被一起带走。所以自己删，删每一个之前当场再认一次，
+ * 遇到不认识的就停下，抛 UnexpectedFile。不跟随软链，也不会删到任务目录外面（见 Remover）。
  */
 export async function removeIgnored(
   checkout: string,
+  root: Place,
   ignored: string[],
   reviewed: ReviewedFiles,
   main: Main,
 ): Promise<void> {
-  const remover = new Remover(checkout, reviewed, main);
+  const remover = new Remover(checkout, root, reviewed, main);
   // 里层的先删：外层目录可能只是个容器，除了里面那些忽略文件不该再有别的
-  for (const entry of [...ignored].sort((left, right) => right.length - left.length)) {
-    const rule = disposableIgnored(entry)
-      ? "generated"
-      : entry === SCREENSHOT_DIRECTORY
-        ? "screenshots"
-        : "reviewed";
-    await remover.run(remover.remove(entry, rule));
-  }
+  const entries = [...ignored].sort((left, right) => right.length - left.length);
+  const sweep = async () => {
+    for (const entry of entries) {
+      const rule = disposableIgnored(entry)
+        ? "generated"
+        : entry === SCREENSHOT_DIRECTORY
+          ? "screenshots"
+          : "reviewed";
+      await remover.run(remover.remove(entry, rule));
+    }
+  };
+  await sweep();
+  if (!remover.waiting) return;
+  await remover.run(remover.removeAside());
+  // 再来一遍，收掉它们待过的目录。这时还剩下看过的文件，就是刚刚又放回来的，留给随后的核对去发现
+  await sweep();
 }

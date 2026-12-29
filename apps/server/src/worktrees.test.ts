@@ -1359,56 +1359,80 @@ describe("managed worktrees", () => {
       ).resolves.toMatchObject({ removed: true, branchDeleted: false });
     });
 
-    it.each(["marked", "legacy"])(
-      "requires owner confirmation again after a failed discard (%s)",
-      async (mode) => {
-        const { worktree: w } = await create();
-        await change(w);
-        if (mode === "legacy") await legacyRegistration(w);
-        const discard = async ({ headCommit, confirmation }: WorktreeDiscardPreview) => {
-          const [status] = await manager.list(repo, { fresh: true });
-          return manager.discard(repo, {
-            path: w.path,
-            by: "Alice",
-            expected: status!.worktree,
-            expectedCommit: headCommit,
-            confirmation,
-            legacyCheckout: status!.legacyCheckout,
-          });
-        };
-        const internals = manager as unknown as { save: (record: ManagedWorktree) => void };
-        const save = internals.save.bind(manager);
-        const file = path.join(w.path, "late.txt");
-        const spy = vi.spyOn(internals, "save").mockImplementation((record) => {
-          save(record);
-          if (record.phase === "removing") writeFileSync(file, "keep");
+    /** git 已经开始删目录，删掉一个文件就被结束了（超时、Server 退出） */
+    function killedHalfWay(w: ManagedWorktree) {
+      const internals = manager as unknown as {
+        removeCheckout: (...args: unknown[]) => Promise<void>;
+      };
+      return vi.spyOn(internals, "removeCheckout").mockImplementation(async (...args) => {
+        (args[5] as () => void)();
+        rmSync(path.join(w.path, "first.txt"));
+        throw new Error("killed");
+      });
+    }
+
+    it.each([
+      ["marked", "before Git starts"],
+      ["legacy", "before Git starts"],
+      ["marked", "half way"],
+    ])("requires owner confirmation again after a failed discard (%s, %s)", async (mode, when) => {
+      const { worktree: w } = await create();
+      await change(w);
+      const killed = when === "half way" ? killedHalfWay(w) : undefined;
+      if (mode === "legacy") await legacyRegistration(w);
+      const discard = async ({ headCommit, confirmation }: WorktreeDiscardPreview) => {
+        const [status] = await manager.list(repo, { fresh: true });
+        return manager.discard(repo, {
+          path: w.path,
+          by: "Alice",
+          expected: status!.worktree,
+          expectedCommit: headCommit,
+          confirmation,
+          legacyCheckout: status!.legacyCheckout,
         });
-        const original = await manager.discardPreview(repo, w.path);
-        await expect(discard(original)).rejects.toMatchObject({
-          code: "WORKTREE_UNSAFE",
-          message: expect.stringContaining(file),
-        });
-        spy.mockRestore();
-        manager = new WorktreeManager({ database, activeInvocations: () => active });
-        expect((await manager.list(repo))[0]?.discardable).toBe(false);
+      };
+      const internals = manager as unknown as { save: (record: ManagedWorktree) => void };
+      const save = internals.save.bind(manager);
+      const file = path.join(w.path, "late.txt");
+      const spy = vi.spyOn(internals, "save").mockImplementation((record) => {
+        save(record);
+        if (record.phase === "removing" && !killed) writeFileSync(file, "keep");
+      });
+      const original = await manager.discardPreview(repo, w.path);
+      await expect(discard(original)).rejects.toMatchObject(
+        killed
+          ? { message: "killed" }
+          : { code: "WORKTREE_UNSAFE", message: expect.stringContaining(file) },
+      );
+      spy.mockRestore();
+      manager = new WorktreeManager({ database, activeInvocations: () => active });
+      expect((await manager.list(repo))[0]?.discardable).toBe(false);
+      if (killed) {
+        killed.mockRestore();
+        await git(w.path, "checkout", "--", ".");
+      } else {
         expect(readFileSync(file, "utf8")).toBe("keep");
         rmSync(file);
-        await change(w, "late-commit.txt");
-        await manager.scan();
-        expect(manager.allRecords()[0]?.phase).toBe("error");
-        expect(manager.allRecords()[0]?.pendingRemoval).toBeUndefined();
-        expect((await manager.list(repo, { fresh: true }))[0]?.discardable).toBe(true);
-        await expect(discard(original)).rejects.toMatchObject({
-          code: "WORKTREE_UNSAFE",
-        });
-        const next = await manager.discardPreview(repo, w.path);
-        active = ["task"];
-        await expect(discard(next)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
-        active = [];
-        expect(existsSync(w.path)).toBe(true);
-        await expect(discard(next)).resolves.toMatchObject({ removed: true });
-      },
-    );
+      }
+      await change(w, "late-commit.txt");
+      await manager.scan();
+      // git 还没动手就停下的，目录是好的；删到一半的要房主重新确认
+      const [stopped] = manager.allRecords();
+      expect(stopped).toMatchObject(
+        killed ? { phase: "error", discardFailed: true } : { phase: "ready" },
+      );
+      expect(manager.allRecords()[0]?.pendingRemoval).toBeUndefined();
+      expect((await manager.list(repo, { fresh: true }))[0]?.discardable).toBe(true);
+      await expect(discard(original)).rejects.toMatchObject({
+        code: "WORKTREE_UNSAFE",
+      });
+      const next = await manager.discardPreview(repo, w.path);
+      active = ["task"];
+      await expect(discard(next)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      active = [];
+      expect(existsSync(w.path)).toBe(true);
+      await expect(discard(next)).resolves.toMatchObject({ removed: true });
+    });
 
     it("never offers a discard retry for an unexplained error or an interrupted cleanup", async () => {
       const { worktree: w } = await create();
@@ -2354,16 +2378,15 @@ describe("managed worktrees", () => {
 
     it("honors a disabled switch, room workspace and keep-branch choice after git removal fails", async () => {
       const w = await merged();
-      const file = path.join(w.path, "just-created");
-      const internals = manager as unknown as { save: (record: ManagedWorktree) => void };
-      const save = internals.save.bind(manager);
-      const spy = vi.spyOn(internals, "save").mockImplementation((record) => {
-        save(record);
-        if (record.phase === "removing") writeFileSync(file, "untracked");
+      const killed = killedHalfWay(w);
+      await expect(manager.remove(repo, { path: w.path, deleteBranch: false })).rejects.toThrow(
+        "killed",
+      );
+      killed.mockRestore();
+      expect(manager.allRecords()[0]).toMatchObject({
+        phase: "error",
+        pendingRemoval: { deleteBranch: false },
       });
-      await expect(manager.remove(repo, { path: w.path, deleteBranch: false })).rejects.toThrow();
-      spy.mockRestore();
-      rmSync(file);
       manager = new WorktreeManager({ database, activeInvocations: () => [] });
       manager.setAutoCleanup("general", false);
       await manager.scan();
