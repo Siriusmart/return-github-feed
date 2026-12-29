@@ -9,7 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { ChatMessage, Participant } from "@superhive/protocol";
-import { plainPreview } from "./activity";
+import { ChatBody } from "./agent-room-chat-body";
 import { automaticLook } from "./agent-room-looks";
 import { DeskPortrait } from "./agent-room-members";
 import { AppDialog } from "./app-dialog";
@@ -18,7 +18,6 @@ import { AvatarGlyph, avatarHueStyle } from "./avatar";
 import { Button, IconButton } from "./button";
 import { returnFocus } from "./focus-return";
 import { getLocale, t } from "./i18n";
-import { stripLeadingQuote } from "./message-quote";
 import { messageTimeLabel, useTimeOptions } from "./message-time";
 import { Pressable } from "./pressable";
 import { isUnknownMessageKind } from "./remote-content";
@@ -91,7 +90,7 @@ export function useStudioChat(scope: string) {
 }
 
 type Scope = { roomId: string; sessionId?: string; messages: readonly ChatMessage[] };
-// 只摘要当前话题已加载的公开发言，不另拉历史，不把系统代发、工具放行等当作成员聊天。
+// 只展示当前话题已加载的公开发言，不另拉历史，不把系统代发、工具放行等当作成员聊天。
 export function chatWindow({ roomId, sessionId, messages }: Scope) {
   const rows: ChatMessage[] = [];
   for (let i = messages.length - 1; i >= 0 && rows.length < 60; i--) {
@@ -113,13 +112,6 @@ type Props = Scope & {
   onLocate: (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => void;
   chat: ReturnType<typeof useStudioChat>;
 };
-
-function preview(m: ChatMessage) {
-  const raw = stripLeadingQuote(messageBodyContent(m));
-  const body = plainPreview(raw.slice(0, 1200)).replace(/\s+/g, " ").trim();
-  if (body) return body.length > 220 ? body.slice(0, 220) + "…" : body;
-  return m.attachments?.[0]?.name || (m.attachmentsCleared ? t("附件") : t("查看消息"));
-}
 
 type ItemProps = {
   message: ChatMessage;
@@ -169,15 +161,36 @@ const ChatItem = memo(function ChatItem({
           <time dateTime={m.createdAt}>{stamp}</time>
         </span>
         <span className="studio-chat-text" dir="auto">
-          <span>
-            {Boolean(m.attachments?.length) && <Icon name="paperclip" size={13} />}
-            {text}
-          </span>
+          {text && <ChatBody text={text} />}
+          {m.attachments?.map((file) => (
+            <span key={file.id} className="studio-chat-file">
+              <Icon name="paperclip" size={13} />
+              {file.name}
+            </span>
+          ))}
+          {!text && !m.attachments?.length && (m.attachmentsCleared ? t("附件") : t("查看消息"))}
         </span>
       </span>
     </Pressable>
   );
 });
+
+// 留出列表两端渐隐区，供键盘翻页、定位和新消息跟随共用。
+function measureRow(list: HTMLElement, row: Element) {
+  const area = list.getBoundingClientRect();
+  const rect = row.getBoundingClientRect();
+  const inset = parseFloat(getComputedStyle(list).paddingBottom) || 0;
+  const height = area.height - 2 * inset;
+  const end = rect.bottom - area.bottom + inset;
+  return {
+    start: rect.top - area.top - inset,
+    end,
+    height,
+    tall: rect.height > height,
+    // 跨屏发言至少留出末尾两三行，避免仍可按回车的焦点行完全离开视口。
+    tailGap: height + end - Math.min(72, height),
+  };
+}
 
 // 记住正在读的那一行。历史补页、撤回和满窗换行不应把人拉回末尾。
 function useChatScroll(rows: readonly ChatMessage[]) {
@@ -220,10 +233,12 @@ function useChatScroll(rows: readonly ChatMessage[]) {
         el.scrollTop = el.scrollHeight;
         // 连续来信不能把仍可用回车打开的焦点行推到视口上方。
         const focused = document.activeElement;
-        if (focused?.parentElement === el) {
-          const gap = focused.getBoundingClientRect().top - el.getBoundingClientRect().top;
-          if (gap < 0) {
-            el.scrollTop += gap - 8;
+        if (focused?.parentElement === el && focused !== el.lastElementChild) {
+          // 放不下一整条时只保留尾部两三行，让下一条短消息仍能跟进来。
+          const { start, tailGap, tall } = measureRow(el, focused);
+          const gap = tall ? tailGap : start;
+          if (gap < -0.5) {
+            el.scrollTop += gap;
             remember();
           }
         }
@@ -264,7 +279,7 @@ function ChatFeed({
     () =>
       rows.map((m) => ({
         message: m,
-        text: preview(m),
+        text: messageBodyContent(m).trimEnd(),
         stamp: messageTimeLabel(m.createdAt, options),
       })),
     [rows, options, locale],
@@ -314,36 +329,42 @@ function ChatFeed({
     },
     [onLocate],
   );
-  function focus(index: number) {
+  function focus(index: number, key: string) {
     const el = list.current;
     const row = el?.children[index] as HTMLElement | undefined;
     if (!el || !row) return;
     row.focus({ preventScroll: true });
-    // 末行可见时底下还可能有留白。键盘和「回到最新消息」都要明确恢复跟随。
-    if (index === rows.length - 1) return follow();
-    const area = el.getBoundingClientRect(),
-      rect = row.getBoundingClientRect();
-    // 焦点短线在行底，避开列表底部渐隐区。
-    const bottom = area.bottom - (parseFloat(getComputedStyle(el).paddingBottom) || 0);
-    if (rect.top < area.top) el.scrollTop += rect.top - area.top;
-    else if (rect.bottom > bottom) el.scrollTop += rect.bottom - bottom;
+    if (key === "End") return follow();
+    const { start, end, tailGap, tall } = measureRow(el, row);
+    if (key === "Home") el.scrollTop = 0;
+    else if (tall) {
+      // 往下读从开头进入，往上读时若末段已经可见则保留当前位置。
+      if (key === "ArrowDown") el.scrollTop += start;
+      else if (end > 0 || tailGap < 0) el.scrollTop += end;
+    } else if (index === rows.length - 1) follow();
+    else if (start < 0) el.scrollTop += start;
+    else if (end > 0) el.scrollTop += end;
   }
   function navigate(e: KeyboardEvent<HTMLDivElement>) {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const current = rows.findIndex((m) => m.id === (e.target as HTMLElement).dataset.messageId);
-    const index =
-      e.key === "Home"
-        ? 0
-        : e.key === "End"
-          ? rows.length - 1
-          : e.key === "ArrowUp"
-            ? current - 1
-            : e.key === "ArrowDown"
-              ? Math.min(current + 1, rows.length - 1)
-              : undefined;
-    if (index === undefined) return;
+    // 先在超长消息内翻页，相邻两屏留出几行重叠，读完再切换到下一条。
+    if (!["Home", "End", "ArrowDown", "ArrowUp"].includes(e.key)) return;
     e.preventDefault();
-    focus(index);
+    if (e.key === "Home") return focus(0, "Home");
+    if (e.key === "End") return focus(rows.length - 1, "End");
+    const step = e.key === "ArrowDown" ? 1 : -1;
+    if (current >= 0) {
+      const el = e.currentTarget;
+      const { start, end, height, tall } = measureRow(el, el.children[current]!);
+      const remaining = step > 0 ? end : -start;
+      if (tall && remaining > 0.5) {
+        el.scrollTop += step * Math.min(remaining, height * 0.8);
+        return;
+      }
+    }
+    if (current + step === rows.length) return follow();
+    focus(current + step, e.key);
   }
   const count = reading === undefined ? 0 : rows.filter((m) => m.seq > reading).length;
   return (
@@ -386,7 +407,7 @@ function ChatFeed({
           onBlur={(e) => {
             if (e.target.isConnected) focused.current = null;
           }}
-          onClick={() => focus(rows.length - 1)}
+          onClick={() => focus(rows.length - 1, "End")}
         >
           {count ? t("↓ {0} 条新消息", { 0: count }) : t("回到最新消息")}
         </Button>

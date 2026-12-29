@@ -103,6 +103,77 @@ describe("工作室房间对话", () => {
     expect(result[0]?.seq).toBe(31);
     expect(result.at(-1)?.seq).toBe(149);
   });
+  it.each([1440, 390])("%i 宽的房间对话直接显示完整正文和代码，整条仍能定位原文", (width) => {
+    size(width);
+    const locate = vi.fn<Locate>();
+    const content = [
+      "> #1 · Alice",
+      "> 请保留引用",
+      "",
+      "**排期**",
+      "",
+      "- 选址",
+      "- 布展",
+      "",
+      "```js",
+      "const answer = 42;",
+      "```",
+      "",
+      "很长的消息".repeat(300) + "正文末句🐝",
+    ].join("\n");
+    const mine = "人类发言".repeat(330) + "自己的末句";
+    render(
+      <Room
+        onLocate={locate}
+        messages={[
+          msg(2, { content }),
+          msg(3, { content: mine, senderType: "human", senderName: "Alice" }),
+        ]}
+      />,
+    );
+    if (width < 960) fireEvent.click(screen.getByRole("button"));
+    const row = document.querySelector('[data-message-id="m2"]')!;
+    expect(row.textContent).toContain("请保留引用");
+    expect(row.querySelector("strong")?.textContent).toBe("排期");
+    expect(row.querySelector("code")?.textContent).toContain("const answer = 42;");
+    expect(row.textContent).toContain("正文末句🐝");
+    expect(document.querySelector("[data-self]")?.textContent).toContain(mine);
+    fireEvent.click(row.querySelector("code")!);
+    expect(locate).toHaveBeenCalledTimes(1);
+    expect(locate.mock.calls[0]![0]).toEqual({ messageId: "m2", messageSeq: 2 });
+  });
+  it("保留表格、勾选状态和每个附件名，不加载外链或嵌套交互控件", () => {
+    size();
+    const files = ["排期.pdf", "图纸.png"].map((name, i) => ({
+      id: "file-" + i,
+      name,
+      kind: "file" as const,
+      size: 4096,
+      mime: "application/octet-stream",
+      sha256: "0".repeat(64),
+    }));
+    const content =
+      "|位置|数量|\n|---|---|\n|入口|12|\n\n- [x] 完成\n- [ ] 待办\n\n[说明](https://example.org) ![样张](https://example.org/test.png)";
+    const { container } = render(<Room messages={[msg(1, { content, attachments: files })]} />);
+    const row = container.querySelector(".studio-chat-item")!;
+    for (const fragment of ["入口", "12", "☑", "☐", "说明", "样张", "排期.pdf", "图纸.png"])
+      expect(row.textContent).toContain(fragment);
+    expect(row.querySelector("a,button,input,img,iframe,video,[tabindex]")).toBeNull();
+  });
+  it("单独发的引用定义保留原文，宽表逐行显示字段和值", () => {
+    size();
+    const link = "[说明]: https://example.org";
+    const note = "[^1]: 仅有脚注";
+    const table =
+      "|地点|时间|风向|温度|状态|\n|---|---|---|---|---|\n|码头|早|南|18|晴|\n|灯塔|晚|北|16|阴|";
+    const { container } = render(
+      <Room messages={[link, note, table].map((content, i) => msg(i + 1, { content }))} />,
+    );
+    const bodies = container.querySelectorAll(".studio-chat-text");
+    expect(bodies[0]?.textContent).toBe(link);
+    expect(bodies[1]?.textContent).toBe(note);
+    expect(bodies[2]?.textContent).toMatch(/地点 码头.*状态 晴.*地点 灯塔.*状态 阴/s);
+  });
   it("按场地尺寸切换，不会自动弹窗或丢失焦点，手动收起后重进仍收起", () => {
     const resize = size(960, 350);
     const view = render(<Room messages={[msg(2)]} />);
@@ -150,6 +221,53 @@ describe("工作室房间对话", () => {
     view.rerender(<Room messages={[]} />);
     expect(document.activeElement).toBe(dialog.querySelector(".app-dialog-close"));
     expect(dialog.querySelector(".studio-chat-empty")).toBeTruthy();
+  });
+  it("单条跨屏时上下键能读到中段和两端，读到末尾后仍能看到下一条短消息", () => {
+    size();
+    const article = msg(1, { content: "第一屏\n\n第二屏\n\n第三屏" });
+    const view = render(<Room messages={[article]} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const first = list.firstElementChild as HTMLElement;
+    const height = list.clientHeight;
+    let top = 0;
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => 3 * height + 80 * (list.childElementCount - 1) },
+      scrollTop: {
+        get: () => top,
+        set: (v: number) => {
+          top = Math.max(0, Math.min(v, list.scrollHeight - height));
+        },
+      },
+    });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, height));
+    vi.spyOn(first, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, -top, 300, 3 * height),
+    );
+    const key = (key: string) => {
+      fireEvent.keyDown(document.activeElement!, { key });
+      fireEvent.scroll(list);
+    };
+    act(() => first.focus());
+    key("End");
+    expect(top).toBe(2 * height);
+    key("ArrowUp");
+    expect(top).toBeGreaterThan(height);
+    expect(top).toBeLessThan(2 * height);
+    key("Home");
+    expect(top).toBe(0);
+    key("ArrowDown");
+    expect(top).toBeGreaterThan(0);
+    expect(top).toBeLessThan(height);
+    key("End");
+    view.rerender(<Room messages={[article, msg(2)]} />);
+    expect(top).toBe(2 * height + 80);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
+    expect(document.activeElement).toBe(first);
+    key("ArrowDown");
+    expect(document.activeElement).toBe(list.lastElementChild);
+    key("ArrowUp");
+    expect(document.activeElement).toBe(first);
+    expect(top).toBe(2 * height + 80);
   });
   it.each(["End", "ArrowDown"])("用 %s 到末条时清掉提示并跟随下一条消息", (key) => {
     size();
