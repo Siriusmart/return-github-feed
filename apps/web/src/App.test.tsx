@@ -2759,6 +2759,45 @@ describe("App mention autocomplete", () => {
     },
   );
 
+  it.each([false, true])(
+    "归档途中关掉弹窗，完成后仍离开这个房间（已经去了别的房间：%s）",
+    async (moved) => {
+      const { user, socket } = await renderWorktreeSettings();
+      // jsdom 没有 scrollTo：切房恢复滚动位置时会调它
+      document.querySelector<HTMLElement>(".message-list")!.scrollTo = vi.fn();
+      act(() => socket.serverEvent({ type: "rooms.changed", room: roomSummary("docs") }));
+      const roomsPanel = screen.getByLabelText("房间列表");
+      await user.click(within(roomsPanel).getByText("# frontend"));
+      await waitFor(() => expect(location.hash).toBe("#frontend"));
+      await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+      const original = globalThis.fetch;
+      let finish!: (response: Response) => void;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/rooms/frontend") && init?.method === "PATCH"
+          ? new Promise<Response>((resolve) => (finish = resolve))
+          : original(input, init),
+      );
+      await user.click(within(dialog).getByRole("button", { name: "归档房间" }));
+      await user.click(within(dialog).getByRole("button", { name: "确认归档" }));
+      await waitFor(() => expect(finish).toBeTypeOf("function"));
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(dialog.isConnected).toBe(false));
+      if (moved) {
+        await user.click(within(roomsPanel).getByText("# docs"));
+        await waitFor(() => expect(location.hash).toBe("#docs"));
+      }
+      await act(async () =>
+        finish(
+          jsonResponse({
+            room: roomSummary("frontend", { archivedAt: "2026-12-29T00:00:00.000Z" }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(location.hash).toBe(moved ? "#docs" : "#general"));
+    },
+  );
+
   it.each([200, 409])("旧表单保存迟到的 %s 回执不关闭或禁用新房间草稿", async (status) => {
     const { user, socket } = await renderWorktreeSettings();
     const open = async () => {

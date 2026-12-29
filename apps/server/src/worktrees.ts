@@ -165,7 +165,15 @@ export type WorktreeCleanupBatch = {
   ownerName: string;
   automatic: boolean;
   state: "available" | "queued" | "running" | "completed" | "expired";
-  items: Array<{ id: string; repo: string; path: string; branch: string; headCommit: string }>;
+  items: Array<{
+    id: string;
+    repo: string;
+    path: string;
+    branch: string;
+    headCommit: string;
+    /** 临时故障一直没好，已经报告过保留。之后静默重试，清掉了才再通知 */
+    retained?: true;
+  }>;
   results?: Array<{ path: string; removed: boolean; branchDeleted?: boolean; error?: string }>;
 };
 
@@ -179,6 +187,14 @@ function successfulRemoval(path: string, result: RemovalResult) {
     ...(result.branchError ? { error: result.branchError } : {}),
   };
 }
+
+/** 临时读取失败时会出现的错误码。仓库、目录和分支都还没动过 */
+const UNCERTAIN_CODES = new Set([
+  "WORKTREE_GIT_FAILED",
+  "WORKTREE_GIT_LIMIT",
+  "WORKTREE_IDENTITY",
+  "WORKTREE_REPOSITORY_INVALID",
+]);
 
 /** 单条 git 命令的时限：建、删任务目录这类写操作在大仓库上可能要十几秒 */
 const GIT_TIMEOUT_MS = 20_000;
@@ -446,7 +462,7 @@ async function withVerifiedTarget<T>(
   const unsafe = () =>
     new TargetUnavailable(
       "WORKTREE_UNSAFE",
-      serverText("error.worktree.unsafe", { path: record.path }),
+      serverText("error.worktree.targetBusy", { path: record.path, branch: record.target }),
     );
   if (record.target.includes("\0") || !/^[0-9a-f]+$/.test(target)) throw unsafe();
   const child = gitProcess(record.repo, [
@@ -1007,6 +1023,52 @@ export class WorktreeManager {
     );
   }
 
+  /** 撤掉「这个提交已经处理过」的记号，下次扫描可以重新分组。 */
+  private forgetNotice(item: WorktreeCleanupBatch["items"][number]): void {
+    this.options.database
+      .connection()
+      .prepare("DELETE FROM managed_worktree_notices WHERE worktree_id = ? AND head_commit = ?")
+      .run(item.id, item.headCommit);
+  }
+
+  /** 批次里还要继续处理的项：没有结果的，和已经报告过保留、仍在重试的。 */
+  private unfinished(batch: WorktreeCleanupBatch): WorktreeCleanupBatch["items"] {
+    const results = new Map(batch.results?.map((result) => [result.path, result.removed]));
+    return batch.items.filter(
+      (item) => !results.has(item.path) || (item.retained && !results.get(item.path)),
+    );
+  }
+
+  /**
+   * 先把有结果的项作为一个已完成批次报出去，其余留在原批次继续处理。
+   * 原批次的编号不能换：续清凭据和已发出的清理卡片认的都是它。
+   */
+  private reportFinished(batch: WorktreeCleanupBatch): void {
+    const results = batch.results ?? [];
+    if (!results.length) return;
+    const paths = new Set(results.map((result) => result.path));
+    const finished: WorktreeCleanupBatch = {
+      ...batch,
+      id: randomUUID(),
+      state: "completed",
+      items: batch.items.filter((item) => paths.has(item.path)),
+      results,
+    };
+    batch.items = this.unfinished(batch);
+    batch.results = [];
+    for (const item of batch.items) this.uncertainScans.delete(`${batch.id}\0${item.id}`);
+    const saved = this.options.database.connection().transaction(() => {
+      // 房间已删除、批次已撤销时不再补一条通知
+      if (!this.saveBatch(batch)) return false;
+      this.options.database
+        .connection()
+        .prepare("INSERT INTO managed_worktree_cleanup (id, record) VALUES (?, ?)")
+        .run(finished.id, JSON.stringify(finished));
+      return true;
+    })();
+    if (saved) this.options.onCleanup?.(finished);
+  }
+
   requestCleanup(id: string, ownerName: string): boolean {
     let batch = this.cleanupBatch(id);
     if (!batch || batch.ownerName !== ownerName || ["completed", "expired"].includes(batch.state))
@@ -1234,7 +1296,8 @@ export class WorktreeManager {
         if (recovering.get(item.id) === batch.id) continue;
         if (batch.results.some((result) => result.path === item.path)) continue;
         if (batch.automatic && !this.autoCleanup(batch.roomId)) {
-          if (waiting) continue batches;
+          if (waiting) break;
+          this.reportFinished(batch);
           batch.automatic = false;
           batch.state = "available";
           this.saveBatch(batch);
@@ -1269,11 +1332,13 @@ export class WorktreeManager {
             interrupted?.phase === "ready" &&
             (error instanceof CleanupUncertain ||
               error instanceof TargetUnavailable ||
-              (error instanceof HiveError &&
-                ["WORKTREE_GIT_FAILED", "WORKTREE_GIT_LIMIT", "WORKTREE_IDENTITY"].includes(
-                  error.code,
-                )))
+              (error instanceof HiveError && UNCERTAIN_CODES.has(error.code)))
           ) {
+            // 报告过保留的只静默重试。同批没有别的结果要报时不计数，一直等下去也不打扰人。
+            if (item.retained && !batch.results.length) {
+              waiting = true;
+              continue;
+            }
             const key = `${batch.id}\0${item.id}`;
             const scans = (this.uncertainScans.get(key) ?? 0) + 1;
             if (scans < UNCERTAIN_SCANS) {
@@ -1281,21 +1346,24 @@ export class WorktreeManager {
               waiting = true;
               continue;
             }
-            this.uncertainScans.delete(key);
-          }
-          // 清理前发生其他变化。下次符合条件时按房间当时的设置重新处理。
-          if (
+            if (item.retained) continue;
+            item.retained = true;
+          } else if (batch.automatic && item.retained) {
+            // 等待期间有了新提交、换了工作区等变化。先撤下，下次符合条件时重新处理，不为它单独通知。
+            this.forgetNotice(item);
+            this.uncertainScans.delete(`${batch.id}\0${item.id}`);
+            batch.items = batch.items.filter((entry) => entry !== item);
+            if (!this.saveBatch(batch)) continue batches;
+            continue;
+          } else if (
             batch.automatic &&
             interrupted?.roomId === batch.roomId &&
             interrupted.branch === item.branch &&
             interrupted.phase === "ready"
-          )
-            this.options.database
-              .connection()
-              .prepare(
-                "DELETE FROM managed_worktree_notices WHERE worktree_id = ? AND head_commit = ?",
-              )
-              .run(item.id, item.headCommit);
+          ) {
+            // 清理前发生其他变化。下次符合条件时按房间当时的设置重新处理。
+            this.forgetNotice(item);
+          }
           batch.results.push({
             path: item.path,
             removed: false,
@@ -1304,7 +1372,21 @@ export class WorktreeManager {
         }
         if (!this.saveBatch(batch)) continue batches;
       }
-      if (waiting || batch.state === "available") continue;
+      if (batch.state === "available") continue;
+      if (waiting) {
+        // 关掉自动清理后，剩下的可能一直等下去，已经清掉的先报出去
+        if (batch.automatic && !this.autoCleanup(batch.roomId)) this.reportFinished(batch);
+        continue;
+      }
+      if (batch.automatic && this.unfinished(batch).length) {
+        this.reportFinished(batch);
+        continue;
+      }
+      if (!batch.items.length) {
+        batch.state = "expired";
+        this.saveBatch(batch);
+        continue;
+      }
       batch.state = "completed";
       this.saveBatch(batch);
       this.options.onCleanup?.(batch);

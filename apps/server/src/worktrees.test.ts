@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1588,65 +1589,72 @@ describe("managed worktrees", () => {
       return { w, running };
     }
 
-    it.each(["checkout list", "branch commit", "git directory", "directory access", "target lock"])(
-      "keeps one completion when the second item briefly fails to read its %s",
-      async (stage) => {
-        const { running } = await interruptedBatch(true);
-        const second = running.items[1]!;
-        const notify = vi.fn();
-        manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
-        const internals = manager as unknown as {
-          remove: (repo: string, input: { path: string }) => Promise<unknown>;
-          identity: (record: ManagedWorktree, ...args: unknown[]) => Promise<unknown>;
-          status: (record: ManagedWorktree, ...args: unknown[]) => Promise<unknown>;
-        };
-        const failure = {
-          "checkout list": new HiveError("WORKTREE_GIT_FAILED", "git worktree list failed"),
-          "branch commit": new HiveError("WORKTREE_GIT_FAILED", "git rev-parse failed"),
-          "git directory": new WorktreeIdentityError(
-            serverText("error.worktree.notCheckout", { path: second.path }),
-          ),
-          "directory access": Object.assign(new Error("EACCES"), { code: "EACCES" }),
-        }[stage];
-        const lock = path.join(repo, ".git/refs/heads/main.lock");
-        const remove = internals.remove.bind(manager);
-        const identity = internals.identity.bind(manager);
-        let removing = false;
-        let failed = false;
-        vi.spyOn(internals, "identity").mockImplementation((record, ...args) => {
-          if (removing && failure && !failed && record.path === second.path) {
-            failed = true;
-            return Promise.reject(failure);
-          }
-          return identity(record, ...args);
-        });
-        vi.spyOn(internals, "remove").mockImplementation(async (from, input) => {
-          removing = input.path === second.path;
-          const locking = removing && !failure && !failed;
-          if (locking) {
-            failed = true;
-            writeFileSync(lock, "");
-          }
-          try {
-            return await remove(from, input);
-          } finally {
-            removing = false;
-            if (locking) rmSync(lock);
-          }
-        });
-        await manager.scan();
-        expect(failed).toBe(true);
-        expect(existsSync(second.path)).toBe(true);
-        expect(notify).not.toHaveBeenCalled();
-        await manager.scan();
-        await manager.scan();
-        expect(existsSync(second.path)).toBe(false);
-        expect(notify).toHaveBeenCalledTimes(1);
-        const { results } = manager.cleanupBatch(running.id)!;
-        expect(results).toHaveLength(2);
-        expect(results!.every((item) => item.removed)).toBe(true);
-      },
-    );
+    it.each([
+      "checkout list",
+      "branch commit",
+      "git directory",
+      "directory access",
+      "target lock",
+      "default branch",
+    ])("keeps one completion when the second item briefly fails to read its %s", async (stage) => {
+      const { running } = await interruptedBatch(true);
+      const second = running.items[1]!;
+      const notify = vi.fn();
+      manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+      const internals = manager as unknown as {
+        remove: (repo: string, input: { path: string }) => Promise<unknown>;
+        identity: (record: ManagedWorktree, ...args: unknown[]) => Promise<unknown>;
+        status: (record: ManagedWorktree, ...args: unknown[]) => Promise<unknown>;
+      };
+      const failure = {
+        "checkout list": new HiveError("WORKTREE_GIT_FAILED", "git worktree list failed"),
+        "branch commit": new HiveError("WORKTREE_GIT_FAILED", "git rev-parse failed"),
+        "git directory": new WorktreeIdentityError(
+          serverText("error.worktree.notCheckout", { path: second.path }),
+        ),
+        "directory access": Object.assign(new Error("EACCES"), { code: "EACCES" }),
+      }[stage];
+      const lock = path.join(repo, ".git/refs/heads/main.lock");
+      const main = path.join(repo, ".git/refs/heads/main");
+      const remove = internals.remove.bind(manager);
+      const identity = internals.identity.bind(manager);
+      let removing = false;
+      let failed = false;
+      vi.spyOn(internals, "identity").mockImplementation((record, ...args) => {
+        if (removing && failure && !failed && record.path === second.path) {
+          failed = true;
+          return Promise.reject(failure);
+        }
+        return identity(record, ...args);
+      });
+      vi.spyOn(internals, "remove").mockImplementation(async (from, input) => {
+        removing = input.path === second.path;
+        const locking = removing && !failure && !failed;
+        if (locking) {
+          failed = true;
+          if (stage === "target lock") writeFileSync(lock, "");
+          else renameSync(main, `${main}-hidden`);
+        }
+        try {
+          return await remove(from, input);
+        } finally {
+          removing = false;
+          if (locking && stage === "target lock") rmSync(lock);
+          else if (locking) renameSync(`${main}-hidden`, main);
+        }
+      });
+      await manager.scan();
+      expect(failed).toBe(true);
+      expect(existsSync(second.path)).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
+      await manager.scan();
+      await manager.scan();
+      expect(existsSync(second.path)).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(1);
+      const { results } = manager.cleanupBatch(running.id)!;
+      expect(results).toHaveLength(2);
+      expect(results!.every((item) => item.removed)).toBe(true);
+    });
 
     it("reports the finished item after a few scans when the other one stays unreadable", async () => {
       const { w, running } = await interruptedBatch(true);
@@ -1666,12 +1674,204 @@ describe("managed worktrees", () => {
       expect(existsSync(w.path)).toBe(false);
       expect(existsSync(second.path)).toBe(true);
       expect(notify).toHaveBeenCalledTimes(1);
-      expect(manager.cleanupBatch(running.id)).toMatchObject({
+      expect(notify.mock.calls[0]![0]).toMatchObject({
         state: "completed",
         results: expect.arrayContaining([
           expect.objectContaining({ path: w.path, removed: true }),
           expect.objectContaining({ path: second.path, removed: false }),
         ]),
+      });
+      // 剩下的留在原批次静默重试
+      expect(manager.cleanupBatch(running.id)).toMatchObject({
+        state: "running",
+        items: [{ path: second.path }],
+        results: [],
+      });
+    });
+
+    /** 两个都已合入、开着自动清理的任务目录。 */
+    async function mergedPair() {
+      const first = await merged();
+      const { worktree: second } = await manager.create(repo, agent, "Alice", [], { slug: "two" });
+      await change(second, "second.txt");
+      await git(repo, "merge", "--ff-only", second.branch);
+      const notify = vi.fn();
+      const restart = () => {
+        manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+        return manager;
+      };
+      restart();
+      const reports = () =>
+        notify.mock.calls.map(([batch]) => ({
+          state: batch.state,
+          results: Object.fromEntries(
+            (batch.results ?? []).map((item: { path: string; removed: boolean }) => [
+              item.path,
+              item.removed,
+            ]),
+          ),
+        }));
+      const lock = path.join(first.commonDir, "refs/heads/main.lock");
+      return { first, second, restart, reports, lock };
+    }
+
+    // 要连扫好几轮真实仓库，机器忙时超过默认 5 秒
+    it(
+      "reports a leftover main lock once, retries quietly across restarts and reports the cleanup",
+      {
+        timeout: 20_000,
+      },
+      async () => {
+        const { first, second, restart, reports, lock } = await mergedPair();
+        writeFileSync(lock, "");
+        for (let scan = 0; scan < 4; scan++) await manager.scan();
+        restart();
+        for (let scan = 0; scan < 3; scan++) await manager.scan();
+        expect(existsSync(first.path)).toBe(true);
+        expect(existsSync(second.path)).toBe(true);
+        const retained = {
+          state: "completed",
+          results: { [first.path]: false, [second.path]: false },
+        };
+        expect(reports()).toEqual([retained]);
+        const rows = database.connection().prepare("SELECT id FROM managed_worktree_cleanup").all();
+        expect(rows).toHaveLength(2);
+        rmSync(lock);
+        await manager.scan();
+        expect(reports()).toEqual([
+          retained,
+          { state: "completed", results: { [first.path]: true, [second.path]: true } },
+        ]);
+        await manager.scan();
+        expect(reports()).toHaveLength(2);
+        expect(manager.roomBatches("general")).toEqual([]);
+      },
+    );
+
+    it("does not let a quietly retried item hold back the report of the other one", async () => {
+      const { first, second, reports, lock } = await mergedPair();
+      writeFileSync(lock, "");
+      for (let scan = 0; scan < 3; scan++) await manager.scan();
+      expect(reports()).toHaveLength(1);
+      rmSync(lock);
+      const internals = manager as unknown as {
+        identity: (record: ManagedWorktree, ...args: unknown[]) => Promise<unknown>;
+      };
+      const identity = internals.identity.bind(manager);
+      const spy = vi
+        .spyOn(internals, "identity")
+        .mockImplementation((record, ...args) =>
+          record.path === first.path
+            ? Promise.reject(new HiveError("WORKTREE_GIT_FAILED", "still broken"))
+            : identity(record, ...args),
+        );
+      for (let scan = 0; scan < 4; scan++) await manager.scan();
+      expect(existsSync(first.path)).toBe(true);
+      expect(reports().slice(1)).toEqual([
+        { state: "completed", results: { [second.path]: true } },
+      ]);
+      spy.mockRestore();
+      await manager.scan();
+      expect(reports().slice(2)).toEqual([{ state: "completed", results: { [first.path]: true } }]);
+    });
+
+    it("drops a quietly retried item when its branch gets new commits and starts over once merged", async () => {
+      const w = await merged();
+      const notify = vi.fn();
+      manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+      const lock = path.join(w.commonDir, "refs/heads/main.lock");
+      writeFileSync(lock, "");
+      for (let scan = 0; scan < 4; scan++) await manager.scan();
+      expect(notify).toHaveBeenCalledTimes(1);
+      await change(w, "second.txt");
+      rmSync(lock);
+      for (let scan = 0; scan < 3; scan++) await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(manager.roomBatches("general")).toEqual([]);
+      await git(repo, "merge", "--ff-only", w.branch);
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(notify.mock.calls[1]![0]).toMatchObject({
+        state: "completed",
+        results: [{ path: w.path, removed: true }],
+      });
+    });
+
+    it.each(["waiting", "reported"])(
+      "reports finished items when cleanup is switched off while another one is %s",
+      async (stage) => {
+        const { first, second, reports, lock } = await mergedPair();
+        const internals = manager as unknown as {
+          remove: (repo: string, input: { path: string }) => Promise<unknown>;
+        };
+        const remove = internals.remove.bind(manager);
+        const spy = vi.spyOn(internals, "remove").mockImplementation((from, input) => {
+          if (input.path === second.path && !existsSync(lock)) writeFileSync(lock, "");
+          return remove(from, input);
+        });
+        for (let scan = 0; scan < (stage === "waiting" ? 1 : 4); scan++) await manager.scan();
+        expect(existsSync(first.path)).toBe(false);
+        expect(existsSync(second.path)).toBe(true);
+        expect(reports()).toHaveLength(stage === "waiting" ? 0 : 1);
+        manager.setAutoCleanup("general", false);
+        await manager.scan();
+        await manager.scan();
+        expect(reports()).toEqual([
+          {
+            state: "completed",
+            results: {
+              [first.path]: true,
+              ...(stage === "reported" ? { [second.path]: false } : {}),
+            },
+          },
+        ]);
+        const [rest] = manager.roomBatches("general");
+        expect(rest).toMatchObject({
+          state: "available",
+          automatic: false,
+          items: [{ path: second.path }],
+        });
+        spy.mockRestore();
+        rmSync(lock);
+        expect(manager.requestCleanup(rest!.id, "Alice")).toBe(true);
+        await manager.scan();
+        expect(existsSync(second.path)).toBe(false);
+        expect(reports().slice(1)).toEqual([
+          { state: "completed", results: { [second.path]: true } },
+        ]);
+      },
+    );
+
+    it("reports finished items when cleanup is switched off during an interrupted removal", async () => {
+      const { w, running } = await interruptedBatch(true);
+      const second = running.items[1]!;
+      const notify = vi.fn();
+      manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+      await git(repo, "worktree", "lock", w.path);
+      await manager.scan();
+      expect(existsSync(second.path)).toBe(false);
+      expect(notify).not.toHaveBeenCalled();
+      manager.setAutoCleanup("general", false);
+      await git(repo, "worktree", "unlock", w.path);
+      await manager.scan();
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify.mock.calls[0]![0]).toMatchObject({
+        state: "completed",
+        results: [{ path: second.path, removed: true }],
+      });
+      manager.setAutoCleanup("general", true);
+      await manager.scan();
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(notify.mock.calls[1]![0]).toMatchObject({
+        id: running.id,
+        state: "completed",
+        results: [{ path: w.path, removed: true }],
       });
     });
 

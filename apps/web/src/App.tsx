@@ -2731,17 +2731,23 @@ export function App({
     return payload.room;
   }
 
-  /** 写入可能在弹窗关闭、切房或同名重建后才返回。回执只更新当初发起请求的弹窗。 */
-  async function submitRoomDialog<T>(save: () => Promise<T>, afterSave?: (result: T) => void) {
+  /**
+   * 写入可能在弹窗关闭、切房或同名重建后才返回。回执只更新当初发起请求的弹窗，
+   * 弹窗是否还开着交给 afterSave 判断要不要继续。
+   */
+  async function submitRoomDialog<T>(
+    save: () => Promise<T>,
+    afterSave?: (result: T, dialogOpen: boolean) => void,
+  ) {
     const dialog = roomDialogRef.current;
     if (!dialog || roomDialogStale || roomDialogBusy) return;
     setRoomDialogBusy(true);
     setRoomDialogError(undefined);
     try {
       const result = await save();
-      if (roomDialogRef.current !== dialog) return;
-      closeRoomDialog();
-      afterSave?.(result);
+      const dialogOpen = roomDialogRef.current === dialog;
+      if (dialogOpen) closeRoomDialog();
+      afterSave?.(result, dialogOpen);
     } catch (reason) {
       if (roomDialogRef.current !== dialog) return;
       if (isRoomChanged(reason)) invalidateRoomDialog();
@@ -2766,7 +2772,9 @@ export function App({
           createdBy: username,
           ...(roomDialogWorkspace.trim() ? { workspace: roomDialogWorkspace.trim() } : {}),
         }),
-      (room) => switchRoom(room.id),
+      (room, dialogOpen) => {
+        if (dialogOpen) switchRoom(room.id);
+      },
     );
   }
 
@@ -4050,7 +4058,8 @@ export function App({
         removeRoom(room.id, room.createdAt);
       },
       () => {
-        if (room.id === currentRoomId) {
+        // 等待期间可能关了弹窗，或已经去了别的房间
+        if (room.id === currentRoomIdRef.current) {
           const live = rooms.filter((item) => item.id !== room.id && !item.archivedAt);
           switchRoom((live.find((item) => item.id === "general") ?? live[0])?.id ?? "general");
         }
@@ -4066,7 +4075,7 @@ export function App({
           archived,
         }),
       () => {
-        if (archived && room.id === currentRoomId) switchRoom("general");
+        if (archived && room.id === currentRoomIdRef.current) switchRoom("general");
       },
     );
   }
