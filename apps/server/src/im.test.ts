@@ -11,6 +11,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ChatMessage, Invocation, ServerEvent } from "@superhive/protocol";
 import WebSocket from "ws";
 import { buildApp } from "./app.js";
+import type { HiveDatabase } from "./database.js";
 import { parseChoice } from "./im/im-hub.js";
 import { FakeMailServer } from "./mail/fake-mail-server.js";
 import {
@@ -2079,7 +2080,7 @@ describe("IM 连接", () => {
     expect(posted.content).toBe("@helper 看这两张图\n\n（图片没存下：房间附件已满）");
     const notice = await until(() => fake.sent.find((item) => item.text.includes("没存下")));
     expect(notice.text).toBe(
-      "文字已发进房间，图片没存下：房间附件已满。房主可以在房间设置的「消息保留」里删掉旧消息腾出空间。",
+      "文字已发进房间，图片没存下：房间附件已满。房主可在房间设置 → 消息保留 → 管理空间扩容或清理旧附件。",
     );
     expect(notice.chatId).toBe("chat-1");
     // 再来一条：一张都存不下，文字照样进、照样派活
@@ -2400,6 +2401,115 @@ describe("IM 推送档位", () => {
       (await api("POST", `/api/im/connections/${id}/level`, { level })).body;
     return { api, fake, clock, rd, helper, assign, setLevel, id, join, app, port };
   }
+
+  it("房主私聊预警去重，只能用送达过的卡片扩容一次，原卡失效", async () => {
+    const { fake, rd, port } = await setup({ richCards: true, roomAttachmentQuotaBytes: 100 });
+    const upload = async (bytes: number) => {
+      const body = new FormData();
+      body.append("file", new Blob(["a".repeat(bytes)]), "file.txt");
+      return fetch(`http://127.0.0.1:${port}/api/rooms/general/attachments`, {
+        method: "POST",
+        headers: { Authorization: OWNER.Authorization },
+        body,
+      });
+    };
+    expect((await upload(80)).status).toBe(201);
+    const warning = await until(() =>
+      fake.sent.find((item) => item.rich?.title === "附件空间已用八成以上"),
+    );
+    expect(warning.chatId).toBe("user:owner-open-id");
+    expect((await upload(22)).status).toBe(413);
+    const full = await until(() =>
+      fake.sent.find((item) => item.rich?.title === "房间附件空间不足"),
+    );
+    expect(full.chatId).toBe("user:owner-open-id");
+    expect((await upload(22)).status).toBe(413);
+    const buttons = full.rich!.actions!;
+    expect(buttons.map((b) => b.value.op)).toEqual(["expand", "preview", "later"]);
+    const card = JSON.stringify(renderFeishuCard(full.rich!));
+    for (const button of buttons) expect(card).toContain(button.label);
+    const expand = buttons[0]!.value;
+    expect(fake.click(warning, expand)?.toast?.type).toBe("warning");
+    expect(fake.click(full, expand, "guest")?.toast?.type).toBe("error");
+    expect(fake.click(full, buttons[1]!.value)?.toast?.text).toContain("没有可清理");
+    expect(fake.click(full, { ...expand, roomId: "other", mb: "8192" })?.rich?.resolved?.ok).toBe(
+      true,
+    );
+    expect(
+      await rd.next((e) => e.type === "attachments.space" && e.space.attachmentQuotaBytes > 100),
+    ).toMatchObject({
+      space: { roomId: "general", attachmentQuotaBytes: 1024 * 1024, attachmentBytes: 80 },
+    });
+    expect(fake.click(full, expand)?.toast?.type).toBe("warning");
+    expect((await upload(22)).status).toBe(201);
+    expect(fake.sent.filter((item) => item.rich?.title === "房间附件空间不足")).toHaveLength(1);
+  });
+
+  it("清理必须先预览，拒绝访客、过期和范围变化的确认，房主可重新预览后清理一次", async () => {
+    const { fake, rd, clock, app } = await setup({
+      richCards: true,
+      roomAttachmentQuotaBytes: PNG.length,
+    });
+    fake.emit({ text: "保留附件说明", files: [{ key: "img_1", kind: "image" }] });
+    const posted = await rd.next(
+      (e) => e.type === "message.created" && e.message.content === "保留附件说明",
+    );
+    if (posted.type !== "message.created") throw new Error("missing message");
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const id = posted.message.id;
+    const card = await until(() =>
+      fake.sent.find((item) => item.rich?.title === "房间附件空间不足"),
+    );
+    const preview = card.rich!.actions!.find((b) => b.value.op === "preview")!.value;
+    const confirm = () => {
+      const result = fake.click(card, preview)!.rich!;
+      expect(result.body).toContain("永久移除 1 个附件");
+      expect(result.body).toContain("保留消息正文");
+      expect(JSON.stringify(renderFeishuCard(result))).toContain("永久清理附件");
+      return result.actions!.find((b) => b.value.op === "clear")!.value;
+    };
+    const age = (days: number) =>
+      db
+        .connection()
+        .prepare("UPDATE messages SET created_at=? WHERE id=?")
+        .run(new Date(Date.now() - days * 86400000).toISOString(), id);
+    age(8);
+    expect(fake.click(card, { ...preview, op: "clear" })?.toast?.type).toBe("warning");
+    const first = confirm();
+    expect(fake.click(card, first, "guest")?.toast?.type).toBe("error");
+    clock.offset += 6 * 60000;
+    expect(fake.click(card, first)?.toast?.type).toBe("warning");
+    const second = confirm();
+    age(1);
+    expect(fake.click(card, second)?.toast?.type).toBe("warning");
+    expect(db.getMessage(id)?.attachments).toHaveLength(1);
+    age(8);
+    const last = confirm();
+    expect(fake.click(card, last)?.rich?.resolved?.ok).toBe(true);
+    expect(fake.click(card, last)?.toast?.type).toBe("warning");
+    expect(db.getMessage(id)).toMatchObject({ content: "保留附件说明", attachmentsCleared: true });
+    expect(await rd.next((e) => e.type === "attachments.pruned")).toMatchObject({
+      seqs: [posted.message.seq],
+    });
+  });
+
+  it("英文飞书卡片可暂缓，同时保留客户端路径", async () => {
+    const { fake, rd } = await setup({
+      richCards: true,
+      locale: "en",
+      roomAttachmentQuotaBytes: 0,
+    });
+    fake.emit({ text: "image", files: [{ key: "img", kind: "image" }] });
+    const card = await until(() =>
+      fake.sent.find((item) => item.rich?.title === "Not enough room for attachments"),
+    );
+    const later = card.rich!.actions!.find((b) => b.value.op === "later")!;
+    expect(later.label).toBe("Not now");
+    expect(fake.click(card, later.value)?.rich?.resolved?.ok).toBe(true);
+    expect(fake.click(card, later.value)?.toast?.type).toBe("warning");
+    await rd.next((e) => e.type === "attachments.space" && !e.space.notice);
+    expect(card.text).toContain("Manage storage");
+  });
 
   it("没选过档位按「全部消息」（默认）：网页派的活，Agent 没提到房主，最终结果也马上推到房主私聊", async () => {
     const { fake, helper, assign, api } = await setup();
@@ -4953,6 +5063,47 @@ describe("IM 推送档位", () => {
     expect((mentioned as { message: ChatMessage }).message.via?.passive).toBeUndefined();
   });
 
+  it("滚动清理已开启时，飞书访客的群同步和直接派活都不清旧附件，房主上传才清", async () => {
+    const { fake, api, rd, app } = await setup({
+      richCards: true,
+      capabilities: ALL,
+      grant: ALL,
+      roomAttachmentQuotaBytes: PNG.length,
+    });
+    const group = await bindGeneral(fake, api);
+    await api("PATCH", `/api/im/groups/${group.connectionId}/oc_g`, { memberPolicy: "open" });
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const send = async (text: string, senderId: string, mentionsBot: boolean) => {
+      fake.emit({
+        text,
+        senderId,
+        mentionsBot,
+        chatType: "group",
+        chatId: "oc_g",
+        files: [{ key: "img_1", kind: "image" }],
+      });
+      const event = await rd.next(
+        (e) => e.type === "message.created" && e.message.content.startsWith(text),
+      );
+      if (event.type !== "message.created") throw new Error("missing message");
+      return event.message;
+    };
+    const old = await send("旧图片", "owner-open-id", false);
+    expect(old.attachments).toHaveLength(1);
+    db.connection()
+      .prepare("UPDATE messages SET created_at=? WHERE id=?")
+      .run(new Date(Date.now() - 8 * 86400000).toISOString(), old.id);
+    db.connection().prepare("UPDATE rooms SET attachment_rolling=1 WHERE id=?").run("general");
+    for (const direct of [false, true]) {
+      const guest = await send(direct ? "访客派活" : "访客同步", "ou_li", direct);
+      expect(guest.content).toContain("没存下");
+      expect(guest.attachments ?? []).toHaveLength(0);
+      expect(db.getMessage(old.id)?.attachments).toHaveLength(1);
+    }
+    expect((await send("房主上传", "owner-open-id", true)).attachments).toHaveLength(1);
+    expect(db.getMessage(old.id)).toMatchObject({ content: "旧图片", attachmentsCleared: true });
+  });
+
   it("房间附件满了：群里同步来的带图消息照样按发送人记进房间，写明图没存下；下载失败的写明没收下；群里什么都不回", async () => {
     const { fake, api, rd } = await setup({
       richCards: true,
@@ -5005,8 +5156,12 @@ describe("IM 推送档位", () => {
       )) as { message: ChatMessage }
     ).message;
     expect(imageOnly.content).toBe("（图片没收下：资源已过期）\n\n（图片没存下：房间附件已满）");
+    const alert = await until(() =>
+      fake.sent.slice(sentBefore).find((item) => item.rich?.title === "房间附件空间不足"),
+    );
+    expect(alert.chatId).toBe("user:owner-open-id");
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(fake.sent.slice(sentBefore)).toEqual([]);
+    expect(fake.sent.slice(sentBefore)).toEqual([alert]);
   });
 
   it("群全部消息：别人的闲聊标成 chatter、不算未读；房主发的、@ 房主、@ Agent、回复要显示的消息都不算闲聊", async () => {

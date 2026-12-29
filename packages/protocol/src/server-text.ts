@@ -1214,6 +1214,10 @@ export const serverTexts = {
     zh: "上限不能低于当前用量，请先清理旧附件或提高上限。",
     en: "The limit is below current usage. Clear older attachments or raise the limit.",
   },
+  "error.attachment.noticeChanged": {
+    zh: "附件空间已变化，请查看最新提醒。",
+    en: "Attachment storage has changed. Check the latest notice.",
+  },
   "error.attachment.previewChanged": {
     zh: "可清理的附件已变化，请重新预览。",
     en: "The attachments have changed. Review the updated preview before clearing.",

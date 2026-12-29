@@ -16,6 +16,7 @@ import {
 import { buildApp, type BuildAppOptions } from "./app.js";
 import { Peer } from "./test-peer.js";
 import type { HiveDatabase } from "./database.js";
+import type { AttachmentStore } from "./attachment-store.js";
 
 const OWNER = { Authorization: "Bearer test-token" };
 const errorCode = (event: ServerEvent) => (event.type === "error" ? event.code : undefined);
@@ -126,6 +127,17 @@ describe("附件", () => {
         now += ms;
       },
     };
+  }
+
+  async function ownerHeaders(app: Awaited<ReturnType<typeof buildApp>>) {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
+    return { "x-hive-owner": session.owner.ownerToken };
   }
 
   const created = (event: ServerEvent): ChatMessage => {
@@ -408,14 +420,7 @@ describe("附件", () => {
   it("只有房主可调整本房间额度，按文件实际大小计算，扩容后原图能重传", async () => {
     const { app, upload, download, guest } = await start({ roomAttachmentQuotaBytes: PNG.length });
     const other = await guest("visitor", "other");
-    const session = (
-      await app.inject({
-        method: "GET",
-        url: "/api/local/session",
-        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
-      })
-    ).json();
-    const headers = { "x-hive-owner": session.owner.ownerToken };
+    const headers = await ownerHeaders(app);
     const url = "/api/local/rooms/general/attachment-quota";
     const mb = 1024 * 1024;
     const change = (quotaBytes: number | null) =>
@@ -464,14 +469,7 @@ describe("附件", () => {
     const owner = await join("rd", "human");
     const other = await guest("visitor", "other");
     const shared = await upload("shared.png", PNG, other.headers, "other");
-    const session = (
-      await app.inject({
-        method: "GET",
-        url: "/api/local/session",
-        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
-      })
-    ).json();
-    const headers = { "x-hive-owner": session.owner.ownerToken };
+    const headers = await ownerHeaders(app);
     const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     const sql = db.connection();
     const sent = async (age: number, content: string) => {
@@ -558,6 +556,139 @@ describe("附件", () => {
     expect((await download(shared.body.id, other.headers)).status).toBe(200);
   });
 
+  it("仅房主收到八成预警，跨窗口暂缓，存不下时升级，空间恢复后旧卡失效", async () => {
+    const { app, base, upload, guest, join, advance } = await start({
+      roomAttachmentQuotaBytes: 100,
+    });
+    const headers = await ownerHeaders(app);
+    const owner = await join("rd", "human");
+    const agent = await join("worker", "agent");
+    const visitor = await guest("visitor");
+    const other = await join("visitor", "human", visitor.token);
+    const next = async (who: Peer = owner) => {
+      const event = await who.next((e) => e.type === "attachments.space");
+      if (event.type !== "attachments.space") throw new Error("missing owner event");
+      return event.space;
+    };
+    const dismiss = (id: string, auth: Record<string, string> = headers) =>
+      app.inject({
+        method: "POST",
+        url: "/api/local/rooms/general/attachment-notice/dismiss",
+        headers: auth,
+        payload: { id },
+      });
+    expect((await upload("first", "a".repeat(79))).status).toBe(201);
+    expect((await next()).notice).toBeUndefined();
+    const last = await upload("last", "b");
+    const warning = (await next()).notice!;
+    expect(warning.level).toBe("warning");
+    expect([401, 403]).toContain((await dismiss(warning.id, visitor.headers)).statusCode);
+    const second = await join("owner2", "human");
+    expect((await dismiss(warning.id)).statusCode).toBe(200);
+    expect((await next()).notice).toBeUndefined();
+    expect((await next(second)).notice).toBeUndefined();
+    expect((await upload("extra", "c".repeat(21))).status).toBe(413);
+    const full = (await next()).notice!;
+    expect(full.level).toBe("full");
+    expect(full.id).not.toBe(warning.id);
+    expect((await dismiss(warning.id)).statusCode).toBe(409);
+    expect((await upload("retry", "d".repeat(21))).status).toBe(413);
+    expect((await next()).notice).toEqual(full);
+    expect((await dismiss(full.id)).statusCode).toBe(200);
+    expect((await next()).notice).toBeUndefined();
+    advance(86400000);
+    expect((await upload("retry", "e".repeat(21))).status).toBe(413);
+    expect((await next()).notice?.id).not.toBe(full.id);
+    const removed = await fetch(base + "/api/attachments/" + last.body.id, {
+      method: "DELETE",
+      headers: OWNER,
+    });
+    expect(removed.status).toBe(204);
+    expect((await next()).notice).toBeUndefined();
+    for (const peer of [agent, other])
+      expect(peer.events.some((e) => e.type === "attachments.space")).toBe(false);
+  });
+
+  it("滚动清理须先开启，实收后按最早的消息整组回收，保护在用、最近、访客和不足以腾出空间的情况", async () => {
+    const kb = 1024;
+    const { app, upload, download, join, guest, sendMessage } = await start({
+      roomAttachmentQuotaBytes: 300 * kb,
+      roomRetention: false,
+    });
+    const headers = await ownerHeaders(app);
+    const owner = await join("rd", "human");
+    const visitor = await guest("visitor");
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const sql = db.connection();
+    const toggle = (enabled: unknown, auth: Record<string, string> = headers) =>
+      app.inject({
+        method: "PUT",
+        url: "/api/local/rooms/general/attachment-rolling",
+        headers: auth,
+        payload: { enabled },
+      });
+    const sent = async (age: number, ...sizes: number[]) => {
+      const ids: string[] = [];
+      for (const size of sizes) ids.push((await upload("test.txt", "a".repeat(size * kb))).body.id);
+      const message = created(
+        await sendMessage(owner, { content: "正文", clientMessageId: ids[0], attachmentIds: ids }),
+      );
+      sql
+        .prepare("UPDATE messages SET created_at=? WHERE id=?")
+        .run(new Date(Date.now() - age * 86400000).toISOString(), message.id);
+      return message;
+    };
+    const locked = await sent(90, 35);
+    db.createInvocation({
+      message: locked,
+      agent: db.upsertParticipant({ roomId: "general", type: "agent", username: "bot" }),
+      status: "queued",
+    });
+    const keep = await sent(8, 45);
+    const oldest = await sent(20, 60, 30);
+    const fresh = await sent(6, 100);
+    const incoming = "n".repeat(110 * kb);
+    expect((await upload("no.txt", incoming)).status).toBe(413);
+    expect([401, 403]).toContain((await toggle(true, visitor.headers)).statusCode);
+    expect((await toggle("true")).statusCode).toBe(400);
+    expect((await toggle(true)).json()).toMatchObject({ attachmentRolling: true, attachments: 5 });
+    expect((await upload("guest.txt", incoming, visitor.headers)).status).toBe(413);
+    expect((await upload("too-big", "z".repeat(175 * kb))).status).toBe(413);
+    expect((await upload("larger-than-quota", "z".repeat(301 * kb))).status).toBe(413);
+    sql.exec(
+      "CREATE TRIGGER fail_upload BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT, 'no write'); END",
+    );
+    expect((await upload("failed", incoming)).status).toBeGreaterThanOrEqual(400);
+    sql.exec("DROP TRIGGER fail_upload");
+    expect(
+      sql.prepare("SELECT COUNT(*) FROM attachments WHERE revoked_at IS NOT NULL").pluck().get(),
+    ).toBe(0);
+    expect(owner.events.some((e) => e.type === "attachments.pruned")).toBe(false);
+    const result = await upload("ok", incoming);
+    expect(result.status).toBe(201);
+    expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
+      seqs: [oldest.seq],
+    });
+    // 之前被拒绝的大文件不再决定本次滚动成功后的提醒级别。
+    expect(
+      await owner.next(
+        (e) => e.type === "attachments.space" && e.space.attachmentBytes === 290 * kb,
+      ),
+    ).toMatchObject({
+      space: { notice: { level: "warning" } },
+    });
+    expect(db.getMessage(oldest.id)).toMatchObject({ content: "正文", attachmentsCleared: true });
+    for (const file of oldest.attachments!) expect((await download(file.id)).status).toBe(410);
+    for (const message of [locked, keep, fresh])
+      expect((await download(message.attachments![0]!.id)).status).toBe(200);
+    expect((await toggle(false)).json()).toMatchObject({
+      attachmentRolling: false,
+      attachmentBytes: 290 * kb,
+    });
+    expect((await upload("off", "x".repeat(20 * kb))).status).toBe(413);
+    expect((await download(keep.attachments![0]!.id)).status).toBe(200);
+  });
+
   it("超出房间配额与单文件上限时拒绝", async () => {
     const { upload } = await start({ roomAttachmentQuotaBytes: 1024 });
     expect((await upload("a.txt", "x".repeat(800))).status).toBe(201);
@@ -604,6 +735,223 @@ describe("附件", () => {
     expect(readdirSync(dir).filter((name) => name !== ".tmp")).toEqual([]);
     // 服务端仍正常
     expect((await upload("ok.txt", "ok")).status).toBe(201);
+  });
+
+  /** 四份各占四分之一。A、B 都是老附件，转发时必须保护指定的原件。 */
+  async function forwarding(ages: number[], pendingBytes?: number) {
+    const part = 256 * 1024;
+    const { app, base, join, upload, sendMessage, download, advance } = await start({
+      roomAttachmentQuotaBytes: 4 * part,
+      roomRetention: false,
+      ...(pendingBytes ? { pendingAttachmentQuotaBytes: pendingBytes } : {}),
+    });
+    const { hiveDatabase: db, attachmentStore: store } = app as unknown as {
+      hiveDatabase: HiveDatabase;
+      attachmentStore: AttachmentStore;
+    };
+    const sql = db.connection();
+    const owner = await join("rd", "human");
+    const ids: string[] = [];
+    const messages: ChatMessage[] = [];
+    for (const [i, days] of ages.entries()) {
+      const file = await upload(`${i}.txt`, Buffer.alloc(part, 65 + i));
+      expect(file.status).toBe(201);
+      ids.push(file.body.id);
+      const message = created(
+        await sendMessage(owner, {
+          clientMessageId: "file-" + i,
+          content: "原文 " + i,
+          attachmentIds: [file.body.id],
+        }),
+      );
+      messages.push(message);
+      sql
+        .prepare("UPDATE messages SET created_at=? WHERE id=?")
+        .run(new Date(Date.now() - days * 86400000).toISOString(), message.id);
+    }
+    store.setRolling("general", true);
+    const publisher = await join("publisher", "agent");
+    const client = new Client({ name: "attachment-forward", version: "0.1.0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+        requestInit: {
+          headers: { ...OWNER, "X-Hive-Room": "general", "X-Hive-Agent-Name": "publisher" },
+        },
+      }) as unknown as Transport,
+    );
+    const send = (attachmentIds: string[], extra: Record<string, unknown> = {}) =>
+      client.callTool({
+        name: "hive_message_send",
+        arguments: { content: "转发资料", clientMessageId: "forward", attachmentIds, ...extra },
+      });
+    const pending = () =>
+      sql.prepare("SELECT count(*) FROM attachments WHERE message_id IS NULL").pluck().get();
+    const revoked = () => ids.filter((id) => store.get(id)?.revokedAt);
+    const count = () =>
+      sql.prepare("SELECT count(*) FROM messages WHERE client_message_id='forward'").pluck().get();
+    const intact = async () => {
+      expect(count()).toBe(0);
+      expect(pending()).toBe(0);
+      expect(revoked()).toEqual([]);
+      expect(store.listSent("general")).toHaveLength(4);
+      for (const id of ids) expect((await download(id)).status).toBe(200);
+      expect(owner.events.some((e) => e.type === "attachments.pruned")).toBe(false);
+    };
+    return {
+      owner,
+      publisher,
+      ids,
+      messages,
+      sql,
+      db,
+      store,
+      send,
+      client,
+      intact,
+      pending,
+      revoked,
+      count,
+      download,
+      advance,
+    };
+  }
+
+  it("批量转发只够一件时两个顺序都不清理、不留待发副本，过宽限期文件仍在", async () => {
+    const { ids, client, send, intact, advance, store } = await forwarding([15, 14, 13, 2]);
+    try {
+      for (const order of [ids.slice(0, 2), ids.slice(0, 2).reverse()]) {
+        const result = await send(order);
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.content)).toContain("房间附件空间不足");
+        await intact();
+      }
+      advance(11 * 60_000);
+      store.sweep();
+      await intact();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("批量转发同键并发和串行重试只腾一次空间、写一条消息，一次删除广播", async () => {
+    const {
+      ids,
+      client,
+      send,
+      count,
+      revoked,
+      pending,
+      owner,
+      messages,
+      download,
+      store,
+      advance,
+    } = await forwarding([15, 2, 13, 12]);
+    try {
+      const batch = await Promise.all(Array.from({ length: 4 }, () => send([ids[0]!])));
+      batch.push(await send([ids[0]!]));
+      const replies = batch.map(
+        (r) => (r.structuredContent as { message?: ChatMessage } | undefined)?.message,
+      );
+      expect(replies[0]?.attachments).toHaveLength(1);
+      expect(replies[0]!.attachments![0]!.id).not.toBe(ids[0]);
+      for (const reply of replies) expect(reply).toEqual(replies[0]);
+      expect(revoked()).toEqual([ids[2]]);
+      expect(pending()).toBe(0);
+      expect(count()).toBe(1);
+      expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
+        seqs: [messages[2]!.seq],
+      });
+      expect(owner.events.some((e) => e.type === "attachments.pruned")).toBe(false);
+      expect((await download(ids[2]!)).status).toBe(410);
+      advance(11 * 60_000);
+      store.sweep();
+      expect((await download(ids[3]!)).status).toBe(200);
+      expect((await download(ids[2]!)).status).toBe(404);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("批量转发进度失败不占名额，重试成功后只计一次", async () => {
+    const { owner, publisher, ids, db, client, send, intact, count, revoked } = await forwarding([
+      15, 14, 13, 2,
+    ]);
+    try {
+      owner.send({
+        type: "message.send",
+        clientMessageId: "request",
+        content: "@publisher 整理资料",
+      });
+      const event = await publisher.next((e) => e.type === "agent.mentioned");
+      if (event.type !== "agent.mentioned") throw new Error("未派发任务");
+      const parentMessageId = event.message.id;
+      publisher.send({ type: "invocation.report", messageId: parentMessageId, status: "running" });
+      const running = await owner.next(
+        (e) => e.type === "invocation.updated" && e.invocation.status === "running",
+      );
+      if (running.type !== "invocation.updated") throw new Error("任务未执行");
+      const used = () => db.progressCount(running.invocation.id);
+      const progress = { parentMessageId, progress: true };
+      expect((await send(ids.slice(0, 2), progress)).isError).toBe(true);
+      await intact();
+      expect(used()).toBe(0);
+      const retry = () => send(ids.slice(0, 1), progress);
+      const replies = await Promise.all([retry(), retry()]);
+      for (const reply of replies)
+        expect(reply.structuredContent).toMatchObject({
+          message: { kind: "progress", parentMessageId },
+        });
+      expect(used()).toBe(1);
+      expect(count()).toBe(1);
+      expect(revoked()).toEqual([ids[1]]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("批量转发绑定失败时整组回滚，原键可再试，多选相同 ID 只复制一次且保留顺序", async () => {
+    const { ids, client, send, intact, sql, messages, db, owner, revoked, pending, store } =
+      await forwarding([15, 14, 13, 12]);
+    const group = [ids[1]!, ids[0]!, ids[1]!];
+    try {
+      sql.exec(
+        "CREATE TRIGGER fail_bind BEFORE UPDATE OF message_id ON attachments WHEN NEW.name='0.txt' BEGIN SELECT RAISE(ABORT,'test bind'); END",
+      );
+      expect((await send(group)).isError).toBe(true);
+      sql.exec("DROP TRIGGER fail_bind");
+      await intact();
+      const result = await send(group);
+      expect(result.isError).toBeFalsy();
+      const sent = (result.structuredContent as { message: ChatMessage }).message;
+      expect(sent.attachments?.map((file) => file.name)).toEqual(["1.txt", "0.txt"]);
+      for (const file of sent.attachments!) expect(store.get(file.id)?.messageId).toEqual(sent.id);
+      expect(pending()).toBe(0);
+      expect(revoked()).toEqual(ids.slice(2));
+      expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
+        seqs: messages.slice(2).map((m) => m.seq),
+      });
+      for (const item of messages) expect(db.getMessage(item.id)?.content).toBe(item.content);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("批量转发待发上限不足、父消息无效或进度不可发均不清理", async () => {
+    const { ids, client, send, intact } = await forwarding([15, 14, 13, 12], 256 * 1024);
+    try {
+      expect((await send(ids.slice(0, 2))).isError).toBe(true);
+      await intact();
+      for (const extra of [
+        { progress: true },
+        { parentMessageId: "9976a9db-dd40-430f-8533-796cc245e652" },
+      ]) {
+        expect((await send(ids.slice(0, 1), extra)).isError).toBe(true);
+        await intact();
+      }
+    } finally {
+      await client.close();
+    }
   });
 
   it("Agent 经 hive_attachment_read 读取文本分段与图片；未发出或撤回的读不到", async () => {

@@ -428,7 +428,9 @@ export function Composer({
       >
         <div className="composer-uploads">
           <AttachmentQuotaNotice
+            key={currentRoomId}
             roomId={currentRoomId}
+            focusComposer={() => textareaRef.current?.focus({ preventScroll: true })}
             local={storageOwner}
             items={attachmentQueue.items}
             updateQuota={attachmentQueue.updateQuota}

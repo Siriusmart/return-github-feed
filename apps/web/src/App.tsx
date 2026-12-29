@@ -2084,6 +2084,7 @@ export function App({
     // 房间被归档、删掉时自动换房间：不把人从右边别人的房间拉回来；点了通知才切回本机
     switchRoom: switchRoomInPlace,
     showRoom: switchRoom,
+    onAttachmentSpace: local.roomStorageUpdates?.publishSpace,
     onRoomCleared: () => {
       workspace.jump.beginNavigation(currentRoomId);
       setSessionId(undefined);

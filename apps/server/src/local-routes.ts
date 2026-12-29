@@ -49,6 +49,9 @@ import {
   roomClearRequestSchema,
   roomDeleteRequestSchema,
   roomAttachmentQuotaRequestSchema,
+  roomAttachmentRollingRequestSchema,
+  roomAttachmentDismissRequestSchema,
+  type RoomAttachmentSpace,
   roomAttachmentPreviewRequestSchema,
   roomAttachmentPruneRequestSchema,
   type RoomAttachmentPreview,
@@ -155,6 +158,7 @@ const ERROR_STATUS: Record<string, number> = {
   ROOM_PRUNE_BUSY: 409,
   ATTACHMENT_QUOTA_BELOW_USAGE: 409,
   ATTACHMENT_PREVIEW_CHANGED: 409,
+  ATTACHMENT_NOTICE_CHANGED: 409,
   STORAGE_COMPACT_SPACE: 409,
   STORAGE_COMPACT_FAILED: 500,
   NOT_A_MEMBER: 403,
@@ -252,6 +256,8 @@ export type LocalRoomActions = {
   storage?: {
     room(roomId: string): RoomStorage;
     setAttachmentQuota(roomId: string, quotaBytes: number | null): RoomStorage;
+    setAttachmentRolling(roomId: string, enabled: boolean): RoomStorage;
+    dismissAttachmentNotice(roomId: string, id: string): RoomAttachmentSpace;
     previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview;
     pruneAttachments(
       roomId: string,
@@ -2319,6 +2325,51 @@ export function registerLocalAgentRoutes(
           false,
         );
         return storage;
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.put<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/rooms/:roomId/attachment-rolling",
+    async (request, reply) => {
+      const caller = authorize(request, reply, "owner", true);
+      if (!caller) return reply;
+      if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
+      const body = roomAttachmentRollingRequestSchema.safeParse(request.body);
+      if (!body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        const room = request.params.roomId;
+        const { enabled } = body.data;
+        const storage = rooms.storage.setAttachmentRolling(room, enabled);
+        audit(
+          request,
+          caller,
+          {
+            key: enabled ? "im.audit.attachmentRollingOn" : "im.audit.attachmentRollingOff",
+            params: { room },
+          },
+          enabled,
+        );
+        return storage;
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.post<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/rooms/:roomId/attachment-notice/dismiss",
+    async (request, reply) => {
+      if (!authorize(request, reply, "owner", true)) return reply;
+      if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
+      const body = roomAttachmentDismissRequestSchema.safeParse(request.body);
+      if (!body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        return rooms.storage.dismissAttachmentNotice(request.params.roomId, body.data.id);
       } catch (error) {
         return fail(reply, error);
       }

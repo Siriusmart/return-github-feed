@@ -28,6 +28,18 @@
   align-items: baseline;
   gap: 0 10px;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.attachment-quota-notice > .btn:not(.btn-icon) {
+  margin-left: auto;
+}
+
+/* 页面最小宽度是 320px。窄于它时，暂缓按钮仍留在可视范围。 */
+@media (max-width: 319px) {
+  .attachment-quota-notice {
+    max-width: calc(100vw - 48px);
+  }
 }
 
 .attachment-quota-notice strong {
@@ -306,6 +318,14 @@
   .attachment-quota-notice > .btn.btn-sm {
     grid-column: 2;
     --btn-pad: 6px;
+  }
+
+  .attachment-quota-notice:has(> .btn-icon) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .attachment-quota-notice > .btn.btn-icon {
+    grid-column: 3;
   }
 
   .composer-attachment:not(.image) {

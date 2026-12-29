@@ -13,6 +13,7 @@ import type {
   MessagesResponse,
   MetaResponse,
   ReadState,
+  RoomAttachmentSpace,
   RoomSummary,
   Schedule,
   ServerEvent,
@@ -82,6 +83,7 @@ export function useRoomConnection({
   showRoom = switchRoom,
   showMessage,
   currentSessionId,
+  onAttachmentSpace,
   onRoomCleared,
   roomName,
   upsertRoom,
@@ -121,6 +123,7 @@ export function useRoomConnection({
   showRoom?: (roomId: string) => void;
   showMessage?: (roomId: string, messageId: string, seq: number) => void;
   onRoomCleared?: () => void;
+  onAttachmentSpace?: ((space: RoomAttachmentSpace | undefined) => void) | undefined;
   /** 房间名：别的房间里 @ 你的通知上写明是哪个房间；不给、查不到就写房间 ID */
   currentSessionId?: string | undefined;
   roomName?: (roomId: string, sessionId?: string) => string | undefined;
@@ -199,6 +202,7 @@ export function useRoomConnection({
     upsertRoom,
     showMessage,
     currentSessionId,
+    onAttachmentSpace,
     onRoomCleared,
     onAccessLost,
     roomName,
@@ -209,6 +213,7 @@ export function useRoomConnection({
     showRoom,
     showMessage,
     currentSessionId,
+    onAttachmentSpace,
     onRoomCleared,
     upsertRoom,
     onAccessLost,
@@ -373,6 +378,7 @@ export function useRoomConnection({
             return;
           }
           clearTimeout(snapshotTimer);
+          callbacksRef.current.onAttachmentSpace?.(event.attachmentSpace);
           socketRef.current = socket;
           pluginChannel(socketRef).attach(event.self.roomId);
           if (reconnectPlugins) {
@@ -479,6 +485,9 @@ export function useRoomConnection({
           setPendingNewMessages(0);
           setRecallCandidateId(undefined);
           latestSeqRef.current = Math.max(latestSeqRef.current, event.message.seq);
+        } else if (event.type === "attachments.space") {
+          if (event.space.roomId === currentRoomId)
+            callbacksRef.current.onAttachmentSpace?.(event.space);
         } else if (event.type === "attachments.pruned") {
           if (event.roomId !== currentRoomId) return;
           clearAttachments(event.seqs);
@@ -922,6 +931,7 @@ export function useRoomConnection({
       socket.addEventListener("close", (closeEvent) => {
         clearTimeout(snapshotTimer);
         if (cancelled || !reconnectAllowed) return;
+        callbacksRef.current.onAttachmentSpace?.(undefined);
         pluginChannel(socketRef).disconnect();
         reconnectPlugins = true;
         if (remoteCallbacksRef.current.onClosed?.(closeEvent.code) === false) {

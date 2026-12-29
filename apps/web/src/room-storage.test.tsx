@@ -90,6 +90,232 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+describe("房主的附件空间提醒", () => {
+  const warning = {
+    roomId: "zai",
+    attachments: storage.attachments,
+    attachmentBytes: storage.attachmentBytes,
+    attachmentQuotaBytes: storage.attachmentQuotaBytes,
+    attachmentRolling: false,
+    notice: { id: "notice1", level: "warning" as const },
+  };
+  it("只向本房间房主显示，升级成存不下时可暂缓，失败可重试", async () => {
+    const user = userEvent.setup();
+    const dismiss = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("暂缓失败"))
+      .mockResolvedValueOnce(undefined);
+    const local = fakeLocal({ dismissAttachmentNotice: dismiss });
+    const { publishSpace } = local.roomStorageUpdates;
+    publishSpace(warning);
+    const view = (id: string, ownerAccess = true) => (
+      <AttachmentQuotaNotice
+        roomId={id}
+        local={{ ...local, ownerAccess }}
+        items={[]}
+        updateQuota={vi.fn()}
+      />
+    );
+    const result = render(view("other"));
+    expect(screen.queryByText("附件快满了")).toBeNull();
+    result.rerender(view("zai", false));
+    expect(screen.queryByText("附件快满了")).toBeNull();
+    result.rerender(view("zai"));
+    expect(screen.getByText("附件快满了")).toBeTruthy();
+    act(() => publishSpace({ ...warning, notice: { id: "notice2", level: "full" } }));
+    expect(screen.getByRole("alert").textContent).toContain("房间附件空间不足");
+    const close = screen.getByRole("button", { name: "暂不处理" });
+    await user.click(close);
+    expect(await screen.findByText("暂缓失败")).toBeTruthy();
+    await user.click(close);
+    expect(dismiss).toHaveBeenLastCalledWith("zai", "notice2");
+    act(() => publishSpace({ ...warning, notice: undefined }));
+    expect(screen.queryByRole("button", { name: "扩容或清理" })).toBeNull();
+  });
+
+  it("飞书扩容解除提醒后保留已打开的管理窗口和上限草稿，关闭时回输入框", async () => {
+    const user = userEvent.setup();
+    const previewAttachments = vi.fn(async () => attachmentPreview(7, 0));
+    const local = fakeLocal({ previewAttachments });
+    const updateQuota = vi.fn(),
+      focusComposer = vi.fn();
+    local.roomStorageUpdates.publishSpace(warning);
+    render(
+      <AttachmentQuotaNotice
+        roomId="zai"
+        local={local}
+        items={[]}
+        updateQuota={updateQuota}
+        focusComposer={focusComposer}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "扩容或清理" }));
+    const input = (await screen.findByRole("spinbutton")) as HTMLInputElement;
+    await user.clear(input);
+    await user.type(input, "3072");
+    act(() =>
+      local.roomStorageUpdates.publishSpace({
+        ...warning,
+        attachmentQuotaBytes: 2 * 1024 ** 3,
+        notice: undefined,
+      }),
+    );
+    expect(input.value).toBe("3072");
+    expect(within(screen.getByRole("dialog")).getByText("已用 900.0 MB / 2.0 GB")).toBeTruthy();
+    expect(updateQuota).toHaveBeenLastCalledWith(storage.attachmentBytes, 2 * 1024 ** 3);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: "扩容或清理" })).toBeNull();
+    expect(focusComposer).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["管理空间", "扩容或清理"])(
+    "%s：另一窗口清空预览后取消确认，键盘仍留在附件弹窗",
+    async (label) => {
+      const user = userEvent.setup();
+      let remaining = 3;
+      const local = fakeLocal({
+        roomStorage: vi.fn(async () => ({ ...storage, attachmentRolling: false })),
+        previewAttachments: vi.fn(async (_room: string, days: RoomAttachmentPreview["days"]) =>
+          attachmentPreview(days, remaining),
+        ),
+        pruneAttachments: vi.fn(),
+      });
+      const notice = label === "扩容或清理";
+      local.roomStorageUpdates.publishSpace(warning);
+      render(
+        notice ? (
+          <AttachmentQuotaNotice roomId="zai" local={local} items={[]} updateQuota={vi.fn()} />
+        ) : (
+          <AttachmentStorageButton roomId="zai" local={local} />
+        ),
+      );
+      await user.click(screen.getByRole("button", { name: label }));
+      const dialog = screen.getByRole("dialog");
+      const clear = (await within(dialog).findByRole("button", {
+        name: "清理附件…",
+      })) as HTMLButtonElement;
+      await waitFor(() => expect(clear.disabled).toBe(false));
+      await user.click(clear);
+      await screen.findByRole("alertdialog");
+      remaining = 0;
+      act(() =>
+        local.roomStorageUpdates.publishSpace({
+          ...warning,
+          attachments: 0,
+          attachmentBytes: 0,
+          notice: undefined,
+        }),
+      );
+      await waitFor(() =>
+        expect(within(dialog).getByRole("status").textContent).toContain("没有可清理的附件"),
+      );
+      expect(clear.disabled).toBe(true);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      await user.keyboard("{Shift>}{Tab}{/Shift}{Enter}");
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(local.pruneAttachments).not.toHaveBeenCalled();
+    },
+  );
+
+  it("另一窗口修改上限时保留输入焦点，保存变灰或恢复按钮消失时焦点留在弹窗", async () => {
+    const user = userEvent.setup();
+    const local = fakeLocal({ previewAttachments: vi.fn(async () => attachmentPreview(30, 3)) });
+    render(<AttachmentStorageButton roomId="zai" local={local} />);
+    await user.click(screen.getByRole("button", { name: "管理空间" }));
+    const dialog = screen.getByRole("dialog");
+    const input = await within(dialog).findByRole("spinbutton");
+    await user.clear(input);
+    await user.type(input, "2048");
+    const sync = (mb: number) =>
+      act(() =>
+        local.roomStorageUpdates.publishSpace({
+          ...warning,
+          attachmentQuotaBytes: mb * 1024 * 1024,
+        }),
+      );
+    sync(1536);
+    expect(document.activeElement).toBe(input);
+    const save = within(dialog).getByRole("button", { name: "保存上限" });
+    save.focus();
+    expect(document.activeElement).toBe(save);
+    sync(2048);
+    expect(document.activeElement).toBe(dialog);
+    const reset = within(dialog).getByRole("button", { name: /恢复默认上限/ });
+    reset.focus();
+    expect(document.activeElement).toBe(reset);
+    sync(1024);
+    expect(reset.isConnected).toBe(false);
+    expect(document.activeElement).toBe(dialog);
+  });
+
+  it("旧服务器隐藏滚动清理。新服务器须确认后才开启，关闭不清附件，也不保存上限草稿", async () => {
+    const user = userEvent.setup();
+    const toggle = vi.fn(async (_room: string, enabled: boolean) => ({
+      ...storage,
+      attachmentRolling: enabled,
+    }));
+    const local = fakeLocal({
+      setAttachmentRolling: toggle,
+      roomStorage: vi
+        .fn()
+        .mockResolvedValueOnce(storage)
+        .mockResolvedValue({ ...storage, attachmentRolling: false }),
+      previewAttachments: vi.fn(async () => attachmentPreview(30, 3)),
+      pruneAttachments: vi.fn(),
+      setAttachmentQuota: vi.fn(),
+    });
+    render(<AttachmentStorageButton roomId="zai" local={local} />);
+    const trigger = screen.getByRole("button", { name: "管理空间" });
+    await user.click(trigger);
+    await screen.findByRole("spinbutton");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    await user.keyboard("{Escape}");
+    local.roomStorageUpdates.publishSpace(warning);
+    await user.click(trigger);
+    const box = (await screen.findByRole("checkbox", {
+      name: "空间不足时滚动清理",
+    })) as HTMLInputElement;
+    const input = screen.getByRole("spinbutton") as HTMLInputElement;
+    await user.clear(input);
+    await user.type(input, "2048");
+    expect(box.checked).toBe(false);
+    await user.click(box);
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("永久清理 7 天前");
+    expect(document.activeElement).toBe(within(confirm).getByRole("button", { name: "取消" }));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(toggle).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(box);
+    await user.click(box);
+    const yes = await screen.findByRole("button", { name: "开启滚动清理" });
+    await user.pointer({
+      target: yes,
+      coords: { clientX: 150, clientY: 250 },
+      keys: "[MouseLeft]",
+    });
+    await screen.findByText("已开启滚动清理");
+    expect(box.checked).toBe(true);
+    expect(input.value).toBe("2048");
+    await user.click(box);
+    await screen.findByText("已关闭滚动清理");
+    expect(box.checked).toBe(false);
+    act(() => local.roomStorageUpdates.publishSpace({ ...warning, attachmentRolling: true }));
+    expect(box.checked).toBe(true);
+    expect(screen.queryByText("已关闭滚动清理")).toBeNull();
+    expect(input.value).toBe("2048");
+    expect(toggle.mock.calls).toEqual([
+      ["zai", true],
+      ["zai", false],
+    ]);
+    expect(local.setAttachmentQuota).not.toHaveBeenCalled();
+    expect(local.pruneAttachments).not.toHaveBeenCalled();
+  });
+});
+
 describe("房间设置里的「消息保留」", () => {
   it("显示占用；附件快满了提醒；绑了群的永久保留不显示范围", async () => {
     render(<RoomStorageSection local={fakeLocal()} roomId="zai" username="rd" />);

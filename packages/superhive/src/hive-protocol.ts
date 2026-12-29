@@ -365,6 +365,15 @@ export type ApprovalRequestEvent = {
   timeoutMs?: number;
 };
 
+export type RoomAttachmentSpace = {
+  roomId: string;
+  attachments: number;
+  attachmentBytes: number;
+  attachmentQuotaBytes: number;
+  attachmentRolling: boolean;
+  notice?: { id: string; level: "warning" | "full" };
+};
+
 export type ServerEvent =
   | { type: "plugins.changed" }
   | {
@@ -385,6 +394,7 @@ export type ServerEvent =
     }
   | {
       type: "room.snapshot";
+      attachmentSpace?: RoomAttachmentSpace;
       leadAgent?: string | null;
       acceptedQuotaRequestId?: string;
       self: Participant;
@@ -402,6 +412,7 @@ export type ServerEvent =
   /** 已发出消息的元数据变了（提问被收回）；Bridge 每轮都重新拉消息，用不着它 */
   | { type: "message.updated"; message: ChatMessage }
   | { type: "attachments.pruned"; roomId: string; seqs: number[] }
+  | { type: "attachments.space"; space: RoomAttachmentSpace }
   | {
       type: "agent.mentioned";
       message: ChatMessage;

@@ -1348,6 +1348,13 @@
   justify-self: start;
 }
 
+.attachment-rolling {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
 .attachment-storage small,
 .attachment-storage-usage span {
   color: var(--text-secondary);

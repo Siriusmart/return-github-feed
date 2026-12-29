@@ -55,6 +55,7 @@ import type {
   RoomDeletePreview,
   RoomDeleteResponse,
   RoomAttachmentPreview,
+  RoomAttachmentSpace,
   RoomAttachmentPruneRequest,
   RoomPrunePreview,
   RoomPruneResult,
@@ -267,6 +268,8 @@ export type LocalAgentsState = {
   roomStorage(roomId: string): Promise<RoomStorage>;
   roomStorageUpdates: ReturnType<typeof createRoomStorageUpdates>;
   setAttachmentQuota(roomId: string, quotaBytes: number | null): Promise<RoomStorage>;
+  setAttachmentRolling(roomId: string, enabled: boolean): Promise<RoomStorage>;
+  dismissAttachmentNotice(roomId: string, id: string): Promise<void>;
   previewAttachments(
     roomId: string,
     days: RoomAttachmentPreview["days"],
@@ -642,7 +645,25 @@ async function readError(response: Response): Promise<LocalApiError> {
 /** 同一个登录会话中，房间设置和待发队列共享变更。写入完成时，发起操作的窗口可能已经关闭。 */
 export function createRoomStorageUpdates() {
   const listeners = new Set<(storage: RoomStorage) => void>();
+  const spaceListeners = new Set<() => void>();
+  let space: RoomAttachmentSpace | undefined;
   return {
+    space: () => space,
+    watchSpace(notify: () => void) {
+      spaceListeners.add(notify);
+      return () => {
+        spaceListeners.delete(notify);
+      };
+    },
+    publishSpace(next: RoomAttachmentSpace | undefined) {
+      space = next;
+      for (const notify of spaceListeners) notify();
+    },
+    withLatestSpace(storage: RoomStorage, before: RoomAttachmentSpace | undefined) {
+      return space?.roomId === storage.roomId && space !== before
+        ? { ...storage, ...space }
+        : storage;
+    },
     subscribe(roomId: string, notify: (storage: RoomStorage) => void) {
       const listener = (storage: RoomStorage) => {
         if (storage.roomId === roomId) notify(storage);
@@ -1106,6 +1127,29 @@ export function useLocalAgents(
     [request],
   );
 
+  const setAttachmentRolling = useCallback(
+    async (roomId: string, enabled: boolean) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-rolling`,
+        { method: "PUT", body: JSON.stringify({ enabled }) },
+      );
+      return (await response.json()) as RoomStorage;
+    },
+    [request],
+  );
+  const dismissAttachmentNotice = useCallback(
+    async (roomId: string, id: string) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-notice/dismiss`,
+        { method: "POST", body: JSON.stringify({ id }) },
+      );
+      const next = (await response.json()) as RoomAttachmentSpace;
+      const current = roomStorageUpdates.space();
+      if (current?.roomId === roomId && current.notice?.id === id)
+        roomStorageUpdates.publishSpace(next);
+    },
+    [request, roomStorageUpdates],
+  );
   const previewAttachments = useCallback(
     async (roomId: string, days: RoomAttachmentPreview["days"]) => {
       const response = await request(
@@ -2301,6 +2345,8 @@ export function useLocalAgents(
     roomStorage,
     roomStorageUpdates,
     setAttachmentQuota,
+    setAttachmentRolling,
+    dismissAttachmentNotice,
     previewAttachments,
     pruneAttachments,
     setRoomRetention,

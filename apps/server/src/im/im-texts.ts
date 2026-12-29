@@ -23,6 +23,50 @@ export function parseImLocale(value: string): ImLocale | undefined {
 }
 
 export const imTexts = {
+  "im.space.warning": { zh: "附件空间已用八成以上", en: "Attachment storage is at least 80% full" },
+  "im.space.full": { zh: "房间附件空间不足", en: "Not enough room for attachments" },
+  "im.space.usage": {
+    zh: "已用 {used} / {limit}，剩余 {left}。",
+    en: "{used} of {limit} used, {left} left.",
+  },
+  "im.space.hint": {
+    zh: "也可在房间设置 → 消息保留 → 管理空间调整上限或开启滚动清理。处理后请重传失败的附件。",
+    en: "Set a limit or enable rolling cleanup in Room settings → Message retention → Manage storage. Retry failed uploads after making space.",
+  },
+  "im.space.expand": { zh: "扩到 {mb} MB", en: "Raise to {mb} MB" },
+  "im.space.preview": { zh: "预览清理", en: "Preview cleanup" },
+  "im.space.later": { zh: "暂不处理", en: "Not now" },
+  "im.space.back": { zh: "取消", en: "Cancel" },
+  "im.space.confirm": { zh: "清理 7 天前的附件？", en: "Clear attachments older than 7 days?" },
+  "im.space.impact": {
+    zh: "将永久移除 {count} 个附件（{size}），产物里也会移除。保留消息正文和 {skipped} 个仍在使用的附件。",
+    en: {
+      one: "Permanently remove {count} attachment ({size}), including from Artifacts. Keep message text. In use and protected: {skipped}.",
+      other:
+        "Permanently remove {count} attachments ({size}), including from Artifacts. Keep message text. In use and protected: {skipped}.",
+    },
+  },
+  "im.space.delete": { zh: "永久清理附件", en: "Delete permanently" },
+  "im.space.empty": {
+    zh: "没有可清理的 7 天前附件",
+    en: "No eligible attachments older than 7 days",
+  },
+  "im.space.stale": {
+    zh: "操作已失效，请重新预览或在房间设置里查看。",
+    en: "This action is no longer valid. Preview again or check room settings.",
+  },
+  "im.space.deferred": { zh: "已暂缓本次提醒", en: "Notice dismissed for now" },
+  "im.space.expanded": {
+    zh: "已扩到 {mb} MB，请重试上传",
+    en: "Limit raised to {mb} MB. Retry the upload.",
+  },
+  "im.space.cleared": {
+    zh: "已清理 {count} 个附件，正文保留",
+    en: {
+      one: "Cleared {count} attachment. Messages kept.",
+      other: "Cleared {count} attachments. Messages kept.",
+    },
+  },
   "im.worktree.ready": {
     zh: "{count} 个任务目录已合入，可安全清理",
     en: {
@@ -288,8 +332,8 @@ export const imTexts = {
     en: "The text was posted to the room, but {what} couldn't be saved: {reason}.",
   },
   "im.inbound.notSaved.roomFull": {
-    zh: "文字已发进房间，{what}没存下：{reason}。房主可以在房间设置的「消息保留」里删掉旧消息腾出空间。",
-    en: 'The text was posted to the room, but {what} couldn\'t be saved: {reason}. The owner can delete old messages under "Message retention" in the room settings to free up space.',
+    zh: "文字已发进房间，{what}没存下：{reason}。房主可在房间设置 → 消息保留 → 管理空间扩容或清理旧附件。",
+    en: "The text was posted to the room, but {what} couldn't be saved: {reason}. The owner can raise the limit or clear old attachments in Room settings → Message retention → Manage storage.",
   },
   "im.inbound.reason.roomFull": {
     zh: "房间附件已满",
@@ -970,6 +1014,14 @@ export const imTexts = {
       other:
         "cleared {count} attachments older than {age} in the room {room}, keeping the messages",
     },
+  },
+  "im.audit.attachmentRollingOn": {
+    zh: "开启了房间 {room} 的附件滚动清理（保留最近 7 天）",
+    en: "enabled rolling cleanup of attachments older than 7 days in {room}",
+  },
+  "im.audit.attachmentRollingOff": {
+    zh: "关闭了房间 {room} 的附件滚动清理",
+    en: "disabled rolling attachment cleanup in {room}",
   },
   "im.audit.roomAttachmentQuota": {
     zh: "把房间 {room} 的附件上限改为 {mb} MB",

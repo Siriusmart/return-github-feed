@@ -12,7 +12,7 @@ import {
   type Attachment,
   type AttachmentKind,
 } from "@superhive/protocol";
-import { HiveError } from "./database.js";
+import { HiveError, type CreateMessageResult } from "./database.js";
 
 const { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } =
   userFs;
@@ -63,7 +63,12 @@ export type SentAttachment = Attachment & {
   createdAt: string;
 };
 
+type Rolled = { seqs: number[]; count: number };
+export type AttachmentForward = { ids: string[]; uploader: string };
+export type AttachmentSpaceChange = { blocked?: number; rolled?: Rolled };
 export type AttachmentStoreOptions = {
+  roll?: (roomId: string, needed: number, keep?: ReadonlySet<string>) => Rolled | undefined;
+  onSpace?: (roomId: string, change: AttachmentSpaceChange) => void;
   dir: string;
   roomQuotaBytes?: number;
   pendingQuotaBytes?: number;
@@ -237,7 +242,7 @@ export class AttachmentStore {
 
   constructor(
     private readonly db: Database.Database,
-    options: AttachmentStoreOptions,
+    private readonly options: AttachmentStoreOptions,
   ) {
     this.dir = path.resolve(options.dir);
     this.tmpDir = path.join(this.dir, ".tmp");
@@ -307,6 +312,19 @@ export class AttachmentStore {
     if (!result.changes) throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
   }
 
+  rollingEnabled(roomId: string): boolean {
+    return (
+      this.db.prepare("SELECT attachment_rolling FROM rooms WHERE id = ?").pluck().get(roomId) === 1
+    );
+  }
+
+  setRolling(roomId: string, enabled: boolean) {
+    const result = this.db
+      .prepare("UPDATE rooms SET attachment_rolling = ? WHERE id = ?")
+      .run(Number(enabled), roomId);
+    if (!result.changes) throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+  }
+
   private roomUsage(roomId: string): number {
     return (
       this.db
@@ -327,13 +345,107 @@ export class AttachmentStore {
     ).total;
   }
 
-  /** 按声明的大小预检配额，避免明知超限还把整个文件收下来；收完后按实际大小再检查一次 */
+  /** 预检只决定是否接收文件，不根据 Content-Length 删任何东西。 */
   checkQuota(roomId: string, uploader: string, size: number): void {
-    if (this.roomUsage(roomId) + size > this.roomQuota(roomId)) {
+    const quota = this.roomQuota(roomId);
+    if (
+      this.roomUsage(roomId) + size > quota &&
+      !(size <= quota && uploader === "admin" && this.options.roll && this.rollingEnabled(roomId))
+    ) {
+      if (size <= LIMITS.maxAttachmentBytes) this.options.onSpace?.(roomId, { blocked: size });
       throw new HiveError("ROOM_ATTACHMENT_QUOTA", serverText("error.attachment.roomQuota"));
     }
+    this.checkPending(uploader, size);
+  }
+
+  private checkPending(uploader: string, size: number) {
     if (this.pendingUsage(uploader) + size > this.pendingQuotaBytes) {
       throw new HiveError("PENDING_ATTACHMENT_QUOTA", serverText("error.attachment.pendingQuota"));
+    }
+  }
+
+  /** 在同一写事务内按实际总量腾空间。待发上限和单条上限不靠清理旧消息解决。 */
+  private reserveSpace(
+    roomId: string,
+    uploader: string,
+    size: number,
+    guest: boolean,
+    keep?: ReadonlySet<string>,
+  ) {
+    this.checkPending(uploader, size);
+    const quota = this.roomQuota(roomId);
+    const needed = this.roomUsage(roomId) + size - quota;
+    if (needed <= 0) return;
+    if (size <= quota && uploader === "admin" && !guest && this.rollingEnabled(roomId)) {
+      const rolled = this.options.roll?.(roomId, needed, keep);
+      if (rolled && this.roomUsage(roomId) + size <= quota) return rolled;
+    }
+    throw new HiveError("ROOM_ATTACHMENT_QUOTA", serverText("error.attachment.roomQuota"));
+  }
+
+  /**
+   * 转发共用已入库的文件，只复制引用。create 只写消息，不派发，且在事务里按发送人和
+   * clientMessageId 再查重。整批绑定并提交后才能通知其他窗口或飞书。
+   */
+  forward(
+    roomId: string,
+    { ids, uploader }: AttachmentForward,
+    create: (copies: Attachment[]) => CreateMessageResult,
+  ): CreateMessageResult {
+    const unique = [...new Set(ids)];
+    if (unique.length > LIMITS.maxAttachmentsPerMessage)
+      throw new HiveError("TOO_MANY_ATTACHMENTS", serverText("error.attachment.tooMany"));
+    let total = 0;
+    const commit = this.db.transaction(() => {
+      const source = this.db.prepare(
+        `SELECT a.* FROM attachments a JOIN messages m ON m.id=a.message_id AND m.room_id=a.room_id
+          WHERE a.id=? AND a.room_id=? AND a.revoked_at IS NULL AND m.deleted_at IS NULL`,
+      );
+      const keep = new Set<string>();
+      const copies = unique.map((id) => {
+        const row = source.get(id, roomId) as AttachmentRow | undefined;
+        const file = row && statSync(path.join(this.dir, row.blob), { throwIfNoEntry: false });
+        if (!row?.message_id || !file?.isFile() || file.size !== row.size)
+          throw new HiveError(
+            "ATTACHMENT_NOT_FOUND",
+            serverText("error.attachment.reattach", { id }),
+          );
+        if (row.size > LIMITS.maxAttachmentBytes)
+          throw new HiveError("ATTACHMENT_TOO_LARGE", serverText("error.attachment.tooLarge"));
+        keep.add(row.message_id);
+        total += row.size;
+        return { ...publicAttachment(this.map(row)), id: randomUUID() };
+      });
+      if (total > LIMITS.maxMessageAttachmentBytes)
+        throw new HiveError("ATTACHMENTS_TOO_LARGE", serverText("error.attachment.totalTooLarge"));
+      const result = create(copies);
+      if (!result.created) return { result, rolled: undefined };
+      const rolled = this.reserveSpace(roomId, uploader, total, false, keep);
+      const copy = this.db.prepare(
+        `INSERT INTO attachments(id, room_id, uploader, name, mime, kind, size, sha256, blob,
+          width, height, created_at, expires_at)
+         SELECT ?, room_id, ?, name, mime, kind, size, sha256, blob, width, height, ?, ?
+           FROM attachments WHERE id=? AND room_id=? AND revoked_at IS NULL`,
+      );
+      const now = this.now();
+      const createdAt = new Date(now).toISOString();
+      const expiresAt = new Date(now + LIMITS.pendingAttachmentTtlMs).toISOString();
+      for (const [i, item] of copies.entries())
+        copy.run(item.id, uploader, createdAt, expiresAt, unique[i], roomId);
+      this.bind(
+        copies.map((item) => item.id),
+        result.message.id,
+      );
+      return { result, rolled };
+    });
+    try {
+      const { result, rolled } = commit.immediate();
+      if (result.created) this.options.onSpace?.(roomId, rolled ? { rolled } : {});
+      return result;
+    } catch (error) {
+      if (error instanceof HiveError && error.code === "ROOM_ATTACHMENT_QUOTA")
+        this.options.onSpace?.(roomId, { blocked: total });
+      throw error;
     }
   }
 
@@ -346,6 +458,8 @@ export class AttachmentStore {
     uploader: string;
     name: string;
     stream: Readable;
+    /** 群访客等也借用 admin 存文件，但不能借此触发清理。 */
+    guest?: boolean;
     /** 流被 multipart 截断（超过上限）时为 true */
     truncated: () => boolean;
   }): Promise<StoredAttachment> {
@@ -381,42 +495,50 @@ export class AttachmentStore {
       const dimensions = kind === "image" ? imageSize(mime, head) : undefined;
       const sha256 = hash.digest("hex");
       const blob = `${sha256.slice(0, 2)}/${sha256}${ext}`;
-      // 配额检查、写入记录、把文件挪到位，同步完成，清理任务不会在中间删掉这个文件
-      this.checkQuota(input.roomId, input.uploader, size);
-      const id = randomUUID();
-      const createdAt = new Date(this.now()).toISOString();
-      const expiresAt = new Date(this.now() + LIMITS.pendingAttachmentTtlMs).toISOString();
-      this.db
-        .prepare(
-          `INSERT INTO attachments(id, room_id, uploader, name, mime, kind, size, sha256, blob,
+      // 实收大小、最新开关、仍在用的引用都在写事务里核对。插入或移动失败连同清理一起回滚。
+      const { roomId, uploader } = input;
+      const commit = this.db.transaction(() => {
+        const rolled = this.reserveSpace(roomId, uploader, size, Boolean(input.guest));
+        const id = randomUUID();
+        const createdAt = new Date(this.now()).toISOString();
+        const expiresAt = new Date(this.now() + LIMITS.pendingAttachmentTtlMs).toISOString();
+        this.db
+          .prepare(
+            `INSERT INTO attachments(id, room_id, uploader, name, mime, kind, size, sha256, blob,
             width, height, created_at, expires_at)
           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          input.roomId,
-          input.uploader,
-          name,
-          mime,
-          kind,
-          size,
-          sha256,
-          blob,
-          dimensions?.width ?? null,
-          dimensions?.height ?? null,
-          createdAt,
-          expiresAt,
-        );
-      const target = path.join(this.dir, blob);
-      if (existsSync(target)) {
-        rmSync(tmpPath, { force: true });
-      } else {
-        mkdirSync(path.dirname(target), { recursive: true });
-        renameSync(tmpPath, target);
-      }
-      return this.get(id)!;
+          )
+          .run(
+            id,
+            input.roomId,
+            input.uploader,
+            name,
+            mime,
+            kind,
+            size,
+            sha256,
+            blob,
+            dimensions?.width ?? null,
+            dimensions?.height ?? null,
+            createdAt,
+            expiresAt,
+          );
+        const target = path.join(this.dir, blob);
+        if (existsSync(target)) {
+          rmSync(tmpPath, { force: true });
+        } else {
+          mkdirSync(path.dirname(target), { recursive: true });
+          renameSync(tmpPath, target);
+        }
+        return { item: this.get(id)!, rolled };
+      });
+      const { item, rolled } = commit.immediate();
+      this.options.onSpace?.(roomId, rolled ? { rolled } : {});
+      return item;
     } catch (error) {
       rmSync(tmpPath, { force: true });
+      if (error instanceof HiveError && error.code === "ROOM_ATTACHMENT_QUOTA")
+        this.options.onSpace?.(input.roomId, { blocked: size });
       throw error;
     }
   }
@@ -528,12 +650,14 @@ export class AttachmentStore {
   }
 
   /** 撤回或清理附件时只撤销本房间的引用，文件在没有其他引用后由 sweep 删除。 */
-  revokeForMessages(roomId: string, messageIds: Iterable<string>): void {
+  revokeForMessages(roomId: string, messageIds: Iterable<string>): number {
     const revoke = this.db.prepare(
       "UPDATE attachments SET revoked_at = ? WHERE room_id = ? AND message_id = ? AND revoked_at IS NULL",
     );
     const now = new Date(this.now()).toISOString();
-    for (const id of messageIds) revoke.run(now, roomId, id);
+    let changed = 0;
+    for (const id of messageIds) changed += revoke.run(now, roomId, id).changes;
+    return changed;
   }
 
   /** 这个房间的附件引用有几条（删除房间前的预览） */

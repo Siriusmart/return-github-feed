@@ -248,7 +248,12 @@ export class RoomPruner {
   }
 
   /** 只清附件按发送时间算，包含子会话。保留未完任务等还在用的引用；不碰待发、撤回及别的房间。 */
-  private attachmentPlan(roomId: string, days: RoomAttachmentPreview["days"], before: string) {
+  private attachmentPlan(
+    roomId: string,
+    days: RoomAttachmentPreview["days"],
+    before: string,
+    rolling?: { needed: number; keep?: ReadonlySet<string> },
+  ) {
     if (!this.deps.database.getRoom(roomId))
       throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
     if (this.pruning(roomId))
@@ -261,7 +266,7 @@ export class RoomPruner {
          FROM attachments a JOIN messages m ON m.id = a.message_id AND m.room_id = a.room_id
         WHERE a.room_id = ? AND a.revoked_at IS NULL AND m.deleted_at IS NULL
           AND m.created_at < ? AND json_valid(m.meta)
-        ORDER BY m.seq, a.id`,
+        ORDER BY m.created_at, m.seq, a.id`,
       )
       .iterate(roomId, before) as Iterable<{
       id: string;
@@ -276,7 +281,11 @@ export class RoomPruner {
       attachmentBytes = 0,
       skipped = 0;
     for (const row of rows) {
-      if (traces.has(row.trace_id) || protectedIds.has(row.id)) {
+      // 消息是最小回收单位。同一条的附件一起处理，够这次上传就停。
+      if (rolling && attachmentBytes >= rolling.needed && !messages.has(row.id)) break;
+      // 空文件本身腾不出空间。与有内容的附件同条的仍会随整条一起清。
+      if (rolling && row.size === 0) continue;
+      if (traces.has(row.trace_id) || protectedIds.has(row.id) || rolling?.keep?.has(row.id)) {
         skipped++;
         continue;
       }
@@ -312,14 +321,34 @@ export class RoomPruner {
           "ATTACHMENT_PREVIEW_CHANGED",
           serverText("error.attachment.previewChanged"),
         );
-      const clear = this.db.prepare(
-        `UPDATE messages SET meta = json_set(json_remove(meta, '$.attachments'), '$.attachmentsCleared', json('true'))
-         WHERE room_id = ? AND id = ?`,
-      );
-      this.deps.attachments.revokeForMessages(roomId, messages.keys());
-      for (const id of messages.keys()) clear.run(roomId, id);
-      return { seqs: [...messages.values()], count: preview.attachments };
+      const result = this.clearAttachments(roomId, messages);
+      // 即使清完仍超过八成，上一次提醒的按钮也不再生效。
+      if (result.count)
+        this.db.prepare("UPDATE rooms SET attachment_notice=NULL WHERE id=?").run(roomId);
+      return result;
     })();
+  }
+
+  /** 只在附件落库事务里调用。能腾够才动，最近七天和本次转发的原件始终保留。 */
+  rollAttachments(roomId: string, needed: number, keep?: ReadonlySet<string>) {
+    if (!this.db.inTransaction || needed <= 0 || this.pruning(roomId)) return;
+    const before = retentionCutoff(7, (this.deps.now ?? Date.now)());
+    const { messages, preview } = this.attachmentPlan(roomId, 7, before, {
+      needed,
+      ...(keep ? { keep } : {}),
+    });
+    if (preview.attachmentBytes < needed) return;
+    return this.clearAttachments(roomId, messages);
+  }
+
+  private clearAttachments(roomId: string, messages: Map<string, number>) {
+    const clear = this.db.prepare(
+      `UPDATE messages SET meta = json_set(json_remove(meta, '$.attachments'), '$.attachmentsCleared', json('true'))
+       WHERE room_id = ? AND id = ?`,
+    );
+    const count = this.deps.attachments.revokeForMessages(roomId, messages.keys());
+    for (const id of messages.keys()) clear.run(roomId, id);
+    return { seqs: [...messages.values()], count };
   }
 
   /** 删：排在前面的删完再开始；结果里带上要广播的 seq 和提示 */
@@ -860,6 +889,7 @@ export class RoomRetentionService {
       attachmentBytes: files.bytes,
       attachmentQuotaBytes: this.deps.attachments.roomQuota(roomId),
       defaultAttachmentQuotaBytes: this.deps.attachments.roomQuotaBytes,
+      attachmentRolling: this.deps.attachments.rollingEnabled(roomId),
       ...(counts.oldest ? { oldestAt: new Date(counts.oldest).toISOString() } : {}),
       ...(lastRun ? { lastRun } : {}),
       ...(hold?.kind === "until" ? { startsAt: new Date(hold.from).toISOString() } : {}),
