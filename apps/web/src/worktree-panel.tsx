@@ -99,7 +99,8 @@ export function WorktreePanel({
   const { refresh, refreshVersion, loading, error, setError } = cleanup;
   const busy = working || cleanup.saving;
   // 开关保存后重新核对清单。回读失败时仍可刷新、取消，但不能按旧清单操作。
-  const actionsDisabled = busy || !api.canManage || cleanup.automatic === undefined;
+  const actionsDisabled =
+    busy || !cleanup.listReady || !api.canManage || cleanup.automatic === undefined;
   const eligible = rows.filter((item) => item.removable);
   const picked = rows.filter(
     (item) => selected.includes(item.worktree.id) && item.removable && item.headCommit,
@@ -235,7 +236,7 @@ export function WorktreePanel({
           <DocsLink to="worktrees">{t("任务目录指南")}</DocsLink>
         </p>
         <WorktreeAutoCleanup state={cleanup} disabled={working || !api.canManage} />
-        {batch && (
+        {batch && !cleanup.automatic && (
           <div className="worktree-batch" role="status">
             <span>{t("{0} 个任务目录已合入，可清理。", { 0: batch.count })}</span>
             <Button

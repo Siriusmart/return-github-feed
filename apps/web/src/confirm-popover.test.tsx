@@ -114,6 +114,27 @@ describe("ConfirmPopover", () => {
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])(
+    "returns to the popover on Tab after clicking the anchor again (shift: %s)",
+    async (shift) => {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn();
+      render(<Harness onConfirm={onConfirm} />);
+      const anchor = screen.getByRole("button", { name: "危险操作" });
+      await user.click(anchor);
+      await user.click(anchor);
+      expect(document.activeElement).toBe(anchor);
+      await user.tab({ shift });
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: shift ? "确认" : "取消" }),
+      );
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(anchor);
+      expect(onConfirm).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps focus on cancel in both tab directions when confirm is busy", async () => {
     const user = userEvent.setup();
     function Busy() {

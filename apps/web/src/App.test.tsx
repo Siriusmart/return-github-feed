@@ -2675,6 +2675,143 @@ describe("App mention autocomplete", () => {
       item.url.endsWith(`/api/local/worktrees/${roomId}/settings`),
     );
 
+  it.each(["读取", "开关", "保存"])(
+    "漏收重建事件后，%s 发现已换房间时停用旧草稿的整个表单",
+    async (path) => {
+      const { user } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+      const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入/ });
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      const save = within(dialog).getByRole("button", { name: "保存" });
+      fireEvent.change(within(dialog).getByLabelText(/显示名称/), { target: { value: "旧草稿" } });
+      const original = globalThis.fetch;
+      const patches: unknown[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/rooms/general") && init?.method === "PATCH") {
+          patches.push(JSON.parse(String(init.body)));
+          return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+        }
+        if (url.endsWith("/api/local/worktrees/general/settings")) {
+          return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+        }
+        if (url.endsWith("/api/local/worktrees/general?notice=1")) {
+          return jsonResponse({ roomCreatedAt: "2026-12-27T00:00:00.000Z", autoCleanup: false });
+        }
+        return original(input, init);
+      });
+      if (path === "开关") {
+        await user.click(checkbox);
+        await user.click(screen.getByRole("button", { name: "开启" }));
+      } else if (path === "保存") {
+        await user.click(save);
+      } else {
+        fireEvent(document, new Event("visibilitychange"));
+      }
+      await waitFor(() => expect(dialog.querySelector("form")!.hasAttribute("inert")).toBe(true));
+      expect(save).toHaveProperty("disabled", true);
+      expect(checkbox).toHaveProperty("disabled", true);
+      expect(dialog.querySelector("header")?.textContent).toContain("原房间已删除或重建");
+      fireEvent.submit(dialog.querySelector("form")!);
+      if (path === "保存") {
+        expect(patches).toMatchObject([
+          { name: "旧草稿", expectedCreatedAt: roomSummary("general").createdAt },
+        ]);
+      } else expect(patches).toHaveLength(0);
+    },
+  );
+
+  it.each([true, false])(
+    "保存自动清理为 %s 后顶栏回读失败，重试开关时一起更新提醒",
+    async (enable) => {
+      const { user } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+      const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入/ });
+      const turnOn = async () => {
+        await user.click(checkbox);
+        await user.click(screen.getByRole("button", { name: "开启" }));
+      };
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      if (!enable) {
+        await turnOn();
+        await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+      }
+      const original = globalThis.fetch;
+      let offline = true;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (offline && String(input).endsWith("/api/local/worktrees/general?notice=1"))
+          return jsonResponse({ error: "回读失败" }, 503);
+        return original(input, init);
+      });
+      if (enable) await turnOn();
+      else await user.click(checkbox);
+      const retry = await within(dialog).findByRole("button", { name: "重试" });
+      expect(checkbox).toHaveProperty("disabled", true);
+      expect(screen.queryByText("清理这批目录")).toBeNull();
+      offline = false;
+      await user.click(retry);
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      expect(checkbox).toHaveProperty("checked", enable);
+      expect(screen.queryByText("清理这批目录") !== null).toBe(!enable);
+      expect(cleanupSettingsRequests("general")).toHaveLength(enable ? 1 : 2);
+    },
+  );
+
+  it.each([200, 409])("旧表单保存迟到的 %s 回执不关闭或禁用新房间草稿", async (status) => {
+    const { user, socket } = await renderWorktreeSettings();
+    const open = async () => {
+      await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+      return screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+    };
+    const old = await open();
+    const original = globalThis.fetch;
+    let reply!: (result: Response) => void;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/api/rooms/frontend") && init?.method === "PATCH"
+        ? new Promise<Response>((resolve) => {
+            reply = resolve;
+          })
+        : original(input, init),
+    );
+    await user.click(within(old).getByRole("button", { name: "保存" }));
+    expect(reply).toBeDefined();
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: roomSummary("frontend", { createdAt: "2026-12-28T00:00:00.000Z" }),
+      }),
+    );
+    expect(old.isConnected).toBe(false);
+    const latest = await open();
+    fireEvent.change(within(latest).getByLabelText(/显示名称/), { target: { value: "新草稿" } });
+    await act(async () =>
+      reply(
+        status === 409
+          ? jsonResponse({ code: "ROOM_CHANGED" }, 409)
+          : jsonResponse({ room: roomSummary("frontend") }),
+      ),
+    );
+    expect(latest.isConnected).toBe(true);
+    expect(within(latest).getByLabelText(/显示名称/)).toHaveProperty("value", "新草稿");
+    expect(within(latest).getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+  });
+
+  it("长按 Esc 只取消开关确认，再次按下才关闭房间设置", async () => {
+    const { user } = await renderWorktreeSettings();
+    await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+    const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+    const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入/ });
+    await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+    await user.click(checkbox);
+    await user.keyboard("{Escape}");
+    fireEvent.keyDown(window, { key: "Escape", repeat: true });
+    expect(dialog.isConnected).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(dialog.isConnected).toBe(false);
+  });
+
   it("房主从房间设置和任务目录管理同一个自动清理开关，清单只放在任务目录面板", async () => {
     const { user } = await renderWorktreeSettings();
     const toggle = await screen.findByRole("button", { name: /^main/ });
@@ -2832,6 +2969,57 @@ describe("App mention autocomplete", () => {
       await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
       expect(checkbox).toHaveProperty("checked", enabling);
       await waitFor(() => expect(hasNotice()).toBe(!enabling));
+    },
+  );
+
+  it.each(["新建", "同 ID 重建", "漏收删除后重建"])(
+    "重连期间%s房间，迟到的旧列表不关闭有效设置或丢失草稿",
+    async (change) => {
+      const { user, socket } = await renderWorktreeSettings();
+      const original = globalThis.fetch;
+      let release!: (response: Response) => void;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/rooms?includeArchived=true")
+          ? new Promise<Response>((resolve) => (release = resolve))
+          : original(input, init),
+      );
+      const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+      act(() =>
+        socket.serverEvent({
+          type: "room.snapshot",
+          self,
+          participants: [self],
+          messages: [],
+          latestSeq: 0,
+        }),
+      );
+      expect(release).toBeDefined();
+      const id = change === "新建" ? "dev" : "frontend";
+      if (change === "同 ID 重建")
+        act(() =>
+          socket.serverEvent({ type: "room.deleted", roomId: id, fallbackRoomId: "general" }),
+        );
+      const room = roomSummary(id, { createdAt: "2026-12-01T01:00:00.000Z", workspace: "/new" });
+      act(() => socket.serverEvent({ type: "rooms.changed", room }));
+      await user.click(screen.getByRole("button", { name: `管理房间 ${id}` }));
+      const dialog = screen.getByRole("dialog", { name: `房间设置 · # ${id}` });
+      fireEvent.change(within(dialog).getByLabelText(/显示名称/), { target: { value: "草稿" } });
+      await user.click(within(dialog).getByRole("button", { name: "手动输入路径" }));
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "工作区" }), {
+        target: { value: "/draft" },
+      });
+      await act(async () =>
+        release(jsonResponse({ rooms: ["general", "frontend", "other"].map(pinnedSummary) })),
+      );
+      // 未变化的其他房间仍要从重连列表中加载。
+      expect(screen.getByRole("button", { name: "管理房间 other" })).toBeTruthy();
+      expect(dialog.isConnected).toBe(true);
+      expect(within(dialog).getByLabelText(/显示名称/)).toHaveProperty("value", "草稿");
+      expect(within(dialog).getByRole("textbox", { name: "工作区" })).toHaveProperty(
+        "value",
+        "/draft",
+      );
+      expect(cleanupSettingsRequests(id)).toHaveLength(0);
     },
   );
 

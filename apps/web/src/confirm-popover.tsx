@@ -121,8 +121,30 @@ export function ConfirmPopover({
       }
       onCancel();
     };
+    // 再点锚点时气泡仍然打开，焦点却已离开气泡。Tab 要回到气泡内，避免跳到外层表单。
+    const anchor = anchorRef.current;
+    const onAnchorKey = (event: KeyboardEvent) => {
+      if (
+        event.target !== anchor ||
+        event.key !== "Tab" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      const confirm = confirmButtonRef.current;
+      (event.shiftKey && confirm && !confirm.disabled ? confirm : cancelButtonRef.current)?.focus();
+    };
+    anchor?.addEventListener("keydown", onAnchorKey);
     document.addEventListener("pointerdown", onPointer, true);
-    return () => document.removeEventListener("pointerdown", onPointer, true);
+    return () => {
+      anchor?.removeEventListener("keydown", onAnchorKey);
+      document.removeEventListener("pointerdown", onPointer, true);
+    };
   }, [anchorRef, onCancel]);
 
   const portalTarget =

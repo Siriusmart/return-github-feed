@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef, useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -180,6 +180,46 @@ describe("房间设置 → 自动清理已合入的任务目录", () => {
       [room.id, false, room.createdAt],
     ]);
     expect(submitRenameRoom).not.toHaveBeenCalled();
+  });
+
+  it.each(["再次点击开关", "长按 Esc"])("%s 后只取消确认，保留未保存的房间草稿", async (action) => {
+    const user = userEvent.setup();
+    const local = client();
+    const closeRoomDialog = vi.fn();
+    dialog({
+      local,
+      closeRoomDialog,
+      roomDialogName: "未保存的名称",
+      roomDialogWorkspace: "/draft",
+    });
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    await user.click(checkbox());
+    if (action === "再次点击开关") {
+      await user.click(checkbox());
+      expect(document.activeElement).toBe(checkbox());
+    }
+    const confirm = () => screen.queryByRole("dialog", { name: "确认开启自动清理" });
+    expect(confirm()).toBeTruthy();
+    const outer = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeRoomDialog();
+    };
+    window.addEventListener("keydown", outer);
+    try {
+      await user.keyboard("{Escape>}");
+      if (action === "长按 Esc")
+        fireEvent.keyDown(document.activeElement!, { key: "Escape", repeat: true });
+      await user.keyboard("{/Escape}");
+      expect(confirm()).toBeNull();
+      expect(document.activeElement).toBe(checkbox());
+      expect(closeRoomDialog).not.toHaveBeenCalled();
+      expect(local.configureWorktreeCleanup).not.toHaveBeenCalled();
+      expect(screen.getByDisplayValue("未保存的名称")).toBeTruthy();
+      expect(screen.getByRole("textbox", { name: "工作区" })).toHaveProperty("value", "/draft");
+      await user.keyboard("{Escape}");
+      expect(closeRoomDialog).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("keydown", outer);
+    }
   });
 
   it.each(["{Enter}", " "])(

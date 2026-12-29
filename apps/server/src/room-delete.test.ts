@@ -162,6 +162,45 @@ describe("彻底删除房间", () => {
     expect(messages.body.messages).toHaveLength(1);
   });
 
+  it("旧设置弹窗迟到的保存不能修改同 ID 重建的房间", async () => {
+    const { createRoom, remove, api, dir } = await start();
+    const url = "/api/rooms/dev";
+    const first = (await createRoom("dev", { workspace: dir })).body.room as RoomSummary;
+    const draft = { name: "旧草稿", workspace: dir, expectedCreatedAt: first.createdAt };
+    const changed = { status: 409, body: { code: "ROOM_CHANGED" } };
+    expect((await remove("dev", { username: "rd", confirmName: "dev" })).status).toBe(200);
+    const deleted = await api("PATCH", url, draft);
+    expect((await api("PATCH", url, { name: "旧客户端" })).status).toBe(404);
+
+    const next = (await createRoom("dev", { name: "新房间" })).body.room as RoomSummary;
+    expect(next.createdAt).not.toBe(first.createdAt);
+    expect(await api("PATCH", url, draft)).toMatchObject(changed);
+    expect(deleted).toMatchObject(changed);
+    expect(await api("PATCH", url, { ...draft, leadAgent: "absent" })).toMatchObject(changed);
+    const rooms = (await api("GET", "/api/rooms")).body.rooms as RoomSummary[];
+    const current = rooms.find((room) => room.id === "dev");
+    expect(current?.name).toBe("新房间");
+    expect(current?.workspace).toBeUndefined();
+
+    expect(
+      await api("PATCH", url, { name: "已保存", expectedCreatedAt: next.createdAt }),
+    ).toMatchObject({ status: 200, body: { room: { name: "已保存" } } });
+    expect((await api("PATCH", url, { name: "旧客户端" })).status).toBe(200);
+  });
+
+  it("房间创建时间格式不合法或没有实际修改时拒绝保存", async () => {
+    const { api, createRoom } = await start();
+    const { createdAt } = (await createRoom("dev")).body.room as RoomSummary;
+    for (const expectedCreatedAt of [null, 0, "", "not-a-date"]) {
+      expect(
+        (await api("PATCH", "/api/rooms/dev", { name: "无效", expectedCreatedAt })).status,
+      ).toBe(400);
+    }
+    expect((await api("PATCH", "/api/rooms/dev", { expectedCreatedAt: createdAt })).status).toBe(
+      400,
+    );
+  });
+
   it("没归档的房间直接删：不用先归档，房间里在线的 Agent、成员收到房间已删除后断开", async () => {
     const t = await start();
     await t.createRoom("scratch");

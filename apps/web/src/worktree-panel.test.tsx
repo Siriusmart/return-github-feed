@@ -394,6 +394,54 @@ describe("WorktreePanel", () => {
     },
   );
 
+  it.each([true, false])(
+    "reconciles both controls if a second window reverts %s between reads",
+    async (enabled) => {
+      const client = api();
+      let current = !enabled;
+      let race = false;
+      let release!: () => void;
+      client.configureWorktreeCleanup.mockImplementation(async (_, value) => {
+        current = value;
+        race = true;
+        return undefined;
+      });
+      client.worktrees.mockImplementation(async (_, options) => {
+        const autoCleanup = current;
+        if (race && options?.notice) {
+          race = false;
+          current = !enabled;
+        } else if (options?.notice && client.configureWorktreeCleanup.mock.calls.length) {
+          await new Promise<void>((finish) => {
+            release = finish;
+          });
+        }
+        return { worktrees: [], autoCleanup, cleanupBatch: null };
+      });
+      render(
+        <>
+          <RoomWorktreeCleanup roomId="general" api={client} busy={false} />
+          <WorktreePanel roomId="general" api={client} onClose={() => undefined} />
+        </>,
+      );
+      const controls = screen.getAllByRole("checkbox", { name: /自动清理已合入/ });
+      for (const input of controls)
+        await waitFor(() => expect(input).toHaveProperty("disabled", false));
+      await act(async () => {
+        fireEvent.click(controls[0]!);
+        if (enabled) fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      });
+      expect(client.configureWorktreeCleanup).toHaveBeenCalledTimes(1);
+      expect(current).toBe(!enabled);
+      for (const input of controls) expect(input).toHaveProperty("disabled", true);
+      await act(async () => release());
+      for (const input of controls) {
+        expect(input).toHaveProperty("checked", current);
+        expect(input).toHaveProperty("disabled", false);
+      }
+    },
+  );
+
   it("reads the current preference in both panels after another window overtakes a successful save", async () => {
     const client = api();
     client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });

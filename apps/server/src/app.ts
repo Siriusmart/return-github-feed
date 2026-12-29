@@ -2525,8 +2525,8 @@ async function configureApp(
     return deleted;
   }
 
-  /** 自动清理设置属于创建时的房间。同一 ID 的新房间不能接收旧弹窗的写入。 */
-  function worktreeRoom(roomId: string, expectedCreatedAt?: string) {
+  /** 房间设置和任务目录都属于原房间。同一 ID 的新房间不能接收旧弹窗的写入。 */
+  function requireRoomInstance(roomId: string, expectedCreatedAt?: string) {
     const room = database.getRoom(roomId);
     if (!room || (expectedCreatedAt !== undefined && room.createdAt !== expectedCreatedAt))
       throw new HiveError("ROOM_CHANGED", serverText("error.room.notFound"));
@@ -2838,14 +2838,14 @@ async function configureApp(
     },
     worktrees: {
       list: async (roomId, options) => {
-        const { workspace, createdAt: roomCreatedAt } = worktreeRoom(roomId);
+        const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
         if (!workspace)
           return { worktrees: [], roomCreatedAt, autoCleanup: worktrees.autoCleanup(roomId) };
         const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
         // 清单查询期间同一 ID 可能已被新房间占用，不把旧清单和新设置拼在一起。
-        worktreeRoom(roomId, roomCreatedAt);
+        requireRoomInstance(roomId, roomCreatedAt);
         const batches = worktrees.roomBatches(roomId, statuses);
         return {
           worktrees: statuses,
@@ -2855,7 +2855,7 @@ async function configureApp(
         };
       },
       notice: (roomId) => {
-        const { workspace, createdAt: roomCreatedAt } = worktreeRoom(roomId);
+        const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
         if (!workspace)
           return {
             worktrees: [],
@@ -2927,7 +2927,7 @@ async function configureApp(
         return { ...result, branch: record.branch };
       },
       configure: (roomId, enabled, expectedCreatedAt) => {
-        worktreeRoom(roomId, expectedCreatedAt);
+        requireRoomInstance(roomId, expectedCreatedAt);
         worktrees.setAutoCleanup(roomId, enabled);
       },
       request: (roomId, batchId) => {
@@ -12966,21 +12966,23 @@ async function configureApp(
         code: "ROOM_LEAD_INVALID",
       });
     }
-    // 主 Agent 只能是这个房间里的 Agent；按房间里的大小写存
-    let leadAgent = body.data.leadAgent;
-    if (leadAgent) {
-      const agent = database.findParticipant(params.data.roomId, leadAgent);
-      if (!agent || agent.type !== "agent" || agent.roomBlocked) {
-        return reply.code(400).send({
-          ...errorText(serverText("error.room.leadInvalid", { agent: leadAgent })),
-          code: "ROOM_LEAD_INVALID",
-        });
-      }
-      leadAgent = agent.username;
-    }
     try {
-      const { leadMode, agentChanges, ...patch } = body.data;
+      const { expectedCreatedAt, leadMode, agentChanges, ...patch } = body.data;
       const names = database.connection().transaction(() => {
+        if (expectedCreatedAt !== undefined)
+          requireRoomInstance(params.data.roomId, expectedCreatedAt);
+        // 主 Agent 只能是这个房间里的 Agent；按房间里的大小写存
+        let leadAgent = patch.leadAgent;
+        if (leadAgent) {
+          const agent = database.findParticipant(params.data.roomId, leadAgent);
+          if (!agent || agent.type !== "agent" || agent.roomBlocked) {
+            throw new HiveError(
+              "ROOM_LEAD_INVALID",
+              serverText("error.room.leadInvalid", { agent: leadAgent }),
+            );
+          }
+          leadAgent = agent.username;
+        }
         database.updateRoom(params.data.roomId, {
           ...patch,
           ...(body.data.workspace ? { workspace: roomWorkspace(body.data.workspace) } : {}),
@@ -13002,7 +13004,12 @@ async function configureApp(
       if (error instanceof HiveError && error.code === "ROOM_NOT_FOUND") {
         return reply.code(404).send(hiveErrorBody(error));
       }
-      if (error instanceof HiveError && error.code === "ROOM_PROTECTED") {
+      if (error instanceof HiveError && error.code === "ROOM_CHANGED")
+        return reply.code(409).send(hiveErrorBody(error));
+      if (
+        error instanceof HiveError &&
+        (error.code === "ROOM_PROTECTED" || error.code === "ROOM_LEAD_INVALID")
+      ) {
         return reply.code(400).send(hiveErrorBody(error));
       }
       if (error instanceof HiveError && error.code === "AGENT_ROOM_BUSY")

@@ -274,7 +274,7 @@ export function RemoteRoomHost({
     switchRoom: markGone,
     onRoomGone: markGone,
     upsertRoom: noop,
-    setRooms: noop,
+    removeRoom: noop,
     onAccessLost: () => setStatus({ kind: "ended" }),
     setConnectionState,
     setError,

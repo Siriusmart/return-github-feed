@@ -2235,6 +2235,8 @@ export const createRoomRequestSchema = z.object({
 });
 
 export const updateRoomRequestSchema = z.object({
+  /** 编辑时看到的房间创建时间。防止旧草稿覆盖同 ID 重建的房间，旧客户端可省略。 */
+  expectedCreatedAt: roomSummarySchema.shape.createdAt.optional(),
   agentChanges: roomAgentChangesSchema.optional(),
   name: z.string().trim().min(1).max(64).optional(),
   archived: z.boolean().optional(),

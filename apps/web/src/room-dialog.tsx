@@ -41,6 +41,8 @@ export function RoomDialog({
   openImConnection,
   roomDialog,
   roomDialogBusy,
+  roomChanged,
+  onRoomChanged,
   roomDialogCloseRef,
   roomDialogError,
   roomDialogId,
@@ -84,6 +86,8 @@ export function RoomDialog({
   openImConnection?: (connectionId: string) => void;
   roomDialog: { mode: "create" } | { mode: "manage"; room: RoomSummary };
   roomDialogBusy: boolean;
+  roomChanged?: boolean;
+  onRoomChanged?: () => void;
   roomDialogCloseRef: RefObject<HTMLButtonElement | null>;
   roomDialogError: string | undefined;
   roomDialogId: string;
@@ -155,6 +159,11 @@ export function RoomDialog({
                 ? t("新建房间")
                 : t("房间设置 · # {0}", { 0: roomDialog.room.id })}
             </h2>
+            {roomChanged && (
+              <p className="room-dialog-error" role="alert">
+                {t("原房间已删除或重建，请重新打开当前房间的设置。")}
+              </p>
+            )}
           </div>
           <IconButton
             ref={roomDialogCloseRef}
@@ -166,9 +175,11 @@ export function RoomDialog({
           </IconButton>
         </header>
         <form
+          inert={roomChanged}
           className="room-dialog-body"
           onSubmit={(event) => {
             event.preventDefault();
+            if (roomChanged || roomDialogBusy) return;
             if (roomDialog.mode === "create") void submitCreateRoom();
             else void submitRenameRoom(roomDialog.room);
           }}
@@ -233,6 +244,7 @@ export function RoomDialog({
               api={local}
               roomId={roomDialog.room.id}
               roomCreatedAt={roomDialog.room.createdAt}
+              onRoomChanged={onRoomChanged}
               busy={roomDialogBusy}
             />
           )}

@@ -151,6 +151,8 @@ import {
   storedMessageNotificationMode,
 } from "./app-storage";
 import {
+  isRoomChanged,
+  roomChangedError,
   roomRouteFromHash,
   initialRoomId,
   remoteRouteFromHash,
@@ -178,7 +180,7 @@ import {
 } from "./host-settings";
 import { LoginDialog } from "./login-dialog";
 import { RoomDialog } from "./room-dialog";
-import { observeCleanupWrites } from "./worktree-auto-cleanup";
+import { cleanupSettings } from "./worktree-auto-cleanup";
 import { isAutoLead, leadChoiceOf, leadPatchOf } from "./lead-agent";
 import { SettingsDialog } from "./settings-dialog";
 import { RuntimeHubDialog } from "./runtime-hub";
@@ -611,6 +613,8 @@ export function App({
   const [roomDialogLead, setRoomDialogLead] = useState("");
   const [roomDialogError, setRoomDialogError] = useState<string>();
   const [roomDialogBusy, setRoomDialogBusy] = useState(false);
+  const [roomDialogStale, setRoomDialogStale] = useState(false);
+  const invalidateRoomDialog = useCallback(() => setRoomDialogStale(true), []);
   const [worktreeNotices, setWorktreeNotices] = useState<
     Map<string, { batchId: string; count: number }>
   >(new Map());
@@ -836,52 +840,41 @@ export function App({
   useEffect(() => {
     if (!isOwner || !local.enabled || !currentRoomCreatedAt) return;
     let cancelled = false;
-    let saving = false;
-    const refresh = () => {
-      if (saving) return;
-      const version = ++worktreeNoticeVersion.current;
-      // 仅向 Server 读取当前房间已登记的可清理批次（?notice=1 只查 SQLite、不拉起 git）；
-      // 新的可清理批次和过期变更由后台 scan() 实时推送 worktree.cleanup
-      void local
-        .worktrees(currentRoomId, { notice: true })
-        .then((inventory) => {
-          if (cancelled || version !== worktreeNoticeVersion.current) return;
-          if (inventory.roomCreatedAt && inventory.roomCreatedAt !== currentRoomCreatedAt) return;
-          setWorktreeNotices((current) => {
-            const next = new Map(current);
-            if (inventory.cleanupBatch)
-              next.set(currentRoomId, {
-                batchId: inventory.cleanupBatch.id,
-                count: inventory.cleanupBatch.count,
-              });
-            else next.delete(currentRoomId);
-            return next;
-          });
-        })
-        .catch(() => undefined);
-    };
-    const timer = window.setInterval(() => {
-      if (!document.hidden) refresh();
-    }, WORKTREE_NOTICE_POLL_MS);
-    // 开关变化会让手动批次入队或恢复为可清理。即使保存回执丢失，也重新核对顶栏提醒。
-    const unsubscribe = observeCleanupWrites(
-      local.configureWorktreeCleanup,
+    const settings = cleanupSettings(
+      { worktrees: local.worktrees, configureWorktreeCleanup: local.configureWorktreeCleanup },
       currentRoomId,
       currentRoomCreatedAt,
-      ({ result }) => {
-        saving = true;
-        worktreeNoticeVersion.current++;
-        const reload = () => {
-          saving = false;
-          if (!cancelled) refresh();
-        };
-        void result.then(reload, reload);
-      },
     );
-    refresh();
+    // 重试房间设置也会更新顶栏。回读失败先撤下旧批次，避免按过期提醒清理。
+    const unsubscribe = settings.subscribe({
+      saving() {
+        worktreeNoticeVersion.current++;
+      },
+      async read(result, _error, conflict) {
+        const version = ++worktreeNoticeVersion.current;
+        if (conflict)
+          setWorktreeNotices((current) => {
+            if (!current.has(currentRoomId)) return current;
+            const next = new Map(current);
+            next.delete(currentRoomId);
+            return next;
+          });
+        const inventory = await result.catch(() => undefined);
+        if (cancelled || version !== worktreeNoticeVersion.current) return;
+        const batch = inventory && !inventory.autoCleanup ? inventory.cleanupBatch : undefined;
+        setWorktreeNotices((current) => {
+          if (!batch && !current.has(currentRoomId)) return current;
+          const next = new Map(current);
+          if (batch) next.set(currentRoomId, { batchId: batch.id, count: batch.count });
+          else next.delete(currentRoomId);
+          return next;
+        });
+      },
+    });
     const onVisible = () => {
-      if (!document.hidden) refresh();
+      if (!document.hidden) settings.refresh();
     };
+    const timer = window.setInterval(onVisible, WORKTREE_NOTICE_POLL_MS);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
@@ -1562,12 +1555,13 @@ export function App({
   }, [agentDialogOpen]);
 
   const closeRoomDialog = useCallback(() => {
+    if (roomDialogStale) void refreshRooms().catch(() => undefined);
     setRoomDialog(undefined);
     setArchiveConfirmOpen(false);
     setClearConfirmOpen(false);
     setDeleteConfirmOpen(false);
     window.requestAnimationFrame(() => roomDialogTriggerRef.current?.focus());
-  }, []);
+  }, [refreshRooms, roomDialogStale]);
 
   const openRoomDialog = useCallback(
     (
@@ -1575,6 +1569,8 @@ export function App({
       trigger: HTMLButtonElement,
     ) => {
       roomDialogTriggerRef.current = trigger;
+      setRoomDialogBusy(false);
+      setRoomDialogStale(false);
       setRoomDialogError(undefined);
       setArchiveConfirmOpen(false);
       setClearConfirmOpen(false);
@@ -1604,6 +1600,7 @@ export function App({
 
     const handleRoomDialogKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (event.defaultPrevented || event.isComposing || event.repeat) return;
         event.preventDefault();
         closeRoomDialog();
         return;
@@ -2090,7 +2087,7 @@ export function App({
     roomName: roomNameOf,
     currentSessionId: sessionId,
     upsertRoom,
-    setRooms,
+    removeRoom,
     onAccessLost,
     setConnectionState,
     setError,
@@ -2725,6 +2722,7 @@ export function App({
       throw new Error(t("房间 ID 已存在，请换一个。"));
     if (!response.ok) {
       const failure: unknown = await response.json().catch(() => ({}));
+      if (response.status === 409 && isRoomChanged(failure)) throw roomChangedError();
       throw new Error(serverError(failure) ?? t("房间操作失败 ({0})", { 0: response.status }));
     }
     const payload = (await response.json()) as { room: RoomSummary };
@@ -2733,29 +2731,43 @@ export function App({
     return payload.room;
   }
 
+  /** 写入可能在弹窗关闭、切房或同名重建后才返回。回执只更新当初发起请求的弹窗。 */
+  async function submitRoomDialog<T>(save: () => Promise<T>, afterSave?: (result: T) => void) {
+    const dialog = roomDialogRef.current;
+    if (!dialog || roomDialogStale || roomDialogBusy) return;
+    setRoomDialogBusy(true);
+    setRoomDialogError(undefined);
+    try {
+      const result = await save();
+      if (roomDialogRef.current !== dialog) return;
+      closeRoomDialog();
+      afterSave?.(result);
+    } catch (reason) {
+      if (roomDialogRef.current !== dialog) return;
+      if (isRoomChanged(reason)) invalidateRoomDialog();
+      else setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (roomDialogRef.current === dialog) setRoomDialogBusy(false);
+    }
+  }
+
   async function submitCreateRoom() {
     const id = roomDialogId.trim();
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
       setRoomDialogError(t("房间 ID 只能包含字母、数字、下划线和连字符。"));
       return;
     }
-    setRoomDialogBusy(true);
-    setRoomDialogError(undefined);
-    try {
-      const room = await roomRequest("/api/rooms", "POST", {
-        ...agentChanges(),
-        id,
-        name: roomDialogName.trim() || id,
-        createdBy: username,
-        ...(roomDialogWorkspace.trim() ? { workspace: roomDialogWorkspace.trim() } : {}),
-      });
-      closeRoomDialog();
-      switchRoom(room.id);
-    } catch (reason) {
-      setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setRoomDialogBusy(false);
-    }
+    await submitRoomDialog(
+      () =>
+        roomRequest("/api/rooms", "POST", {
+          ...agentChanges(),
+          id,
+          name: roomDialogName.trim() || id,
+          createdBy: username,
+          ...(roomDialogWorkspace.trim() ? { workspace: roomDialogWorkspace.trim() } : {}),
+        }),
+      (room) => switchRoom(room.id),
+    );
   }
 
   /** 能设为主 Agent 的：当前房间里的 Agent（别的房间的成员这里拿不到） */
@@ -3996,29 +4008,20 @@ export function App({
       setRoomDialogError(t("显示名称不能为空。"));
       return;
     }
-    setRoomDialogBusy(true);
-    setRoomDialogError(undefined);
-    try {
-      const workspace = roomDialogWorkspace.trim();
-      const dialog = roomDialogRef.current;
-      await roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
+    const workspace = roomDialogWorkspace.trim();
+    await submitRoomDialog(() =>
+      roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
+        expectedCreatedAt: room.createdAt,
         name,
         ...(workspace !== (room.workspace ?? "") ? { workspace: workspace || null } : {}),
         ...leadPatchOf(room, roomDialogLead),
         ...agentChanges(),
-      });
-      if (dialog && roomDialogRef.current === dialog) closeRoomDialog();
-    } catch (reason) {
-      setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setRoomDialogBusy(false);
-    }
+      }),
+    );
   }
 
   async function clearRoom(room: RoomSummary) {
-    setRoomDialogBusy(true);
-    setRoomDialogError(undefined);
-    try {
+    await submitRoomDialog(async () => {
       if (clearWhiteboard) {
         const response = await fetch(
           `${base}/api/rooms/${encodeURIComponent(room.id)}/whiteboard`,
@@ -4036,48 +4039,36 @@ export function App({
       } else {
         await local.clearRoom(room.id, username, { whiteboard: "keep" });
       }
-      closeRoomDialog();
-    } catch (reason) {
-      setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setRoomDialogBusy(false);
-    }
+    });
   }
 
   /** 彻底删除房间（归档没归档都行）：成功后从列表里拿掉；正看着它时去默认房间（其余房间都归档了就去第一个没归档的） */
   async function deleteRoom(room: RoomSummary, confirmName: string) {
-    setRoomDialogBusy(true);
-    setRoomDialogError(undefined);
-    try {
-      await local.deleteRoom(room.id, username, confirmName);
-      removeRoom(room.id);
-      closeRoomDialog();
-      if (room.id === currentRoomId) {
-        const live = rooms.filter((item) => item.id !== room.id && !item.archivedAt);
-        switchRoom((live.find((item) => item.id === "general") ?? live[0])?.id ?? "general");
-      }
-    } catch (reason) {
-      setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setRoomDialogBusy(false);
-    }
+    await submitRoomDialog(
+      async () => {
+        await local.deleteRoom(room.id, username, confirmName);
+        removeRoom(room.id, room.createdAt);
+      },
+      () => {
+        if (room.id === currentRoomId) {
+          const live = rooms.filter((item) => item.id !== room.id && !item.archivedAt);
+          switchRoom((live.find((item) => item.id === "general") ?? live[0])?.id ?? "general");
+        }
+      },
+    );
   }
 
   async function setRoomArchived(room: RoomSummary, archived: boolean) {
-    setRoomDialogBusy(true);
-    setRoomDialogError(undefined);
-    try {
-      const dialog = roomDialogRef.current;
-      await roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
-        archived,
-      });
-      if (dialog && roomDialogRef.current === dialog) closeRoomDialog();
-      if (archived && room.id === currentRoomId) switchRoom("general");
-    } catch (reason) {
-      setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setRoomDialogBusy(false);
-    }
+    await submitRoomDialog(
+      () =>
+        roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
+          expectedCreatedAt: room.createdAt,
+          archived,
+        }),
+      () => {
+        if (archived && room.id === currentRoomId) switchRoom("general");
+      },
+    );
   }
 
   // 外面包一层：消息、白板里的提交号要能拿到「代码」面板的上下文（不改下面的缩进）
@@ -5084,7 +5075,9 @@ export function App({
               }
             : {})}
           roomDialog={roomDialog}
-          roomDialogBusy={roomDialogBusy}
+          roomDialogBusy={roomDialogBusy || roomDialogStale}
+          roomChanged={roomDialogStale}
+          onRoomChanged={invalidateRoomDialog}
           roomDialogCloseRef={roomDialogCloseRef}
           roomDialogError={roomDialogError}
           roomDialogId={roomDialogId}
