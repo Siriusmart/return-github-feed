@@ -4927,7 +4927,7 @@ export function App({
           ownerName={username}
           rooms={rooms
             .filter((room) => !room.archivedAt)
-            .map((room) => ({ id: room.id, name: room.name }))}
+            .map((room) => ({ id: room.id, name: room.name, createdAt: room.createdAt }))}
           initialSection={connectorIssues > 0 ? "connected" : "all"}
           onClose={() => setConnectorsOpen(false)}
         />
