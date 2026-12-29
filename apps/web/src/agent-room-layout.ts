@@ -151,7 +151,9 @@ function hall(groups: Table[], members: Seat[]): Level {
     const bottom = back + ((front - back) * row) / (rows.length - 1);
     const remaining = (groups.length - meetings.length) * 3 + members.length - stations.length;
     if (!remaining) break;
-    const occupied = Math.min(remaining, columns);
+    // 圆桌占三格。末排混有散席时仍按整桌对齐，否则后席会压到上一排工位中心。
+    const slots = groups.length > meetings.length ? Math.ceil(remaining / 3) * 3 : remaining;
+    const occupied = Math.min(slots, columns);
     for (let i = 0; i < columns; i += 3) {
       const mid = 500 + (i + 1 - (occupied - 1) / 2) * gap;
       const group = groups[meetings.length];

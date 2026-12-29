@@ -132,6 +132,53 @@ describe("3D 房间镜头", () => {
     expect(area.scrollLeft).toBe(80);
     expect(area.scrollTop).toBe(370);
   });
+  it.each([true, false])("窄屏从第二层名单张开时对准本层，命中具体成员 %s", (onSeat) => {
+    const { area, house } = setup();
+    const layout = document.createElement("div");
+    layout.className = "office-layout";
+    const row = document.createElement("button");
+    row.className = "office-station";
+    const art = document.createElement("canvas");
+    art.className = "office-art";
+    row.append(art);
+    layout.append(house, row);
+    area.append(layout, house.cloneNode());
+    // 名单位于本层背景的下方，下一层背景在视口外。
+    vi.spyOn(layout, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -500, 320, 1080));
+    vi.spyOn(art, "getBoundingClientRect").mockReturnValue(new DOMRect(70, -360, 20, 20));
+    vi.spyOn(house, "getBoundingClientRect")
+      .mockReturnValueOnce(new DOMRect(0, -500, 320, 200))
+      .mockReturnValueOnce(new DOMRect(0, 100, 400, 250))
+      .mockImplementation(() => new DOMRect(-area.scrollLeft, 100 - area.scrollTop, 800, 500));
+    const elementFromPoint = vi.fn(() => (onSeat ? row : layout));
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: elementFromPoint,
+    });
+    try {
+      const a = { target: row, clientX: 120, clientY: 200 };
+      const b = { ...a, clientX: 200 };
+      fireEvent.touchStart(area, { touches: [a, b] });
+      fireEvent.touchMove(area, {
+        touches: [
+          { ...a, clientX: 100 },
+          { ...b, clientX: 220 },
+        ],
+      });
+      // 第一帧工位还在中点左侧，浏览器会把负滚动值截到 0。第二帧中点向右移了 10px。
+      area.scrollLeft = Math.max(0, area.scrollLeft);
+      fireEvent.touchMove(area, {
+        touches: [
+          { ...a, clientX: 80 },
+          { ...b, clientX: 260 },
+        ],
+      });
+      expect(area.scrollTop).toBe(onSeat ? 275 : 150);
+      expect(area.scrollLeft).toBe(onSeat ? 30 : 230);
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
   it("双击空地放大和复位，不覆盖工位按钮，切换筛选重置，图片加载失败不劫持事件", () => {
     const { area, house, result, rerender } = setup();
     const button = document.createElement("button");

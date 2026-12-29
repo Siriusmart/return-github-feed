@@ -153,6 +153,30 @@ describe("3D 房间投影", () => {
     }
   });
 
+  it("大厅缩到下限时，末排圆桌和散席的名牌不挡住其它工位中心", () => {
+    const { seats } = roomScene(workingRoom(48));
+    // 640px 场地，最窄全景取 99%，缩到 75%。密集名牌为 9px 单行加上下边框。
+    const scale = (640 * 0.99 * 0.75) / 1000;
+    for (let n = 31; n <= 48; n++) {
+      for (let group = 0; group <= n; group += 3) {
+        const tables = group ? [{ id: "task", seats: seats.slice(0, group) }] : [];
+        const level = floorPlan(tables, seats.slice(group, n)).levels[0]!;
+        const spots = [...level.stations, ...level.meetings.flatMap((m) => m.stations)];
+        for (const {
+          spot: [x, y, size],
+        } of spots) {
+          const center = (y - size / 2) * scale;
+          const blocked = spots.some(({ spot: [tx, ty, width] }) => {
+            if (Math.abs(tx - x) * scale > 32.4 * scale + 0.5) return false;
+            const tagBottom = (ty - width * 0.9) * scale;
+            return center >= tagBottom - 11.5 && center <= tagBottom + 0.5;
+          });
+          expect(blocked, `${n} 人中 ${group} 人围桌，工位 (${x}, ${y})`).toBe(false);
+        }
+      }
+    }
+  });
+
   it("只显示当前房间可见的 Agent 和当前会话的任务，不用房间级忙碌覆盖其它会话", () => {
     const scene = roomScene(
       data(
@@ -700,6 +724,29 @@ describe("3D 房间操作与绘制", () => {
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "nobody" } });
     fireEvent.click(screen.getByRole("button", { name: "放大" }));
     expect(floor.contains(screen.getByText("没有匹配的 Agent"))).toBe(false);
+  });
+
+  it("在第二层连续张合经过原比例时保持指针落点，主动点全景才回首层", () => {
+    const view = renderRoom(workingRoom(96));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const camera = view.container.querySelector<HTMLElement>(".agent-room")!.dataset;
+    Object.defineProperties(area, { clientWidth: { value: 800 }, clientHeight: { value: 400 } });
+    const houses = area.querySelectorAll(".office-house");
+    for (const [i, house] of houses.entries()) {
+      vi.spyOn(house, "getBoundingClientRect").mockImplementation(() => {
+        const height = camera.zoom === "0" ? 500 : 550;
+        return new DOMRect(0, i * (height + 32) - area.scrollTop, 800, height);
+      });
+    }
+    area.scrollTop = 582;
+    for (const deltaY of [-12, 12]) {
+      fireEvent.wheel(houses[1]!, { ctrlKey: true, deltaY, clientX: 400, clientY: 200 });
+      const rect = houses[1]!.getBoundingClientRect();
+      expect(rect.top + rect.height / 2).toBeCloseTo(200);
+    }
+    expect(camera.zoom).toBe("0");
+    fireEvent.click(screen.getByRole("button", { name: "房间全景" }));
+    expect(area.scrollTop).toBe(0);
   });
 
   it("可放大和恢复全景，筛选成员时退出局部视图，保留手动设置的名牌状态", () => {

@@ -177,13 +177,11 @@
   overscroll-behavior: contain;
 }
 /* 只在空白范围内补偿居中偏移。窗口缩窄时自动收回，避免把边缘推到滚动区外。 */
-.agent-room:not([data-zoom="0"]) .office-levels {
+.office-levels {
   --space-x: max(0px, 50cqw - 50%);
   --space-y: max(0px, 50cqh - 50%);
   translate: clamp(calc(-1 * var(--space-x)), var(--room-pan-x, 0px), var(--space-x))
     clamp(calc(-1 * var(--space-y)), var(--room-pan-y, 0px), var(--space-y));
-}
-.office-levels {
   --room-ratio: 0.72;
   --caption-height: 14px;
   margin: auto;
@@ -814,8 +812,13 @@
   }
 }
 
-/* 窄屏隐藏名牌时，将提醒和发言标记收到本席右上角。 */
 @container loft (max-width: 650px) {
+  /* 密集大厅缩小时，前排名牌不能遮住后排工位的中心。保留字号和横向编号。 */
+  .agent-room[data-dense="true"][data-directory="false"] .office-station .office-tag {
+    line-height: 1;
+    padding-block: 0;
+  }
+  /* 窄屏隐藏名牌时，将提醒和发言标记收到本席右上角。 */
   .agent-room[data-labels="false"] {
     .office-station:is([data-state="attention"], [data-state="speaker"]) .office-tag {
       left: 82%;
