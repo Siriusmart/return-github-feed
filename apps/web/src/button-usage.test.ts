@@ -42,6 +42,8 @@ const RAW_BUTTON_CLASSES = new Set([
   "office-result",
   "office-screen",
   "office-tag",
+  // 工作室里的公开消息摘要，整行定位原文
+  "studio-chat-item",
   // 房间会话列表行、顶栏标题
   "session-row",
   "session-trigger",

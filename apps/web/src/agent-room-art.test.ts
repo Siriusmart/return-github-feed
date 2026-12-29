@@ -1,26 +1,42 @@
 import { expect, it, vi } from "vitest";
+import { seatMotion } from "./agent-room-motion";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { automaticLook, LOOK_COUNT } from "./agent-room-looks";
 
 const atlas = { naturalWidth: 3024, naturalHeight: 3360 } as HTMLImageElement;
 
-function drawing() {
+function drawing(width = 334) {
   const transform = vi.fn<CanvasRenderingContext2D["transform"]>();
   const fillRect = vi.fn<CanvasRenderingContext2D["fillRect"]>();
-  const drawImage = vi.fn();
+  const weights: { alpha: number; mode: GlobalCompositeOperation }[] = [];
+  const stack: [number, GlobalCompositeOperation][] = [];
+  const drawImage = vi.fn<CanvasRenderingContext2D["drawImage"]>(() => {
+    weights.push({ alpha: context.globalAlpha, mode: context.globalCompositeOperation });
+  });
+  const clear = vi.fn<CanvasRenderingContext2D["clearRect"]>();
   const context = {
-    canvas: { width: 334 },
-    save: vi.fn(),
-    restore: vi.fn(),
+    canvas: { width },
+    globalAlpha: 1,
+    globalCompositeOperation: "source-over",
+    save() {
+      stack.push([context.globalAlpha, context.globalCompositeOperation]);
+    },
+    restore() {
+      [context.globalAlpha, context.globalCompositeOperation] = stack.pop()!;
+    },
+    beginPath: vi.fn(),
+    rect: vi.fn(),
+    clip: vi.fn(),
+    rotate: vi.fn(),
     translate: vi.fn(),
     scale: vi.fn(),
-    clearRect: vi.fn(),
+    clearRect: clear,
     createRadialGradient: () => ({ addColorStop: vi.fn() }),
     drawImage,
     transform,
     fillRect,
   } as unknown as CanvasRenderingContext2D;
-  return { context, drawImage, transform, fillRect };
+  return { context, drawImage, transform, fillRect, clear, weights };
 }
 
 it("uses the resolved member logo before runtime aliases, without guessing a model from the name", () => {
@@ -113,4 +129,101 @@ it("keeps the animated lines inside the long-edge desk monitor and clear of fore
     expect(top).toBeGreaterThan(0);
     expect(top + height).toBeLessThan(1);
   }
+});
+
+it("paces hand strikes separately from speech and resting, blinking between gestures", () => {
+  const run = (role: Parameters<typeof seatMotion>[0], name = "Codex") => {
+    const frame = seatMotion(role, name);
+    return Array.from({ length: 720 }, (_, i) => frame(i / 60));
+  };
+  const typing = run("typing");
+  expect(typing).not.toEqual(run("typing", "Codex2"));
+  expect(typing.some(({ from, to, t }) => from !== to && t > 0.35 && t < 0.65)).toBe(true);
+  expect(typing.some(({ from, to }) => from === 0 && to === 0)).toBe(true);
+  expect(
+    typing.every(
+      ({ tick }, i) => i === 0 || (tick >= typing[i - 1]!.tick && tick <= typing[i - 1]!.tick + 1),
+    ),
+  ).toBe(true);
+
+  const speech = run("speaking");
+  const listening = run("listening");
+  const gestures = (frames: typeof speech) =>
+    frames.filter(({ from }, i) => i && frames[i - 1]!.from !== from).length;
+  expect(gestures(speech)).toBeGreaterThan(gestures(listening));
+  expect(run("resting").every(({ tick }) => tick === 0)).toBe(true);
+  for (const [frames, blink] of [
+    [typing, 3],
+    [listening, 2],
+    [speech, 2],
+  ] as const) {
+    expect(frames[0]!.from).not.toBe(blink);
+    expect(frames.some(({ from, to }) => from === blink && to === blink)).toBe(true);
+    expect(
+      frames.every(
+        ({ from, to }) =>
+          from === to || ((from !== blink || to === 0) && (to !== blink || from === 0)),
+      ),
+    ).toBe(true);
+  }
+});
+
+it("keeps fixed props out of in-between layers and preserves opacity and transform state", () => {
+  const { context, clear, weights } = drawing();
+  const draw = drawSeat(context, atlas, {
+    name: "Codex",
+    mode: "desk",
+    working: true,
+    nearSide: false,
+    mirror: true,
+    attention: false,
+    speaker: false,
+    error: false,
+  })!;
+  const motion = seatMotion("typing", "Codex");
+  const second = Array.from({ length: 180 }, (_, i) => i / 60).find((time) => {
+    const step = motion(time);
+    return step.t > 0.35 && step.t < 0.65 && step.tick === motion(0).tick;
+  })!;
+  expect(second).toBeDefined();
+  clear.mockClear();
+  weights.length = 0;
+  draw(second);
+  expect(weights.length).toBeGreaterThan(1);
+  for (let i = 0; i < weights.length; i += 2) {
+    const left = weights[i]!,
+      right = weights[i + 1]!;
+    expect(left.alpha + right.alpha).toBeCloseTo(1);
+    expect(right.mode).toBe("lighter");
+  }
+  expect(context.globalCompositeOperation).toBe("source-over");
+  expect(context.globalAlpha).toBe(1);
+  for (const [x, y, w, h] of clear.mock.calls) {
+    // 脚、椅脚和屏幕左上边缘 (144,64–99) 均不能跟着头盔移动。
+    expect((y + h) * 334).toBeLessThan(220);
+    expect(y * 334 > 99 || (x + w) * 334 < 144).toBe(true);
+  }
+  const count = weights.length;
+  draw(second);
+  expect(weights).toHaveLength(count);
+});
+
+it("limits small hall seats to at most two atlas samples per visible update", () => {
+  const { context, weights } = drawing(160);
+  const draw = drawSeat(context, atlas, {
+    name: "Codex",
+    mode: "desk",
+    working: true,
+    nearSide: false,
+    mirror: false,
+    attention: false,
+    speaker: false,
+    error: false,
+  })!;
+  const counts = Array.from({ length: 120 }, (_, i) => {
+    weights.length = 0;
+    draw((i + 1) / 12);
+    return weights.length;
+  });
+  expect(new Set(counts)).toEqual(new Set([0, 1, 2]));
 });

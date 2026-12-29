@@ -1,4 +1,11 @@
-:is(.agent-room, .office-output, .office-appearance, .office-overview, .composer[data-studio]) {
+:is(
+  .agent-room,
+  .office-output,
+  .office-appearance,
+  .office-overview,
+  .studio-chat-dialog,
+  .composer[data-studio]
+) {
   --studio-base: #f9f4ea;
   --studio-panel: #fffcf6;
   --studio-rim: #84522e36;
@@ -6,7 +13,14 @@
   --studio-gold: #995208;
 }
 :root[data-theme="dark"]
-  :is(.agent-room, .office-output, .office-appearance, .office-overview, .composer[data-studio]) {
+  :is(
+    .agent-room,
+    .office-output,
+    .office-appearance,
+    .office-overview,
+    .studio-chat-dialog,
+    .composer[data-studio]
+  ) {
   --studio-base: #191d2d;
   --studio-panel: #292834;
   --studio-rim: #ffe4bb33;

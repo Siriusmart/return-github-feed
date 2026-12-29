@@ -1,3 +1,4 @@
+import { seatMotion } from "./agent-room-motion";
 import type { Seat } from "./agent-room-state";
 import { deskSeed, LOOK_COUNT } from "./agent-room-looks";
 
@@ -93,11 +94,6 @@ function terminal(c: CanvasRenderingContext2D, tick: number, symbol: string, mir
   c.restore();
 }
 
-const cycle = [0, 1, 2, 1, 0, 5, 4, 5];
-const talking = [0, 1, 3, 1, 0, 3, 0, 1];
-const listening = [0, 1, 0, 3, 0, 3, 1, 0];
-const turned = [0, 1, 2, 1, 0, 3, 2, 3];
-
 export function drawSeat(
   c: CanvasRenderingContext2D,
   atlas: HTMLImageElement | undefined,
@@ -119,37 +115,177 @@ export function drawSeat(
   },
 ) {
   if (!atlas) return;
-  const seed = deskSeed(name);
-  const look = appearance ?? seed % LOOK_COUNT;
+  const look = appearance ?? deskSeed(name) % LOOK_COUNT;
   const facingAway = mode === "meeting" && nearSide && !speaker;
-  const frames = mode === "desk" ? cycle : speaker ? talking : facingAway ? turned : listening;
-  const blinkPose = mode === "desk" ? 3 : 2;
-  const speed = working || speaker ? 8 : 3.6;
-  let last = -1;
+  const role =
+    mode === "desk"
+      ? working
+        ? "typing"
+        : "resting"
+      : speaker
+        ? "speaking"
+        : facingAway
+          ? "turned"
+          : "listening";
+  const motion = seatMotion(role, name);
+  const row = speaker ? 7 : facingAway ? 8 : 6;
+  const frame = (pose: number) => {
+    if (mode === "desk") tile(c, atlas, look, pose);
+    else tile(c, atlas, look + (pose % 2) / 2, row + Math.floor(pose / 2) / 2, 0.5);
+  };
+
+  // 先放好桌椅及接触阴影。此后只清除角色和屏幕内容，不让静物跟随动作。
+  const size = mode === "desk" ? 334 : 166;
+  const layer = makeLayer(c, size, frame);
+  const distant = c.canvas.width <= 160;
+  const steps = distant ? 4 : 32;
+  let lastTick = -1;
+  let lastKey = -1;
   const draw = (seconds: number) => {
-    const time = seconds + (seed % 317) / 37;
-    const tick = working ? Math.floor(time * 7) : 0;
-    const blink = !facingAway && seconds > 0 && time % 4.33 < 0.164;
-    const pose = blink ? blinkPose : frames[Math.floor(time * speed) % frames.length]!;
-    const key = tick * 6 + pose;
-    if (key === last) return;
-    if (last !== -1) c.clearRect(0, 0, 1, 1);
-    last = key;
+    const { from, to, t, tick } = motion(seconds);
+    // 大厅里击键只移动约 2 像素，跳过显示上无法分辨的中间帧。
+    const blend = Math.round(t * steps) / steps;
+    const key = blend === 1 ? to : blend === 0 ? from : 6 + from * 6 + to + blend;
+    if (key === lastKey && tick === lastTick) return;
     c.save();
     if (mirror) {
       c.translate(1, 0);
       c.scale(-1, 1);
     }
-    ground(c, mode);
+    if (lastKey === -1) {
+      ground(c, mode);
+      frame(0);
+    }
     if (mode === "desk") {
-      tile(c, atlas, look, pose);
-      terminal(c, tick, attention ? "?" : error ? "!" : working ? "" : "…", mirror);
+      if (distant) {
+        layer(distantBody, from, to, blend);
+      } else {
+        if (lastTick !== tick) layer(monitor, 0, 0, 0);
+        layer(body, from, to, blend);
+        layer(helmet, from, to, blend);
+        layer(hand, from, to, blend);
+      }
+      if (lastTick !== tick || distant)
+        terminal(c, tick, attention ? "?" : error ? "!" : working ? "" : "…", mirror);
     } else {
-      const row = speaker ? 7 : facingAway ? 8 : 6;
-      tile(c, atlas, look + (pose % 2) / 2, row + Math.floor(pose / 2) / 2, 0.5);
+      layer(facingAway ? rear : speaker ? speaking : listening, from, to, blend);
     }
     c.restore();
+    lastTick = tick;
+    lastKey = key;
   };
   draw(0);
   return draw;
+}
+
+// 对齐的是 Blender 各姿态在图格内的投影锚点，单位为去掉留边后的像素。
+// 前两项为位移，第三项为旋转（弧度）。只做刚体变换，不拉伸眼睛和帽子。
+// 头、翅、手的转轴不同，直接淡入整张姿态会同时看到两只打字的手。
+type Anchor = [x: number, y: number, roll: number];
+type Layer = {
+  bounds: [left: number, top: number, right: number, bottom: number];
+  pivot?: [x: number, y: number];
+  anchors?: Anchor[];
+};
+const monitor: Layer = { bounds: [145, 65, 222, 171] };
+const body: Layer = { bounds: [27, 147, 171, 218] };
+const distantBody: Layer = { bounds: [15, 10, 223, 218] };
+const helmet: Layer = {
+  bounds: [16, 10, 140, 174],
+  pivot: [92, 132],
+  anchors: [
+    [0, 0, 0],
+    [-3.5, -4.6, -0.085],
+    [-3.8, -5.4, -0.075],
+    [-0.4, 0.6, -0.013],
+    [1.2, 3.1, 0.05],
+    [0.8, 1.8, 0.035],
+  ],
+};
+const hand: Layer = {
+  bounds: [145, 154, 168, 184],
+  pivot: [157, 163],
+  anchors: [
+    [0, 0, 0],
+    [1, 10, 0.23],
+    [0, 0, 0],
+    [0, 10, 0.23],
+    [-1, 0, 0],
+    [-1, 10, 0.23],
+  ],
+};
+const listening: Layer = {
+  bounds: [28, 1, 142, 98],
+  pivot: [89, 66],
+  anchors: [
+    [0, 0, 0],
+    [1, -4, -0.026],
+    [0, 0.65, -0.006],
+    [-1.5, 2.5, 0.033],
+  ],
+};
+const speaking: Layer = {
+  ...listening,
+  anchors: [
+    [0, 0, 0],
+    [2.3, -2.7, -0.044],
+    [0, 0.65, -0.006],
+    [-1.5, 2.5, 0.033],
+  ],
+};
+const rear: Layer = {
+  ...listening,
+  anchors: [
+    [0, 0, 0],
+    [0.8, -2.4, -0.082],
+    [-1, 2.5, 0.07],
+    [-0.6, 1.7, 0.045],
+  ],
+};
+
+function makeLayer(c: CanvasRenderingContext2D, size: number, frame: (pose: number) => void) {
+  // 以画布实际像素对齐分界，160px 的大厅画布也不会留下半透明接缝。
+  const edge = (value: number) => Math.round((value / size) * c.canvas.width) / c.canvas.width;
+  return ({ bounds, pivot, anchors }: Layer, from: number, to: number, t: number) => {
+    const x = edge(bounds[0]),
+      y = edge(bounds[1]),
+      w = edge(bounds[2]) - x,
+      h = edge(bounds[3]) - y;
+    c.clearRect(x, y, w, h);
+    c.save();
+    c.beginPath();
+    c.rect(x, y, w, h);
+    c.clip();
+    if (t === 0 || t === 1) {
+      frame(t === 1 ? to : from);
+    } else {
+      const weight = (t * t) / (t * t + (1 - t) * (1 - t));
+      const a = anchors?.[from],
+        b = anchors?.[to];
+      // 清空区域里按预乘透明度相加，两个权重之和为 1。
+      // 连续两次 source-over 会在中点只剩 75% 不透明度。
+      if (pivot && a && b) {
+        c.translate(
+          (pivot[0] + a[0] + (b[0] - a[0]) * t) / size,
+          (pivot[1] + a[1] + (b[1] - a[1]) * t) / size,
+        );
+      }
+      c.save();
+      c.globalAlpha = 1 - weight;
+      if (pivot && a && b) {
+        c.rotate((b[2] - a[2]) * t);
+        c.translate(-(pivot[0] + a[0]) / size, -(pivot[1] + a[1]) / size);
+      }
+      frame(from);
+      c.restore();
+      c.globalCompositeOperation = "lighter";
+      c.globalAlpha = weight;
+      if (pivot && a && b) {
+        c.rotate((a[2] - b[2]) * (1 - t));
+        c.translate(-(pivot[0] + b[0]) / size, -(pivot[1] + b[1]) / size);
+      }
+      frame(to);
+    }
+    c.restore();
+  };
 }

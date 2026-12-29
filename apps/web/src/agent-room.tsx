@@ -55,6 +55,8 @@ import {
   useDeskLooks,
   type OpenBoard,
 } from "./agent-room-extras";
+import { StudioChat, useStudioChat } from "./agent-room-chat";
+import chatStyles from "./styles/agent-room-chat.css?inline";
 import panelStyles from "./styles/agent-room-panel.css?inline";
 import extras from "./styles/agent-room-extras.css?inline";
 import { returnFocus, useReturnFocusOnClose } from "./focus-return";
@@ -94,31 +96,33 @@ type DrawFrame = (seconds: number) => void;
 function createClock() {
   const active = new Set<DrawFrame>();
   let timer: number;
+  let due = 0;
   let phase = 0;
-  function next() {
-    // 大厅拆成三批轮流画，避免几十张画布在同一个显示帧里同时更新。
-    const batches = active.size > 24 ? 3 : 1;
-    timer = window.setTimeout(
-      () => {
-        if (!document.hidden) {
-          const seconds = performance.now() / 1000;
-          let index = 0;
-          for (const draw of active) {
-            if (index++ % batches === phase % batches) draw(seconds);
-          }
-          phase++;
-        }
-        if (active.size) next();
-      },
-      batches > 1 ? 42 : active.size > 12 ? 90 : 65,
-    );
+  function next(now: number) {
+    if (!active.size) return;
+    if (!document.hidden && now >= due - 0.5) {
+      // 和显示帧对齐。小房间每秒 30–60 帧，大厅分批，每席 12 帧。
+      // 以原截止时间累加，避免 60Hz 的 16.67ms 在取整后隔帧丢掉更新。
+      const batches = active.size > 24 ? 2 : 1;
+      const rate = active.size > 12 ? 24 : active.size > 1 ? 30 : 60;
+      due = Math.max(due + 1000 / rate, now + 1);
+      let index = 0;
+      for (const draw of active) {
+        if (index++ % batches === phase % batches) draw(now / 1000);
+      }
+      phase++;
+    }
+    if (active.size) timer = window.requestAnimationFrame(next);
   }
   return (draw: DrawFrame) => {
-    if (!active.size) next();
+    if (!active.size) {
+      due = performance.now() + 40;
+      timer = window.requestAnimationFrame(next);
+    }
     active.add(draw);
     return () => {
       active.delete(draw);
-      if (!active.size) window.clearTimeout(timer);
+      if (!active.size) window.cancelAnimationFrame(timer);
     };
   };
 }
@@ -250,7 +254,9 @@ const Artwork = memo(function Artwork({
   mirror?: boolean;
 } & Light) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const painted = useRef<{ key: string; draw?: DrawFrame } | undefined>(undefined);
+  const painted = useRef<{ key: string; draw?: DrawFrame; elapsed?: number } | undefined>(
+    undefined,
+  );
   useLayoutEffect(() => {
     const canvas = ref.current;
     return () => {
@@ -315,8 +321,18 @@ const Artwork = memo(function Artwork({
       stop = undefined;
       if (!visible || disposed || document.hidden) return;
       paint();
-      const draw = painted.current?.draw;
-      if (draw && animate) stop = animate(draw);
+      const paintedSeat = painted.current;
+      const draw = paintedSeat?.draw;
+      if (paintedSeat && draw && animate) {
+        let previous = performance.now() / 1000;
+        stop = animate((now) => {
+          // 从上次可见时的姿态继续，后台、移出视口或被弹窗遮住的时长不计入。
+          paintedSeat.elapsed =
+            (paintedSeat.elapsed ?? 0) + Math.max(0, Math.min(0.1, now - previous));
+          previous = now;
+          draw(paintedSeat.elapsed);
+        });
+      }
     };
     // 第一次进视口才分配像素，滚出视口就从时钟取消订阅。
     if (typeof IntersectionObserver !== "undefined") {
@@ -935,6 +951,8 @@ export default function AgentRoom(props: RoomProps) {
       locale,
     ],
   );
+  const chatScope = JSON.stringify([props.activityScope, roomId, sessionId, username]);
+  const chat = useStudioChat(chatScope);
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
   const [outputLeft, setOutputLeft] = useState(false);
@@ -959,7 +977,9 @@ export default function AgentRoom(props: RoomProps) {
   );
   const activityButton = useRef<HTMLButtonElement>(null);
   const activityOrigin = useRef<HTMLButtonElement | null>(null);
-  const lighting = useRoomLighting(Boolean(id || resultId || activityOpen || editing));
+  const lighting = useRoomLighting(
+    Boolean(id || resultId || activityOpen || editing || (chat.open && !chat.wide)),
+  );
   const [pendingOpen, setPendingOpen] = useState(false);
   const pendingButton = useRef<HTMLButtonElement>(null);
   if (pendingOpen && !waiting.length) setPendingOpen(false);
@@ -1017,9 +1037,8 @@ export default function AgentRoom(props: RoomProps) {
       [...(floor.current?.querySelectorAll<HTMLElement>(".office-screen") ?? [])].find(
         (el) => el.dataset.agentId === agent,
       ) ??
-      floor.current?.parentElement?.querySelector<HTMLElement>(
-        ".office-tools [aria-expanded], .office-screen",
-      ) ??
+      pendingButton.current ??
+      floor.current?.querySelector<HTMLElement>(".office-screen") ??
       floor.current?.parentElement?.querySelector<HTMLElement>(
         ".office-camera button:enabled, .office-retry button",
       ) ??
@@ -1155,6 +1174,7 @@ export default function AgentRoom(props: RoomProps) {
         {roomStyles}
         {panelStyles}
         {extras}
+        {chatStyles}
       </style>
       <div className="office-tools">
         {waiting.length > 0 && (
@@ -1215,6 +1235,7 @@ export default function AgentRoom(props: RoomProps) {
             <span className="office-count">{completed.length + badges.size}</span>
           )}
         </span>
+        {onLocateMessage && chat.trigger}
         {(!failed || scene) && (
           <div className="office-camera">
             <IconButton
@@ -1251,6 +1272,20 @@ export default function AgentRoom(props: RoomProps) {
           </div>
         )}
       </div>
+      {chat.open && onLocateMessage && (
+        <StudioChat
+          key={chatScope}
+          chat={chat}
+          roomId={roomId}
+          sessionId={sessionId}
+          messages={messages}
+          participants={participants}
+          username={username}
+          atlas={atlas}
+          choices={choices}
+          onLocate={onLocateMessage}
+        />
+      )}
       {failed && (
         <div role="alert" className="office-retry">
           {t("3D 房间加载失败，请重试")}

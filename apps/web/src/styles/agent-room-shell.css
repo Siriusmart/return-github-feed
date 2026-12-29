@@ -1,5 +1,6 @@
 /* 工作室把两列常驻面板换成临时抽屉，保留用户原来的对话布局。 */
-.app-shell:has(.chat-panel[data-studio]) {
+.app-shell:has(.chat-panel[data-studio]),
+.studio-chat-dialog {
   --studio-paper: #fff9ee;
   --studio-ink: #493020;
   --studio-muted: #795c43;
@@ -9,7 +10,8 @@
   --studio-elevation: 0 9px 24px #6342221a, 0 2px 4px #57320b0a;
 }
 
-:root[data-theme="dark"] .app-shell:has(.chat-panel[data-studio]) {
+:root[data-theme="dark"] .app-shell:has(.chat-panel[data-studio]),
+:root[data-theme="dark"] .studio-chat-dialog {
   --studio-paper: #2c2938;
   --studio-ink: #ffedcf;
   --studio-muted: #d6c6bc;
