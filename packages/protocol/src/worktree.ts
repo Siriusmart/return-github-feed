@@ -87,7 +87,9 @@ export const worktreeStatusSchema = z.object({
   legacyCheckout: legacyCheckoutSchema,
   dirty: z.boolean(),
   untracked: z.boolean(),
-  /** 有挡住清理的忽略文件。依赖目录、构建产物和只装着截图的根目录 output/ 不算 */
+  /** 有改动被 Git 标记藏起来了（assume-unchanged、skip-worktree），git status 看不到。同时算 dirty */
+  hidden: z.literal(true).optional(),
+  /** 有挡住清理的忽略文件。依赖目录、构建产物和只装着截图的根目录 output/ 不算，除非里面混着本地配置或别的仓库 */
   ignored: z.boolean(),
   /** 挡住清理的忽略文件（目录以 / 结尾），最多列前 20 条 */
   ignoredFiles: z.array(z.string()).optional(),
@@ -209,6 +211,7 @@ export const manualWorktreeSchema = z.object({
   headCommit: z.string().optional(),
   dirty: z.boolean(),
   untracked: z.boolean(),
+  hidden: z.literal(true).optional(),
   ignored: z.boolean(),
   merged: z.boolean(),
   mergeMethod: mergeMethodSchema,

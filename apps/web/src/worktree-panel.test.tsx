@@ -288,6 +288,54 @@ describe("WorktreePanel", () => {
     );
   });
 
+  it("asks about local settings separately for every checkout and every version of its list", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({
+      worktrees: ["one", "two"].map((id) => ({
+        ...row(id, false),
+        dirty: false,
+        ignored: true,
+        clearable: true,
+      })),
+      autoCleanup: false,
+      cleanupBatch: null,
+    });
+    // 两份清单内容一样、凭据也一样，仍然要各勾各的
+    client.worktreeLeftovers.mockResolvedValue({
+      headCommit: "b".repeat(40),
+      leftovers: leftovers({ sensitive: [".env.local"] }),
+    });
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    fireEvent.click(await screen.findByLabelText("选择目录 feat/one"));
+    fireEvent.click(screen.getByLabelText("选择目录 feat/two"));
+    fireEvent.click(screen.getByText("清理选中（2）"));
+    const confirm = await screen.findByRole("button", { name: "确认清理" });
+    const boxes = () => screen.getAllByLabelText("这些文件我确认不要了") as HTMLInputElement[];
+    fireEvent.click(boxes()[0]!);
+    expect(boxes().map((box) => box.checked)).toEqual([true, false]);
+    expect(confirm).toHaveProperty("disabled", true);
+    fireEvent.click(boxes()[1]!);
+    expect(confirm).toHaveProperty("disabled", false);
+    // 取消后重新取清单：之前勾的不算数
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByText("清理选中（2）"));
+    await screen.findByRole("button", { name: "确认清理" });
+    expect(boxes().map((box) => box.checked)).toEqual([false, false]);
+    expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+  });
+
+  it("says when Git hides local edits", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({
+      worktrees: [{ ...row("hidden", false), dirty: true, hidden: true }],
+      autoCleanup: false,
+      cleanupBatch: null,
+    });
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    expect(await screen.findByText("有被 Git 隐藏的改动")).toBeTruthy();
+    expect(screen.queryByText("工作区干净")).toBeNull();
+  });
+
   it("says which main branch decides and when it was last updated", async () => {
     const client = api();
     const listed = (remote?: { name: string; checkedAt?: string; failed?: true }) => ({
@@ -412,6 +460,62 @@ describe("WorktreePanel", () => {
         ["general", manualPreview("/repo-wt/two")],
       ]);
       expect(screen.queryByText("fix/one")).toBeNull();
+    });
+
+    it("drops a selected one that is no longer merged when the list is refreshed", async () => {
+      const client = api();
+      let rows = [manual("one"), manual("two")];
+      client.manualWorktrees.mockImplementation(async () => rows);
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      fireEvent.click(await screen.findByText("选择已合入的（2）"));
+      rows = [manual("one"), manual("two", { merged: false, headCommit: "b".repeat(40) })];
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await screen.findByText("查看并删除选中（1）");
+      const box = screen.getByLabelText("选择目录 /repo-wt/two");
+      expect(box).toHaveProperty("checked", false);
+      // 没合入的不能多选，只能单独点开看
+      expect(box).toHaveProperty("disabled", true);
+      expect(screen.getAllByRole("button", { name: /^查看并删除 / })).toHaveLength(2);
+    });
+
+    it("leaves out a selected one whose preview is no longer merged", async () => {
+      const client = api();
+      let rows = [manual("one"), manual("two")];
+      client.manualWorktrees.mockImplementation(async () => rows);
+      client.manualWorktreePreview.mockImplementation(async (_roomId, path) => {
+        // 列表还是旧的，取预览时才发现有了新提交
+        rows = [manual("one"), manual("two", { merged: false })];
+        return { ...manualPreview(path), merged: path.endsWith("one") };
+      });
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      fireEvent.click(await screen.findByText("选择已合入的（2）"));
+      fireEvent.click(screen.getByText("查看并删除选中（2）"));
+      await screen.findByText("确认删除这 1 个目录？");
+      expect(screen.getByText(/没放进这一批.*\/repo-wt\/two/)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+      await screen.findByText(/已删除 1 个目录/);
+      expect(client.removeManualWorktree.mock.calls).toEqual([
+        ["general", manualPreview("/repo-wt/one")],
+      ]);
+    });
+
+    it("asks about local settings separately for each one", async () => {
+      const client = api();
+      client.manualWorktrees.mockResolvedValue([manual("one"), manual("two")]);
+      client.manualWorktreePreview.mockImplementation(async (_roomId, path) => ({
+        ...manualPreview(path),
+        leftovers: leftovers({ sensitive: [".env"] }),
+      }));
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      fireEvent.click(await screen.findByText("选择已合入的（2）"));
+      fireEvent.click(screen.getByText("查看并删除选中（2）"));
+      const confirm = await screen.findByRole("button", { name: "确认删除" });
+      const boxes = screen.getAllByLabelText("这些文件我确认不要了") as HTMLInputElement[];
+      fireEvent.click(boxes[1]!);
+      expect(boxes.map((box) => box.checked)).toEqual([false, true]);
+      expect(confirm).toHaveProperty("disabled", true);
+      fireEvent.click(boxes[0]!);
+      expect(confirm).toHaveProperty("disabled", false);
     });
 
     it("lists the commits an unmerged one would lose, and leaves devices without control read-only", async () => {

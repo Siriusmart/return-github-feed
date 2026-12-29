@@ -4,6 +4,7 @@ import type {
   WorktreeStatus,
   WorktreeUnmatched,
 } from "@superhive/protocol";
+import { useCallback, useState } from "react";
 import { Checkbox } from "./checkbox";
 import { t } from "./i18n";
 import { formatBytes } from "./workspace-diff";
@@ -16,7 +17,7 @@ export function CheckoutStatus({
 }: {
   item: Pick<
     WorktreeStatus,
-    "merged" | "unpushed" | "operation" | "dirty" | "untracked" | "ignored"
+    "merged" | "unpushed" | "operation" | "dirty" | "untracked" | "hidden" | "ignored"
   >;
 }) {
   return (
@@ -33,10 +34,43 @@ export function CheckoutStatus({
           <span className="warning">{worktreeOperationLabel(item.operation)}</span>
         </Tooltip>
       )}
-      <span>{item.dirty || item.untracked ? t("有未提交文件") : t("工作区干净")}</span>
+      {item.hidden ? (
+        <Tooltip
+          content={t("文件标记了 assume-unchanged 或 skip-worktree，git status 看不到这些改动")}
+        >
+          <span className="warning">{t("有被 Git 隐藏的改动")}</span>
+        </Tooltip>
+      ) : (
+        <span>{item.dirty || item.untracked ? t("有未提交文件") : t("工作区干净")}</span>
+      )}
       {item.ignored && <span className="warning">{t("留有没提交的本地文件")}</span>}
     </>
   );
+}
+
+type ReviewedList = { path: string; leftovers?: WorktreeLeftovers | undefined };
+
+/**
+ * 哪些目录的本地配置、密钥已经勾过「不要了」。按目录和清单分别记：勾了一个不算勾了别的，
+ * 清单变了也要重新勾
+ */
+export function useSensitiveConfirm() {
+  const [confirmed, setConfirmed] = useState<ReadonlySet<string>>(new Set());
+  const keyOf = ({ path, leftovers }: ReviewedList) => `${path}\0${leftovers?.confirmation}`;
+  return {
+    isConfirmed: (list: ReviewedList) => confirmed.has(keyOf(list)),
+    /** 还有没勾的就不能删 */
+    pending: (lists: ReviewedList[]) =>
+      lists.some((list) => list.leftovers?.sensitive.length && !confirmed.has(keyOf(list))),
+    confirm: (list: ReviewedList, checked: boolean) =>
+      setConfirmed((current) => {
+        const next = new Set(current);
+        if (checked) next.add(keyOf(list));
+        else next.delete(keyOf(list));
+        return next;
+      }),
+    reset: useCallback(() => setConfirmed(new Set()), []),
+  };
 }
 
 /** 会随目录一起删掉的文件。像密钥、本地配置的单独放在最前面，勾过才能删 */

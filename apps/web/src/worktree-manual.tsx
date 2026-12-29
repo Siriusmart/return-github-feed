@@ -5,7 +5,12 @@ import { Button } from "./button";
 import { Checkbox } from "./checkbox";
 import { t } from "./i18n";
 import { formatRelativeTime } from "./whiteboard";
-import { CheckoutStatus, DiscardReview, LeftoverReview } from "./worktree-review";
+import {
+  CheckoutStatus,
+  DiscardReview,
+  LeftoverReview,
+  useSensitiveConfirm,
+} from "./worktree-review";
 
 type ManualApi = Pick<
   LocalAgentsState,
@@ -15,6 +20,9 @@ type ManualApi = Pick<
 const errorText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 const label = (item: Pick<ManualWorktree, "branch" | "headCommit">) =>
   item.branch ?? t("不在分支上（{0}）", { 0: item.headCommit?.slice(0, 7) ?? "?" });
+
+/** 只有已合入的能多选一起删；没合入的会丢提交，要单独点开看过再删 */
+const batchable = (item: ManualWorktree | undefined) => Boolean(item?.removable && item.merged);
 
 /**
  * 仓库里不是 Hive 建的工作树。Hive 不接管、不自动清理，只让房主看过清单后删掉；
@@ -36,7 +44,7 @@ export function ManualWorktrees({
   const [rows, setRows] = useState<ManualWorktree[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [previews, setPreviews] = useState<ManualWorktreePreview[]>();
-  const [confirmed, setConfirmed] = useState(false);
+  const sensitive = useSensitiveConfirm();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<string>();
@@ -52,7 +60,7 @@ export function ManualWorktrees({
         if (current !== request.current) return;
         setRows(next);
         setSelected((paths) =>
-          paths.filter((path) => next.some((item) => item.path === path && item.removable)),
+          paths.filter((path) => batchable(next.find((item) => item.path === path))),
         );
         setError(undefined);
       } catch (reason) {
@@ -72,18 +80,30 @@ export function ManualWorktrees({
     if (previews) confirmation.current?.scrollIntoView?.({ block: "nearest" });
   }, [previews]);
 
-  const review = async (paths: string[]) => {
+  /** batch：多选过来的。列表可能是旧的，预览回来再判断一次，不再是已合入的不放进这一批 */
+  const review = async (paths: string[], batch: boolean) => {
     setBusy(true);
     setResult(undefined);
     setError(undefined);
-    setConfirmed(false);
+    sensitive.reset();
     const current = request.current;
     try {
       const next: ManualWorktreePreview[] = [];
       for (const path of paths) next.push(await manualWorktreePreview(roomId, path));
       if (current !== request.current) return;
-      setSelected(paths);
-      setPreviews(next);
+      const kept = batch ? next.filter((item) => item.merged) : next;
+      const skipped = next.filter((item) => !kept.includes(item));
+      // 单独点开的不算进多选，取消后也不会混进下一批
+      setSelected(batch ? kept.map((item) => item.path) : []);
+      setPreviews(kept.length ? kept : undefined);
+      if (skipped.length) {
+        await reload(true);
+        setError(
+          t("这些目录现在有没合入的提交，没放进这一批。要删就单独点「查看并删除」：{0}", {
+            0: skipped.map((item) => item.path).join(t("、")),
+          }),
+        );
+      }
     } catch (reason) {
       setPreviews(undefined);
       await reload(true);
@@ -120,8 +140,7 @@ export function ManualWorktrees({
 
   if (!rows.length && !error && !result) return null;
   const blocked = busy || disabled || !api.canManage;
-  const merged = rows.filter((item) => item.removable && item.merged && !item.ignored);
-  const needsConfirm = previews?.some((item) => item.leftovers?.sensitive.length);
+  const merged = rows.filter((item) => batchable(item) && !item.ignored);
   return (
     <section className="worktree-manual" aria-label={t("不是 Hive 建的目录")}>
       <h3>{t("不是 Hive 建的目录（{0}）", { 0: rows.length })}</h3>
@@ -137,7 +156,7 @@ export function ManualWorktrees({
               <Checkbox
                 aria-label={`${t("选择目录")} ${item.path}`}
                 checked={selected.includes(item.path)}
-                disabled={!item.removable || blocked || Boolean(previews)}
+                disabled={!batchable(item) || blocked || Boolean(previews)}
                 onChange={(event) =>
                   setSelected((current) =>
                     event.target.checked
@@ -178,7 +197,7 @@ export function ManualWorktrees({
                   tone="danger"
                   disabled={blocked || Boolean(previews)}
                   aria-label={`${t("查看并删除")} ${item.path}`}
-                  onClick={() => void review([item.path])}
+                  onClick={() => void review([item.path], false)}
                 >
                   {t("查看并删除")}
                 </Button>
@@ -199,7 +218,7 @@ export function ManualWorktrees({
           <Button
             size="sm"
             disabled={!selected.length || blocked || Boolean(previews)}
-            onClick={() => void review(selected)}
+            onClick={() => void review(selected, true)}
           >
             {t("查看并删除选中（{0}）", { 0: selected.length })}
           </Button>
@@ -228,8 +247,8 @@ export function ManualWorktrees({
               {preview.leftovers && (
                 <LeftoverReview
                   leftovers={preview.leftovers}
-                  confirmed={confirmed}
-                  onConfirm={setConfirmed}
+                  confirmed={sensitive.isConfirmed(preview)}
+                  onConfirm={(checked) => sensitive.confirm(preview, checked)}
                 />
               )}
             </div>
@@ -241,7 +260,7 @@ export function ManualWorktrees({
             <Button
               variant="danger"
               size="sm"
-              disabled={blocked || (needsConfirm && !confirmed)}
+              disabled={blocked || sensitive.pending(previews)}
               onClick={() => void remove()}
             >
               {t("确认删除")}

@@ -9,7 +9,12 @@ import { useWorktreeCleanup, WorktreeAutoCleanup } from "./worktree-auto-cleanup
 import { SheetPanel } from "./sheet-panel";
 import { BranchGlyph } from "./worktree-switcher";
 import { ManualWorktrees } from "./worktree-manual";
-import { CheckoutStatus, DiscardReview, LeftoverReview } from "./worktree-review";
+import {
+  CheckoutStatus,
+  DiscardReview,
+  LeftoverReview,
+  useSensitiveConfirm,
+} from "./worktree-review";
 import { formatRelativeTime } from "./whiteboard";
 import { t } from "./i18n";
 import { DocsLink } from "./docs-link";
@@ -106,8 +111,7 @@ export function WorktreePanel({
   }>();
   /** 选中项里留有文件的那些，打开确认框时取到的清单 */
   const [leftovers, setLeftovers] = useState(new Map<string, WorktreeLeftoversPreview>());
-  /** 清单里的本地配置、密钥勾过「不要了」 */
-  const [filesConfirmed, setFilesConfirmed] = useState(false);
+  const sensitive = useSensitiveConfirm();
   const [remote, setRemote] = useState<Remote>();
   const [manualVersion, setManualVersion] = useState(0);
   const confirmation = useRef<HTMLDivElement>(null);
@@ -151,7 +155,13 @@ export function WorktreePanel({
     return preview ? [{ item, preview }] : [];
   });
   const unreviewed = picked.some((item) => !item.removable && !leftovers.has(item.worktree.id));
-  const needsConfirm = reviews.some(({ preview }) => preview.leftovers.sensitive.length);
+  const needsConfirm = sensitive.pending(
+    reviews.map(({ item, preview }) => ({ ...preview, path: item.worktree.path })),
+  );
+  const discardingList = discarding && {
+    ...discarding.preview,
+    path: discarding.item.worktree.path,
+  };
   /** 留有文件的先取清单，再打开确认框 */
   const reviewCleanup = async (items: WorktreeStatus[]) => {
     setBusy(true);
@@ -164,7 +174,7 @@ export function WorktreePanel({
           next.set(item.worktree.id, await api.worktreeLeftovers(roomId, item.worktree.id));
       setDiscarding(undefined);
       setLeftovers(next);
-      setFilesConfirmed(false);
+      sensitive.reset();
       setSelected(items.map((item) => item.worktree.id));
       setConfirmCleanup(true);
     } catch (reason) {
@@ -232,7 +242,7 @@ export function WorktreePanel({
       const preview = await api.worktreeDiscardPreview(roomId, item.worktree.id);
       const current = listed.current.get(item.worktree.id);
       if (current?.discardable && sameCheckout(item, current)) {
-        setFilesConfirmed(false);
+        sensitive.reset();
         setConfirmCleanup(false);
         setDiscarding({ item, preview });
       }
@@ -434,8 +444,8 @@ export function WorktreePanel({
                   {discarding.preview.leftovers && (
                     <LeftoverReview
                       leftovers={discarding.preview.leftovers}
-                      confirmed={filesConfirmed}
-                      onConfirm={setFilesConfirmed}
+                      confirmed={sensitive.isConfirmed(discardingList!)}
+                      onConfirm={(checked) => sensitive.confirm(discardingList!, checked)}
                     />
                   )}
                   <div className="dialog-actions">
@@ -446,8 +456,7 @@ export function WorktreePanel({
                       variant="danger"
                       size="sm"
                       disabled={
-                        actionsDisabled ||
-                        (Boolean(discarding.preview.leftovers?.sensitive.length) && !filesConfirmed)
+                        actionsDisabled || sensitive.pending(discardingList ? [discardingList] : [])
                       }
                       onClick={() => void discard()}
                     >
@@ -530,16 +539,19 @@ export function WorktreePanel({
               .map((item) => (
                 <code key={item.worktree.id}>{item.worktree.path}</code>
               ))}
-            {reviews.map(({ item, preview }) => (
-              <div className="worktree-manual-preview" key={item.worktree.id}>
-                <code>{item.worktree.path}</code>
-                <LeftoverReview
-                  leftovers={preview.leftovers}
-                  confirmed={filesConfirmed}
-                  onConfirm={setFilesConfirmed}
-                />
-              </div>
-            ))}
+            {reviews.map(({ item, preview }) => {
+              const list = { ...preview, path: item.worktree.path };
+              return (
+                <div className="worktree-manual-preview" key={item.worktree.id}>
+                  <code>{list.path}</code>
+                  <LeftoverReview
+                    leftovers={preview.leftovers}
+                    confirmed={sensitive.isConfirmed(list)}
+                    onConfirm={(checked) => sensitive.confirm(list, checked)}
+                  />
+                </div>
+              );
+            })}
             <label>
               <Checkbox
                 checked={keepBranch}
@@ -559,12 +571,7 @@ export function WorktreePanel({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={
-                  actionsDisabled ||
-                  !picked.length ||
-                  unreviewed ||
-                  (needsConfirm && !filesConfirmed)
-                }
+                disabled={actionsDisabled || !picked.length || unreviewed || needsConfirm}
                 onClick={() => void clean()}
               >
                 {t("确认清理")}

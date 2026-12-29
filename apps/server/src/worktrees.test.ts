@@ -2731,9 +2731,9 @@ describe("managed worktrees", () => {
     expect((await manager.list(repo))[0]).toMatchObject({ mergeMethod: "squash", merged: true });
   });
 
-  it("only computes patch-ids for target commits it has not seen before", async () => {
+  it("only reads target commits it has not seen before", async () => {
     const { worktree } = await create();
-    // 两个提交：单个提交的 squash 会被 git cherry 当成 patches 认出来，走不到 squash 判断
+    // 两个提交：单个提交的 squash 会先被当成 patches 认出来，走不到 squash 判断
     await change(worktree);
     await change(worktree, "second.txt", "also changed\n");
     const commitOnMain = async (file: string) => {
@@ -2744,36 +2744,25 @@ describe("managed worktrees", () => {
     };
     const first = await commitOnMain("a.txt");
     const second = await commitOnMain("b.txt");
-    const remembered = vi.spyOn(
-      manager as unknown as { rememberPatchId: (key: string, value: string) => void },
-      "rememberPatchId",
-    );
-    // 记下来的「种类:提交」；分支整体的改动记的是「起点..终点」
-    const computed = () =>
-      remembered.mock.calls.map(([key]) => {
-        const parts = key.split("\0");
-        return `${parts[0]}:${parts.at(-1)}`;
-      });
+    const { history } = manager as unknown as {
+      history: { remember: (id: string, key: string) => void };
+    };
+    const remembered = vi.spyOn(history, "remember");
+    const computed = () => remembered.mock.calls.map(([id]) => id.split("\0").at(-1));
     expect((await manager.list(repo))[0]?.merged).toBe(false);
-    expect(computed()).toEqual(expect.arrayContaining([`files:${first}`, `files:${second}`]));
-    // 改的文件和分支对不上，不用算 patch-id
-    expect(computed().filter((entry) => entry.startsWith("patch:"))).toEqual([]);
+    expect(computed().sort()).toEqual([first, second].sort());
     remembered.mockClear();
-    // main 前进：旧提交和分支整体的改动都在缓存里，只看新来的这一个
+    // main 前进：旧提交都在缓存里，只看新来的这一个
     const third = await commitOnMain("c.txt");
     expect((await manager.list(repo))[0]?.merged).toBe(false);
-    expect(computed()).toEqual([`files:${third}`]);
-    // 新提交正好是这条分支的 squash：照样认出来，只给它和分支整体算 patch-id
+    expect(computed()).toEqual([third]);
+    // 新提交正好是这条分支的 squash：照样认出来
     remembered.mockClear();
     await git(repo, "merge", "--squash", worktree.branch);
     await git(repo, "commit", "-m", "squashed feature");
     const squash = await git(repo, "rev-parse", "HEAD");
     expect((await manager.list(repo))[0]).toMatchObject({ mergeMethod: "squash", merged: true });
-    expect(computed()).toEqual([
-      `files:${squash}`,
-      expect.stringMatching(/^patch:[0-9a-f]+\.\.[0-9a-f]+$/),
-      `patch:${squash}`,
-    ]);
+    expect(computed()).toEqual([squash]);
   });
 
   it("recognizes a squash whose diff is larger than the git output limit", async () => {
