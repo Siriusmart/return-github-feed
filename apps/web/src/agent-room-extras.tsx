@@ -72,6 +72,8 @@ export function StudioActivity({
   seats,
   completed,
   badges,
+  restoring,
+  retry,
   inspect,
   read,
   board,
@@ -80,6 +82,8 @@ export function StudioActivity({
   seats: readonly Seat[];
   completed: readonly CompletedSeat[];
   badges: ReadonlyMap<string, "output" | "progress">;
+  restoring?: boolean;
+  retry?: () => void;
   inspect: (seat: Seat) => void;
   read: (seat: CompletedSeat) => void;
   board?: (page: Parameters<OpenBoard>[0]) => void;
@@ -95,7 +99,7 @@ export function StudioActivity({
   // 任务结束、撤回或权限变更会移除键盘正在操作的行。
   useLayoutEffect(() => {
     if (document.activeElement === document.body) dialog.current?.focus({ preventScroll: true });
-  }, [seats, completed]);
+  }, [seats, completed, retry]);
   return createPortal(
     <AppDialog
       title={t("房间动态")}
@@ -131,6 +135,15 @@ export function StudioActivity({
         )
       }
     >
+      {retry ? (
+        <Button className="office-restore-retry" onClick={retry}>
+          {t("重试加载待查看的结果")}
+        </Button>
+      ) : restoring ? (
+        <p className="office-quiet" role="status">
+          {t("正在加载待查看的结果…")}
+        </p>
+      ) : null}
       {results.length > 0 && (
         <>
           <h3>
@@ -165,7 +178,7 @@ export function StudioActivity({
           ))}
         </>
       )}
-      {!active.length && !results.length && (
+      {!active.length && !results.length && !restoring && !retry && (
         <p className="office-quiet">{total ? t("没有匹配的 Agent") : t("暂无工作动态")}</p>
       )}
     </AppDialog>,

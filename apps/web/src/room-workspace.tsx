@@ -1548,6 +1548,12 @@ export function RoomWorkspace({
                   <AgentRoom
                     roomId={currentRoomId}
                     activityScope={workspace.sourceRoomKey}
+                    activityHistory={{
+                      base,
+                      authToken,
+                      ready: room.messagesLoaded,
+                      epoch: artifactsEpoch,
+                    }}
                     memberActions={studioActions}
                     onBoard={(page, trigger) => {
                       closeDockedPreview();

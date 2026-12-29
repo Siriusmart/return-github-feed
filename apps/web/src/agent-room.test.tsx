@@ -1194,6 +1194,34 @@ describe("3D 房间操作与绘制", () => {
 });
 
 describe("工位菜单、房间动态与布景", () => {
+  it.each(["更换工位形象…", "设置…"])(
+    "Shift+F10 后静止的指针落在%s上，下箭头回车仍打开工位形象",
+    (hovered) => {
+      const settings = vi.fn();
+      const mention = vi.fn();
+      const input = {
+        ...data([job("Bot")]),
+        memberActions: () => [
+          { label: "设置…", onSelect: settings },
+          { label: "提及", onSelect: mention },
+        ],
+      };
+      renderRoom(input);
+      const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+      seat.focus();
+      fireEvent.keyDown(seat, { key: "F10", shiftKey: true });
+      const menu = screen.getByRole("menu");
+      fireEvent.pointerOver(screen.getByText(hovered));
+      fireEvent.keyDown(menu, { key: "ArrowDown" });
+      fireEvent.keyDown(menu, { key: "Enter" });
+      expect(settings).not.toHaveBeenCalled();
+      expect(mention).not.toHaveBeenCalled();
+      const panel = screen.getByRole("dialog", { name: "Bot 的工位形象" });
+      fireEvent.keyDown(panel, { key: "Escape" });
+      expect(document.activeElement).toBe(seat);
+    },
+  );
+
   it("允许在工位右击、按菜单键，取消不改外观，保存后重进仍保留", () => {
     localStorage.clear();
     const start = () => renderRoom(data([job("Bot")]));
@@ -1246,6 +1274,27 @@ describe("工位菜单、房间动态与布景", () => {
     }
   });
 
+  it("运行中打开输出并停在过程区，最终答复未露出时两种打开方式都保留待查看", () => {
+    const active = job("Bot", { id: "viewing-progress" });
+    const view = renderRoom(data([active]));
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    const scroll = document.querySelector<HTMLElement>(".office-output .app-dialog-body")!;
+    scroll.scrollTop = 410;
+    view.update(data([{ ...active, status: "completed", replyMessageId: "7" }], [msg(7, "Bot")]));
+    expect(scroll.scrollTop).toBe(410);
+    for (let i = 0; i < 2; i++) {
+      const dialog = screen.getByRole("dialog");
+      const body = dialog.querySelector<HTMLElement>(".app-dialog-body")!;
+      const reply = body.querySelector<HTMLElement>("[data-office-reply]")!;
+      vi.spyOn(body, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 70, 300, 150));
+      vi.spyOn(reply, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -210, 300, 30));
+      fireEvent.scroll(body);
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      const retained = screen.getByRole("button", { name: /查看 Bot 的输出.*待查看/ });
+      if (!i) fireEvent.click(retained);
+    }
+  });
+
   it("查看后才移除已完成工位，按本轮回复查看，不展示之后无关发言", () => {
     const active = job("Bot", { id: "job-active" });
     const view = renderRoom(data([active]));
@@ -1255,6 +1304,11 @@ describe("工位菜单、房间动态与布景", () => {
     fireEvent.click(seat);
     expect(screen.getByText("发言 7")).toBeTruthy();
     expect(screen.queryByText("发言 8")).toBeNull();
+    const body = document.querySelector<HTMLElement>(".office-output .app-dialog-body")!;
+    const reply = body.querySelector<HTMLElement>("[data-office-reply]")!;
+    vi.spyOn(body, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 70, 300, 150));
+    vi.spyOn(reply, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 90, 300, 30));
+    fireEvent.scroll(body);
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(view.container.querySelector(".office-screen")).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "房间动态" }));

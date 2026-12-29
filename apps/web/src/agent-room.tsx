@@ -36,7 +36,12 @@ import {
   type ContextMenuItem,
 } from "./context-menu";
 import { dispatchContextMenu, useLongPress, type LongPressHandlers } from "./long-press";
-import { useRoomActivity, type CompletedSeat } from "./agent-room-activity";
+import {
+  useRoomActivity,
+  useVisibleOutput,
+  type ActivityHistory,
+  type CompletedSeat,
+} from "./agent-room-activity";
 import { useOutputPanel, OutputPanelHandles } from "./agent-room-panel";
 import {
   DeskAppearance,
@@ -67,6 +72,7 @@ type MemberPoint = ReturnType<typeof contextMenuPoint> & { id: string };
 type RoomProps = RoomSceneData & {
   memberActions?: (member: Seat["agent"]) => ContextMenuItem[];
   activityScope?: string;
+  activityHistory?: ActivityHistory;
   onBoard?: OpenBoard;
   traces?: ReadonlyMap<string, TraceStep[]>;
   onLocateMessage?: (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => void;
@@ -560,11 +566,13 @@ function PendingTasks({
 function OutputText({
   content,
   collapsed,
+  reply,
   ...options
-}: ComponentProps<typeof MessageMarkdown> & { collapsed?: boolean }) {
+}: ComponentProps<typeof MessageMarkdown> & { collapsed?: boolean; reply?: boolean }) {
   return (
     <div
       className="message-body"
+      data-office-reply={reply}
       inert={collapsed || undefined}
       onClickCapture={(event) => {
         // 图片占位按钮会原地换成图片，先把焦点放回弹窗，Esc 和 Tab 才不会落到背后。
@@ -597,16 +605,21 @@ function Output({
   onMessage,
   onLocateMessage,
   onTask,
+  onVisible,
   close,
 }: Pick<RoomProps, "traces" | "onMessage" | "onTask" | "onLocateMessage"> & {
   seat: Seat;
   left: boolean;
+  onVisible: (id: string) => void;
   close: () => void;
 }) {
   const { agent, output, task, request, attention } = seat;
   const title = t("{0} 的输出", { 0: agent.username });
   const steps = task && !task.messageRecalled && traces?.get(task.id);
   const dialog = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const text = output ? visibleText(output) : "";
+  useVisibleOutput(body, output?.id, onVisible);
   useOutputPanel(dialog);
   const lookup = useRef<AbortController | undefined>(undefined);
   const [notice, setNotice] = useState<{ origin: Element | null; error?: string }>();
@@ -643,6 +656,7 @@ function Output({
   return createPortal(
     <AppDialog
       dialogRef={dialog}
+      bodyRef={body}
       tabThroughButtons
       size="sm"
       title={title}
@@ -694,7 +708,13 @@ function Output({
                 </Button>
               ) : null}
               {output && (
-                <Button onClick={() => onMessage(output)}>
+                <Button
+                  onClick={() => {
+                    if (onLocateMessage)
+                      locateOriginal({ messageId: output.id, messageSeq: output.seq });
+                    else onMessage(output);
+                  }}
+                >
                   <Icon name="message" size={15} />
                   {t("查看消息 #{0}", { 0: output.seq })}
                 </Button>
@@ -710,13 +730,20 @@ function Output({
           <strong className="office-caption">
             {t("最近发言")} #{output.seq}
           </strong>
-          <OutputText
-            key={output.id}
-            content={visibleText(output)}
-            onLocateMessage={onLocateMessage ? locateOriginal : undefined}
-          />
+          {text.trim() ? (
+            <OutputText
+              key={output.id}
+              reply
+              content={text}
+              onLocateMessage={onLocateMessage ? locateOriginal : undefined}
+            />
+          ) : !output.attachments?.length ? (
+            <p data-office-reply className="office-text">
+              {output.attachmentsCleared ? t("附件已清理") : t("（暂无输出）")}
+            </p>
+          ) : null}
           {output.attachments?.map((file) => (
-            <p className="office-text" key={file.id}>
+            <p data-office-reply className="office-text" key={file.id}>
               {file.name}
             </p>
           ))}
@@ -899,7 +926,9 @@ export default function AgentRoom(props: RoomProps) {
   const [id, setId] = useState<string>();
   const [outputLeft, setOutputLeft] = useState(false);
   const [resultId, setResultId] = useState<string>();
-  const { completed, badges, acknowledge } = useRoomActivity(props, index, id, details, resultId);
+  const [visibleOutput, setVisibleOutput] = useState<string>();
+  const { completed, badges, acknowledge, restoring, restoreFailed, retryRestore } =
+    useRoomActivity(props, index, id, details, resultId, visibleOutput);
   // 同一个人多条完成结果只保留一个工位。新工作优先，旧结果仍可从电视逐条查看。
   const held = new Map(completed.map((s) => [s.agent.id, s] as const).reverse());
   for (const seat of seats) held.delete(seat.agent.id);
@@ -962,7 +991,7 @@ export default function AgentRoom(props: RoomProps) {
     ) {
       returnFocus(overviewButton.current);
     }
-  }, [seats, waiting, pendingOpen, selected, activityOpen, editing, completed]);
+  }, [seats, waiting, pendingOpen, selected, activityOpen, editing, completed, restoreFailed]);
   const openedFrom = useReturnFocusOnClose(
     pendingOpen || activityOpen || Boolean(selected || editing),
     (agent) =>
@@ -1070,7 +1099,7 @@ export default function AgentRoom(props: RoomProps) {
       onFocusCapture={({ target }) => {
         focusedEntry.current =
           target === pendingButton.current ||
-          target.closest(".office-station,.office-replay,.office-object")
+          target.closest(".office-station,.office-replay,.office-object,.office-restore-retry")
             ? target
             : null;
       }}
@@ -1301,6 +1330,15 @@ export default function AgentRoom(props: RoomProps) {
           ))}
         </div>
       </div>
+      {restoreFailed ? (
+        <Button size="sm" className="office-replay office-restore-retry" onClick={retryRestore}>
+          {t("重试加载待查看的结果")}
+        </Button>
+      ) : restoring ? (
+        <span className="office-replay" role="status">
+          {t("正在加载待查看的结果…")}
+        </span>
+      ) : null}
       {recent && (
         <Button
           size="sm"
@@ -1359,6 +1397,8 @@ export default function AgentRoom(props: RoomProps) {
           seats={seats}
           completed={completed}
           badges={badges}
+          restoring={restoring}
+          retry={restoreFailed ? retryRestore : undefined}
           read={openResult}
           close={() => setActivityOpen(false)}
           inspect={(seat) => {
@@ -1378,7 +1418,7 @@ export default function AgentRoom(props: RoomProps) {
           }
         />
       )}
-      {!filtered.length && !visibleTables.length && (
+      {!filtered.length && !visibleTables.length && !restoring && !restoreFailed && (
         <p className="office-empty" role="status">
           {key
             ? t("没有匹配的 Agent")
@@ -1395,8 +1435,10 @@ export default function AgentRoom(props: RoomProps) {
           onMessage={onMessage}
           onLocateMessage={onLocateMessage}
           onTask={onTask}
+          onVisible={setVisibleOutput}
           close={() => {
-            if (result) acknowledge(result);
+            if (result && result.output.id === visibleOutput) acknowledge(result);
+            setVisibleOutput(undefined);
             setResultId(undefined);
             setId(undefined);
           }}

@@ -233,7 +233,10 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
         className={`context-menu-item${item.danger ? " danger" : ""}${current === active ? " active" : ""}`}
         disabled={item.disabled}
         tabIndex={-1}
-        onPointerEnter={() => !item.disabled && setActive(current)}
+        onPointerMove={(event) => {
+          // 弹出或用方向键滚动时，菜单项也会进入静止指针下方。只有指针移动才接管键盘选择。
+          if (!item.disabled && (event.movementX || event.movementY)) setActive(current);
+        }}
         onClick={(event) => run(current, event)}
       >
         <span>{item.label}</span>
