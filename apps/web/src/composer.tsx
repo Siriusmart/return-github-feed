@@ -89,7 +89,9 @@ export function Composer({
 }) {
   const {
     answering,
-    setAnswering,
+    answerNotice,
+    failedAnswer,
+    cancelAnswer,
     draft,
     setDraft,
     mentionContext,
@@ -132,6 +134,8 @@ export function Composer({
     !composerExpanded &&
     !composerPreview &&
     !answering &&
+    !answerNotice &&
+    !failedAnswer &&
     !attachmentQueue.items.length &&
     !attachmentNotice &&
     !dragActive &&
@@ -328,6 +332,31 @@ export function Composer({
         </div>
       )}
       {status}
+      {studio && failedAnswer && !answering && !answerNotice && (
+        <div className="composer-answering" role="status">
+          <strong>{t("回答未送达")}</strong>
+          {failedAnswer.error && (
+            <Tooltip content={failedAnswer.error} overflowOnly>
+              <span>{failedAnswer.error}</span>
+            </Tooltip>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => composer.restorePending(failedAnswer.clientMessageId)}
+          >
+            {t("放回输入框")}
+          </Button>
+        </div>
+      )}
+      {answerNotice && (
+        <div className="composer-answering" role="status">
+          <strong>{answerNotice}</strong>
+          <Button size="sm" variant="ghost" onClick={cancelAnswer}>
+            {t("转为普通草稿")}
+          </Button>
+        </div>
+      )}
       {answering && answering.roomId === currentRoomId && (
         <div className="composer-answering" role="status">
           <strong>{t("回答 @{0} 的提问", { 0: answering.senderName })}</strong>
@@ -336,7 +365,7 @@ export function Composer({
             size="sm"
             label={t("取消回答")}
             tooltip={t("取消回答，改为普通消息")}
-            onClick={() => setAnswering(undefined)}
+            onClick={cancelAnswer}
           >
             <Icon name="close" size={14} />
           </IconButton>
@@ -578,7 +607,7 @@ export function Composer({
               </Tooltip>
             )}
             <Tooltip
-              content={t("发送")}
+              content={answerNotice ?? t("发送")}
               shortcut={sendShortcut === "modifier-enter" ? ["Mod", "Enter"] : ["Enter"]}
             >
               <Pressable

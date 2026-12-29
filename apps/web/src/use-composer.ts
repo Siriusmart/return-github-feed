@@ -29,8 +29,12 @@ import { initialRoomId } from "./rooms";
 import { resizeComposer, highlightOffsetX } from "./composer-size";
 import { buildQuoteBlock, draftQuotes, insertQuote } from "./message-quote";
 import { isFingerTyping } from "./touch-input";
-import { STEERABLE_PROVIDERS } from "./invocations";
+import { STEERABLE_PROVIDERS, waitingInvocationForQuestion } from "./invocations";
 import type { PendingMessages, PendingPayload } from "./pending-messages";
+
+function answerTargetKey(username: string, room: string) {
+  return `superhive.answer-target.${username.toLocaleLowerCase()}.${room}`;
+}
 
 /**
  * 输入框：草稿（按房间自动保存）、@ 成员补全、方向键翻历史、附件队列、回答提问，以及发送。
@@ -44,6 +48,7 @@ export function useComposer({
   participants,
   messages,
   invocations,
+  actionableApprovals,
   autoSaveDraft,
   sendShortcut,
   richComposer,
@@ -62,6 +67,7 @@ export function useComposer({
   participants: Participant[];
   messages: ChatMessage[];
   invocations: ReadonlyMap<string, Invocation>;
+  actionableApprovals?: ReadonlySet<string>;
   autoSaveDraft: boolean;
   sendShortcut: SendShortcut;
   richComposer: boolean;
@@ -76,8 +82,6 @@ export function useComposer({
   /** 发出了一条消息（交给 Server 之后） */
   onSent?: () => void;
 }) {
-  // 正在回答的 Agent 提问；发送时作为 replyToMessageId
-  const [answering, setAnswering] = useState<ChatMessage>();
   // 引用回复的原消息：草稿里还留着它的引用块时，发送带上 quotedMessageId
   const [quoting, setQuoting] = useState<{ messageId: string; seq: number; roomId: string }>();
   const [draft, setDraft] = useState(() => {
@@ -86,6 +90,34 @@ export function useComposer({
       ? (localStorage.getItem(draftStorageKey(storedUsername, initialRoomId())) ?? "")
       : "";
   });
+  // 只保存目标 ID，回答是否有效要看当前房间的最新状态。恢复草稿时不能丢掉回答关系。
+  const [answerId, setAnswerId] = useState(() => {
+    const storedUsername = localStorage.getItem(storedUsernameKey);
+    return draft && storedUsername
+      ? (localStorage.getItem(answerTargetKey(storedUsername, initialRoomId())) ?? undefined)
+      : undefined;
+  });
+  const question = answerId
+    ? messages.find(
+        (m) => m.id === answerId && m.roomId === currentRoomId && m.sessionId === sessionId,
+      )
+    : undefined;
+  const answering =
+    question?.kind === "question" &&
+    !question.deletedAt &&
+    !question.withdrawn &&
+    (question.approval
+      ? question.approval.ask === "text" && actionableApprovals?.has(question.id)
+      : waitingInvocationForQuestion(question, invocations.values()))
+      ? question
+      : undefined;
+  // 不自动改成普通发言。用户需要明确解除回答关系，才能把保留的文字发到房间。
+  const answerNotice =
+    answerId && !answering
+      ? question?.withdrawn || question?.deletedAt
+        ? t("提问已收回，未发送")
+        : t("提问不可用，未发送")
+      : undefined;
   const [mentionContext, setMentionContext] = useState<MentionContext>();
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const composingRef = useRef(false);
@@ -93,7 +125,7 @@ export function useComposer({
   const draftRoom = sessionReadKey(currentRoomId, sessionId);
   const [draftContext, setDraftContext] = useState(() => `${username}:${initialRoomId()}`);
   const references = useRef(
-    new Map<string, { answering: typeof answering; quoting: typeof quoting }>(),
+    new Map<string, { answerId: typeof answerId; quoting: typeof quoting }>(),
   );
   /** 纯文本模式下就是 textarea 本身；所见即所得模式下是编辑器给的同名方法 */
   const textareaRef = useRef<ComposerHandle | null>(null);
@@ -195,8 +227,8 @@ export function useComposer({
   useLayoutEffect(() => {
     const next = `${username}:${draftRoom}`;
     if (draftContext === next) return;
-    if (autoSaveDraft && (quoting || answering))
-      references.current.set(draftContext, { answering, quoting });
+    if (autoSaveDraft && (quoting || answerId))
+      references.current.set(draftContext, { answerId, quoting });
     else references.current.delete(draftContext);
     const saved = autoSaveDraft ? references.current.get(next) : undefined;
     setDraftContext(next);
@@ -224,25 +256,40 @@ export function useComposer({
     setAttachmentNotice(undefined);
     setComposerPreview(false);
     setComposerExpanded(false);
-    setAnswering(saved?.answering);
+    setAnswerId(
+      restored
+        ? (localStorage.getItem(answerTargetKey(username, draftRoom)) ?? undefined)
+        : saved?.answerId,
+    );
   }, [
     draftContext,
     draftRoom,
     username,
     autoSaveDraft,
-    answering,
+    answerId,
     quoting,
     sessionId,
     currentRoomId,
   ]);
 
   useEffect(() => {
-    if (!username || !autoSaveDraft || draftContext !== `${username}:${draftRoom}`) return;
+    if (!username || draftContext !== `${username}:${draftRoom}`) return;
+    const targetKey = answerTargetKey(username, draftRoom);
+    if (!autoSaveDraft) {
+      localStorage.removeItem(targetKey);
+      return;
+    }
     const key = draftStorageKey(username, draftRoom);
     // 方向键翻到的旧消息没改过就不算草稿，刷新后不该留在输入框里
-    if (draft && draft !== browsingHistoryRef.current) localStorage.setItem(key, draft);
-    else localStorage.removeItem(key);
-  }, [autoSaveDraft, draftContext, draftRoom, draft, username]);
+    if (draft && draft !== browsingHistoryRef.current) {
+      if (answerId) localStorage.setItem(targetKey, answerId);
+      else localStorage.removeItem(targetKey);
+      localStorage.setItem(key, draft);
+    } else {
+      localStorage.removeItem(key);
+      localStorage.removeItem(targetKey);
+    }
+  }, [autoSaveDraft, draftContext, draftRoom, draft, username, answerId]);
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
@@ -266,6 +313,7 @@ export function useComposer({
   const attachmentsBlocking = attachmentQueue.uploading || attachmentQueue.failed;
   // 草稿里 @ 到的、正在这个房间执行任务、支持引导的 Agent：可以直接「引导」
   const steerTargets = (() => {
+    if (answerId) return [];
     const named = new Set(
       [...draft.matchAll(/@([\p{L}\p{N}_.-]+)/gu)].map((match) => match[1]!.toLocaleLowerCase()),
     );
@@ -286,18 +334,18 @@ export function useComposer({
       .map((participant) => participant.username);
   })();
   const canSend =
-    (Boolean(draft.trim()) || attachmentQueue.readyIds.length > 0) &&
+    !answerNotice &&
+    (Boolean(draft.trim()) || (!answerId && attachmentQueue.readyIds.length > 0)) &&
     !draftTooLong &&
     !attachmentsBlocking;
 
   function sendMessage(steer = false) {
+    if (!canSend || (answerId && steer)) return;
     const content = draft.trim();
     const socket = socketRef.current;
     const attachmentIds = attachmentQueue.readyIds;
-    if (!content && attachmentIds.length === 0) return;
-    if (content.length > MAX_MESSAGE_LENGTH || attachmentsBlocking) return;
     // 带附件的不算命令；插件命令不经过 Server，断线时也能用
-    if (attachmentIds.length === 0 && !steer && interceptCommand?.(content)) {
+    if (!answerId && attachmentIds.length === 0 && !steer && interceptCommand?.(content)) {
       setDraft("");
       setComposerPreview(false);
       setComposerExpanded(false);
@@ -306,10 +354,6 @@ export function useComposer({
     }
     if (!pending && socket?.readyState !== WebSocket.OPEN) return;
     // 回答提问时带上回复关系：服务端据此把答案交回提问的 Agent，不必再 @ 它
-    const replyTo =
-      answering && answering.roomId === currentRoomId && answering.sessionId === sessionId
-        ? answering
-        : undefined;
     const quoted =
       quoting && quoting.roomId === currentRoomId && draftQuotes(content, quoting.seq)
         ? quoting
@@ -320,7 +364,7 @@ export function useComposer({
       clientMessageId: createClientMessageId(),
       content,
       ...(attachmentIds.length ? { attachmentIds } : {}),
-      ...(replyTo ? { replyToMessageId: replyTo.id } : {}),
+      ...(answering ? { replyToMessageId: answering.id } : {}),
       ...(quoted ? { quotedMessageId: quoted.messageId } : {}),
       ...(steer ? { steer: true as const } : {}),
     };
@@ -330,7 +374,7 @@ export function useComposer({
         roomId: currentRoomId,
         payload,
         attachments: attachmentQueue.readyAttachments,
-        ...(replyTo ? { answering: replyTo } : {}),
+        ...(answering ? { answering } : {}),
         ...(quoted ? { quoting: quoted } : {}),
       });
     else socket?.send(JSON.stringify(payload));
@@ -341,7 +385,7 @@ export function useComposer({
     // 发完长内容自动收回，免得输入框一直占着半屏
     setComposerExpanded(false);
     setMentionContext(undefined);
-    setAnswering(undefined);
+    setAnswerId(undefined);
     setQuoting(undefined);
     onSent?.();
   }
@@ -357,7 +401,7 @@ export function useComposer({
     setDraft((current) => (current.trim() ? `${content}\n\n${current}` : content));
     if (item.attachments.length) attachmentQueue.restore(item.attachments);
     if (item.quoting) setQuoting((current) => current ?? item.quoting);
-    if (item.answering) setAnswering((current) => current ?? item.answering);
+    if (item.answering) setAnswerId((current) => current ?? item.answering?.id);
     browsingHistoryRef.current = undefined;
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus();
@@ -366,7 +410,7 @@ export function useComposer({
   }
 
   function answerQuestion(question: ChatMessage) {
-    setAnswering(question);
+    setAnswerId(question.id);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   }
 
@@ -531,7 +575,15 @@ export function useComposer({
 
   return {
     answering,
-    setAnswering,
+    answerNotice,
+    // 服务端在发送途中拒绝了迟到的回答，3D 里也能找回内容。仅在原会话提供入口。
+    failedAnswer: pending?.visible.find(
+      (item) => item.state === "failed" && item.answering && item.payload.sessionId === sessionId,
+    ),
+    cancelAnswer: () => {
+      setAnswerId(undefined);
+      textareaRef.current?.focus({ preventScroll: true });
+    },
     quoting,
     quoteMessage,
     quoteInMain: (source: ChatMessage) => {

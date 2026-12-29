@@ -40,7 +40,13 @@ import {
 import { plainPreview } from "./activity";
 import { taskFrom, taskTitle } from "./activity-tasks";
 import type { InvocationContext } from "./invocation-details";
-import { answerAwaits, awaitingAnswerLabel, attentionTarget, questionOf } from "./attention";
+import {
+  canHandleApproval,
+  answerAwaits,
+  awaitingAnswerLabel,
+  attentionTarget,
+  questionOf,
+} from "./attention";
 import { ThinkingCard, TraceRecap, cardAttention, showsLiveCard } from "./thinking-card";
 import { isMachineMessage, machinePreview, splitMentions } from "./machine-message";
 import { ShadowContent } from "./shadow-content";
@@ -218,6 +224,7 @@ export function MessageList({
   participants,
   invocations,
   traces,
+  canShowRoomTrace,
   pendingApprovals,
   agentAvatarByName,
   timeFormat,
@@ -275,6 +282,7 @@ export function MessageList({
   participants: Participant[];
   invocations: ReadonlyMap<string, Invocation>;
   traces: ReadonlyMap<string, TraceStep[]>;
+  canShowRoomTrace?: boolean;
   pendingApprovals: ReadonlySet<string>;
   agentAvatarByName: ReadonlyMap<string, string | undefined>;
   timeFormat: TimeFormat;
@@ -487,7 +495,13 @@ export function MessageList({
     },
     [scroll, updateExpandedTurnIds, setRecapOpen, messageListRef],
   );
-  const traceAllowed = !guest || guest.showTrace !== false;
+  const traceAllowed = canShowRoomTrace ?? (!guest || guest.showTrace !== false);
+  // 菜单保存的是打开时的操作快照，收回权限时同步移除旧入口。
+  const previousTraceAllowed = useRef(traceAllowed);
+  useLayoutEffect(() => {
+    if (previousTraceAllowed.current && !traceAllowed) openContextMenu(undefined);
+    previousTraceAllowed.current = traceAllowed;
+  }, [traceAllowed, openContextMenu]);
   // 访客邀请没开「可以 @ Agent」时，菜单里不给 @ Agent、引用 Agent 也不自动补 @
   const canMentionAgents = !guest || guest.allowAgents !== false;
   /**
@@ -1440,11 +1454,16 @@ function MessageItem({
     !message.deletedAt &&
     !message.withdrawn &&
     (message.approval ? pendingApprovals.has(message.id) : Boolean(pendingQuestion));
-  const questionLabel = pendingQuestion
-    ? awaitingAnswerLabel(answerAwaits(pendingQuestion, { username, isOwner }))
-    : studio && message.approval && !message.approval.ask
-      ? t("等你放行")
-      : t("等你回答");
+  const canAnswer = canHandleApproval(message, participants, username, isOwner);
+  const questionLabel = !canAnswer
+    ? message.approval?.ask
+      ? t("待回答")
+      : t("待放行")
+    : pendingQuestion
+      ? awaitingAnswerLabel(answerAwaits(pendingQuestion, { username, isOwner }))
+      : studio && message.approval && !message.approval.ask
+        ? t("等你放行")
+        : t("等你回答");
   const rawQuestion =
     waiting && message.text?.key === "question.ask" ? message.text.params?.question : undefined;
   const bodyContent = messageBodyContent(message);
@@ -1592,10 +1611,10 @@ function MessageItem({
           !readOnly && !self && (message.senderType === "human" || canMentionAgents)
             ? () => appendMention(message.senderName)
             : undefined,
-        showProcess: onRevealTurnProcess
-          ? onRevealTurnProcess
-          : !traceAllowed
-            ? undefined
+        showProcess: !traceAllowed
+          ? undefined
+          : onRevealTurnProcess
+            ? onRevealTurnProcess
             : replySource && replySteps?.length
               ? () => revealRecap(replySource.id)
               : cardInvocation
@@ -2139,7 +2158,7 @@ function MessageItem({
             labelInHeader
             {...(message.withdrawn ? { withdrawn: message.withdrawn } : {})}
             allowOther={!message.approval}
-            readOnly={readOnly}
+            readOnly={readOnly || !canAnswer}
             pending={pendingAnswers.has(message.id) && !choiceAnswers.has(message.id)}
             {...(choiceAnswers.get(message.id) ? { answer: choiceAnswers.get(message.id)! } : {})}
             onSubmit={(selected, other) => submitChoice(message, selected, other)}
@@ -2152,6 +2171,7 @@ function MessageItem({
         {!shareMode &&
           !readOnly &&
           !message.question &&
+          canAnswer &&
           waiting &&
           (pendingQuestion || (studio && message.approval?.ask === "text")) && (
             <Pressable

@@ -3,8 +3,28 @@ import {
   isResumableUnknown,
   type ChatMessage,
   type Invocation,
+  type Participant,
 } from "@superhive/protocol";
 import { localized, t } from "./i18n";
+
+/** 运行中的申请由房主或带入该 Agent 的访客处理。服务端按会话 ID 做最终校验。 */
+export function canHandleApproval(
+  message: ChatMessage,
+  participants: readonly Participant[],
+  username: string,
+  isOwner: boolean,
+): boolean {
+  if (!message.approval || isOwner) return true;
+  if (message.approval.tool === "hive_mail_send" || message.approval.tool === "hive_mail_mark")
+    return false;
+  const access = participants.find((p) => p.id === message.senderId && p.type === "agent")?.access;
+  return (
+    !!access?.sponsorName &&
+    !access.ended &&
+    !access.revoked &&
+    access.sponsorName.toLocaleLowerCase() === username.toLocaleLowerCase()
+  );
+}
 
 /**
  * 「需要你处理」的统一判断：侧栏标记、跨房间提醒、「下一个要我处理的」跳转都用这里，口径一致。

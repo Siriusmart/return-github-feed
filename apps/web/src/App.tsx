@@ -2194,6 +2194,12 @@ export function App({
   function closeProgress() {
     setProgressPanel(undefined);
     const trigger = progressTriggerRef.current;
+    // 工作室里跳原文时，先把入口交给接下来打开的弹窗，方便关上后回焦。
+    // 延迟到下一帧会从消息详情或进展抽屉抢走焦点。
+    if (workspace.roomViewOpen) {
+      returnFocus(panelTrigger(trigger));
+      return;
+    }
     window.requestAnimationFrame(() => panelTrigger(trigger)?.focus());
   }
 
@@ -2360,6 +2366,8 @@ export function App({
       setShortcutsOpen(true);
     },
   };
+  const studioDialogOpen =
+    workspace.roomViewOpen && Boolean(jump.studioMessage || workspace.share.shareMode);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const id = matchShortcut(event);
@@ -2367,11 +2375,14 @@ export function App({
       // 单键 ? 不打断别的弹窗（它们自己处理按键）
       if (event.key === "?" && document.querySelector("dialog[open], [aria-modal='true']")) return;
       event.preventDefault();
+      // 详情和分享还有可能打开上层菜单或预览。此时不在背后唤起全局面板，
+      // 也不把 ⌘P 等按键留给浏览器。
+      if (studioDialogOpen) return;
       shortcutActionsRef.current?.[id]();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [studioDialogOpen]);
 
   function roomNameOf(roomId: string, id?: string) {
     const room = rooms.find((item) => item.id === roomId);

@@ -77,6 +77,7 @@ import { ArtifactsPanel, useArtifactCount } from "./artifacts";
 import type { RoomData } from "./use-room-data";
 import type { LocalAgentsState } from "./local-agents";
 import { ChatHeader, ChatNotices } from "./chat-header";
+import { canHandleApproval } from "./attention";
 import { MessageList } from "./message-list";
 import { Composer } from "./composer";
 import { RunningChips } from "./running-chips";
@@ -568,7 +569,20 @@ export function useRoomWorkspace({
     roomId: currentRoomId,
   });
   pendingRef.current = pendingMessages;
+  const actionableApprovals = useMemo(() => {
+    if (isOwner || !room.pendingApprovals.size) return room.pendingApprovals;
+    return new Set(
+      messages
+        .filter(
+          (m) =>
+            room.pendingApprovals.has(m.id) &&
+            canHandleApproval(m, participants, username, isOwner),
+        )
+        .map((m) => m.id),
+    );
+  }, [room.pendingApprovals, isOwner, messages, participants, username]);
   const composer = useComposer({
+    actionableApprovals,
     sessionId,
     currentRoomName: session?.title ? currentRoomName + " / " + session.title : currentRoomName,
     username,
@@ -991,6 +1005,7 @@ export function useRoomWorkspace({
           : undefined,
       );
     },
+    actionableApprovals,
     canShowRoomTrace: currentGuest?.showTrace !== false && guestSelfAccess?.showTrace !== false,
     agentTasksByName,
     otherSessionActiveAgents,
@@ -1556,6 +1571,7 @@ export function RoomWorkspace({
                 connectionState={connectionState}
                 participants={participants}
                 invocations={invocations}
+                canShowRoomTrace={workspace.canShowRoomTrace}
                 traces={workspace.canShowRoomTrace ? room.traces : EMPTY_TRACES}
                 pendingApprovals={room.pendingApprovals}
                 agentAvatarByName={agentAvatarByName}
@@ -1620,7 +1636,7 @@ export function RoomWorkspace({
                     invocations={invocations}
                     tasks={workspace.agentTasksByName}
                     busyElsewhere={workspace.otherSessionActiveAgents}
-                    pendingApprovals={room.pendingApprovals}
+                    pendingApprovals={workspace.actionableApprovals}
                     traces={workspace.canShowRoomTrace ? room.traces : undefined}
                     onLocateMessage={workspace.locateMessageFromOutput}
                     username={username}
@@ -1645,7 +1661,7 @@ export function RoomWorkspace({
               currentRoomName={currentRoomName}
               agentAvatarByName={agentAvatarByName}
             />
-            {session?.archived && !composer.answering && sessionNav ? (
+            {session?.archived && !composer.answering && !composer.answerNotice && sessionNav ? (
               <div className="session-archived">
                 <Button onClick={(event) => sessionNav.browse(event.currentTarget, true)}>
                   {t("会话已归档，打开列表恢复")}

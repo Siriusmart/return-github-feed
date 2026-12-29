@@ -4,7 +4,7 @@ import { Input } from "./input";
 import { Checkbox } from "./checkbox";
 import { SELECT_FILTER_THRESHOLD } from "./select";
 import { messageBodyContent } from "./server-text";
-import { Suspense, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage } from "@superhive/protocol";
 import { buildShareMarkdown, downloadFile, formatShareTimestamp, shareFilename } from "./share";
 import { copyTextToClipboard } from "./clipboard";
@@ -127,11 +127,15 @@ export function useShareSelection({
   async function exportShareImage() {
     const node = shareCardRef.current;
     if (!node) return;
+    // 工作室弹窗可能在加载导出模块或绘制图片时已关闭，脱离页面的卡片没有尺寸。
+    const dismissed = () => studioScope !== undefined && shareCardRef.current !== node;
     setShareBusy(true);
     setShareFeedback(undefined);
     try {
       const { toPng } = await import("html-to-image");
+      if (dismissed()) return;
       const dataUrl = await toPng(node, { pixelRatio: 2 });
+      if (dismissed()) return;
       const anchor = document.createElement("a");
       anchor.href = dataUrl;
       anchor.download = shareFilename(currentRoomId, "png");
@@ -140,7 +144,7 @@ export function useShareSelection({
       anchor.remove();
       setShareFeedback(t("图片已导出"));
     } catch {
-      setShareFeedback(t("图片导出失败，请重试。"));
+      if (!dismissed()) setShareFeedback(t("图片导出失败，请重试。"));
     } finally {
       setShareBusy(false);
     }
@@ -327,6 +331,7 @@ export function StudioShareDialog(props: Parameters<typeof ShareBar>[0]) {
 
 function StudioSharePicker(props: Parameters<typeof ShareBar>[0]) {
   const { messages, share } = props;
+  const dialog = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLocaleLowerCase();
   const rows = useMemo(
@@ -349,9 +354,18 @@ function StudioSharePicker(props: Parameters<typeof ShareBar>[0]) {
         ),
       )
     : rows;
+  useEffect(() => {
+    // 等「更多」菜单归还焦点并由 AppDialog 记录入口。撤回移除勾选行或导出禁用按钮时，
+    // 焦点回到弹窗本身，让 Esc 和 Tab 仍然可用，避免回车触发别的操作。
+    const panel = dialog.current;
+    const active = document.activeElement;
+    if (active === document.body || (active?.matches(":disabled") && panel?.contains(active)))
+      panel?.focus({ preventScroll: true });
+  }, [rows, query, share.shareBusy, share.selectedMessages]);
   return createPortal(
     <AppDialog
       size="md"
+      dialogRef={dialog}
       title={t("分享对话")}
       className="studio-message-dialog"
       bodyClassName="studio-share-list"
