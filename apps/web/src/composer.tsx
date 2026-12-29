@@ -22,7 +22,36 @@ import { Pressable } from "./pressable";
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
 
-// 候选贴着 @，靠右时收回输入区。3D 输入栏有两侧留白，转屏和开关侧栏也要重新定位。
+// 只让结果入口跟随输入栏的实际高度。场地、取景和滚动范围不参与这次布局。
+function useStudioComposer(studio: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    const main = bar?.parentElement;
+    if (!studio || !bar || !main) return;
+    const measure = () =>
+      main.style.setProperty("--studio-composer-height", `${bar.offsetHeight}px`);
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(bar, { box: "border-box" });
+
+    // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
+    const focus = ({ target }: FocusEvent) => {
+      if (!(target instanceof Element) || target.closest(".office-replay")) return;
+      bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
+    };
+    main.addEventListener("focusin", focus);
+    return () => {
+      main.removeEventListener("focusin", focus);
+      observer?.disconnect();
+      main.style.removeProperty("--studio-composer-height");
+      bar.removeAttribute("data-floor-focus");
+    };
+  }, [studio]);
+  return ref;
+}
+
+// 候选贴着 @，靠右时收回输入区。3D 悬浮输入栏在转屏和开关侧栏时也要重新定位。
 function useMentionPosition(mention: ComposerState["mentionContext"], studio: boolean) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -35,10 +64,9 @@ function useMentionPosition(mention: ComposerState["mentionContext"], studio: bo
     }
     const position = () => {
       const bounds = parent.getBoundingClientRect();
-      const inset = studio ? parseFloat(getComputedStyle(parent).paddingLeft) : 0;
-      const room = parent.clientWidth - menu.offsetWidth - inset;
-      const left = mention?.anchorX === undefined ? inset : mention.anchorX - bounds.left - 12;
-      menu.style.left = `${Math.max(inset, Math.min(left, room))}px`;
+      const room = parent.clientWidth - menu.offsetWidth;
+      const left = mention?.anchorX === undefined ? 0 : mention.anchorX - bounds.left - 12;
+      menu.style.left = `${Math.max(0, Math.min(left, room))}px`;
       if (studio) menu.style.setProperty("--studio-menu-space", `${bounds.top - 16}px`);
     };
     position();
@@ -122,6 +150,7 @@ export function Composer({
     handleComposerKey,
     chooseMention,
   } = composer;
+  const studioRef = useStudioComposer(studio);
   const mentionMenuRef = useMentionPosition(mentionContext, studio);
   const composerPlaceholder =
     fingerTyping && !composer.leadAgent ? composer.shortPlaceholder : composer.composerPlaceholder;
@@ -243,7 +272,11 @@ export function Composer({
     </>
   );
   return (
-    <div className="composer" data-studio={studio ? (compact ? "compact" : "editing") : undefined}>
+    <div
+      ref={studioRef}
+      className="composer"
+      data-studio={studio ? (compact ? "compact" : "editing") : undefined}
+    >
       {showJumpToBottom && !mentionContext && (
         <Tooltip content={t("回到最新消息")}>
           <Pressable className="jump-to-bottom" aria-label={t("滚动到底部")} onClick={jumpToLatest}>

@@ -54,23 +54,77 @@
     radial-gradient(ellipse at 48% 35%, #353147, var(--studio-base) 82%);
 }
 
-/* 输入栏与房间共用底色。保留原有编辑器、操作顺序和会话草稿。 */
+/* 只为一行输入框（54px + 6px 间距）留位。草稿向上展开，避免触发工位重新取景。 */
+.chat-panel[data-studio] {
+  --studio-bottom: max(16px, env(safe-area-inset-bottom));
+}
+@media (max-width: 720px) {
+  .chat-panel[data-studio] {
+    --studio-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+}
+.chat-views.in-room:has(~ .composer[data-studio]) {
+  padding-bottom: calc(60px + var(--studio-bottom));
+  background: var(--studio-chrome);
+}
+/* 保留结果行的原始占位。与输入栏之间留出 6px 间隔和结果行自身的外边距。 */
+.chat-panel[data-studio] .office-replay {
+  position: relative;
+  bottom: max(0px, calc(var(--studio-composer-height, 0px) - var(--studio-bottom) - 54px));
+}
 .composer[data-studio] {
-  --studio-gutter: max(10px, 50% - 360px);
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 2;
   container: studio / inline-size;
-  width: 100%;
-  padding-inline: var(--studio-gutter);
-  padding-top: 6px;
-  background: var(--studio-base);
+  width: min(100% - 20px, 720px);
+  /* 横屏时工作室可能比可视窗口高，附件和发送按钮仍要能同时点到。 */
+  max-height: min(80%, 80dvh);
+  padding-bottom: var(--studio-bottom);
+}
+/* 结果行上移量不超过场地高度。横屏外层滚到底时还要给状态栏、结果和间距留位。 */
+.chat-views.in-room:has(.office-replay) ~ .composer[data-studio]:not(:has(> .mention-menu)) {
+  max-height: min(
+    80%,
+    80dvh,
+    100dvh - 88px,
+    var(--studio-floor-height, 100%) + 48px + var(--studio-bottom)
+  );
+}
+/* 工位导航期间仍可点击或 Tab 回原编辑器，不清空草稿和展开状态。 */
+.composer[data-studio="editing"][data-floor-focus] .composer-input {
+  max-height: 54px;
+  mask-image: linear-gradient(#000 70%, transparent);
+}
+.composer[data-studio="editing"][data-floor-focus]
+  :is(.composer-answering, .composer-uploads, .composer-footer) {
+  display: none;
+}
+.composer[data-studio] .composer-answering {
+  background: var(--studio-panel);
+  box-shadow: var(--studio-elevation);
+}
+/* 普通队列最多显示两行，避免多附件挤走发送按钮。额度告警另有布局。 */
+.composer[data-studio] .composer-attachments:first-child {
+  min-height: 68px;
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* 长稿提及时给候选留出一整行。矮横屏精简菜单，同时保留编辑和发送空间。 */
+.composer[data-studio]:has(> .mention-menu) {
+  max-height: min(80%, max(60dvh, 100dvh - 180px - var(--titlebar-safe-top, 0px)));
 }
 .composer[data-studio] .mention-menu {
   display: flex;
   flex-direction: column;
-  left: var(--studio-gutter);
-  max-width: calc(100% - 2 * var(--studio-gutter));
   max-height: calc(var(--studio-menu-space, 60dvh) - var(--titlebar-safe-top, 0px));
 }
 @media (max-height: 480px) {
+  .composer[data-studio] .composer-attachments:first-child {
+    max-height: 68px;
+  }
+  .composer[data-studio] .mention-menu-heading,
   .composer[data-studio] .mention-menu-footer {
     display: none;
   }
@@ -206,7 +260,7 @@
   --caption-height: 50px;
 }
 .agent-room[data-hall="false"][data-directory="false"] .office-levels {
-  /* 长草稿或终端占用高度时保留工位大小，超出的部分在房间内滚动。 */
+  /* 终端占用高度时保留工位大小，超出的部分在房间内滚动。 */
   --studio-limit: max(min(99cqw, 640px), (100cqh - 24px) / var(--studio-span, 0.01));
 }
 .agent-room[data-dense="true"] .office-levels {
