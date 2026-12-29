@@ -25,6 +25,7 @@ import type { StudioDesks } from "./agent-room-members";
 import { Icon } from "./app-icons";
 import { AvatarGlyph } from "./avatar";
 import { AppDialog } from "./app-dialog";
+import { MessageAttachments } from "./attachments";
 import { floorPlan, studioSpan, type Spot, type Station as PlacedSeat } from "./agent-room-layout";
 import hall from "./agent-loft/hall.webp";
 import duskHall from "./agent-loft/hall-dusk.webp";
@@ -631,13 +632,14 @@ function renderStepText(text: string, collapsed: boolean) {
 function Output({
   seat,
   left,
+  activityHistory,
   traces,
   onMessage,
   onLocateMessage,
   onTask,
   onVisible,
   close,
-}: Pick<RoomProps, "traces" | "onMessage" | "onTask" | "onLocateMessage"> & {
+}: Pick<RoomProps, "activityHistory" | "traces" | "onMessage" | "onTask" | "onLocateMessage"> & {
   seat: Seat;
   left: boolean;
   onVisible: (id: string) => void;
@@ -649,7 +651,9 @@ function Output({
   const dialog = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const text = output ? visibleText(output) : "";
-  useVisibleOutput(body, output?.id, onVisible);
+  // 只有附件的回复，在连接恢复前不能因为看见占位文字就标成已读。
+  const connecting = output?.attachments?.length && !activityHistory?.authToken;
+  useVisibleOutput(body, connecting && !text.trim() ? undefined : output?.id, onVisible);
   useOutputPanel(dialog);
   const lookup = useRef<AbortController | undefined>(undefined);
   const [notice, setNotice] = useState<{ origin: Element | null; error?: string }>();
@@ -688,7 +692,7 @@ function Output({
   // 撤回消息、替换步骤或收回查看权限都可能移除焦点所在的控件。
   useLayoutEffect(() => {
     if (document.activeElement === document.body) dialog.current?.focus({ preventScroll: true });
-  }, [output, task, request, attention, steps, notice]);
+  }, [output, task, request, attention, steps, notice, activityHistory?.authToken]);
   return createPortal(
     <AppDialog
       dialogRef={dialog}
@@ -773,16 +777,30 @@ function Output({
               content={text}
               onLocateMessage={onLocateMessage ? locateOriginal : undefined}
             />
-          ) : !output.attachments?.length ? (
+          ) : !output.attachments?.length && !output.attachmentsCleared ? (
             <p data-office-reply className="office-text">
-              {output.attachmentsCleared ? t("附件已清理") : t("（暂无输出）")}
+              {t("（暂无输出）")}
             </p>
           ) : null}
-          {output.attachments?.map((file) => (
-            <p data-office-reply className="office-text" key={file.id}>
-              {file.name}
-            </p>
-          ))}
+          {output.attachmentsCleared ? (
+            <small data-office-reply className="message-attachments-cleared">
+              {t("附件已清理")}
+            </small>
+          ) : output.attachments?.length ? (
+            <div data-office-reply>
+              {activityHistory?.authToken ? (
+                <MessageAttachments
+                  key={output.id}
+                  studio
+                  attachments={output.attachments}
+                  base={activityHistory.base}
+                  token={activityHistory.authToken}
+                />
+              ) : (
+                <p className="office-text">{t("连接中…")}</p>
+              )}
+            </div>
+          ) : null}
         </>
       )}
       {task && steps && steps.length ? (
@@ -1519,6 +1537,7 @@ export default function AgentRoom(props: RoomProps) {
         <Output
           seat={selected}
           left={outputLeft}
+          activityHistory={props.activityHistory}
           traces={traces}
           onMessage={onMessage}
           onLocateMessage={onLocateMessage}

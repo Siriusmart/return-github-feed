@@ -2375,9 +2375,9 @@ export function App({
       // 单键 ? 不打断别的弹窗（它们自己处理按键）
       if (event.key === "?" && document.querySelector("dialog[open], [aria-modal='true']")) return;
       event.preventDefault();
-      // 详情和分享还有可能打开上层菜单或预览。此时不在背后唤起全局面板，
+      // 工位输出、详情和分享还有可能打开上层菜单或预览。此时不在背后唤起全局面板，
       // 也不把 ⌘P 等按键留给浏览器。
-      if (studioDialogOpen) return;
+      if (studioDialogOpen || document.querySelector(".office-output")) return;
       shortcutActionsRef.current?.[id]();
     };
     window.addEventListener("keydown", onKeyDown);

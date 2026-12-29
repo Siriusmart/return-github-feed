@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Invocation, Participant, TraceStep } from "@superhive/protocol";
 import AgentRoom from "./agent-room";
 import { drawSeat } from "./agent-room-art";
+import type { ActivityHistory } from "./agent-room-history";
 import { floorPlan } from "./agent-room-layout";
 import { roomScene, type RoomSceneData } from "./agent-room-state";
 import { mergeTraceSteps } from "./live-trace";
@@ -330,6 +331,7 @@ describe("3D 房间投影", () => {
 type RoomInput = RoomSceneData & {
   traces?: ReadonlyMap<string, TraceStep[]>;
   messageOpen?: boolean;
+  activityHistory?: ActivityHistory;
 };
 function renderRoom(input: RoomInput) {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
@@ -875,6 +877,151 @@ describe("3D 房间操作与绘制", () => {
     fireEvent.click(toggle);
     fireEvent.keyDown(toggle, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "复制代码" }));
+  });
+
+  it("工位输出在当前房间读图，预览可切图，Esc 逐层返回，文件可预览或下载", async () => {
+    const get = vi.fn(async () => new Response(new Blob(["room"])));
+    vi.stubGlobal("fetch", get);
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = () => "blob:studio-output";
+      },
+    );
+    const image = {
+      id: "first",
+      name: "日间.png",
+      kind: "image" as const,
+      mime: "image/png",
+      size: 16,
+      sha256: "0".repeat(64),
+    };
+    const output = msg(2, "Bot", {
+      content: "",
+      attachments: [
+        image,
+        { ...image, id: "second", name: "夜间.png" },
+        { ...image, id: "zip", name: "原稿.zip", kind: "file", mime: "application/zip" },
+        { ...image, id: "notes", name: "说明.txt", kind: "text", mime: "text/plain" },
+      ],
+    });
+    const activityHistory = { base: "/remote/team", authToken: "fixture", ready: true, epoch: 0 };
+    const view = renderRoom({ ...data([job("Bot")], [output]), activityHistory });
+    expect(get).not.toHaveBeenCalled();
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    seat.focus();
+    fireEvent.click(seat);
+    const dialog = screen.getByRole("dialog");
+    const open = screen.getByRole("button", { name: "查看图片 日间.png" });
+    await screen.findByAltText("日间.png");
+    expect(open.closest("[data-office-reply]")).toBeTruthy();
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledWith("/remote/team/api/attachments/first", {
+      headers: { Authorization: "Bearer fixture" },
+    });
+    expect(screen.getByRole("button", { name: "下载 原稿.zip" })).toBeTruthy();
+    open.focus();
+    fireEvent.click(open);
+    expect(screen.getByRole("dialog", { name: "日间.png" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(screen.getByRole("dialog", { name: "夜间.png" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(open);
+    const preview = screen.getByRole("button", { name: "预览 说明.txt" });
+    preview.focus();
+    fireEvent.click(preview);
+    expect(screen.getByRole("dialog", { name: "预览 说明.txt" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(preview);
+    expect(view.onLocateMessage).not.toHaveBeenCalled();
+    expect(view.onMessage).not.toHaveBeenCalled();
+    fireEvent.keyDown(preview, { key: "Escape" });
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(seat);
+  });
+
+  it("仅有图片时等当前房间连接就绪才读取，过期后提示并保留查看消息入口", async () => {
+    const get = vi.fn(async () => new Response(null, { status: 410 }));
+    vi.stubGlobal("fetch", get);
+    const room = data(
+      [job("Bot")],
+      [
+        msg(2, "Bot", {
+          content: "",
+          attachments: [
+            {
+              id: "expired",
+              name: "原图.png",
+              kind: "image",
+              mime: "image/png",
+              size: 16,
+              sha256: "0".repeat(64),
+            },
+          ],
+        }),
+      ],
+    );
+    const view = renderRoom(room);
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    expect(screen.getByText("连接中…")).toBeTruthy();
+    expect(get).not.toHaveBeenCalled();
+    view.update({
+      ...room,
+      activityHistory: { base: "/remote/demo", authToken: "fixture", ready: true, epoch: 1 },
+    });
+    const expired = screen.getByRole("button", { name: "查看图片 原图.png" });
+    expect(await within(expired).findByText("附件已撤回或过期")).toBeTruthy();
+    expect(expired).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "查看消息 #2" })).toBeTruthy();
+  });
+
+  it("工位发言替换或附件清理时，预览不会串到下一条，焦点仍留在输出内", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("text")),
+    );
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static createObjectURL = () => "blob:studio-update";
+      },
+    );
+    const room = (n: number, cleared = false) => ({
+      ...data(
+        [job("Bot")],
+        [
+          msg(n, "Bot", {
+            attachmentsCleared: cleared || undefined,
+            attachments: cleared
+              ? []
+              : [
+                  {
+                    id: "picture-" + n,
+                    name: n + ".png",
+                    kind: "image",
+                    mime: "image/png",
+                    size: 16,
+                    sha256: "0".repeat(64),
+                  },
+                ],
+          }),
+        ],
+      ),
+      activityHistory: { base: "", authToken: "fixture", ready: true, epoch: 0 },
+    });
+    const view = renderRoom(room(2));
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    const dialog = screen.getByRole("dialog");
+    for (const n of [2, 3]) {
+      const img = await screen.findByAltText(n + ".png");
+      fireEvent.click(img);
+      expect(screen.getAllByRole("dialog")).toHaveLength(2);
+      view.update(n === 2 ? room(3) : room(3, true));
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+      expect(document.activeElement).toBe(dialog);
+    }
+    expect(screen.getByText("附件已清理")).toBeTruthy();
+    expect(dialog.querySelector(".message-attachments")).toBeNull();
   });
 
   it("同一成员的最新输出可更新，撤回时立即移除，关闭后焦点回到屏幕", () => {

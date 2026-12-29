@@ -11283,11 +11283,12 @@ describe("App mention autocomplete", () => {
     expect(within(dialog).queryByRole("checkbox", { name: /访客查看工作区/ })).toBeNull();
   });
 
-  it("工作室从进展跳消息不抢回焦点，详情和分享不在背后打开快捷键面板", async () => {
+  it("工作室从进展跳消息不抢回焦点，详情、分享和工位输出不在背后打开快捷键面板", async () => {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const bot = participant("00000000-0000-4000-8000-000000000105", "Worker", "agent");
     const message: ChatMessage = {
       id: "00000000-0000-4000-8000-000000000101",
       roomId: self.roomId,
@@ -11325,7 +11326,7 @@ describe("App mention autocomplete", () => {
       socket.serverEvent({
         type: "room.snapshot",
         self,
-        participants: [self],
+        participants: [self, { ...bot, status: "busy" }],
         messages: [message],
         latestSeq: 1,
       });
@@ -11355,8 +11356,8 @@ describe("App mention autocomplete", () => {
     act(() => {
       for (const frame of frames) frame(0);
     });
-    const checkDialog = () => {
-      const dialog = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+    const checkDialog = (selector = ".studio-message-dialog") => {
+      const dialog = document.querySelector<HTMLElement>(selector)!;
       expect(dialog.contains(document.activeElement)).toBe(true);
       for (const key of ["k", "p", "j", "/"]) {
         for (const modifier of ["metaKey", "ctrlKey"]) {
@@ -11368,13 +11369,15 @@ describe("App mention autocomplete", () => {
         }
       }
       fireEvent.keyDown(dialog, { key: "Escape" });
-      expect(document.querySelector(".studio-message-dialog")).toBeNull();
+      expect(document.querySelector(selector)).toBeNull();
     };
     checkDialog();
     expect(document.activeElement).toBe(entry);
     fireEvent.click(container.querySelector(".share-fab")!);
     expect(document.querySelector(".studio-share-list")).toBeTruthy();
     checkDialog();
+    fireEvent.click(screen.getByRole("button", { name: /查看 Worker 的输出/ }));
+    checkDialog(".office-output");
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     expect(await screen.findByRole("dialog", { name: "搜索消息" })).toBeTruthy();
     expect(socket.sent.some((raw) => JSON.parse(raw).type === "message.send")).toBe(false);
