@@ -322,6 +322,11 @@ export function DeskAppearance({
             key={n}
             className="office-look"
             aria-pressed={selected === n}
+            onFocus={({ currentTarget }) => {
+              // 浏览器认为露出一角就足够。只为键盘滚到最近边缘，不挪动手指下的选项。
+              if (currentTarget.matches(":focus-visible"))
+                currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }}
             onClick={() => setDraft(n)}
           >
             {atlas && <DeskPortrait atlas={atlas.src} row={n} />}

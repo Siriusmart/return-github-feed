@@ -6,8 +6,9 @@
 .chat-panel[data-studio] .agent-room:has(> .studio-chat) > .office-floor {
   margin-right: calc(var(--chat-space) + var(--chat-inset) + 6px);
 }
-.agent-room:has(> .studio-chat) .office-empty {
+.agent-room:has(> .studio-chat) :is(.office-empty, .office-replay) {
   margin-right: calc(var(--chat-space) + var(--chat-inset));
+  max-width: calc(100% - var(--chat-space) - var(--chat-inset) - 20px);
 }
 .studio-chat-toggle {
   --bg-hover: color-mix(in srgb, var(--studio-gold) 10%, transparent);

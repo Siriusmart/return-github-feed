@@ -1222,6 +1222,64 @@ describe("工位菜单、房间动态与布景", () => {
     },
   );
 
+  it("键盘浏览形象时把选项完整滚入弹窗，指针聚焦不挪动选项", () => {
+    renderRoom(data([job("Bot")]));
+    fireEvent.contextMenu(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    fireEvent.click(screen.getByText("更换工位形象…"));
+    const option = screen.getByText("赤狐");
+    const scroll = vi.fn();
+    option.scrollIntoView = scroll;
+    const matches = vi.spyOn(option, "matches");
+    matches.mockReturnValue(false);
+    fireEvent.focus(option);
+    expect(scroll).not.toHaveBeenCalled();
+    fireEvent.blur(option);
+    matches.mockReturnValue(true);
+    fireEvent.focus(option);
+    expect(scroll).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+  });
+
+  it("离线交付被场景筛选隐藏后，成员仍打开这一轮结果，保留筛选，撤回后不再能打开", () => {
+    const openDeskRef = { current: null as ((id: string) => boolean) | null };
+    const onDesks = vi.fn();
+    const group = Array.from({ length: 9 }, (_, i) => bot("Peer" + i));
+    const jobs = group.map((p) => job(p.username));
+    const start = {
+      ...data([job("Bot"), ...jobs], [msg(1, "Alice")], { participants: [bot("Bot"), ...group] }),
+      onDesks,
+      openDeskRef,
+      activityScope: "filter-28462",
+    };
+    const view = renderRoom(start);
+    const done = job("Bot", { status: "completed", replyMessageId: "2" });
+    const result = msg(2, "Bot", { content: "交付的结果" });
+    const latest = msg(3, "Bot", { content: "后续发言" });
+    const update = (message: ChatMessage) => ({
+      ...data([done, ...jobs], [msg(1, "Alice"), message, latest], {
+        participants: [bot("Bot", { status: "offline" }), ...group],
+      }),
+      onDesks,
+      openDeskRef,
+      activityScope: start.activityScope,
+    });
+    view.update(update(result));
+    const filter = screen.getByRole("searchbox", { name: "筛选 Agent" }) as HTMLInputElement;
+    fireEvent.change(filter, { target: { value: "Peer5" } });
+    expect(view.container.querySelector('.office-screen[data-agent-id="Bot"]')).toBeNull();
+    expect(onDesks.mock.calls.at(-1)?.[0]?.rows.has("Bot")).toBe(true);
+    act(() => {
+      expect(openDeskRef.current?.("Bot")).toBe(true);
+    });
+    expect(screen.getByRole("dialog").textContent).toContain("交付的结果");
+    expect(screen.getByRole("dialog").textContent).not.toContain("后续发言");
+    expect(filter.value).toBe("Peer5");
+    view.update(update({ ...result, deletedAt: stamp }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(openDeskRef.current?.("Bot")).toBe(false);
+    expect(onDesks.mock.calls.at(-1)?.[0]?.rows.has("Bot")).toBe(false);
+    expect(filter.value).toBe("Peer5");
+  });
+
   it("九款形象跟随成员标识，手选后保留，恢复自动采用最新标识", () => {
     localStorage.clear();
     const build = (avatar: "deepseek" | "claude") =>

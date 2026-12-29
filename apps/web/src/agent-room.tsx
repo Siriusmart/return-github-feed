@@ -1093,13 +1093,13 @@ export default function AgentRoom(props: RoomProps) {
     openResult(item);
     setOutputLeft(rect.left + rect.width / 2 > window.innerWidth / 2);
   };
-  // 只在成员抽屉展开时同步可见工位。任务步骤或秒表变化不重建成员列表。
+  // 场景筛选只隐藏工位，不应让成员列表把待查看结果替换成无关的最近发言。
   const { onDesks } = props;
   const lookFor = (agent: Seat["agent"]) => choices.get(agent.id) ?? automaticLook(agent);
   const deskRows =
     onDesks &&
     JSON.stringify(
-      [...seats, ...held.values()].filter(matches).map(({ agent }) => [agent.id, lookFor(agent)]),
+      [...seats.filter(matches), ...held.values()].map(({ agent }) => [agent.id, lookFor(agent)]),
     );
   const atlas = scene?.atlas.src;
   useLayoutEffect(() => {
@@ -1111,7 +1111,14 @@ export default function AgentRoom(props: RoomProps) {
     const screen = Array.from(
       floor.current?.querySelectorAll<HTMLButtonElement>(".office-screen") ?? [],
     ).find((el) => el.dataset.agentId === agent);
-    if (!screen) return false;
+    if (!screen) {
+      const item = held.get(agent);
+      if (!item) return false;
+      // 与底部待查看入口相同，按实际交付打开，不修改场景筛选。
+      activityOrigin.current = activityButton.current;
+      openResult(item);
+      return true;
+    }
     if (held.has(agent)) inspectResult(agent, true, screen);
     else inspect(agent, true, screen);
     return true;

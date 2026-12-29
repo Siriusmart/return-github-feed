@@ -154,6 +154,12 @@
   max-width: calc(100% - 20px);
   margin: 3px 0;
 }
+/* 筛选无匹配时仍可能有待查看的结果，空状态不能盖住它。 */
+.agent-room .office-replay ~ .office-empty {
+  position: static;
+  flex: none;
+  margin-block: 2px;
+}
 .office-replay bdi,
 .office-result bdi {
   font-weight: var(--weight-semibold);
