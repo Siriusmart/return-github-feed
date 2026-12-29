@@ -33,8 +33,11 @@ export function useShareSelection({
   currentRoomName,
   captureShareScroll,
   studioScope,
+  onStudioEnter,
 }: {
   studioScope?: string | undefined;
+  /** 工作室进入分享时取消未完成的旧定位并关闭消息详情，避免详情晚到后叠在分享上。 */
+  onStudioEnter?: (() => void) | undefined;
   messages: ChatMessage[];
   currentRoomId: string;
   currentRoomName: string;
@@ -55,6 +58,7 @@ export function useShareSelection({
 
   function setShareMode(next: boolean) {
     if (next === shareMode) return;
+    if (next && studioScope !== undefined) onStudioEnter?.();
     if (!studioScope && !sharing?.scope) restoreScroll.current = captureShareScroll(next);
     setSharing(next ? { scope: studioScope } : undefined);
   }

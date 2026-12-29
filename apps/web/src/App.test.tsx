@@ -11378,6 +11378,16 @@ describe("App mention autocomplete", () => {
     checkDialog();
     fireEvent.click(screen.getByRole("button", { name: /查看 Worker 的输出/ }));
     checkDialog(".office-output");
+    // 窄屏房间对话弹窗和房间动态弹窗同样拦截后台快捷键，不把草稿交给被遮挡的输入框。
+    const editor = container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    fireEvent.change(editor, { target: { value: "保留草稿" } });
+    fireEvent.click(container.querySelector(".studio-chat-toggle")!);
+    expect(document.querySelector(".studio-chat-dialog")).toBeTruthy();
+    checkDialog(".studio-chat-dialog");
+    fireEvent.click(container.querySelector(".office-pulse")!);
+    expect(document.querySelector(".office-overview")).toBeTruthy();
+    checkDialog(".office-overview");
+    expect(editor.value).toBe("保留草稿");
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     expect(await screen.findByRole("dialog", { name: "搜索消息" })).toBeTruthy();
     expect(socket.sent.some((raw) => JSON.parse(raw).type === "message.send")).toBe(false);

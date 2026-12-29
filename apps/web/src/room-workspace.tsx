@@ -485,12 +485,14 @@ export function useRoomWorkspace({
     loadNewer: messageWindow.loadNewer,
   });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
+  const closeStudioMessageRef = useRef<(() => void) | undefined>(undefined);
   const share = useShareSelection({
     messages,
     currentRoomId,
     currentRoomName,
     captureShareScroll: scroll.captureShareScroll,
     studioScope: roomViewOpen ? sessionReadKey(sourceRoomKey, sessionId) : undefined,
+    onStudioEnter: () => closeStudioMessageRef.current?.(),
   });
   const earlierMessages = useEarlierMessages({
     sessionId: session?.id ?? sessionId,
@@ -636,6 +638,9 @@ export function useRoomWorkspace({
   }
   const jump = useMessageJump({
     studio: roomViewOpen,
+    onOpenStudioMessage: () => {
+      if (share.shareMode) share.exitShareMode();
+    },
     sessionId,
     ...(sessionNav &&
     (currentRoom?.sessions?.length ||
@@ -674,6 +679,7 @@ export function useRoomWorkspace({
     locateMessage,
     locateLatestBySender,
   } = jump;
+  closeStudioMessageRef.current = jump.closeStudioMessage;
   const locateMessageRef = useRef(locateMessage);
   locateMessageRef.current = locateMessage;
   const locateMessageFromMarkdown = useCallback(

@@ -610,6 +610,97 @@ describe("RoomWorkspace", () => {
     }
   });
 
+  it("3D 房间等待历史定位期间进入分享会取消旧定位，详情不叠在分享上，关闭后重新定位正常", async () => {
+    Element.prototype.scrollIntoView = noOp;
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { out, container, findByText } = mount(LOCAL);
+      const first = message("general", 1, "最早的第 1 条消息");
+      const all = [
+        first,
+        ...Array.from({ length: 120 }, (_, i) => message("general", i + 2, `历史消息 ${i + 2}`)),
+      ];
+      const socket = connect("general", all.slice(-50));
+      act(() => out.current!.workspace.composer.setDraft("保留未发草稿"));
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      await findByText("房间里还没有 Agent");
+
+      let resolveHistory!: (response: Response) => void;
+      const defaultFetch = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).includes("/messages?afterSeq=0")) {
+          return new Promise<Response>((resolve) => {
+            resolveHistory = resolve;
+          });
+        }
+        return defaultFetch(input, init);
+      });
+
+      // 模拟搜索第 1 条触发历史补拉，响应尚未回来
+      let firstLocate!: Promise<void>;
+      act(() => {
+        firstLocate = out.current!.workspace.locateMessage({
+          messageId: first.id,
+          messageSeq: first.seq,
+        });
+      });
+      await vi.waitFor(() => expect(resolveHistory).toBeTypeOf("function"));
+
+      // 在历史补拉等待期间打开分享并勾选第 121 条
+      fireEvent.click(container.querySelector(".share-fab")!);
+      const sharePanel = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+      expect(sharePanel.querySelector(".studio-share-list")).toBeTruthy();
+      const firstCheckbox = within(sharePanel).getAllByRole("checkbox")[0]!;
+      fireEvent.click(firstCheckbox);
+      expect(out.current!.workspace.share.selectedMessages.map((m) => m.seq)).toEqual([121]);
+
+      // 放行迟到的历史响应：不能弹出第 1 条消息详情叠在分享上
+      await act(async () => {
+        resolveHistory(Response.json({ messages: all.slice(0, 71), latestSeq: 121 }));
+        await firstLocate;
+      });
+      await settle();
+      expect(document.querySelectorAll(".studio-message-dialog")).toHaveLength(1);
+      expect(document.querySelector(".studio-message-body")).toBeNull();
+      expect(out.current!.workspace.jump.studioMessage).toBeUndefined();
+      expect(out.current!.workspace.share.shareMode).toBe(true);
+      expect(out.current!.workspace.share.selectedMessages.map((m) => m.seq)).toEqual([121]);
+      expect(container.querySelector("textarea")?.value).toBe("保留未发草稿");
+      expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
+
+      // 反向互斥：分享开着时若有新的消息定位生效，先退出分享再打开详情，不叠双层
+      act(() => out.current!.workspace.jump.jumpToMessage(all[120]!.id));
+      expect(out.current!.workspace.share.shareMode).toBe(false);
+      expect(document.querySelector(".studio-share-list")).toBeNull();
+      expect(document.querySelectorAll(".studio-message-dialog")).toHaveLength(1);
+      expect(document.querySelector(".studio-message-body")?.textContent).toContain("历史消息 121");
+
+      // 关闭详情后再重新定位第 1 条，正常加载并打开
+      fireEvent.keyDown(document.querySelector(".studio-message-dialog")!, { key: "Escape" });
+      expect(document.querySelector(".studio-message-dialog")).toBeNull();
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).includes("/messages?afterSeq=0")) {
+          return Promise.resolve(Response.json({ messages: all.slice(0, 71), latestSeq: 121 }));
+        }
+        return defaultFetch(input, init);
+      });
+      await act(async () => {
+        await out.current!.workspace.locateMessage({
+          messageId: first.id,
+          messageSeq: first.seq,
+        });
+      });
+      await settle();
+      expect(document.querySelectorAll(".studio-message-dialog")).toHaveLength(1);
+      expect(document.querySelector(".studio-message-body")?.textContent).toContain(first.content);
+      expect(container.querySelector("textarea")?.value).toBe("保留未发草稿");
+      expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
+    } finally {
+      canvas.mockRestore();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
   const guestSessionId = "00000000-0000-4000-8000-000000000001";
   const guest: RoomSource = {
     ...LOCAL,
@@ -1138,6 +1229,47 @@ describe("RoomWorkspace", () => {
         expect(reopened.textContent).toContain(reply.content);
         expect(reopened.querySelector(".trace-recap")).toBeNull();
       }
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
+  it("访客被收回提及 Agent 权限时，同步关闭已打开的消息菜单", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { container, findByText, out } = mount(guest);
+      const bot = { ...person("general", "Helper"), type: "agent", status: "online" };
+      const reply: ChatMessage = {
+        ...message("general", 1, "汇报完成"),
+        senderId: bot.id,
+        senderName: bot.username,
+        senderType: "agent",
+      };
+      const socket = connect("general", [reply]);
+      act(() => socket.receive({ type: "presence.changed", participant: bot }));
+      act(() => container.querySelector<HTMLButtonElement>(".room-view-toggle")!.click());
+      await findByText("当前没有 Agent 在工作");
+      act(() => out.current!.workspace.jump.jumpToMessage(reply.id));
+      const detail = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+      fireEvent.click(within(detail).getByRole("button", { name: "更多操作" }));
+      expect(spies.setContextMenu).toHaveBeenCalled();
+      spies.setContextMenu.mockClear();
+      act(() =>
+        socket.receive({
+          type: "presence.changed",
+          participant: {
+            ...person("general"),
+            access: {
+              kind: "guest",
+              sessionId: guestSessionId,
+              expiresAt: null,
+              allowAgents: false,
+              showTrace: true,
+            },
+          },
+        }),
+      );
+      expect(spies.setContextMenu).toHaveBeenCalledWith(undefined);
     } finally {
       canvas.mockRestore();
     }

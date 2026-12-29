@@ -2369,15 +2369,27 @@ export function App({
   const studioDialogOpen =
     workspace.roomViewOpen && Boolean(jump.studioMessage || workspace.share.shareMode);
   useEffect(() => {
+    const foregroundDialogSelector = [
+      ".studio-message-dialog",
+      ".studio-chat-dialog",
+      ".office-output",
+      ".office-overview",
+      ".office-appearance",
+      ".office-pending",
+      ".attachment-lightbox",
+      ".file-preview-backdrop",
+      ".confirm-dialog",
+      "dialog[open]",
+    ].join(", ");
     const onKeyDown = (event: KeyboardEvent) => {
       const id = matchShortcut(event);
       if (!id) return;
       // 单键 ? 不打断别的弹窗（它们自己处理按键）
       if (event.key === "?" && document.querySelector("dialog[open], [aria-modal='true']")) return;
       event.preventDefault();
-      // 工位输出、详情和分享还有可能打开上层菜单或预览。此时不在背后唤起全局面板，
-      // 也不把 ⌘P 等按键留给浏览器。
-      if (studioDialogOpen || document.querySelector(".office-output")) return;
+      // 工作室弹层（消息详情、分享、工位输出、窄屏房间对话、房间动态、工位形象、待处理）
+      // 以及挂在顶层的预览和确认弹窗开着时，不在背后唤起全局面板，也不把 ⌘P 等按键留给浏览器。
+      if (studioDialogOpen || document.querySelector(foregroundDialogSelector)) return;
       shortcutActionsRef.current?.[id]();
     };
     window.addEventListener("keydown", onKeyDown);

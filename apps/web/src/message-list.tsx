@@ -496,14 +496,26 @@ export function MessageList({
     [scroll, updateExpandedTurnIds, setRecapOpen, messageListRef],
   );
   const traceAllowed = canShowRoomTrace ?? (!guest || guest.showTrace !== false);
-  // 菜单保存的是打开时的操作快照，收回权限时同步移除旧入口。
-  const previousTraceAllowed = useRef(traceAllowed);
-  useLayoutEffect(() => {
-    if (previousTraceAllowed.current && !traceAllowed) openContextMenu(undefined);
-    previousTraceAllowed.current = traceAllowed;
-  }, [traceAllowed, openContextMenu]);
+  const guestSelfAccess = guest
+    ? participants.find(
+        (participant) =>
+          participant.username.toLocaleLowerCase() === guest.username.toLocaleLowerCase(),
+      )?.access
+    : undefined;
   // 访客邀请没开「可以 @ Agent」时，菜单里不给 @ Agent、引用 Agent 也不自动补 @
-  const canMentionAgents = !guest || guest.allowAgents !== false;
+  const canMentionAgents =
+    !guest || (guest.allowAgents !== false && guestSelfAccess?.allowAgents !== false);
+  // 菜单保存的是打开时的操作快照，收回过程或提及权限时同步移除旧入口。
+  const previousAccess = useRef({ traceAllowed, canMentionAgents });
+  useLayoutEffect(() => {
+    const previous = previousAccess.current;
+    if (
+      (previous.traceAllowed && !traceAllowed) ||
+      (previous.canMentionAgents && !canMentionAgents)
+    )
+      openContextMenu(undefined);
+    previousAccess.current = { traceAllowed, canMentionAgents };
+  }, [traceAllowed, canMentionAgents, openContextMenu]);
   /**
    * Agent 的回复在回应哪条消息：产生它的那次调用的触发消息，没有调用记录（刷新后）时按 parentMessageId。
    * 进度、提问、委派、回执这些中间消息不算；原消息撤回了不给入口

@@ -197,6 +197,7 @@ export function useMessageWindow({
 /** 跳到某条消息：扩大渲染窗口、补拉还没载入的更早消息、切房间后再定位，滚过去并短暂高亮 */
 export function useMessageJump({
   studio = false,
+  onOpenStudioMessage,
   sessionId,
   switchSession,
   messages,
@@ -223,6 +224,8 @@ export function useMessageJump({
 }: {
   /** 工作室在原地展示目标，不改变背后对话流的阅读窗口。 */
   studio?: boolean;
+  /** 打开工作室消息详情前关闭互斥弹层（如分享对话框）。 */
+  onOpenStudioMessage?: (() => void) | undefined;
   messages: ChatMessage[];
   messagesLoaded: boolean;
   sessionId?: string | undefined;
@@ -286,6 +289,8 @@ export function useMessageJump({
   const visibleLimitRef = useRef(visibleLimit);
   visibleLimitRef.current = visibleLimit;
   const searchAbortRef = useRef<AbortController | undefined>(undefined);
+  const onOpenStudioMessageRef = useRef(onOpenStudioMessage);
+  onOpenStudioMessageRef.current = onOpenStudioMessage;
 
   // 手动切换或发起另一次定位时，旧请求和已排队的跳转一起失效。即使切回原会话也不能恢复旧请求。
   const navigationRef = useRef<Navigation>({ roomId: currentRoomId });
@@ -618,6 +623,7 @@ export function useMessageJump({
     if (studio) {
       if (message.sessionId !== activeSessionId || message.roomId !== currentRoomIdRef.current)
         return;
+      onOpenStudioMessageRef.current?.();
       setStudioMessage({
         roomId: message.roomId,
         sessionId: activeSessionId,
