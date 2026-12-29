@@ -47,6 +47,26 @@ function rule(text: string, selector: string): string {
   return text.slice(start, text.indexOf("\n}\n", start));
 }
 
+describe("工作区最小尺寸", () => {
+  it("电脑网页与桌面窗口使用相同下限，外层可以滚动，内嵌房间不重复占用整窗", () => {
+    const css = lines(shell);
+    const desktop = rule(css, ":root:not([data-embedded]) .app-shell");
+    expect(desktop).toContain("min-width: 960px");
+    expect(desktop).toContain("min-height: 640px");
+    expect(rule(css, ":root:not([data-embedded]) #root:has(> .app-shell)")).toContain(
+      "overflow: auto",
+    );
+  });
+
+  it("纯触屏沿用手机宽度，只有 3D 模式为横屏工位和输入区保留高度", () => {
+    const touch = lines(mediaBlocks(shell, PURE_TOUCH).join("\n"));
+    const mobile = ":root:not([data-desktop], [data-embedded]) .app-shell";
+    expect(rule(touch, mobile)).toContain("min-width: 320px");
+    expect(rule(touch, mobile)).toContain("min-height: 0");
+    expect(rule(touch, mobile + ":has(.chat-views.in-room)")).toContain("min-height: 540px");
+  });
+});
+
 describe("侧栏底部工具栏：桌面与触屏统一布局", () => {
   const top = lines(shell.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, ""));
   const touch = lines(mediaBlocks(shell, PURE_TOUCH).join("\n"));

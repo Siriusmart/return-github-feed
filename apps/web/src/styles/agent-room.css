@@ -153,9 +153,12 @@
   display: flex;
   min-height: 0;
   overflow: auto;
-  overscroll-behavior: contain;
   overflow-anchor: none;
   contain: layout paint;
+}
+/* 全景滚到边缘后仍能继续滚到输入栏。放大时只移动房间。 */
+.agent-room:not([data-zoom="0"]) .office-floor {
+  overscroll-behavior: contain;
 }
 .office-levels {
   --room-ratio: 0.72;
@@ -168,8 +171,8 @@
   --caption-height: 50px;
 }
 .agent-room[data-hall="false"][data-zoom="0"][data-directory="false"] .office-levels {
-  /* 空房没有跨度，沿用原宽度。横屏输入时保留后排的名牌和前排电脑。 */
-  max-width: max(240px, (100cqh - 24px) / var(--studio-span));
+  /* 长草稿或终端占用高度时保留工位大小，超出的部分在房间内滚动。 */
+  max-width: max(min(99cqw, 640px), (100cqh - 24px) / var(--studio-span));
 }
 .agent-room[data-zoom="1"] .office-levels {
   width: max(140cqw, 660px);
@@ -725,22 +728,6 @@
 }
 .agent-room[data-labels="false"] .office-station[data-state="attention"] .office-tag::before {
   display: inline;
-}
-@container floor (max-height:224px) {
-  .agent-room[data-zoom="0"]:not([data-directory="true"]) .office-levels {
-    width: min(99cqw, 420cqh, 735px);
-  }
-  .agent-room[data-hall="true"][data-zoom="0"]:not([data-directory="true"]) .office-levels {
-    width: min(99cqw, 735px);
-  }
-  .agent-room:not([data-directory="true"]) .office-station .office-tag {
-    padding: 1px 3px;
-    gap: 3px;
-    font-size: 10px;
-  }
-  .office-tag::before {
-    display: none;
-  }
 }
 
 /* 较窄的工位给名字末尾的编号留地方。仍保留待处理与发言标记。 */
