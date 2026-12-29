@@ -184,7 +184,7 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   const list = useRef<HTMLDivElement>(null);
   const [reading, setReading] = useState<number>();
   const anchor = useRef<{ id: string; top: number } | undefined>(undefined);
-  const latest = rows.at(-1)?.seq;
+  const previousLatest = useRef(rows.at(-1)?.seq);
   function follow() {
     const el = list.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -207,7 +207,8 @@ function useChatScroll(rows: readonly ChatMessage[]) {
         break;
       }
     }
-    setReading((prev) => prev ?? latest);
+    const through = previousLatest.current;
+    setReading((prev) => prev ?? through);
   }
   useLayoutEffect(() => {
     const el = list.current;
@@ -236,6 +237,8 @@ function useChatScroll(rows: readonly ChatMessage[]) {
       remember();
     }
     align();
+    // 对齐时为了保留焦点而停止跟随，本批来信也应计数。手动上翻则从本批之后计数。
+    previousLatest.current = rows.at(-1)?.seq;
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(align);
     observer.observe(el);
@@ -316,10 +319,14 @@ function ChatFeed({
     const row = el?.children[index] as HTMLElement | undefined;
     if (!el || !row) return;
     row.focus({ preventScroll: true });
+    // 末行可见时底下还可能有留白。键盘和「回到最新消息」都要明确恢复跟随。
+    if (index === rows.length - 1) return follow();
     const area = el.getBoundingClientRect(),
       rect = row.getBoundingClientRect();
+    // 焦点短线在行底，避开列表底部渐隐区。
+    const bottom = area.bottom - (parseFloat(getComputedStyle(el).paddingBottom) || 0);
     if (rect.top < area.top) el.scrollTop += rect.top - area.top;
-    else if (rect.bottom > area.bottom) el.scrollTop += rect.bottom - area.bottom;
+    else if (rect.bottom > bottom) el.scrollTop += rect.bottom - bottom;
   }
   function navigate(e: KeyboardEvent<HTMLDivElement>) {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -332,7 +339,7 @@ function ChatFeed({
           : e.key === "ArrowUp"
             ? current - 1
             : e.key === "ArrowDown"
-              ? current + 1
+              ? Math.min(current + 1, rows.length - 1)
               : undefined;
     if (index === undefined) return;
     e.preventDefault();
@@ -379,10 +386,7 @@ function ChatFeed({
           onBlur={(e) => {
             if (e.target.isConnected) focused.current = null;
           }}
-          onClick={() => {
-            follow();
-            focus(rows.length - 1);
-          }}
+          onClick={() => focus(rows.length - 1)}
         >
           {count ? t("↓ {0} 条新消息", { 0: count }) : t("回到最新消息")}
         </Button>

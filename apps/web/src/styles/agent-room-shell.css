@@ -109,12 +109,15 @@
   z-index: 4;
   background: var(--studio-paper);
 }
+.app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open .room-scroll {
+  /* Tab 移动时为焦点留一行，列表较矮时至少留一半区域显示内容。 */
+  scroll-padding-block: min(44px, 25%);
+}
 /* 横屏时让短名单随抽屉一起滚到设置。长名单仍有独立滚动区，供置顶拖排使用。 */
 @media (max-height: 520px) {
   .app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open .room-scroll {
     flex: none;
     max-height: 50dvh;
-    scroll-padding-block: 22px;
     overscroll-behavior-y: auto;
   }
 }

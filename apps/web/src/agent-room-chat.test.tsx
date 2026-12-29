@@ -151,6 +151,58 @@ describe("工作室房间对话", () => {
     expect(document.activeElement).toBe(dialog.querySelector(".app-dialog-close"));
     expect(dialog.querySelector(".studio-chat-empty")).toBeTruthy();
   });
+  it.each(["End", "ArrowDown"])("用 %s 到末条时清掉提示并跟随下一条消息", (key) => {
+    size();
+    const messages = Array.from({ length: 10 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    // jsdom 没有布局。模拟每行 80px、底部 8px 留白，末行刚好露出时还没滚到底。
+    const height = list.clientHeight;
+    let top = 0;
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => list.childElementCount * 80 + 8 },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) => {
+          top = Math.min(value, list.scrollHeight - height);
+        },
+      },
+    });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, height));
+    const measure = (i: number) => {
+      const row = list.children[i] as HTMLElement;
+      vi.spyOn(row, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(0, i * 80 - list.scrollTop, 300, 80),
+      );
+      return row;
+    };
+    messages.forEach((_, i) => measure(i));
+    fireEvent.scroll(list, { target: { scrollTop: 80 } });
+    view.rerender(<Room messages={[...messages, msg(11)]} />);
+    const last = measure(10);
+    expect(list.scrollTop).toBe(80);
+    expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("1");
+    const previous = list.children[9] as HTMLElement;
+    act(() => previous.focus());
+    fireEvent.keyDown(previous, { key });
+    expect(document.activeElement).toBe(last);
+    expect(list.scrollTop + height).toBeGreaterThanOrEqual(list.scrollHeight);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
+    const appendThrough = (lastSeq: number) =>
+      view.rerender(<Room messages={Array.from({ length: lastSeq }, (_, i) => msg(i + 1))} />);
+    appendThrough(12);
+    expect(list.scrollTop + height).toBe(list.scrollHeight);
+    expect(document.activeElement).toBe(last);
+
+    // 第 17 条开始会将键盘焦点推出视口。暂停跟随时也要计入这一条。
+    appendThrough(16);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
+    appendThrough(17);
+    expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("1");
+    appendThrough(19);
+    expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("3");
+    expect(document.activeElement).toBe(last);
+  });
   it("附件只预览名称，原文跳转失败原地提示，重试与关闭时取消前次定位", () => {
     size();
     const locate = vi.fn<Locate>();
