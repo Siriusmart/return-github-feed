@@ -140,6 +140,40 @@ describe("工作室成员抽屉", () => {
     expect(document.querySelector(".studio-portrait")).toBeNull();
   });
 
+  it.each(["click", "Enter", " "])(
+    "离线成员仍有未读工位时优先查看结果，工位消失后才跳最近发言（%s）",
+    (key) => {
+      const { actions, change, search } = setup();
+      const openDesk = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+      const desks = {
+        atlas: "/actors.webp",
+        rows: new Map([
+          ["Bee-4", 6],
+          ["Bee-5", 1],
+        ]),
+      };
+      change({ desks, openDesk, latestAgentMessageSeq: () => 3 });
+      search("Bee-4");
+      const member = screen.getByText("Bee-4").closest<HTMLElement>('[role="button"]')!;
+      const activate = () =>
+        key === "click" ? fireEvent.click(member) : fireEvent.keyDown(member, { key });
+      expect(member.querySelector(".studio-portrait")?.getAttribute("data-look")).toBe("6");
+      activate();
+      expect(openDesk).toHaveBeenCalledWith("Bee-4");
+      expect(actions.openAgentLatestMessage).not.toHaveBeenCalled();
+      expect(actions.closeMobilePanel).toHaveBeenCalledWith(false);
+      activate();
+      expect(actions.openAgentLatestMessage).toHaveBeenCalledWith("Bee-4");
+      search("Bee-5");
+      expect(document.querySelector(".studio-portrait")).toBeNull();
+      search("Bee-4");
+      change({ studio: false, desks, openDesk });
+      fireEvent.click(screen.getByText("Bee-4"));
+      expect(openDesk).toHaveBeenCalledTimes(2);
+      expect(actions.openAgentLatestMessage).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("成员减少不丢搜索焦点，有输入时 Esc 先清空，再交给外层关闭", () => {
     const { names, change, search } = setup();
     const field = screen.getByRole("searchbox");

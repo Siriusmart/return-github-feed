@@ -232,6 +232,31 @@ export function SidePanel({
     offlineReconnectHint(participant, { isOwner, local, localAgentNames, isRemovedMember });
   const studioMembers = studio && sidePanelTab === "members" && !(previewDocked && dockedPreview);
   const roster = useStudioMembers(studioMembers ? currentRoomId : undefined, online, offline);
+  // 离线成员也可能有待查看结果。只打开当前场景确实还保留的工位。
+  const deskFor = (member: Participant) =>
+    studioMembers && member.type === "agent" && !isRemovedMember(member)
+      ? desks?.rows.get(member.id)
+      : undefined;
+  const showDesk = (member: Participant, row: number | undefined) => {
+    if (row === undefined || !openDesk?.(member.id)) return false;
+    closeMobilePanel(false);
+    return true;
+  };
+  const memberAvatar = (participant: Participant, deskRow: number | undefined) => (
+    <span
+      className={`avatar ${participant.type}`}
+      style={participant.type === "human" ? avatarHueStyle(participant.username) : undefined}
+      aria-hidden="true"
+    >
+      {deskRow !== undefined && desks?.atlas && <DeskPortrait atlas={desks.atlas} row={deskRow} />}
+      <AvatarGlyph
+        type={participant.type}
+        name={participant.username}
+        provider={participant.provider}
+        avatar={participant.avatar}
+      />
+    </span>
+  );
   // 只按状态分组，组内沿用成员顺序，不随计时和进度更新重排。
   const rows = roster.online
     .map((participant) => {
@@ -484,13 +509,9 @@ export function SidePanel({
                   const isAgent = participant.type === "agent";
                   const latestSeq =
                     isAgent && !task ? latestAgentMessageSeq(participant.username) : undefined;
-                  const deskRow =
-                    studioMembers && isAgent ? desks?.rows.get(participant.id) : undefined;
+                  const deskRow = deskFor(participant);
                   const activate = () => {
-                    if (deskRow !== undefined && openDesk?.(participant.id)) {
-                      closeMobilePanel(false);
-                      return;
-                    }
+                    if (showDesk(participant, deskRow)) return;
                     // 人类成员点按仍会 @ 并聚焦输入框；Agent 点按跳到在办任务或最近一条消息，抽屉关闭后焦点还给触发按钮。
                     closeMobilePanel(isAgent && mobilePanel === "members");
                     if (task) openAgentTask(participant.username);
@@ -535,25 +556,7 @@ export function SidePanel({
                               activate();
                             }}
                           >
-                            <span
-                              className={`avatar ${participant.type}`}
-                              style={
-                                participant.type === "human"
-                                  ? avatarHueStyle(participant.username)
-                                  : undefined
-                              }
-                              aria-hidden="true"
-                            >
-                              {deskRow !== undefined && desks?.atlas && (
-                                <DeskPortrait atlas={desks.atlas} row={deskRow} />
-                              )}
-                              <AvatarGlyph
-                                type={participant.type}
-                                name={participant.username}
-                                provider={participant.provider}
-                                avatar={participant.avatar}
-                              />
-                            </span>
+                            {memberAvatar(participant, deskRow)}
                             <span className="member-copy">
                               <MemberNameRow>
                                 <MemberName
@@ -686,7 +689,9 @@ export function SidePanel({
                           const latestSeq = isAgent
                             ? latestAgentMessageSeq(participant.username)
                             : undefined;
+                          const deskRow = deskFor(participant);
                           const activateOffline = () => {
+                            if (showDesk(participant, deskRow)) return;
                             closeMobilePanel(mobilePanel === "members");
                             openAgentLatestMessage(participant.username);
                           };
@@ -702,8 +707,10 @@ export function SidePanel({
                                 其余离线 Agent 悬停提示点击可跳到最近一条消息 */}
                               <Tooltip
                                 content={
-                                  reconnectHint(participant) ??
-                                  (isAgent ? memberLatestMessageHint(latestSeq) : undefined)
+                                  deskRow !== undefined
+                                    ? t("查看 {0} 的输出", { 0: participant.username })
+                                    : (reconnectHint(participant) ??
+                                      (isAgent ? memberLatestMessageHint(latestSeq) : undefined))
                                 }
                               >
                                 <div
@@ -722,22 +729,7 @@ export function SidePanel({
                                       : undefined
                                   }
                                 >
-                                  <span
-                                    className={`avatar ${participant.type}`}
-                                    style={
-                                      participant.type === "human"
-                                        ? avatarHueStyle(participant.username)
-                                        : undefined
-                                    }
-                                    aria-hidden="true"
-                                  >
-                                    <AvatarGlyph
-                                      type={participant.type}
-                                      name={participant.username}
-                                      provider={participant.provider}
-                                      avatar={participant.avatar}
-                                    />
-                                  </span>
+                                  {memberAvatar(participant, deskRow)}
                                   <span className="member-copy">
                                     <strong className="member-name-row">
                                       <MemberName name={participant.username} />

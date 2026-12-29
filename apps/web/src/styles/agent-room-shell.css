@@ -96,7 +96,25 @@
 .app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open {
   left: 8px;
   display: flex;
+  overflow-y: auto;
+  /* 键盘导航时为固定标题和焦点按钮的上下半高留出空间。 */
+  scroll-padding-block: calc(var(--header-height) + env(safe-area-inset-top) + 28px) 28px;
   animation: drawer-left 180ms var(--ease-out);
+}
+.app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open > .sidebar-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--studio-paper);
+}
+/* 横屏时让短名单随抽屉一起滚到设置。长名单仍有独立滚动区，供置顶拖排使用。 */
+@media (max-height: 520px) {
+  .app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open .room-scroll {
+    flex: none;
+    max-height: 50dvh;
+    scroll-padding-block: 22px;
+    overscroll-behavior-y: auto;
+  }
 }
 .app-shell:has(.chat-panel[data-studio]) .members-panel.mobile-open {
   right: 8px;

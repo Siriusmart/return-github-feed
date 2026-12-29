@@ -48,6 +48,22 @@ function rule(text: string, selector: string): string {
 }
 
 describe("工作区最小尺寸", () => {
+  it("工作室的短屏房间抽屉能滚到底部工具栏，长名单仍有独立滚动区", () => {
+    const studio = readFileSync(path.join(stylesDir, "agent-room-shell.css"), "utf8");
+    const drawer = ".app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open";
+    const css = lines(studio);
+    expect(rule(css, drawer)).toContain("overflow-y: auto;");
+    expect(rule(css, drawer)).toContain("scroll-padding-block: calc(var(--header-height)");
+    expect(rule(css, drawer + " > .sidebar-header")).toContain("position: sticky;");
+    const landscape = lines(mediaBlocks(studio, "(max-height: 520px)").join("\n"));
+    const list = rule("\n" + landscape, drawer + " .room-scroll");
+    expect(list).toContain("flex: none;");
+    expect(list).toContain("max-height: 50dvh;");
+    expect(list).toContain("scroll-padding-block: 22px;");
+    expect(list).toContain("overscroll-behavior-y: auto;");
+    expect(rule(lines(shell), ".room-scroll")).toContain("overflow-y: auto;");
+  });
+
   it("电脑网页与桌面窗口使用相同下限，外层可以滚动，内嵌房间不重复占用整窗", () => {
     const css = lines(shell);
     const desktop = rule(css, ":root:not([data-embedded]) .app-shell");
