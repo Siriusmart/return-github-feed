@@ -81,6 +81,15 @@ describe("managed worktrees", () => {
     await git(record.path, "commit", "-m", `change ${file}`);
   }
 
+  /** 在任务目录里加一个初始化过的子模块并提交 */
+  async function addSubmodule(record: ManagedWorktree) {
+    const sub = path.join(root, "sub");
+    await git(root, "clone", "--local", repo, sub);
+    const allow = ["-c", "protocol.file.allow=always"];
+    await git(record.path, ...allow, "submodule", "add", sub, "sub");
+    await git(record.path, "commit", "-m", "submodule");
+  }
+
   it("creates from the latest default branch, reserves a claim and reuses the task line", async () => {
     const [first, second] = await Promise.all([create(), create()]);
     expect([first.reused, second.reused].sort()).toEqual([false, true]);
@@ -1692,7 +1701,9 @@ describe("managed worktrees", () => {
     /** 两个都已合入、开着自动清理的任务目录。 */
     async function mergedPair() {
       const first = await merged();
-      const { worktree: second } = await manager.create(repo, agent, "Alice", [], { slug: "two" });
+      const { worktree: second } = await manager.create(repo, agent, "Alice", [randomUUID()], {
+        slug: "two",
+      });
       await change(second, "second.txt");
       await git(repo, "merge", "--ff-only", second.branch);
       const notify = vi.fn();
@@ -1855,11 +1866,7 @@ describe("managed worktrees", () => {
         const index = path.join(gitDir, "index");
         let restore = async () => {};
         if (reason === "submodule") {
-          const sub = path.join(root, "sub");
-          await git(root, "clone", "--local", repo, sub);
-          const allow = ["-c", "protocol.file.allow=always"];
-          await git(stuck.path, ...allow, "submodule", "add", sub, "sub");
-          await git(stuck.path, "commit", "-m", "submodule");
+          await addSubmodule(stuck);
           await git(repo, "merge", "--ff-only", stuck.branch);
         } else {
           // 一开始就锁定或损坏的目录不会分进批次，所以等分好组再动手
@@ -1891,6 +1898,20 @@ describe("managed worktrees", () => {
           expect(existsSync(path.join(stuck.path, "sub/first.txt"))).toBe(true);
           expect(existsSync(path.join(gitDir, "modules/sub"))).toBe(true);
           await expect(manager.remove(repo, { path: stuck.path })).rejects.toThrow("子模块");
+          // Git 什么都没删，目录照常能用：绑定的任务能开工，新提交合入后重新处理、重新通知
+          const [record] = manager.allRecords();
+          expect(record).toMatchObject({ id: stuck.id, phase: "ready" });
+          expect(record!.pendingRemoval).toBeUndefined();
+          expect(
+            idOf(await manager.runtimeWorkspace(repo, agent, "Alice", stuck.invocationIds[0]!)),
+          ).toBe(stuck.id);
+          await change(stuck, "later.txt");
+          await manager.scan();
+          await git(repo, "merge", "--ff-only", stuck.branch);
+          for (let scan = 0; scan < 4; scan++) await manager.scan();
+          expect(reports().slice(1)).toEqual([
+            { state: "completed", results: { [stuck.path]: false } },
+          ]);
           return;
         }
         await restore();
@@ -1947,6 +1968,23 @@ describe("managed worktrees", () => {
         ]);
       },
     );
+
+    it("explains that a manual cleanup was interrupted when it cannot be resumed", async () => {
+      const { w, running } = await interruptedBatch(false);
+      manager.setAutoCleanup("general", false);
+      database
+        .connection()
+        .prepare("UPDATE managed_worktree_cleanup SET record = ? WHERE id = ?")
+        .run(JSON.stringify({ ...running, automatic: false }), running.id);
+      const notify = vi.fn();
+      manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+      for (let scan = 0; scan < 4; scan++) await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify.mock.calls[0]![0].results).toEqual([
+        { path: w.path, removed: false, error: expect.stringContaining("管理任务目录") },
+      ]);
+    });
 
     it("offers the untouched item for manual cleanup when automatic cleanup stops during an interrupted removal", async () => {
       const { w, running } = await interruptedBatch(true);
@@ -3615,6 +3653,20 @@ describe("managed worktrees", () => {
       await intact();
       expect(manager.allRecords()[0]).toMatchObject({ phase: "ready" });
       expect(manager.allRecords()[0]?.discardRevision).toBeUndefined();
+    });
+
+    it("refuses to discard a directory with submodules without marking it as failed", async () => {
+      const { w, discard } = await partlyMerged();
+      await addSubmodule(w);
+      const preview = await manager.discardPreview(repo, w.path);
+      for (let attempt = 0; attempt < 2; attempt++)
+        await expect(discard(preview)).rejects.toThrow("子模块");
+      expect(existsSync(path.join(w.path, "sub/first.txt"))).toBe(true);
+      expect(await git(repo, "rev-parse", w.branch)).toBe(preview.headCommit);
+      const [record] = manager.allRecords();
+      expect(record).toMatchObject({ phase: "ready" });
+      expect(record!.discardFailed).toBeUndefined();
+      expect(record!.discardRevision).toBeUndefined();
     });
 
     it("keeps a confirmation valid when main only moves forward", async () => {

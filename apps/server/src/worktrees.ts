@@ -505,27 +505,16 @@ async function withVerifiedTarget<T>(
   }
 }
 
-/** 不加 --force：目录里这时冒出改动，或子模块里有没推送的提交，都宁可不删。 */
-async function removeCheckout(record: ManagedWorktree, gitDir: string): Promise<void> {
-  try {
-    await git(record.repo, ["worktree", "remove", "--", record.path]);
-  } catch (error) {
-    // 初始化过子模块的目录 Git 一律拒绝移除，deinit 以后也一样。原始报错是英文，也没说为什么。
-    const [modules, checkout] = await Promise.all(
-      [path.join(gitDir, "modules"), record.path].map((target) =>
-        lstat(target).then(
-          () => true,
-          () => false,
-        ),
-      ),
-    );
-    if (modules && checkout)
-      throw new HiveError(
-        "WORKTREE_GIT_FAILED",
-        serverText("error.worktree.submodules", { path: record.path }),
-      );
-    throw error;
-  }
+/**
+ * 初始化过子模块的目录 Git 一律拒绝移除，deinit 以后也一样。里面可能有没推送的提交，不能加 --force。
+ * 动手之前就查，免得把没动过的目录记成清理中断，绑定在上面的任务也开不了工。
+ */
+async function refuseSubmodules(record: ManagedWorktree, gitDir: string): Promise<void> {
+  if (await pathMissing(path.join(gitDir, "modules"))) return;
+  throw new HiveError(
+    "WORKTREE_GIT_FAILED",
+    serverText("error.worktree.submodules", { path: record.path }),
+  );
 }
 
 export async function worktreeRepository(workspace: string): Promise<Repository> {
@@ -1327,7 +1316,15 @@ export class WorktreeManager {
             ? ""
             : (resumeErrors.get(record.id) ??
               statusById.get(record.id)?.error ??
-              zhText(serverText("error.worktree.unsafe", { path: record.path }))),
+              zhText(
+                // 自动清理关着时不会续清，说明是上次没清完、要去面板处理
+                serverText(
+                  this.autoCleanup(record.roomId)
+                    ? "error.worktree.unsafe"
+                    : "error.worktree.unfinished",
+                  { path: record.path },
+                ),
+              )),
         });
       }
     }
@@ -3559,6 +3556,7 @@ export class WorktreeManager {
           return changes;
         };
         await recheck();
+        await refuseSubmodules(record, gitDir);
         const result = await withVerifiedTarget(record, target, async (held) => {
           const changes = await recheck(true);
           if (!held()) throw unsafe();
@@ -3590,7 +3588,7 @@ export class WorktreeManager {
           record.phase = "removing";
           this.save(record);
           try {
-            await removeCheckout(record, gitDir);
+            await git(record.repo, ["worktree", "remove", "--", record.path]);
           } catch (error) {
             if (this.stillRegistered(record)) {
               record.phase = "error";
@@ -3756,6 +3754,7 @@ export class WorktreeManager {
           this.options.activeInvocations(record).length !== 0
         )
           throw unsafe();
+        await refuseSubmodules(record, gitDir);
         const deleteBranch = async (): Promise<{
           branchDeleted: boolean;
           branchError?: string;
@@ -3796,7 +3795,8 @@ export class WorktreeManager {
             record.phase = "removing";
             this.save(record);
             try {
-              await removeCheckout(record, gitDir);
+              // 不加 --force：目录里这时冒出改动，git 会拒绝，宁可不删
+              await git(record.repo, ["worktree", "remove", "--", record.path]);
             } catch (error) {
               if (this.stillRegistered(record)) {
                 record.phase = "error";
