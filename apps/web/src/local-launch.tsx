@@ -87,9 +87,11 @@ type ModelSource = {
   scope: string;
   origin: string;
 };
+type ModelLookup = ModelSource & { result: Promise<LocalAgentModelsResponse> };
 type ModelRequest = ModelSource & {
-  sequence: number;
-  result?: Promise<LocalAgentModelsResponse>;
+  // 菜单只等这次打开时的查询。即使来回切换权限，早先的请求也只参与批量校验。
+  menuSequence?: number;
+  pending: (ModelLookup & { sequence: number })[];
   snapshot?: ModelSnapshot | undefined;
   refreshOnOpen?: boolean;
   // 暂时移除本行时，其他行尚未校验完的选择。只跟随这一次请求，不写入启动参数。
@@ -97,7 +99,7 @@ type ModelRequest = ModelSource & {
 };
 type UpdateModelRequest = (
   id: number,
-  request: ModelSource & Pick<ModelRequest, "result">,
+  request: ModelLookup,
   response?: { sequence: number; data: LocalAgentModelsResponse },
 ) => void;
 
@@ -142,14 +144,16 @@ export type LaunchMemory = {
 // 复制和返回上一步时共用未完成的请求；旧列表只在同一来源重新读取失败时兜底。
 function refreshOnOpen(row: Draft): Draft {
   const request = row.modelRequest;
-  return request?.snapshot?.data && !request.result && !request.snapshot.data.configurationChanged
+  return request?.snapshot?.data &&
+    !request.pending.length &&
+    !request.snapshot.data.configurationChanged
     ? { ...row, modelRequest: { ...request, refreshOnOpen: true } }
     : row;
 }
 
 function refitDraft(row: Draft): Draft {
   const data = row.modelRequest?.snapshot?.data;
-  if (!data || !row.effort || row.modelRequest?.result) return row;
+  if (!data || !row.effort || row.modelRequest?.pending.length) return row;
   const effort =
     !data.efforts.length || missingDefaultLevels(data, row.model)
       ? ""
@@ -180,10 +184,11 @@ function effortToRecheck(row: Draft, request: ModelRequest) {
   return saved.effort;
 }
 
-function pendingAfter(rows: Draft[], scope: string, sequence: number) {
+function pendingAfter(rows: Draft[], scope: string, sequence = 0) {
   return rows.some(
     ({ modelRequest }) =>
-      modelRequest?.scope === scope && modelRequest.result && modelRequest.sequence > sequence,
+      modelRequest?.scope === scope &&
+      modelRequest.pending.some((query) => query.sequence > sequence),
   );
 }
 
@@ -322,6 +327,8 @@ function modelContext(
     scope,
     origin,
     roomId,
+    // 刚从只读切到可写时，默认工作目录可能还在读取，不能按只读来源打开菜单。
+    waitingForDirectory: project && !!draft.access && draft.access !== "read-only" && !fallback,
     // 正常预览要区分目录不可用时的回退路径。冲突则要清掉同一房间项目下所有权限的旧预览。
     projectKey: room?.workspace || (roomId && !room ? roomId : scope),
     previewName: joined?.some((item) => item.workspace !== room?.workspace)
@@ -384,16 +391,19 @@ function LaunchModels({
   const effortId = useId();
   const supportsEffort = supportsReasoningEffort(provider);
   const request = draft.modelRequest?.scope === scope ? draft.modelRequest : undefined;
-  const loading = !!request?.result;
-  const data = loading || request?.refreshOnOpen ? undefined : request?.snapshot?.data;
-  const missingLevels = missingDefaultLevels(request?.snapshot?.data, draft.model);
+  const current = request?.origin === origin ? request : undefined;
+  const loading = current?.pending.some((query) => query.sequence === current.menuSequence);
+  const data = loading || current?.refreshOnOpen ? undefined : current?.snapshot?.data;
+  const missingLevels = !loading && missingDefaultLevels(current?.snapshot?.data, draft.model);
   // 列表未返回时复制、撤销删除或返回上一步，草稿仍能接着等同一次请求。
   useEffect(() => {
-    if (!request?.result || waitForRefresh) return;
+    if (!request?.pending.length || waitForRefresh) return;
     let cancelled = false;
-    void request.result.then((data) => {
-      if (!cancelled) updateModelRequest(draft.id, request, { sequence: request.sequence, data });
-    });
+    for (const query of request.pending) {
+      void query.result.then((data) => {
+        if (!cancelled) updateModelRequest(draft.id, query, { sequence: query.sequence, data });
+      });
+    }
     return () => {
       cancelled = true;
     };
@@ -407,7 +417,7 @@ function LaunchModels({
         : local.launchModels(provider, profileId, cwd)
     ).catch(() => ({
       models: [],
-      efforts: request?.snapshot?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
+      efforts: current?.snapshot?.data?.efforts ?? [...runtimeReasoningEfforts(provider)],
       source: "preset" as const,
       error: t("无法读取列表，可手动输入模型。"),
     }));
@@ -423,7 +433,7 @@ function LaunchModels({
           disabled={disabled}
           onChange={(model) => {
             if (model.trim() === draft.model.trim()) return;
-            const previous = request?.snapshot?.data;
+            const previous = current?.snapshot?.data;
             const perModel =
               provider === "codex" || !!previous?.models.some((item) => item.efforts);
             onChange(model, draft.effort, !!draft.effort && perModel);
@@ -692,7 +702,7 @@ function DraftFields({
           roomId={roomId}
           updateModelRequest={updateModelRequest}
           waitForRefresh={waitForRefresh}
-          disabled={busy || loading || !!error}
+          disabled={busy || loading || !!error || preview.waitingForDirectory}
           cwd={workingDir}
           draft={draft}
           provider={provider}
@@ -1104,13 +1114,15 @@ function LaunchForm({
     const { scope, origin } = previewOf(d);
     // 切权限时这一行重选，原请求仍要为同一项目的其他行完成校验。
     const request = d.modelRequest;
-    if (request && request.origin !== origin && !(request.result && request.scope === scope))
+    if (
+      request &&
+      request.origin !== origin &&
+      !(request.pending.length && request.scope === scope)
+    )
       d = { ...d, modelRequest: undefined };
     if ((d.model || d.effort) && d.modelOrigin && d.modelOrigin !== origin)
       return { ...d, model: "", effort: "", modelReset: true };
-    return rows.some((other) => other.modelRequest?.scope === scope && other.modelRequest.result)
-      ? d
-      : refitDraft(d);
+    return pendingAfter(rows, scope) ? d : refitDraft(d);
   };
   // 同一项目和配置的列表适用于整批，按各自选的模型校验。用请求顺序挡住迟到的旧结果。
   const updateModelRequest = useCallback<UpdateModelRequest>(
@@ -1120,11 +1132,15 @@ function LaunchForm({
         const order = ++checks.current.sequence;
         setRows((rows) => {
           const snapshot = latestSnapshot(rows, request);
-          return rows.map((row) =>
-            row.id === id
-              ? { ...row, modelRequest: { ...request, sequence: order, snapshot } }
-              : row,
-          );
+          return rows.map((row) => {
+            if (row.id !== id) return row;
+            const previous = row.modelRequest?.scope === scope ? row.modelRequest.pending : [];
+            const pending = [...previous, { ...request, sequence: order }];
+            return {
+              ...row,
+              modelRequest: { scope, origin, menuSequence: order, pending, snapshot },
+            };
+          });
         });
         return;
       }
@@ -1135,13 +1151,8 @@ function LaunchForm({
         invalidated.set(key, Math.max(invalidated.get(key) ?? 0, sequence));
       setRows((rows) => {
         const source = rows.find((row) => row.id === id)?.modelRequest;
-        if (!source || source.result !== request.result) return rows;
-        const snapshot = mergePreview(
-          latestSnapshot(rows, request),
-          source.sequence,
-          data,
-          lastConflict,
-        );
+        if (!source?.pending.some((query) => query.result === request.result)) return rows;
+        const snapshot = mergePreview(latestSnapshot(rows, request), sequence, data, lastConflict);
         // Codex 的早期请求还可能报告配置失效。即使新列表带有完整档位，也要等同一批
         // 校验结束才能提交此前的选择。跟随 CLI 的行本身不需要等待。
         const complete =
@@ -1152,29 +1163,34 @@ function LaunchForm({
             ));
         const definitive =
           (data.configurationChanged || complete) &&
-          source.sequence === snapshot.sequence &&
-          !pendingAfter(rows, scope, source.sequence);
+          sequence === snapshot.sequence &&
+          !pendingAfter(rows, scope, sequence);
         const next = rows.map((row) => {
           const current = row.modelRequest;
           if (current?.scope !== scope) return row;
-          if (current.origin !== origin) {
-            // 回退目录只能校验自己的选择。另一行断网或返回旧结果也不能抹掉已经确认的回退配置。
-            if (snapshot.data.roomWorkspaceUnavailable) return row;
-            const prior = current.snapshot;
-            if (
-              prior?.data.roomWorkspaceUnavailable &&
-              (offlinePreview(data) || prior.sequence > sequence)
-            )
-              return row;
-          }
+          // 回退目录只能校验自己的选择。即使不共享结果，也要结束这个来源的在途查询。
+          const prior = current.snapshot;
+          const isolated =
+            current.origin !== origin &&
+            (snapshot.data.roomWorkspaceUnavailable ||
+              (prior?.data.roomWorkspaceUnavailable &&
+                (offlinePreview(data) || prior.sequence > sequence)));
+          const pending = current.pending.filter(
+            (query) =>
+              query.result !== request.result &&
+              (isolated ||
+                !definitive ||
+                query.sequence > sequence ||
+                (data.roomWorkspaceUnavailable && query.origin !== origin)),
+          );
+          if (isolated)
+            return pending.length === current.pending.length
+              ? row
+              : { ...row, modelRequest: { ...current, pending } };
           const invalidatedAt = Math.max(
             invalidated.get(scope) ?? 0,
             invalidated.get(current.origin) ?? 0,
           );
-          const pending =
-            current.result &&
-            current.result !== source.result &&
-            (current.sequence > source.sequence || !definitive);
           const recheck = effortToRecheck(row, source);
           return {
             ...row,
@@ -1185,13 +1201,12 @@ function LaunchForm({
                 : recheck && effortChoices(snapshot.data, "").perModel
                   ? fitEffort(snapshot.data, "", recheck)
                   : row.effort,
-            modelRequest: pending
-              ? { ...current, snapshot }
-              : { scope, origin: current.origin, sequence: snapshot.sequence, snapshot },
+            modelRequest: pending.length
+              ? { ...current, pending, snapshot }
+              : { scope, origin: current.origin, pending, snapshot },
           };
         });
-        if (next.some((row) => row.modelRequest?.scope === scope && row.modelRequest.result))
-          return next;
+        if (pendingAfter(next, scope)) return next;
         return next.map((row) => (row.modelRequest?.scope === scope ? refitDraft(row) : row));
       });
     },
@@ -1345,7 +1360,7 @@ function LaunchForm({
     focusRow.current = next.id;
     if (!at) syncFirst(next);
     const request = row.modelRequest;
-    if (request?.result) {
+    if (request?.pending.length) {
       const choices = new Map<number, UndoEffort>();
       for (const other of remaining) {
         if (other.modelRequest?.scope !== request.scope || other.model.trim()) continue;
@@ -1429,7 +1444,7 @@ function LaunchForm({
     (profileLoading ? t("加载中…") : undefined) ??
     (drafts.some(
       ({ modelRequest }) =>
-        modelRequest?.result &&
+        modelRequest?.pending.length &&
         drafts.some(
           (other) =>
             previewOf(other).scope === modelRequest.scope &&

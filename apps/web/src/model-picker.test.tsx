@@ -1081,6 +1081,33 @@ describe("ModelPicker with many models", () => {
       },
     ],
   };
+  it("keeps the automatic model input through refresh until the name is committed", () => {
+    const onCommit = vi.fn();
+    const view = (data: LocalAgentModelsResponse | undefined, value: string) => (
+      <ModelPicker
+        aria-label="模型"
+        data={data}
+        value={value}
+        allowDefault
+        onChange={vi.fn()}
+        onCommit={onCommit}
+      />
+    );
+    const { rerender } = render(view({ ...many, models: many.models.slice(0, 2) }, "other"));
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gw-model-1" } });
+    rerender(view(undefined, "gw-model-1"));
+    expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+    rerender(view(many, "gw-model-1"));
+    expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(onCommit).not.toHaveBeenCalled();
+    fireEvent.blur(input);
+    expect(onCommit).toHaveBeenCalledWith("gw-model-1");
+    expect(screen.queryByRole("textbox", { name: "模型名" })).toBeNull();
+    expect(screen.getByRole("combobox", { name: "模型" }).textContent).toContain("gw-model-1");
+  });
+
   const open = (props: Partial<Parameters<typeof ModelPicker>[0]> = {}) => {
     const onChange = vi.fn();
     const onCommit = vi.fn();

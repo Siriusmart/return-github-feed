@@ -1316,10 +1316,10 @@ describe("接入时选择思考强度", () => {
     },
   );
 
-  async function launchInRoom(access: "read-only" | "workspace") {
+  async function launchInRoom(access: "read-only" | "workspace", defaultDir?: Promise<string>) {
     const { local, create } = makeLocal();
     local.directories = vi.fn(async () => ({
-      defaults: { launch: "/own" },
+      defaults: { launch: defaultDir ? await defaultDir : "/own" },
     })) as unknown as LocalAgentsState["directories"];
     const lookup = vi.fn<LocalAgentsState["launchModels"]>(
       async (_provider, _profile, _cwd, roomId) => (roomId === "docs" ? projectModels : models),
@@ -1458,6 +1458,17 @@ describe("接入时选择思考强度", () => {
     },
   );
 
+  async function switchDuringPreview(access: "read-only" | "workspace", previous: PreviewResult) {
+    const { create, lookup } = await launchInRoom(access);
+    const older = delayedPreview(previous);
+    lookup.mockRejectedValueOnce(new Error("offline")).mockImplementationOnce(older.load);
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    refreshModels();
+    await switchAccessFrom(access);
+    return { create, lookup, older, start: batchButton("在本机启动 ×2") };
+  }
+
   it.each(
     (["read-only", "workspace"] as const).flatMap((access) =>
       ["solo", "older", "newer"].map((first) => ({ access, first })),
@@ -1465,15 +1476,8 @@ describe("接入时选择思考强度", () => {
   )(
     "keeps an in-flight room preview when the copy switches from $access ($first first)",
     async ({ access, first }) => {
-      const { create, lookup } = await launchInRoom(access);
-      const older = delayedPreview(projectModels);
+      const { create, lookup, older, start } = await switchDuringPreview(access, projectModels);
       const newer = delayedPreview(namesOnly);
-      lookup.mockRejectedValueOnce(new Error("offline")).mockImplementationOnce(older.load);
-      await pick("思考强度", /Ultra/);
-      fireEvent.click(batchButton("添加同类 Agent"));
-      refreshModels();
-      await switchAccessFrom(access);
-      const start = batchButton("在本机启动 ×2");
       expect.soft(start).toHaveProperty("disabled", true);
       if (first === "solo") await older.release();
       else {
@@ -1492,6 +1496,118 @@ describe("接入时选择思考强度", () => {
       expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
     },
   );
+
+  it.each(
+    (["read-only", "workspace"] as const).flatMap((access) =>
+      ["older", "newer"].flatMap((first) => [
+        { access, first, menu: "模型", kind: "room", previous: models },
+        { access, first, menu: "思考强度", kind: "room", previous: models },
+        { access, first, menu: "思考强度", kind: "names", previous: namesOnly },
+        { access, first, menu: "思考强度", kind: "invalidated", previous: changedModels },
+        { access, first, menu: "思考强度", kind: "fallback", previous: models },
+      ]),
+    ),
+  )(
+    "loads the open $menu after switching from $access during a preview ($kind, $first first)",
+    async ({ access, first, menu, kind, previous }) => {
+      const fallback = kind === "fallback" ? { roomWorkspaceUnavailable: true } : {};
+      const { create, lookup, older, start } = await switchDuringPreview(access, {
+        ...previous,
+        ...fallback,
+      });
+      const newer = delayedPreview({ ...projectModels, ...fallback });
+      lookup.mockImplementationOnce(newer.load);
+      fireEvent.click(field(menu));
+      expect(lookup.mock.calls.map((call) => call[2])).toEqual(
+        access === "read-only" ? [undefined, undefined, "/own"] : ["/own", "/own", undefined],
+      );
+      if (first === "older") await older.release();
+      await newer.release();
+      fireEvent.click(
+        screen.getByRole("option", { name: menu === "模型" ? /^gpt-5\.5/ : /· xhigh/ }),
+      );
+      if (first === "newer") {
+        expect(start).toHaveProperty("disabled", true);
+        await older.release();
+      }
+      fireEvent.click(start);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      if (kind === "invalidated") expect(create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+      else
+        expect(create.mock.calls[0]).toMatchObject([
+          kind === "fallback"
+            ? { effort: "ultra", expectedDefaultModel: null }
+            : { effort: "xhigh", expectedDefaultModel: "gpt-5.5" },
+        ]);
+      expect(create.mock.calls[1]).toMatchObject([
+        menu === "模型"
+          ? { model: "gpt-5.5" }
+          : { effort: "xhigh", expectedDefaultModel: "gpt-5.5" },
+      ]);
+    },
+  );
+
+  it("waits for a delayed default directory before opening the workspace model list", async () => {
+    let finish!: (path: string) => void;
+    const directory = new Promise<string>((resolve) => (finish = resolve));
+    const { lookup } = await launchInRoom("read-only", directory);
+    const older = delayedPreview(models);
+    lookup
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(older.load)
+      .mockResolvedValueOnce(projectModels);
+    await pick("思考强度", /Ultra/);
+    fireEvent.click(batchButton("添加同类 Agent"));
+    refreshModels();
+    await pick("权限", /^工作区/);
+    expect(field("模型")).toHaveProperty("disabled", true);
+    expect(field("思考强度")).toHaveProperty("disabled", true);
+    await act(async () => finish("/own"));
+    expect(field("思考强度")).toHaveProperty("disabled", false);
+    fireEvent.click(field("模型"));
+    await older.release();
+    expect(lookup.mock.calls.map((call) => call[2])).toEqual([undefined, undefined, "/own"]);
+    expect(screen.getByRole("option", { name: /^gpt-5\.5/ })).toBeTruthy();
+  });
+
+  it("shows the latest list after switching back while older checks are pending", async () => {
+    const { create, lookup, older, start } = await switchDuringPreview("workspace", changedModels);
+    const other = delayedPreview(namesOnly);
+    lookup.mockImplementationOnce(other.load).mockResolvedValueOnce(projectModels);
+    refreshModels();
+    await switchAccessFrom("read-only");
+    fireEvent.click(field("思考强度"));
+    await act(async () => undefined);
+    expect(lookup).toHaveBeenCalledTimes(4);
+    fireEvent.click(screen.getByRole("option", { name: /· xhigh/ }));
+    await other.release();
+    expect(start).toHaveProperty("disabled", true);
+    await older.release();
+    fireEvent.click(start);
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0]?.at(0)).not.toHaveProperty("effort");
+    expect(create.mock.calls[1]).toMatchObject([
+      { effort: "xhigh", expectedDefaultModel: "gpt-5.5" },
+    ]);
+  });
+
+  it("keeps checking the old directory when the new permission's fallback is invalidated", async () => {
+    const { create, lookup, older, start } = await switchDuringPreview("workspace", {
+      ...projectModels,
+      roomWorkspaceUnavailable: true,
+    });
+    lookup.mockResolvedValueOnce({ ...changedModels, roomWorkspaceUnavailable: true });
+    refreshModels();
+    await act(async () => undefined);
+    expect(start).toHaveProperty("disabled", true);
+    await older.release();
+    fireEvent.click(start);
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0]).toMatchObject([
+      { effort: "xhigh", expectedDefaultModel: "gpt-5.5", previewRoomId: "build" },
+    ]);
+    expect(create.mock.calls[1]?.at(0)).not.toHaveProperty("effort");
+  });
 
   it.each(["read-only", "workspace"] as const)(
     "keeps the first %s row's known fallback after an offline lookup on the other permission",

@@ -1558,6 +1558,73 @@ describe("AgentSettingsDialog", () => {
   });
 
   const omittedModel = { ...codexList, models: codexList.models.slice(0, 1) };
+  const omittedCurrent: LocalAgentModelsResponse = {
+    ...codexList,
+    models: [{ id: "gpt-5.5", isDefault: true, efforts: ["high", "xhigh"] }],
+    cliEffort: { layers: [], fallback: "model", defaultModel: "gpt-5.5" },
+  };
+
+  it.each(
+    ["blur", "enter"].flatMap((commit) => ["gpt-5.5", ""].map((model) => ({ commit, model }))),
+  )(
+    "commits the automatic model input for an omitted member after polling ($commit, $model)",
+    async ({ commit, model }) => {
+      const effort = commit === "blur" ? "ultra" : "persistent";
+      const { field, snapshot, updateSettings } = await openCodexSettings(
+        { ...codexMember, effort },
+        omittedCurrent,
+      );
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: model } });
+      snapshot("astra", effort);
+      expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+      expect(input).toHaveProperty("value", model);
+      expect(updateSettings).not.toHaveBeenCalled();
+      if (commit === "enter") fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: model || null,
+        effort: "xhigh",
+        expectedModel: "astra",
+        expectedEffort: effort,
+        ...(!model && { expectedDefaultModel: "gpt-5.5" }),
+      });
+      expect(field("模型").textContent).toContain(model || "运行时默认");
+      expect(field("思考强度").textContent).toContain("xhigh");
+    },
+  );
+
+  it("does not save an unchanged omitted model after matching a listed name mid-edit", async () => {
+    const { field, updateSettings } = await openCodexSettings(codexMember, omittedCurrent);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gpt-5.5" } });
+    fireEvent.change(input, { target: { value: "astra" } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(input).toHaveProperty("value", "astra"));
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(field("思考强度").textContent).toContain("Ultra");
+  });
+
+  it("restores the automatic model input after a failed save and allows a retry", async () => {
+    const { updateSettings, field } = await openCodexSettings(codexMember, omittedCurrent);
+    updateSettings.mockRejectedValueOnce(new Error("offline"));
+    const user = userEvent.setup();
+    const input = () => screen.getByRole("textbox", { name: "模型名" });
+    await user.clear(input());
+    await user.type(input(), "gpt-5.5{Enter}");
+    await screen.findByText(/保存失败：offline/);
+    expect(input()).toHaveProperty("value", "astra");
+    expect(field("思考强度").textContent).toContain("Ultra");
+    await user.clear(input());
+    await user.type(input(), "gpt-5.5");
+    await user.tab();
+    await screen.findByText(/^已保存。从下一次回复开始生效/);
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect(field("思考强度").textContent).toContain("xhigh");
+  });
+
   const namesOnly = {
     ...codexList,
     models: [{ id: "astra", isDefault: true }, { id: "gpt-5.5" }],

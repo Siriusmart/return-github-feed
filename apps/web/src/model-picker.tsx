@@ -77,6 +77,12 @@ export function ModelPicker({
   const listed = value === "" || legacy || models.some((model) => model.id === value);
   // 人点了「手动输入」；列表到了以后当前值不在列表里也按手填显示
   const [custom, setCustom] = useState(false);
+  // 自动出现的输入框也要等回车或失焦才收起。清空、匹配列表或刷新都可能发生在编辑途中。
+  const [typing, setTyping] = useState(false);
+  const commitInput = () => {
+    setTyping(false);
+    onCommit?.(value);
+  };
   const runtimeDefault = models.find((model) => model.isDefault);
   const options: SelectOption[] = [
     ...(allowDefault
@@ -126,7 +132,7 @@ export function ModelPicker({
     </p>
   ) : null;
   // 选项多：用带过滤框的面板，手填也在过滤框里（过滤不到时「使用『xxx』」），不再另给输入框
-  if (data && options.length > SELECT_FILTER_THRESHOLD) {
+  if (!typing && data && options.length > SELECT_FILTER_THRESHOLD) {
     return (
       <div className="model-picker">
         <ControlRow>
@@ -167,6 +173,7 @@ export function ModelPicker({
     !data && !showValueWhileLoading && !options.some((option) => option.value === value);
   // 没有可选的（拉不到、不是本机 Agent）又不能选默认：直接给手填框
   const editing =
+    typing ||
     custom ||
     (data !== undefined && !listed) ||
     (data !== undefined && models.length === 0 && !allowDefault);
@@ -184,6 +191,7 @@ export function ModelPicker({
           filter={false}
           placeholder={data ? t("选择模型") : t("正在读取模型列表…")}
           onChange={(next) => {
+            setTyping(false);
             if (next === CUSTOM) {
               setCustom(true);
               return;
@@ -207,12 +215,16 @@ export function ModelPicker({
           autoComplete="off"
           placeholder={t("模型名，例如 {0}", { 0: models[0]?.id ?? "gpt-5" })}
           aria-label={t("模型名")}
-          onChange={(event) => onChange(event.target.value)}
-          onBlur={() => onCommit?.(value)}
+          onFocus={() => setTyping(true)}
+          onChange={(event) => {
+            setTyping(true);
+            onChange(event.target.value);
+          }}
+          onBlur={commitInput}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              onCommit?.(value);
+              commitInput();
             }
           }}
         />
