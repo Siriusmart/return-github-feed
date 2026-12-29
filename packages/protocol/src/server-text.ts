@@ -264,6 +264,10 @@ export const serverTexts = {
     zh: "工作区不能清理：有改动、未跟踪/忽略文件、尚未合入或仍有任务占用。{path}",
     en: "Cannot remove this worktree: changes, untracked/ignored files, unmerged work or active tasks remain. {path}",
   },
+  "error.worktree.submodules": {
+    zh: "没有清理：目录里有初始化过的子模块，Git 不允许直接移除。子模块里可能有还没推送的提交，Hive 不会强制删除，请先自己核对。{path}",
+    en: "Not removed: this directory contains initialized submodules, and Git refuses to remove it. They may hold commits that were never pushed, so Hive does not force the removal. Please check them yourself first. {path}",
+  },
   "error.worktree.targetBusy": {
     zh: "没有清理：主分支 {branch} 正被别的 Git 操作占用，或刚刚有变化，目录和分支都没动。通常稍后就好；如果一直这样，多半是主仓库里留下了没清掉的 Git 锁文件。{path}",
     en: "Not removed: the main branch {branch} is in use by another Git operation or has just changed. The directory and branch are untouched. This usually clears up on its own; if it keeps happening, the main repository probably has a leftover Git lock file. {path}",

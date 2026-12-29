@@ -1801,6 +1801,7 @@ describe("managed worktrees", () => {
 
     it.each(["waiting", "reported"])(
       "reports finished items when cleanup is switched off while another one is %s",
+      { timeout: 20_000 },
       async (stage) => {
         const { first, second, reports, lock } = await mergedPair();
         const internals = manager as unknown as {
@@ -1843,6 +1844,130 @@ describe("managed worktrees", () => {
         ]);
       },
     );
+
+    it.each(["submodule", "locked", "locked first", "broken index"])(
+      "reports the finished item after a few scans when Git keeps refusing the other one (%s)",
+      { timeout: 20_000 },
+      async (reason) => {
+        const { first, second, restart, reports, lock } = await mergedPair();
+        const [stuck, other] = reason === "locked first" ? [first, second] : [second, first];
+        const gitDir = await git(stuck.path, "rev-parse", "--absolute-git-dir");
+        const index = path.join(gitDir, "index");
+        let restore = async () => {};
+        if (reason === "submodule") {
+          const sub = path.join(root, "sub");
+          await git(root, "clone", "--local", repo, sub);
+          const allow = ["-c", "protocol.file.allow=always"];
+          await git(stuck.path, ...allow, "submodule", "add", sub, "sub");
+          await git(stuck.path, "commit", "-m", "submodule");
+          await git(repo, "merge", "--ff-only", stuck.branch);
+        } else {
+          // 一开始就锁定或损坏的目录不会分进批次，所以等分好组再动手
+          writeFileSync(lock, "");
+          await manager.scan();
+          rmSync(lock);
+          if (reason === "broken index") {
+            const saved = readFileSync(index);
+            writeFileSync(index, "broken");
+            restore = async () => writeFileSync(index, saved);
+          } else {
+            await git(repo, "worktree", "lock", stuck.path);
+            restore = async () => void (await git(repo, "worktree", "unlock", stuck.path));
+          }
+        }
+        for (let scan = 0; scan < 2; scan++) await manager.scan();
+        expect(existsSync(other.path)).toBe(false);
+        for (let scan = 0; scan < 2; scan++) await manager.scan();
+        const firstReport = {
+          state: "completed",
+          results: { [other.path]: true, [stuck.path]: false },
+        };
+        expect(reports()).toEqual([firstReport]);
+        restart();
+        for (let scan = 0; scan < 4; scan++) await manager.scan();
+        expect(reports()).toEqual([firstReport]);
+        expect(existsSync(stuck.path)).toBe(true);
+        if (reason === "submodule") {
+          expect(existsSync(path.join(stuck.path, "sub/first.txt"))).toBe(true);
+          expect(existsSync(path.join(gitDir, "modules/sub"))).toBe(true);
+          await expect(manager.remove(repo, { path: stuck.path })).rejects.toThrow("子模块");
+          return;
+        }
+        await restore();
+        await manager.scan();
+        await manager.scan();
+        expect(existsSync(stuck.path)).toBe(false);
+        expect(reports().slice(1)).toEqual([
+          { state: "completed", results: { [stuck.path]: true } },
+        ]);
+      },
+    );
+
+    it.each([false, true])(
+      "reports the finished item while a task keeps using the other one (already reported: %s)",
+      { timeout: 20_000 },
+      async (retained) => {
+        const { first, second, lock } = await mergedPair();
+        const notify = vi.fn();
+        let busy = !retained;
+        manager = new WorktreeManager({
+          database,
+          activeInvocations: (record) => (busy && record.id === first.id ? ["task"] : []),
+          onCleanup: notify,
+        });
+        // 先分好组再占用，否则占用中的目录不会进这一批
+        if (retained) {
+          writeFileSync(lock, "");
+          for (let scan = 0; scan < 3; scan++) await manager.scan();
+          expect(notify).toHaveBeenCalledTimes(1);
+          rmSync(lock);
+        } else {
+          busy = false;
+          writeFileSync(lock, "");
+          await manager.scan();
+          rmSync(lock);
+        }
+        notify.mockClear();
+        busy = true;
+        await manager.scan();
+        expect(existsSync(second.path)).toBe(false);
+        expect(notify).not.toHaveBeenCalled();
+        for (let scan = 0; scan < 5; scan++) await manager.scan();
+        expect(notify).toHaveBeenCalledTimes(1);
+        expect(notify.mock.calls[0]![0].results).toMatchObject([
+          { path: second.path, removed: true },
+        ]);
+        expect(existsSync(first.path)).toBe(true);
+        busy = false;
+        await manager.scan();
+        expect(existsSync(first.path)).toBe(false);
+        expect(notify).toHaveBeenCalledTimes(2);
+        expect(notify.mock.calls[1]![0].results).toMatchObject([
+          { path: first.path, removed: true },
+        ]);
+      },
+    );
+
+    it("offers the untouched item for manual cleanup when automatic cleanup stops during an interrupted removal", async () => {
+      const { w, running } = await interruptedBatch(true);
+      const second = running.items[1]!;
+      const notify = vi.fn();
+      manager = new WorktreeManager({ database, activeInvocations: () => [], onCleanup: notify });
+      manager.setAutoCleanup("general", false);
+      await manager.scan();
+      await manager.scan();
+      expect(existsSync(w.path)).toBe(true);
+      expect(existsSync(second.path)).toBe(true);
+      expect(manager.roomCleanupNotice("general").cleanupBatch?.count).toBe(1);
+      expect(notify.mock.calls.map(([batch]) => [batch.state, batch.items[0].path])).toEqual([
+        ["available", second.path],
+      ]);
+      manager.setAutoCleanup("general", true);
+      for (let scan = 0; scan < 3; scan++) await manager.scan();
+      expect(manager.allRecords()).toEqual([]);
+      expect(notify).toHaveBeenCalledTimes(3);
+      expect(manager.roomBatches("general")).toEqual([]);
+    });
 
     it("reports finished items when cleanup is switched off during an interrupted removal", async () => {
       const { w, running } = await interruptedBatch(true);

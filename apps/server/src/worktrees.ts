@@ -33,11 +33,12 @@ const { lstat, mkdir, readFile, realpath } = userFsPromises;
 
 type GitResult = { code: number; stdout: string; stderr: string };
 
-/** 自动批次尚未执行删除时遇到临时故障，保留当前项等待下一次扫描。 */
+/** 自动批次还没动手删除就遇到占用或读取失败，留在原批次等下一次扫描。message 为空表示只是被占用。 */
 class CleanupDeferred extends Error {}
-/** 说不清是临时故障还是真的坏了。先留在原批次重查几轮，仍不行再报告保留，不能让整批一直等下去。 */
+/** 说不清是临时故障还是真的坏了，先留在原批次重查。 */
 class CleanupUncertain extends Error {}
-const UNCERTAIN_SCANS = 3;
+/** 同批其他项最多为没处理成的目录等几轮。到了就先报出去，不能让整批一直等下去。 */
+const HELD_SCANS = 3;
 
 /**
  * 任务目录和登记的对不上。switched：同一个 checkout，只是被人切到了另一条（有名字的）分支，
@@ -171,7 +172,7 @@ export type WorktreeCleanupBatch = {
     path: string;
     branch: string;
     headCommit: string;
-    /** 临时故障一直没好，已经报告过保留。之后静默重试，清掉了才再通知 */
+    /** 试了几轮都清不掉，已经报告过保留。之后静默重试，清掉了才再通知 */
     retained?: true;
   }>;
   results?: Array<{ path: string; removed: boolean; branchDeleted?: boolean; error?: string }>;
@@ -504,6 +505,29 @@ async function withVerifiedTarget<T>(
   }
 }
 
+/** 不加 --force：目录里这时冒出改动，或子模块里有没推送的提交，都宁可不删。 */
+async function removeCheckout(record: ManagedWorktree, gitDir: string): Promise<void> {
+  try {
+    await git(record.repo, ["worktree", "remove", "--", record.path]);
+  } catch (error) {
+    // 初始化过子模块的目录 Git 一律拒绝移除，deinit 以后也一样。原始报错是英文，也没说为什么。
+    const [modules, checkout] = await Promise.all(
+      [path.join(gitDir, "modules"), record.path].map((target) =>
+        lstat(target).then(
+          () => true,
+          () => false,
+        ),
+      ),
+    );
+    if (modules && checkout)
+      throw new HiveError(
+        "WORKTREE_GIT_FAILED",
+        serverText("error.worktree.submodules", { path: record.path }),
+      );
+    throw error;
+  }
+}
+
 export async function worktreeRepository(workspace: string): Promise<Repository> {
   try {
     const cwd = await realpath(workspace);
@@ -782,8 +806,8 @@ export class WorktreeManager {
   private readonly dependencyJobs = new Map<string, Promise<WorktreeDependencies>>();
   /** 接着清理没做完的目录时上次失败的原因，同样的原因不重复记审计日志 */
   private readonly resumeFailures = new Map<string, string>();
-  /** 批次和任务目录 → 连续几轮没能核实。只在本进程里计数，重启后重新数 */
-  private readonly uncertainScans = new Map<string, number>();
+  /** 批次和任务目录 → 同批其他项为它等了几轮。只在本进程里计数，重启后重新数 */
+  private readonly heldScans = new Map<string, number>();
   private installing = 0;
   private readonly installQueue: Array<() => void> = [];
   private readonly stopInstalls = new AbortController();
@@ -1056,7 +1080,7 @@ export class WorktreeManager {
     };
     batch.items = this.unfinished(batch);
     batch.results = [];
-    for (const item of batch.items) this.uncertainScans.delete(`${batch.id}\0${item.id}`);
+    for (const item of batch.items) this.heldScans.delete(`${batch.id}\0${item.id}`);
     const saved = this.options.database.connection().transaction(() => {
       // 房间已删除、批次已撤销时不再补一条通知
       if (!this.saveBatch(batch)) return false;
@@ -1067,6 +1091,21 @@ export class WorktreeManager {
       return true;
     })();
     if (saved) this.options.onCleanup?.(finished);
+  }
+
+  /** 关掉自动清理时，续清到一半的留在原批次，还没动过的退回去，下次扫描改为可手动清理。 */
+  private releaseReady(batch: WorktreeCleanupBatch): void {
+    const resuming = new Set(
+      this.allRecords()
+        .filter((record) => record.pendingRemoval?.batchId === batch.id)
+        .map((record) => record.id),
+    );
+    const ready = batch.items.filter((item) => !resuming.has(item.id));
+    if (!resuming.size || !ready.length) return;
+    this.options.database.connection().transaction(() => {
+      batch.items = batch.items.filter((item) => resuming.has(item.id));
+      if (this.saveBatch(batch)) for (const item of ready) this.forgetNotice(item);
+    })();
   }
 
   requestCleanup(id: string, ownerName: string): boolean {
@@ -1242,12 +1281,14 @@ export class WorktreeManager {
       })();
       if (!batch.automatic) this.options.onCleanup?.(batch);
     }
+    const resumeErrors = new Map<string, string | undefined>();
     for (const record of interrupted) {
       if (this.closed) return;
-      await this.resumeRemoval(record);
+      resumeErrors.set(record.id, await this.resumeRemoval(record));
     }
-    // 本轮因占用、开关或 Git 锁未能续清的项目仍由续清逻辑接管，原批次不能再次删除或提前报失败。
-    const recovering = new Map<string, string>();
+    const statusById = new Map(statuses.map((status) => [status.worktree.id, status]));
+    // 本轮因占用、开关或 Git 锁未能续清的项目仍由续清逻辑接管，原批次不能再次删除。值是没清掉的原因，空的表示只是被占用。
+    const recovering = new Map<string, { batchId: string; reason: string }>();
     const mismatched = new Map(
       statuses
         .filter((status) => status[cleanupIssue] === "replaced")
@@ -1275,7 +1316,20 @@ export class WorktreeManager {
           this.save(record);
           this.saveBatch(batch);
         })();
-      } else recovering.set(record.id, batch.id);
+      } else {
+        const busy =
+          this.writes.has(record.id) ||
+          this.dependencyJobs.has(record.id) ||
+          this.options.activeInvocations(record).length > 0;
+        recovering.set(record.id, {
+          batchId: batch.id,
+          reason: busy
+            ? ""
+            : (resumeErrors.get(record.id) ??
+              statusById.get(record.id)?.error ??
+              zhText(serverText("error.worktree.unsafe", { path: record.path }))),
+        });
+      }
     }
     const pending = this.options.database
       .connection()
@@ -1290,13 +1344,17 @@ export class WorktreeManager {
       batch.state = "running";
       this.saveBatch(batch);
       batch.results ??= [];
-      let waiting = batch.items.some((item) => recovering.get(item.id) === batch.id);
+      const held: Array<{ item: WorktreeCleanupBatch["items"][number]; reason: string }> = [];
+      for (const item of batch.items) {
+        const recovery = recovering.get(item.id);
+        if (recovery?.batchId === batch.id) held.push({ item, reason: recovery.reason });
+      }
       for (const item of batch.items) {
         if (this.closed) return;
-        if (recovering.get(item.id) === batch.id) continue;
+        if (recovering.get(item.id)?.batchId === batch.id) continue;
         if (batch.results.some((result) => result.path === item.path)) continue;
         if (batch.automatic && !this.autoCleanup(batch.roomId)) {
-          if (waiting) break;
+          if (held.length) break;
           this.reportFinished(batch);
           batch.automatic = false;
           batch.state = "available";
@@ -1312,50 +1370,36 @@ export class WorktreeManager {
             automatic: batch.automatic,
           });
           batch.results.push(successfulRemoval(item.path, result));
-          this.uncertainScans.delete(`${batch.id}\0${item.id}`);
+          this.heldScans.delete(`${batch.id}\0${item.id}`);
         } catch (error) {
           if (!this.cleanupBatch(batch.id)) continue batches;
           // 重启后同一批里可能既有续清项又有尚未开始的项。临时占用或 Git 读取失败时，
           // 仍留在原批次重查，避免把同一次自动清理拆成多次通知。手动请求不自动重发。
           const interrupted = this.records(item.repo).find((record) => record.id === item.id);
+          const reason = error instanceof Error ? error.message : String(error);
           if (
             error instanceof CleanupDeferred ||
             (batch.automatic && error instanceof CheckoutUnavailable) ||
-            (batch.automatic && interrupted?.pendingRemoval?.batchId === batch.id)
+            (batch.automatic && interrupted?.pendingRemoval?.batchId === batch.id) ||
+            // Git 或文件系统读取失败、主分支正被占用，多半下一轮就好。目录还没动过，先不拆批。
+            (batch.automatic &&
+              interrupted?.phase === "ready" &&
+              (error instanceof CleanupUncertain ||
+                error instanceof TargetUnavailable ||
+                (error instanceof HiveError && UNCERTAIN_CODES.has(error.code))))
           ) {
-            waiting = true;
+            held.push({ item, reason });
             continue;
           }
-          // Git 或文件系统读取失败、主分支正被占用，多半下一轮就好。目录还没动过，先不拆批。
-          if (
-            batch.automatic &&
-            interrupted?.phase === "ready" &&
-            (error instanceof CleanupUncertain ||
-              error instanceof TargetUnavailable ||
-              (error instanceof HiveError && UNCERTAIN_CODES.has(error.code)))
-          ) {
-            // 报告过保留的只静默重试。同批没有别的结果要报时不计数，一直等下去也不打扰人。
-            if (item.retained && !batch.results.length) {
-              waiting = true;
-              continue;
-            }
-            const key = `${batch.id}\0${item.id}`;
-            const scans = (this.uncertainScans.get(key) ?? 0) + 1;
-            if (scans < UNCERTAIN_SCANS) {
-              this.uncertainScans.set(key, scans);
-              waiting = true;
-              continue;
-            }
-            if (item.retained) continue;
-            item.retained = true;
-          } else if (batch.automatic && item.retained) {
+          if (batch.automatic && item.retained) {
             // 等待期间有了新提交、换了工作区等变化。先撤下，下次符合条件时重新处理，不为它单独通知。
             this.forgetNotice(item);
-            this.uncertainScans.delete(`${batch.id}\0${item.id}`);
+            this.heldScans.delete(`${batch.id}\0${item.id}`);
             batch.items = batch.items.filter((entry) => entry !== item);
             if (!this.saveBatch(batch)) continue batches;
             continue;
-          } else if (
+          }
+          if (
             batch.automatic &&
             interrupted?.roomId === batch.roomId &&
             interrupted.branch === item.branch &&
@@ -1364,27 +1408,44 @@ export class WorktreeManager {
             // 清理前发生其他变化。下次符合条件时按房间当时的设置重新处理。
             this.forgetNotice(item);
           }
-          batch.results.push({
-            path: item.path,
-            removed: false,
-            error: error instanceof Error ? error.message : String(error),
-          });
+          batch.results.push({ path: item.path, removed: false, error: reason });
         }
         if (!this.saveBatch(batch)) continue batches;
       }
       if (batch.state === "available") continue;
-      if (waiting) {
+      if (held.length && batch.automatic && !this.autoCleanup(batch.roomId)) {
         // 关掉自动清理后，剩下的可能一直等下去，已经清掉的先报出去
-        if (batch.automatic && !this.autoCleanup(batch.roomId)) this.reportFinished(batch);
+        this.reportFinished(batch);
+        this.releaseReady(batch);
+        continue;
+      }
+      const finished = batch.results.length > 0;
+      let waiting = false;
+      const stuck: typeof held = [];
+      for (const { item, reason } of held) {
+        // 只是被占用的、报告过保留的，自己不用再报。没有别的结果等着它时可以一直重试，不打扰人。
+        const quiet = item.retained || !reason;
+        if (quiet && !finished) continue;
+        const key = `${batch.id}\0${item.id}`;
+        const scans = (this.heldScans.get(key) ?? 0) + 1;
+        this.heldScans.set(key, scans);
+        if (scans < HELD_SCANS) waiting = true;
+        else if (!quiet) stuck.push({ item, reason });
+      }
+      if (waiting) continue;
+      // 到要通知时才记下保留。提前写进结果的话，后来清掉了也会被当成保留。
+      for (const { item, reason } of stuck) {
+        item.retained = true;
+        batch.results.push({ path: item.path, removed: false, error: reason });
+      }
+      if (!batch.results.length) {
+        if (batch.items.length) continue;
+        batch.state = "expired";
+        this.saveBatch(batch);
         continue;
       }
       if (batch.automatic && this.unfinished(batch).length) {
         this.reportFinished(batch);
-        continue;
-      }
-      if (!batch.items.length) {
-        batch.state = "expired";
-        this.saveBatch(batch);
         continue;
       }
       batch.state = "completed";
@@ -1450,8 +1511,8 @@ export class WorktreeManager {
     });
   }
 
-  /** 续清同样受当前开关、工作区和占用限制，只继续原登记和原提交上的清理（#4274）。 */
-  private async resumeRemoval(record: ManagedWorktree): Promise<void> {
+  /** 续清同样受当前开关、工作区和占用限制，只继续原登记和原提交上的清理（#4274）。没清掉时返回原因。 */
+  private async resumeRemoval(record: ManagedWorktree): Promise<string | undefined> {
     const pending = record.pendingRemoval;
     if (!pending || !this.stillRegistered(record)) return;
     try {
@@ -1473,7 +1534,7 @@ export class WorktreeManager {
       if (error instanceof HiveError && error.code === "WORKTREE_UNREGISTERED") return;
       const reason = error instanceof Error ? error.message : String(error);
       // 每次扫描都会重试，同样的原因只记一次
-      if (this.resumeFailures.get(record.id) === reason) return;
+      if (this.resumeFailures.get(record.id) === reason) return reason;
       this.resumeFailures.set(record.id, reason);
       this.options.audit?.(
         zhText(
@@ -1484,6 +1545,7 @@ export class WorktreeManager {
         ),
         { roomId: record.roomId, agentName: record.agentName, worktreeId: record.id },
       );
+      return reason;
     }
   }
 
@@ -3426,7 +3488,7 @@ export class WorktreeManager {
             status.activeInvocationIds.length ||
             this.dependencyJobs.has(record.id))
         )
-          throw new CleanupDeferred();
+          throw new CleanupDeferred(status.error);
         if (automaticBatch && status[cleanupIssue] === "uncertain")
           throw new CleanupUncertain(status.error);
         if (!status.removable || this.dependencyJobs.has(record.id)) throw unsafe();
@@ -3472,7 +3534,8 @@ export class WorktreeManager {
         const recheck = async (final = false) => {
           const changes = await this.changes(record.path, !!pending, final).catch(
             (error: unknown) => {
-              if (automaticBatch) throw new CleanupDeferred();
+              if (automaticBatch)
+                throw new CleanupDeferred(error instanceof Error ? error.message : String(error));
               throw error;
             },
           );
@@ -3527,7 +3590,7 @@ export class WorktreeManager {
           record.phase = "removing";
           this.save(record);
           try {
-            await git(record.repo, ["worktree", "remove", "--", record.path]);
+            await removeCheckout(record, gitDir);
           } catch (error) {
             if (this.stillRegistered(record)) {
               record.phase = "error";
@@ -3733,8 +3796,7 @@ export class WorktreeManager {
             record.phase = "removing";
             this.save(record);
             try {
-              // 不加 --force：目录里这时冒出改动，git 会拒绝，宁可不删
-              await git(record.repo, ["worktree", "remove", "--", record.path]);
+              await removeCheckout(record, gitDir);
             } catch (error) {
               if (this.stillRegistered(record)) {
                 record.phase = "error";
