@@ -7,31 +7,40 @@ function tile(c: CanvasRenderingContext2D, atlas: HTMLImageElement, row: number,
   c.drawImage(atlas, col * side + 1, row * side + 1, side - 2, side - 2, 0, 0, 1, 1);
 }
 
-const deskFeet = [
-  [0.21, 0.816],
-  [0.61, 0.982],
-  [0.812, 0.893],
-  [0.325, 0.757],
+// 长边工位的桌脚、椅脚在去掉一像素留边后的图格中的位置和阴影半径。
+const contactShadows = [
+  [0.216, 0.733, 0.075],
+  [0.429, 0.661, 0.075],
+  [0.571, 0.938, 0.075],
+  [0.784, 0.866, 0.075],
+  [0.152, 0.868, 0.045],
+  [0.287, 0.823, 0.045],
+  [0.264, 0.932, 0.045],
+  [0.398, 0.887, 0.045],
 ] as const;
 
 function ground(c: CanvasRenderingContext2D, mode: Seat["mode"]) {
   c.save();
-  // 近景的桌腿需要各自的接触阴影，避免大工位看起来悬在地板上。
   if (mode === "desk" && c.canvas.width > 160) {
     const shadow = c.createRadialGradient(0, 0, 0, 0, 0, 1);
     shadow.addColorStop(0, "#361b09a0");
     shadow.addColorStop(1, "#53280e00");
     c.fillStyle = shadow;
-    for (const [x, y] of deskFeet) {
+    for (const [x, y, radius] of contactShadows) {
       c.save();
       c.translate(x, y);
-      c.scale(0.075, 0.022);
+      c.scale(radius, radius * 0.3);
       c.fillRect(-1, -1, 2, 2);
       c.restore();
     }
   }
-  c.translate(0.5, mode === "desk" ? 0.811 : 0.864);
-  c.scale(mode === "meeting" ? 0.26 : 0.52, mode === "desk" ? 0.2 : 0.142);
+  if (mode === "desk") {
+    c.translate(0.456, 0.804);
+    c.scale(0.475, 0.19);
+  } else {
+    c.translate(0.5, 0.864);
+    c.scale(0.26, 0.142);
+  }
   const shade = c.createRadialGradient(0, 0, 0, 0, 0, 1);
   shade.addColorStop(0, "#48240e88");
   shade.addColorStop(0.6, "#6535164a");
@@ -49,28 +58,28 @@ const code = ["#ffd6a1", "#a3d6fd", "#70efca", "#fff5de", "#ebaeec"];
 // 将显示内容投到模型的屏幕四角。小屏只表示状态，实际输出始终由弹窗按权限显示。
 function terminal(c: CanvasRenderingContext2D, tick: number, symbol: string, mirror: boolean) {
   c.save();
-  c.transform(0.235, 0.083, 0, 0.171, 0.566, 0.366);
-  c.fillStyle = symbol ? "#563527" : "#18334a";
-  c.fillRect(0, 0, 1, 1);
+  // 屏幕上边向量、左边向量和左上角随整套工位一起镜像。
+  c.transform(0.201966, 0.116183, -0.021324, 0.180889, 0.452459, 0.211061);
+  // 保留图集中屏幕的日夜反光。下半部两侧有帽檐和绿植，给它们留出空间。
   if (symbol) {
     if (mirror) {
       c.translate(1, 0);
       c.scale(-1, 1);
     }
-    c.scale(0.005, 0.007);
+    c.scale(0.004, 0.0056);
     c.font = "bold 128px sans-serif";
     c.textAlign = "center";
     c.fillStyle = "#ffda73";
-    c.fillText(symbol, 100, 118);
+    c.fillText(symbol, 125, 132);
   } else {
     for (let i = 0; i < 5; i++) {
       const n = i + Math.floor(tick / 5);
       c.fillStyle = code[n % code.length]!;
-      const indent = n % 3 ? 0.2 : 0.09;
-      const width = 0.36 + ((n * 13) % 5) * 0.081;
+      const indent = i >= 3 || n % 3 ? 0.21 : 0.11;
+      const width = 0.29 + ((n * 13) % 5) * 0.06;
       const end = i === 4 ? width * (((tick % 5) + 1) / 5) : width;
       c.fillRect(indent, 0.1 + i * 0.18, end, 0.077);
-      if (i === 4) c.fillRect(indent + end + 0.031, 0.804, 0.045, 0.11);
+      if (i === 4) c.fillRect(indent + end + 0.025, 0.804, 0.038, 0.11);
     }
   }
   c.restore();
