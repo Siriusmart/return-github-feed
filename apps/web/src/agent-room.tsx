@@ -2,6 +2,7 @@ import {
   type ComponentProps,
   type CSSProperties,
   type RefObject,
+  type PointerEvent as ReactPointerEvent,
   Suspense,
   memo,
   useCallback,
@@ -15,6 +16,7 @@ import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
+import { useRoomZoom } from "./agent-room-gestures";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { Icon } from "./app-icons";
 import { AvatarGlyph } from "./avatar";
@@ -27,7 +29,25 @@ import night from "./agent-loft/night.webp";
 import bees from "./agent-loft/actors.webp";
 import duskBees from "./agent-loft/actors-dusk.webp";
 import { Button, IconButton } from "./button";
-import { isBlankPointerDown } from "./context-menu";
+import {
+  ContextMenu,
+  contextMenuPoint,
+  isBlankPointerDown,
+  type ContextMenuItem,
+} from "./context-menu";
+import { dispatchContextMenu, useLongPress, type LongPressHandlers } from "./long-press";
+import { useRoomActivity, type CompletedSeat } from "./agent-room-activity";
+import { useOutputPanel, OutputPanelHandles } from "./agent-room-panel";
+import {
+  DeskAppearance,
+  RoomObjects,
+  StudioActivity,
+  badgeName,
+  useDeskLooks,
+  type OpenBoard,
+} from "./agent-room-extras";
+import panelStyles from "./styles/agent-room-panel.css?inline";
+import extras from "./styles/agent-room-extras.css?inline";
 import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import type { JumpDialog } from "./use-message-timeline";
 import { getLocale, t } from "./i18n";
@@ -43,7 +63,11 @@ import { Tooltip } from "./tooltip";
 // 与按需加载的模块一起交付。单独预加载的样式失败后，Vite 重试可能跳过该请求。
 import roomStyles from "./styles/agent-room.css?inline";
 
+type MemberPoint = ReturnType<typeof contextMenuPoint> & { id: string };
 type RoomProps = RoomSceneData & {
+  memberActions?: (member: Seat["agent"]) => ContextMenuItem[];
+  activityScope?: string;
+  onBoard?: OpenBoard;
   traces?: ReadonlyMap<string, TraceStep[]>;
   onLocateMessage?: (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => void;
   onMessage: (message: ChatMessage) => void;
@@ -194,6 +218,7 @@ const Artwork = memo(function Artwork({
   animate,
   working = false,
   name = "",
+  appearance,
   attention = false,
   speaker = false,
   error = false,
@@ -206,6 +231,7 @@ const Artwork = memo(function Artwork({
   small?: boolean;
   working?: boolean;
   name?: string;
+  appearance?: number;
   attention?: boolean;
   speaker?: boolean;
   error?: boolean;
@@ -240,6 +266,7 @@ const Artwork = memo(function Artwork({
         mirror,
         working,
         name,
+        appearance,
       ].join("/");
       if (painted.current?.key === key) return;
       const c = canvas.getContext("2d");
@@ -255,6 +282,7 @@ const Artwork = memo(function Artwork({
       } else {
         const draw = drawSeat(c, atlas, {
           name,
+          appearance,
           mode: part,
           attention,
           speaker,
@@ -294,6 +322,7 @@ const Artwork = memo(function Artwork({
     hidden,
     animate,
     name,
+    appearance,
     attention,
     speaker,
     error,
@@ -334,6 +363,10 @@ const Station = memo(function Station({
   nearSide,
   inspect,
   locate,
+  menu,
+  longPress,
+  appearance,
+  update,
   agent,
   mode,
   label,
@@ -349,31 +382,55 @@ const Station = memo(function Station({
   mirror: boolean;
   nearSide?: boolean;
   directory: boolean;
+  menu: (point: MemberPoint) => void;
+  longPress: LongPressHandlers;
+  appearance?: number;
+  update?: "output" | "progress" | "done";
   inspect: (id: string, fromCanvas: boolean, screen: HTMLElement) => void;
   locate?: () => void;
 } & Pick<Seat, "agent" | "mode" | "label" | "attention" | "speaker" | "error" | "working"> &
   Light) {
   const action = t("查看 {0} 的输出", { 0: agent.username });
+  const activity = update === "done" ? t("待查看") : badgeName(update);
   const status = agent.username + " · " + label;
+  const hint = [action, label, activity].filter(Boolean).join(" · ");
+  const trigger: Pick<ComponentProps<"button">, "onContextMenu" | "onKeyDown"> = {
+    onContextMenu(event) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.focus({ preventScroll: true });
+      menu({ ...contextMenuPoint(event), id: agent.id });
+    },
+    onKeyDown(event) {
+      if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
+        event.preventDefault();
+        event.stopPropagation();
+        dispatchContextMenu(event.currentTarget, { x: 0, y: 0 });
+      }
+    },
+  };
   return (
     <div
       className="office-station"
       style={place([x, bottom, size])}
+      {...longPress}
       data-mode={mode}
+      data-update={update}
       data-state={attention ? "attention" : error ? "error" : speaker ? "speaker" : undefined}
     >
       {attention && (
         <Tooltip content={status}>
-          <Pressable className="office-tag" aria-label={status} onClick={locate}>
+          <Pressable className="office-tag" {...trigger} aria-label={status} onClick={locate}>
             {nameTag({ agent, label })}
           </Pressable>
         </Tooltip>
       )}
-      <Tooltip content={action + " · " + label}>
+      <Tooltip content={hint}>
         <Pressable
           className="office-screen"
           aria-haspopup="dialog"
-          aria-label={action + " · " + label}
+          aria-label={hint}
+          {...trigger}
           data-agent-id={agent.id}
           onClick={(event) =>
             inspect(agent.id, event.target instanceof HTMLCanvasElement, event.currentTarget)
@@ -389,10 +446,24 @@ const Station = memo(function Station({
               />
             </span>
           )}
-          {!attention && <span className="office-tag">{nameTag({ agent, label })}</span>}
+          {!attention && (
+            <span className="office-tag">
+              {nameTag({ agent, label: directory && activity ? activity : label })}
+            </span>
+          )}
+          {activity && (
+            <span aria-hidden="true" className="office-cue">
+              <Icon
+                name={update === "done" ? "check" : update === "output" ? "message" : "activity"}
+                size={12}
+              />
+              <span>{activity}</span>
+            </span>
+          )}
           <Artwork
             {...lighting}
             part={mode}
+            appearance={appearance}
             small={size < 64}
             nearSide={nearSide}
             working={mode === "desk" && working}
@@ -536,6 +607,7 @@ function Output({
   const title = t("{0} 的输出", { 0: agent.username });
   const steps = task && !task.messageRecalled && traces?.get(task.id);
   const dialog = useRef<HTMLDivElement>(null);
+  useOutputPanel(dialog);
   const lookup = useRef<AbortController | undefined>(undefined);
   const [notice, setNotice] = useState<{ origin: Element | null; error?: string }>();
   // 旧消息可能要补拉多页。查找期间不卸载弹窗，否则 Tab 会落到背后的草稿或附件按钮。
@@ -586,6 +658,7 @@ function Output({
               {seat.label}
             </span>
           )}
+          <OutputPanelHandles />
         </>
       }
       onClose={close}
@@ -737,7 +810,7 @@ function useCamera(
   const floor = useRef<HTMLDivElement>(null);
   const canvasAgent = useRef<string | undefined>(undefined);
   const [layout, setLayout] = useState<"wide" | "compact" | "short">("wide");
-  const [zoom, setZoom] = useState(0);
+  const { zoom, changeZoom } = useRoomZoom(floor, fitOverview, query, large, fallback);
   const overview = zoom === 0;
   const [showLabels, setLabels] = useState(true);
   const labels = fallback || showLabels;
@@ -747,12 +820,7 @@ function useCamera(
     (overview &&
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
-  const view = useRef<{ x: number; y: number; level: number } | undefined>(undefined);
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  useLayoutEffect(() => {
-    view.current = undefined;
-    setZoom(0);
-  }, [query, large, fallback]);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
@@ -769,41 +837,6 @@ function useCamera(
     observer.observe(area);
     return () => observer.disconnect();
   }, [query, large, directory, fallback, overview, span, labels]);
-  function changeZoom(step: number) {
-    const el = floor.current;
-    if (!el) return;
-    if (step === 0) {
-      view.current = undefined;
-      if (overview) fitOverview(el);
-      setZoom(0);
-      return;
-    }
-    const center = el.scrollTop + el.clientHeight / 2;
-    const levels = Array.from(el.querySelectorAll<HTMLElement>(".office-level"));
-    const level = Math.max(
-      0,
-      levels.findIndex((item) => item.offsetTop + item.offsetHeight > center),
-    );
-    const current = levels[level];
-    const h = current?.querySelector<HTMLElement>(".office-house")?.offsetHeight;
-    view.current = {
-      x: el.scrollWidth ? (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth : 0.5,
-      y: current && h && !directory ? Math.min(1, (center - current.offsetTop) / h) : 0.5,
-      level,
-    };
-    setZoom(step);
-  }
-  useLayoutEffect(() => {
-    const el = floor.current;
-    if (!el || !view.current) return;
-    const { x, y, level } = view.current;
-    view.current = undefined;
-    const target = el.querySelectorAll<HTMLElement>(".office-level")[level];
-    if (!target) return;
-    const h = target.querySelector<HTMLElement>(".office-house")?.offsetHeight ?? 0;
-    el.scrollLeft = el.scrollWidth * x - el.clientWidth / 2;
-    el.scrollTop = target.offsetTop + h * y - el.clientHeight / 2;
-  }, [zoom]);
   return { floor, canvasAgent, zoom, changeZoom, directory, labels, setLabels, drag };
 }
 
@@ -865,13 +898,32 @@ export default function AgentRoom(props: RoomProps) {
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
   const [outputLeft, setOutputLeft] = useState(false);
-  const lighting = useRoomLighting(Boolean(id));
+  const [resultId, setResultId] = useState<string>();
+  const { completed, badges, acknowledge } = useRoomActivity(props, index, id, details, resultId);
+  // 同一个人多条完成结果只保留一个工位。新工作优先，旧结果仍可从电视逐条查看。
+  const held = new Map(completed.map((s) => [s.agent.id, s] as const).reverse());
+  for (const seat of seats) held.delete(seat.agent.id);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [appearance, setAppearance] = useState<string>();
+  const editing = appearance ? (details.get(appearance) ?? held.get(appearance)) : undefined;
+  const [menu, setMenu] = useState<MemberPoint>();
+  const member = menu
+    ? (seats.find((s) => s.agent.id === menu.id) ?? held.get(menu.id))
+    : undefined;
+  const longPress = useLongPress();
+  const hold = useRef<ReactPointerEvent<HTMLDivElement> | null>(null);
+  const { choices, save } = useDeskLooks(
+    "superhive.desk." + JSON.stringify([props.activityScope, roomId, username]),
+  );
+  const activityButton = useRef<HTMLButtonElement>(null);
+  const activityOrigin = useRef<HTMLButtonElement | null>(null);
+  const lighting = useRoomLighting(Boolean(id || resultId || activityOpen || editing));
   const [pendingOpen, setPendingOpen] = useState(false);
   const pendingButton = useRef<HTMLButtonElement>(null);
   if (pendingOpen && !waiting.length) setPendingOpen(false);
   const key = query.trim().toLocaleLowerCase();
   const matches = (seat: Seat) => seat.agent.username.toLocaleLowerCase().includes(key);
-  const filtered = singles.filter(matches);
+  const filtered = [...singles, ...held.values()].filter(matches);
   const visibleTables = tables.flatMap((table) => {
     const seats = table.seats.filter(matches);
     return seats.length
@@ -891,7 +943,9 @@ export default function AgentRoom(props: RoomProps) {
     dense,
     failed && !scene,
   );
-  const selected = id ? details.get(id) : undefined;
+  const result = resultId ? completed.find((s) => s.task.id === resultId) : undefined;
+  const selected = resultId ? result : id ? details.get(id) : undefined;
+  const recent = completed[0];
   const overviewButton = useRef<HTMLButtonElement>(null);
   const focusedEntry = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -899,13 +953,24 @@ export default function AgentRoom(props: RoomProps) {
     if (!entry || entry.isConnected) return;
     focusedEntry.current = null;
     // 尚未打开就被另一端处理掉时，回到全景按钮，不把下一次回车交给另一个人。
-    if (!pendingOpen && !id && document.activeElement === document.body) {
+    if (
+      !pendingOpen &&
+      !selected &&
+      !activityOpen &&
+      !editing &&
+      document.activeElement === document.body
+    ) {
       returnFocus(overviewButton.current);
     }
-  }, [seats, waiting, pendingOpen, id]);
+  }, [seats, waiting, pendingOpen, selected, activityOpen, editing, completed]);
   const openedFrom = useReturnFocusOnClose(
-    pendingOpen || Boolean(selected),
+    pendingOpen || activityOpen || Boolean(selected || editing),
     (agent) =>
+      (agent === "activity"
+        ? activityOrigin.current?.isConnected
+          ? activityOrigin.current
+          : activityButton.current
+        : null) ??
       (!agent ? pendingButton.current : null) ??
       [...(floor.current?.querySelectorAll<HTMLElement>(".office-screen") ?? [])].find(
         (el) => el.dataset.agentId === agent,
@@ -920,7 +985,10 @@ export default function AgentRoom(props: RoomProps) {
   );
   useEffect(() => {
     if (id && !selected) setId(undefined);
-  }, [id, selected]);
+    if (resultId && !result) setResultId(undefined);
+    if (appearance && !editing) setAppearance(undefined);
+    if (menu && !member) setMenu(undefined);
+  }, [id, selected, resultId, result, appearance, editing, menu, member]);
   // AppDialog 可能已经自行还焦点。等两种回焦路径都结束后，按实际焦点检查位置。
   useEffect(() => {
     if (!id && floor.current) revealStation(floor.current, "restore", canvasAgent.current);
@@ -941,6 +1009,29 @@ export default function AgentRoom(props: RoomProps) {
     },
     [canvasAgent, openedFrom],
   );
+  function showActivity(trigger: HTMLButtonElement) {
+    activityOrigin.current = trigger;
+    openedFrom("activity");
+    setActivityOpen(true);
+  }
+  function openResult(seat: CompletedSeat) {
+    openedFrom("activity");
+    setActivityOpen(false);
+    setResultId(seat.task.id);
+    setOutputLeft(false);
+  }
+  const restoreMenuFocus = useCallback(() => {
+    returnFocus(menu?.anchor.isConnected ? menu.anchor : overviewButton.current);
+  }, [menu]);
+  const inspectResult = (agent: string, fromCanvas: boolean, screen: HTMLElement) => {
+    const item = held.get(agent);
+    if (!item) return;
+    canvasAgent.current = fromCanvas ? agent : undefined;
+    const rect = screen.getBoundingClientRect();
+    activityOrigin.current = activityButton.current;
+    openResult(item);
+    setOutputLeft(rect.left + rect.width / 2 > window.innerWidth / 2);
+  };
   const station = ({ seat, spot: [x, bottom, size], mirror, nearSide }: PlacedSeat) => (
     <Station
       key={seat.agent.id}
@@ -960,7 +1051,11 @@ export default function AgentRoom(props: RoomProps) {
       {...lighting}
       atlas={scene?.atlas}
       locate={seat.attention ? () => locate(seat) : undefined}
-      inspect={inspect}
+      inspect={held.has(seat.agent.id) ? inspectResult : inspect}
+      menu={setMenu}
+      longPress={longPress}
+      update={held.has(seat.agent.id) ? "done" : badges.get(seat.agent.id)}
+      appearance={choices.get(seat.agent.id)}
     />
   );
   const tableArt = (spot: Spot) => (
@@ -974,7 +1069,10 @@ export default function AgentRoom(props: RoomProps) {
       className="agent-room"
       onFocusCapture={({ target }) => {
         focusedEntry.current =
-          target === pendingButton.current || target.closest(".office-station") ? target : null;
+          target === pendingButton.current ||
+          target.closest(".office-station,.office-replay,.office-object")
+            ? target
+            : null;
       }}
       onBlurCapture={({ target }) => {
         if (target.isConnected) focusedEntry.current = null;
@@ -988,7 +1086,11 @@ export default function AgentRoom(props: RoomProps) {
       data-zoom={zoom}
       data-scenery={scene ? "ready" : failed ? "error" : "loading"}
     >
-      <style>{roomStyles}</style>
+      <style>
+        {roomStyles}
+        {panelStyles}
+        {extras}
+      </style>
       <div className="office-tools">
         {waiting.length > 0 && (
           <Button
@@ -1021,7 +1123,7 @@ export default function AgentRoom(props: RoomProps) {
             }}
           />
         )}
-        {(seats.length > SELECT_FILTER_THRESHOLD || query) && (
+        {(seats.length + held.size > SELECT_FILTER_THRESHOLD || query) && (
           <Input
             size="sm"
             type="search"
@@ -1033,6 +1135,21 @@ export default function AgentRoom(props: RoomProps) {
             onChange={(event) => setQuery(event.target.value)}
           />
         )}
+        <span className="office-counter">
+          <IconButton
+            size="sm"
+            className="office-pulse"
+            ref={activityButton}
+            label={t("房间动态")}
+            aria-haspopup="dialog"
+            onClick={(e) => showActivity(e.currentTarget)}
+          >
+            <Icon name="activity" size={16} />
+          </IconButton>
+          {(completed.length > 0 || badges.size > 0) && (
+            <span className="office-count">{completed.length + badges.size}</span>
+          )}
+        </span>
         {(!failed || scene) && (
           <div className="office-camera">
             <IconButton
@@ -1046,7 +1163,7 @@ export default function AgentRoom(props: RoomProps) {
               size="sm"
               label={t("缩小")}
               disabled={zoom === 0}
-              onClick={() => changeZoom(zoom - 1)}
+              onClick={() => changeZoom(Math.ceil(zoom) - 1)}
             >
               <Icon name="minus" size={16} />
             </IconButton>
@@ -1062,7 +1179,7 @@ export default function AgentRoom(props: RoomProps) {
               size="sm"
               label={t("放大")}
               disabled={zoom === 3}
-              onClick={() => changeZoom(zoom + 1)}
+              onClick={() => changeZoom(Math.floor(zoom) + 1)}
             >
               <Icon name="plus" size={16} />
             </IconButton>
@@ -1085,6 +1202,18 @@ export default function AgentRoom(props: RoomProps) {
       <div
         className="office-floor"
         ref={floor}
+        onPointerDownCapture={(event) => {
+          if (event.pointerType !== "touch") return;
+          // 第二根手指可能按在背景上，不能在捏合到一半时打开第一根手指下面的菜单。
+          if (event.isPrimary) hold.current = event;
+          else if (hold.current) longPress.onPointerCancel(hold.current);
+        }}
+        onPointerUpCapture={() => {
+          hold.current = null;
+        }}
+        onPointerCancelCapture={() => {
+          hold.current = null;
+        }}
         onFocus={(event) => revealStation(event.currentTarget, "focus")}
         onPointerDown={(event) => {
           if (
@@ -1110,7 +1239,7 @@ export default function AgentRoom(props: RoomProps) {
       >
         <div
           className="office-levels"
-          style={span ? ({ "--studio-span": span } as CSSProperties) : undefined}
+          style={{ "--studio-span": span || undefined, "--room-zoom": zoom } as CSSProperties}
         >
           {levels.map((level, index) => (
             <div className="office-level" key={index}>
@@ -1120,11 +1249,34 @@ export default function AgentRoom(props: RoomProps) {
                   aria-hidden="true"
                   style={{ backgroundImage: scene ? 'url("' + scene.room.src + '")' : undefined }}
                 />
+                {!large && scene && (
+                  <div className="office-objects">
+                    <RoomObjects
+                      open={showActivity}
+                      board={props.onBoard}
+                      count={completed.length + badges.size}
+                    />
+                  </div>
+                )}
                 {level.coffee && tableArt(level.coffee)}
                 {level.meetings.map(({ table, stations }) => (
                   <div className="office-meeting" key={stations[0]!.seat.agent.id}>
                     {stations.map(station)}
                     {tableArt(table)}
+                    <span
+                      className="office-table-note"
+                      style={{
+                        width: table[2] / 10 + "cqw",
+                        left: table[0] / 10 + "cqw",
+                        top: (table[1] - table[2] * 0.45) / 10 + "cqw",
+                      }}
+                    >
+                      <span className="office-discussion">
+                        <span>{t("讨论中 · {0} 人", { 0: stations.length })}</span>
+                        <span>{t("讨论中")}</span>
+                        <Icon name="message" size={10} />
+                      </span>
+                    </span>
                   </div>
                 ))}
                 {level.stations.map(station)}
@@ -1149,6 +1301,83 @@ export default function AgentRoom(props: RoomProps) {
           ))}
         </div>
       </div>
+      {recent && (
+        <Button
+          size="sm"
+          className="office-replay"
+          aria-haspopup="dialog"
+          onClick={(e) => {
+            activityOrigin.current = activityButton.current;
+            if (completed.length > 1) showActivity(e.currentTarget);
+            else openResult(recent);
+          }}
+        >
+          <Icon name="check" size={14} />
+          <bdi>{recent.agent.username}</bdi>
+          {t("{0} 个结果待查看", { 0: completed.length })}
+        </Button>
+      )}
+      {menu && member && (
+        <ContextMenu
+          menu={{
+            ...menu,
+            title: member.agent.username,
+            keepFocusOnBlank: true,
+            scrollable: true,
+            onReturnFocus: restoreMenuFocus,
+            items: [
+              {
+                label: t("查看输出"),
+                onSelect: () =>
+                  (held.has(menu.id) ? inspectResult : inspect)(menu.id, false, menu.anchor),
+              },
+              {
+                label: t("更换工位形象…"),
+                onSelect: () => {
+                  openedFrom(menu.id);
+                  setAppearance(menu.id);
+                },
+              },
+              ...(props.memberActions?.(member.agent) ?? []),
+            ],
+          }}
+          onClose={() => setMenu(undefined)}
+        />
+      )}
+      {editing && (
+        <DeskAppearance
+          seat={editing}
+          key={editing.agent.id}
+          atlas={scene?.atlas}
+          choice={choices.get(editing.agent.id)}
+          save={save}
+          close={() => setAppearance(undefined)}
+        />
+      )}
+      {activityOpen && (
+        <StudioActivity
+          seats={seats}
+          completed={completed}
+          badges={badges}
+          read={openResult}
+          close={() => setActivityOpen(false)}
+          inspect={(seat) => {
+            setActivityOpen(false);
+            setOutputLeft(false);
+            setId(seat.agent.id);
+          }}
+          board={
+            props.onBoard
+              ? (page) => {
+                  if (activityButton.current) {
+                    setActivityOpen(false);
+                    props.onBoard?.(page, activityButton.current);
+                  }
+                }
+              : undefined
+          }
+        />
+      )}
       {!filtered.length && !visibleTables.length && (
         <p className="office-empty" role="status">
           {key
@@ -1166,7 +1395,11 @@ export default function AgentRoom(props: RoomProps) {
           onMessage={onMessage}
           onLocateMessage={onLocateMessage}
           onTask={onTask}
-          close={() => setId(undefined)}
+          close={() => {
+            if (result) acknowledge(result);
+            setResultId(undefined);
+            setId(undefined);
+          }}
         />
       )}
     </section>

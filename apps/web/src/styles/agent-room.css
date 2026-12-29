@@ -1,11 +1,12 @@
-:is(.agent-room, .office-output, .composer[data-studio]) {
+:is(.agent-room, .office-output, .office-appearance, .office-overview, .composer[data-studio]) {
   --studio-base: #f9f4ea;
   --studio-panel: #fffcf6;
   --studio-rim: #84522e36;
   --studio-copy: #775438;
   --studio-gold: #995208;
 }
-:root[data-theme="dark"] :is(.agent-room, .office-output, .composer[data-studio]) {
+:root[data-theme="dark"]
+  :is(.agent-room, .office-output, .office-appearance, .office-overview, .composer[data-studio]) {
   --studio-base: #191d2d;
   --studio-panel: #292834;
   --studio-rim: #ffe4bb33;
@@ -149,6 +150,7 @@
 }
 .office-floor {
   container: floor / size;
+  touch-action: pan-x pan-y;
   flex: 1;
   display: flex;
   min-height: 0;
@@ -164,27 +166,32 @@
   --room-ratio: 0.72;
   --caption-height: 14px;
   margin: auto;
-  width: min(99cqw, max(66cqw, 635px, calc((100cqh - var(--caption-height)) / var(--room-ratio))));
   flex: none;
+  --zoom-overview: min(
+    99cqw,
+    max(66cqw, 635px, calc((100cqh - var(--caption-height)) / var(--room-ratio))),
+    var(--studio-limit, 99cqw)
+  );
+  --zoom-first: max(140cqw, 660px);
+  --zoom-second: max(185cqw, 920px);
+  --zoom-third: max(240cqw, 1300px);
+  /* 按钮沿用四档宽度，手势在相邻两档间连续缩放。 */
+  width: calc(
+    var(--zoom-overview) + clamp(0, var(--room-zoom), 1) *
+      (var(--zoom-first) - var(--zoom-overview)) + clamp(0, var(--room-zoom) - 1, 1) *
+      (var(--zoom-second) - var(--zoom-first)) + clamp(0, var(--room-zoom) - 2, 1) *
+      (var(--zoom-third) - var(--zoom-second))
+  );
 }
 .office-levels:has(.office-speech) {
   --caption-height: 50px;
 }
-.agent-room[data-hall="false"][data-zoom="0"][data-directory="false"] .office-levels {
+.agent-room[data-hall="false"][data-directory="false"] .office-levels {
   /* 长草稿或终端占用高度时保留工位大小，超出的部分在房间内滚动。 */
-  max-width: max(min(99cqw, 640px), (100cqh - 24px) / var(--studio-span));
+  --studio-limit: max(min(99cqw, 640px), (100cqh - 24px) / var(--studio-span, 0.01));
 }
-.agent-room[data-zoom="1"] .office-levels {
-  width: max(140cqw, 660px);
-}
-.agent-room[data-dense="true"][data-zoom="1"] .office-levels {
-  min-width: 820px;
-}
-.agent-room[data-zoom="2"] .office-levels {
-  width: max(185cqw, 920px);
-}
-.agent-room[data-zoom="3"] .office-levels {
-  width: max(240cqw, 1300px);
+.agent-room[data-dense="true"] .office-levels {
+  --zoom-first: max(140cqw, 820px);
 }
 .office-level {
   display: flex;
@@ -424,7 +431,7 @@
 .app-dialog-layer:has(> .office-output) .app-dialog-scrim {
   background: rgb(18 15 28 / 0.26);
 }
-.app-dialog.office-output {
+.app-dialog:is(.office-output, .office-overview, .office-appearance) {
   background: var(--studio-panel);
   box-shadow:
     0 0 0 1px var(--studio-rim),
@@ -442,18 +449,18 @@
   }
 }
 @media (max-width: 720px) {
-  .app-dialog.office-output {
+  .app-dialog:is(.office-output, .office-overview, .office-appearance) {
     height: auto;
     max-height: min(88dvh, 100dvh - env(safe-area-inset-top));
     align-self: end;
     padding-top: 0;
     border-radius: 22px 22px 0 0;
   }
-  .office-output .app-dialog-footer {
+  :is(.office-output, .office-overview, .office-appearance) .app-dialog-footer {
     padding-bottom: max(10px, env(safe-area-inset-bottom));
   }
 }
-.office-output .app-dialog-header {
+:is(.office-output, .office-overview, .office-appearance) .app-dialog-header {
   background: linear-gradient(to right, var(--warning-soft), transparent);
   gap: 10px;
 }

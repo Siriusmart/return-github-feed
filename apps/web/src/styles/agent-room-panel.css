@@ -1,0 +1,50 @@
+.office-output-grip {
+  display: none;
+}
+
+@media (min-width: 721px) {
+  /* 以实际面板宽高约束位置。换窗口大小、输出增加或换行时，标题与底栏都留在视口内。 */
+  .app-dialog.office-output[data-moved] {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: clamp(336px, var(--office-width, min(42vw, 580px)), 100vw - 24px);
+    translate: clamp(12px, var(--office-x), 100vw - 100% - 12px)
+      clamp(8px + var(--titlebar-safe-top, 0px), var(--office-y), 100dvh - 100% - 12px);
+  }
+  .office-output .app-dialog-header {
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
+  }
+  .office-output .app-dialog-header:active {
+    cursor: grabbing;
+  }
+  .office-output-grip {
+    display: grid;
+    place-items: center;
+    position: absolute;
+    top: 50%;
+    translate: 0 -50%;
+    width: 12px;
+    height: min(50%, 72px);
+    cursor: ew-resize;
+    touch-action: none;
+  }
+  .office-output-grip[data-edge="left"] {
+    left: 0;
+  }
+  .office-output-grip[data-edge="right"] {
+    right: 0;
+  }
+  .office-output-grip::before {
+    content: "";
+    width: 3px;
+    height: 26px;
+    border-radius: 2px;
+    background: var(--studio-rim);
+  }
+  .office-output-grip:is(:hover, :active)::before {
+    background: var(--studio-gold);
+  }
+}

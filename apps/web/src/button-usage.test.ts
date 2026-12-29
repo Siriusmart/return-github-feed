@@ -36,6 +36,10 @@ const RAW_BUTTON_CLASSES = new Set([
   // 列表行、卡片、条目：整块可点
   "room-item-main",
   // 3D 房间中的整块工位与头顶待处理标记
+  // 画面里的家具热区、工位外观预览和工作动态整行
+  "office-object",
+  "office-look",
+  "office-result",
   "office-screen",
   "office-tag",
   // 房间会话列表行、顶栏标题

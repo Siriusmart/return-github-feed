@@ -31,6 +31,7 @@ import type { GuestAccess } from "./access-gate";
 import { agentAvatarKey } from "./avatar";
 import { previewGone, useRoomSide } from "./room-side-state";
 import { usePendingMessages, type PendingMessages } from "./pending-messages";
+import type { ContextMenuItem } from "./context-menu";
 import { ShareBar, useShareSelection } from "./share-bar";
 import { WorkspacePanel, workspaceApi, type WorkspaceFocus } from "./workspace-panel";
 import { RefResolver, type RefTarget } from "./workspace-refs";
@@ -932,6 +933,7 @@ export function useRoomWorkspace({
 
   return {
     source,
+    sourceRoomKey,
     AgentRoom,
     roomViewOpen,
     // 隐藏输入框上方的忙碌名单时保留原阅读高度，否则浏览器会把接近底部的正文吸到底。
@@ -1142,6 +1144,7 @@ export type RoomWorkspaceProps = {
   ) => void;
   // 菜单和提醒
   openSenderMenu: MessageListProps["openSenderMenu"];
+  studioActions?: (participant: Participant) => ContextMenuItem[];
   openMemberMenu: (
     event: ReactMouseEvent<HTMLElement>,
     participant: Participant,
@@ -1204,6 +1207,7 @@ export function RoomWorkspace({
   openRoomDialog,
   openSenderMenu,
   openMemberMenu,
+  studioActions,
   setContextMenu,
   attention,
 }: RoomWorkspaceProps) {
@@ -1543,6 +1547,16 @@ export function RoomWorkspace({
                 (AgentRoom ? (
                   <AgentRoom
                     roomId={currentRoomId}
+                    activityScope={workspace.sourceRoomKey}
+                    memberActions={studioActions}
+                    onBoard={(page, trigger) => {
+                      closeDockedPreview();
+                      setSidePanelTab("whiteboard");
+                      setProgressPage(page);
+                      if (window.matchMedia?.("(max-width: 1100px)").matches)
+                        openMobilePanel("members", trigger);
+                      else setMembersCollapsed(false);
+                    }}
                     sessionId={sessionNav?.id}
                     participants={participants}
                     messages={messages}

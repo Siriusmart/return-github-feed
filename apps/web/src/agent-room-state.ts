@@ -108,7 +108,7 @@ export function roomScene(data: RoomSceneData, index = indexSceneMessages(data))
   const groups = new Map<string, Seat[]>();
   const seats: Seat[] = [];
   const waiting: Seat[] = [];
-  // 任务刚结束时工位立即消失，已打开的输出仍按最新消息和权限更新，直到用户关闭。
+  // 结束即退出工作名单，待查看的结果由 useRoomActivity 单独保留。已打开的输出仍跟随最新消息和权限。
   const details = new Map<string, Seat>();
   // 心跳和刚发过言会改变成员栏顺序，但不应导致同桌的 Agent 换座。
   const members = data.participants

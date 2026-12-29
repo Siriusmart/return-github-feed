@@ -3665,7 +3665,11 @@ export function App({
    * 已经不在这个房间的成员（participant 为空）只给复制名字和 @ 它；@ 一个不在场的名字会交给主 Agent。
    * Agent 的菜单第一项是设 / 取消主 Agent（只有房主看得到）。
    */
-  function memberMenuItems(participant: Participant | undefined, name: string): ContextMenuItem[] {
+  function memberMenuItems(
+    participant: Participant | undefined,
+    name: string,
+    studio = false,
+  ): ContextMenuItem[] {
     const self = name.toLocaleLowerCase() === username.toLocaleLowerCase();
     if (!participant) {
       return [
@@ -3712,8 +3716,19 @@ export function App({
         : [];
     // 设 / 取消主 Agent 放最上面（rd #13883）：整个菜单里唯一改房间设置的项，不用在任务、反馈里找；
     // 身份统一放在「设置」里，已移除的 Agent 在「重新接入」时改。
+    const memberSettings: ContextMenuItem[] =
+      participant.type === "agent" && isOwner && !removed
+        ? [
+            {
+              label: t("设置…"),
+              onSelect: () =>
+                agent ? setSettingsAgentId(agent.id) : setRemoteSettingsId(participant.id),
+            },
+            "separator",
+          ]
+        : [];
     const leadItems: ContextMenuItem[] =
-      participant.type === "agent" && isOwner
+      participant.type === "agent" && isOwner && !studio
         ? [
             lead
               ? { label: t("取消主 Agent"), onSelect: () => void setLeadAgent(null) }
@@ -3721,20 +3736,11 @@ export function App({
                   label: t("设为本房间的主 Agent"),
                   onSelect: () => void setLeadAgent(participant.username),
                 },
-            ...(!removed
-              ? [
-                  {
-                    label: t("设置…"),
-                    onSelect: () =>
-                      agent ? setSettingsAgentId(agent.id) : setRemoteSettingsId(participant.id),
-                  },
-                ]
-              : []),
-            "separator",
+            ...(removed ? ["separator" as const] : memberSettings),
           ]
         : [];
-    return [
-      ...leadItems,
+    const common: ContextMenuItem[] = [
+      ...(studio ? memberSettings : leadItems),
       ...(!self
         ? [
             {
@@ -3744,6 +3750,11 @@ export function App({
           ]
         : []),
       { label: t("复制名字"), onSelect: () => void copyForMenu(participant.username) },
+    ];
+    // 工位只复用身份设置和交流操作。接入、终端、重启和删除仍在成员栏。
+    if (studio) return common;
+    return [
+      ...common,
       ...(removed && local.canManage
         ? [
             { label: t("重新接入"), onSelect: () => openRejoinAgent(participant) },
@@ -4400,6 +4411,7 @@ export function App({
           openRoomDialog={openRoomDialog}
           openSenderMenu={openSenderMenu}
           openMemberMenu={openMemberMenu}
+          studioActions={(member) => memberMenuItems(member, member.username, true)}
           setContextMenu={setContextMenu}
           attention={attention}
         />

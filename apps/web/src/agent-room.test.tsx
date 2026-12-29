@@ -1192,3 +1192,85 @@ describe("3D 房间操作与绘制", () => {
     expect(art.getAttribute("width")).toBe("0");
   });
 });
+
+describe("工位菜单、房间动态与布景", () => {
+  it("允许在工位右击、按菜单键，取消不改外观，保存后重进仍保留", () => {
+    localStorage.clear();
+    const start = () => renderRoom(data([job("Bot")]));
+    const open = () => screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    const view = start();
+    fireEvent.contextMenu(open());
+    expect(screen.queryByText("设置…")).toBeNull();
+    fireEvent.click(screen.getByText("更换工位形象…"));
+    fireEvent.click(screen.getByText("耳机"));
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(document.activeElement).toBe(open());
+    fireEvent.keyDown(open(), { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByText("更换工位形象…"));
+    expect(screen.getByText("耳机").getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByText("花朵"));
+    fireEvent.click(screen.getByText("保存"));
+    view.unmount();
+    start();
+    fireEvent.keyDown(open(), { key: "ContextMenu" });
+    fireEvent.click(screen.getByText("更换工位形象…"));
+    expect(screen.getByText("花朵").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByText("恢复自动"));
+    fireEvent.click(screen.getByText("保存"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    localStorage.clear();
+  });
+
+  it("电视、墙上的待办和白板连接真实入口，讨论状态可见", () => {
+    const images = captureImages();
+    const onBoard = vi.fn();
+    const input = {
+      ...data([job("B"), job("C")], [msg(1, "Alice")], { participants: [bot("B"), bot("C")] }),
+      onBoard,
+    };
+    renderRoom(input);
+    images.forEach((image) => fireEvent.load(image));
+    expect(screen.getByText("讨论中 · 2 人")).toBeTruthy();
+    const tv = screen.getByRole("button", { name: "电视 · 房间动态" });
+    fireEvent.click(tv);
+    expect(screen.getByRole("dialog", { name: "房间动态" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(document.activeElement).toBe(tv);
+    for (const [label, page] of [
+      ["墙上便签 · 待办", "todos"],
+      ["墙上白板", "board"],
+    ] as const) {
+      const action = screen.getByRole("button", { name: label });
+      fireEvent.click(action);
+      expect(onBoard).toHaveBeenLastCalledWith(page, action);
+    }
+  });
+
+  it("查看后才移除已完成工位，按本轮回复查看，不展示之后无关发言", () => {
+    const active = job("Bot", { id: "job-active" });
+    const view = renderRoom(data([active]));
+    const done = { ...active, status: "completed", replyMessageId: "7" } as const;
+    view.update(data([done], [msg(7, "Bot"), msg(8, "Bot")]));
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出.*待查看/ });
+    fireEvent.click(seat);
+    expect(screen.getByText("发言 7")).toBeTruthy();
+    expect(screen.queryByText("发言 8")).toBeNull();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(view.container.querySelector(".office-screen")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "房间动态" }));
+    expect(screen.getByText("当前没有 Agent 在工作")).toBeTruthy();
+  });
+
+  it("动态中键盘聚焦的成员消失时仍留在弹窗，末条关闭可回到动态入口", () => {
+    const view = renderRoom(data([job("Bot")]));
+    const activity = screen.getByRole("button", { name: "房间动态" });
+    fireEvent.click(activity);
+    const row = document.querySelector<HTMLElement>(".office-result")!;
+    row.focus();
+    view.update(data([]));
+    const dialog = screen.getByRole("dialog", { name: "房间动态" });
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(document.activeElement).toBe(activity);
+  });
+});

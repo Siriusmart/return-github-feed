@@ -93,6 +93,7 @@ export function drawSeat(
   atlas: HTMLImageElement | undefined,
   {
     name,
+    appearance,
     mode,
     attention,
     speaker,
@@ -102,6 +103,7 @@ export function drawSeat(
     working,
   }: Pick<Seat, "mode" | "attention" | "speaker" | "error" | "working"> & {
     name: string;
+    appearance?: number | undefined;
     mirror: boolean;
     nearSide: boolean;
   },
@@ -112,7 +114,7 @@ export function drawSeat(
   // 图集第六行第一格是盖毯睡觉，剩余五格留给圆桌近侧朝向桌心的听众。
   const facingAway = nearSide && !speaker;
   const rows = {
-    desk: seed % 3,
+    desk: appearance ?? seed % 3,
     meeting: speaker ? 7 : facingAway ? 5 : 6,
   };
   const row = rows[mode];
