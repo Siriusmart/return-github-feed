@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -6,7 +6,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -15,10 +17,11 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManagedWorktree, Participant } from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
-import { userFsPromises } from "./user-fs.js";
+import { userFs } from "./user-fs.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -78,6 +81,21 @@ describe("what cleaning up worktrees must never delete", () => {
   };
   const removeManual = (directory: string, confirmation: string) =>
     manager.removeManual(repo, { path: directory, confirmation, roomId: "general", by: "Alice" });
+  /** 一个多行文件，只改其中几行。隔得远的几处，Git 能自动合到一起 */
+  const text = (edits: Record<number, string> = {}) =>
+    Array.from({ length: 40 }, (_, index) => `${edits[index] ?? `line ${index}`}\n`).join("");
+  /** 删掉第一个文件之后马上动手脚 */
+  function whenDeleting(change: () => unknown) {
+    const unlink = userFs.unlinkSync;
+    let fired = false;
+    vi.spyOn(userFs, "unlinkSync").mockImplementation((file) => {
+      unlink(file);
+      if (fired) return;
+      fired = true;
+      change();
+    });
+    return () => fired;
+  }
 
   beforeEach(async () => {
     root = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-safety-")));
@@ -309,9 +327,100 @@ describe("what cleaning up worktrees must never delete", () => {
       await survivesCleanup(record, tip);
     });
 
+    it("needs main to have had each file the way the branch left it", async () => {
+      await commitFile(repo, "long.txt", text());
+      const record = await create();
+      const side = await manualWorktree("side", "-b", "side");
+      await commitFile(side, "long.txt", text({ 30: "C" }));
+      await commitFile(record.path, "long.txt", text({ 3: "B" }), "on the branch");
+      await git(record.path, "merge", "--no-edit", "side");
+      const tip = await git(record.path, "rev-parse", "HEAD");
+      expect(readFileSync(path.join(record.path, "long.txt"), "utf8")).toBe(
+        text({ 3: "B", 30: "C" }),
+      );
+      await commitFile(repo, "long.txt", text({ 3: "B" }), "on main");
+      await commitFile(repo, "long.txt", text({ 3: "B", 30: "D" }));
+      expect(await worktreeGit(repo, ["merge", "side"])).toMatchObject({ code: 1 });
+      await commitFile(repo, "long.txt", text({ 3: "B", 30: "D" }), "merge side");
+      await git(repo, "worktree", "remove", side);
+      await git(repo, "branch", "-D", "side");
+      await survivesCleanup(record, tip);
+      // 每个提交都对得上，凑出这个版本的是分支自己的那次合并，要列出来
+      expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+        total: 2,
+        equivalent: 1,
+        commits: [{ hash: tip }],
+      });
+    });
+
+    it.each([
+      ["in one commit", ["B"]],
+      ["in two", ["halfway", "B"]],
+    ])(
+      "does not count an edit a side branch took back before it was merged (%s)",
+      async (_, steps) => {
+        const record = await create();
+        const edit = async (cwd: string, message: string) => {
+          for (const step of steps)
+            await commitFile(cwd, "first.txt", `${step}\n`, `${message} ${step}`);
+          return git(cwd, "rev-parse", "HEAD");
+        };
+        const tip = await edit(record.path, "branch");
+        const start = await moveMain();
+        await mergeSide(start, async (cwd) => {
+          await edit(cwd, "side");
+          await commitFile(cwd, "first.txt", "first\n", "take it back");
+          await commitFile(cwd, "unrelated.txt", "unrelated\n");
+        });
+        await survivesCleanup(record, tip);
+        const preview = await manager.discardPreview(repo, record.path);
+        expect(preview.equivalent).toBeUndefined();
+        expect(preview.commits).toHaveLength(steps.length);
+      },
+    );
+
+    it("is not fooled by a merge tool that drops one side", async () => {
+      await commitFile(repo, "long.txt", text());
+      await commitFile(repo, ".gitattributes", "long.txt merge=ours-plus\n");
+      await git(repo, "config", "merge.ours-plus.driver", "echo merged >> %A");
+      const record = await create();
+      const tip = await commitFile(record.path, "long.txt", text({ 3: "B" }));
+      const start = await moveMain();
+      await commitFile(repo, "long.txt", text({ 30: "from main" }));
+      await mergeSide(start, (cwd) => commitFile(cwd, "long.txt", text({ 3: "B" }), "side"));
+      expect(readFileSync(path.join(repo, "long.txt"), "utf8")).toBe(
+        `${text({ 30: "from main" })}merged\n`,
+      );
+      await survivesCleanup(record, tip);
+      expect((await manager.discardPreview(repo, record.path)).commits).toHaveLength(1);
+      // 写在这个文件里的规则，重新合一遍时 Git 没法不认
+      writeFileSync(path.join(repo, ".git/info/attributes"), "long.txt merge=ours-plus\n");
+      await survivesCleanup(record, tip);
+    });
+
+    it("follows rewritten commits through a branch that collected them for main", async () => {
+      await commitFile(repo, "long.txt", text());
+      const record = await create();
+      await commitFile(record.path, "long.txt", text({ 3: "one" }), "original");
+      const tip = await commitFile(record.path, "done.txt", "done\n", "original too");
+      const start = await moveMain();
+      const collect = await manualWorktree("collect", "-b", "collect");
+      await commitFile(collect, "long.txt", text({ 20: "collected" }));
+      await git(repo, "switch", "--quiet", "--detach", start);
+      await commitFile(repo, "long.txt", text({ 3: "one" }), "rewritten");
+      const rewritten = await commitFile(repo, "done.txt", "done\n", "rewritten too");
+      await git(repo, "switch", "--quiet", "main");
+      await git(collect, "merge", "--no-edit", rewritten);
+      await commitFile(repo, "long.txt", text({ 36: "from main" }));
+      await git(repo, "merge", "--no-edit", "collect");
+      expect(readFileSync(path.join(repo, "long.txt"), "utf8")).toBe(
+        text({ 3: "one", 20: "collected", 36: "from main" }),
+      );
+      expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+      expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+    });
+
     it("recognizes rewritten commits that were merged next to other edits in the same file", async () => {
-      const text = (edits: Record<number, string> = {}) =>
-        Array.from({ length: 30 }, (_, index) => `${edits[index] ?? `line ${index}`}\n`).join("");
       await commitFile(repo, "long.txt", text());
       const record = await create();
       const edits = async (cwd: string, message: string) => {
@@ -433,8 +542,6 @@ describe("what cleaning up worktrees must never delete", () => {
     });
 
     it("leaves it to the owner when main had touched the same file before", async () => {
-      const text = (edits: Record<number, string> = {}) =>
-        Array.from({ length: 30 }, (_, index) => `${edits[index] ?? `line ${index}`}\n`).join("");
       await commitFile(repo, "long.txt", text());
       const record = await create();
       const tip = await commitFile(record.path, "long.txt", text({ 2: "from the branch" }));
@@ -544,6 +651,91 @@ describe("what cleaning up worktrees must never delete", () => {
     });
   });
 
+  it("does not overwrite a branch origin/main starts to point at while it is fetching", async () => {
+    const bare = path.join(root, "origin.git");
+    await git(root, "clone", "--bare", "--quiet", repo, bare);
+    await git(repo, "remote", "add", "origin", bare);
+    await git(repo, "fetch", "--quiet", "origin");
+    const only = await git(
+      repo,
+      "commit-tree",
+      "main^{tree}",
+      "-p",
+      "main",
+      "-m",
+      "only on mirror",
+    );
+    await git(repo, "branch", "mirror", only);
+    const pushed = await commitFile(repo, "pushed.txt", "pushed\n");
+    await git(repo, "push", "--quiet", bare, "main");
+    await git(repo, "update-ref", "refs/remotes/origin/main", "main~1");
+    const serve = path.join(root, "upload-pack");
+    writeFileSync(
+      serve,
+      `#!/bin/sh\ngit -C '${repo}' symbolic-ref refs/remotes/origin/main refs/heads/mirror\nexec git-upload-pack "$@"\n`,
+    );
+    chmodSync(serve, 0o755);
+    await git(repo, "config", "remote.origin.uploadpack", serve);
+    expect(await manager.remote(repo, true)).toMatchObject({ failed: true });
+    expect(await git(repo, "symbolic-ref", "refs/remotes/origin/main")).toBe("refs/heads/mirror");
+    expect(await git(repo, "rev-parse", "mirror")).toBe(only);
+    expect(await git(repo, "cat-file", "-t", pushed)).toBe("commit");
+    expect(await git(repo, "for-each-ref", "refs/superhive/")).toBe("");
+  });
+
+  it("keeps the branch when main goes back just before it is deleted", async (context) => {
+    const probe = await worktreeGit(root, ["init", "--ref-format=reftable", "probe"]);
+    if (probe.code !== 0) return context.skip();
+    await git(repo, "refs", "migrate", "--ref-format=reftable");
+    const record = await create();
+    const tip = await commitFile(record.path, "only.txt", "only here\n");
+    await git(repo, "merge", "--ff-only", record.branch);
+    // 持着锁时删不掉分支（reftable 整个锁住），放开以后再删的那一次之前，main 退了回去
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const bin = path.join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+case "$*" in *"%(symref)%00%(refname)"*)
+  [ -e '${record.path}' ] || '${real}' -C '${repo}' update-ref refs/heads/main ${record.baseCommit} 2>/dev/null
+esac
+exec '${real}' "$@"
+`,
+    );
+    chmodSync(path.join(bin, "git"), 0o755);
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    try {
+      expect(await manager.remove(repo, { path: record.path })).toMatchObject({
+        removed: true,
+        branchDeleted: false,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(await git(repo, "rev-parse", "main")).toBe(record.baseCommit);
+    expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+  });
+
+  it("keeps a branch a tag is another name for", async () => {
+    const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
+    await git(repo, "symbolic-ref", "refs/tags/pin", "refs/heads/fix/by-hand");
+    const preview = await manager.manualPreview(repo, directory);
+    expect(preview).toMatchObject({ branchKept: true });
+    await removeManual(directory, preview.confirmation);
+    expect(await branchExists("fix/by-hand")).toBe(true);
+  });
+
+  it("asks again when the marker of another Hive appears after the review", async () => {
+    const directory = await manualWorktree("elsewhere", "-b", "fix/elsewhere");
+    const preview = await manager.manualPreview(repo, directory);
+    const gitDir = await git(directory, "rev-parse", "--path-format=absolute", "--git-dir");
+    writeFileSync(path.join(gitDir, "superhive-id"), randomUUID());
+    await expect(removeManual(directory, preview.confirmation)).rejects.toThrow("有变化");
+    expect(existsSync(directory)).toBe(true);
+    expect(await branchExists("fix/elsewhere")).toBe(true);
+  });
+
   it("points out worktrees that carry the marker of another Hive", async () => {
     const directory = await manualWorktree("elsewhere", "-b", "fix/elsewhere");
     expect((await manager.manual(repo))[0]?.otherHive).toBeUndefined();
@@ -628,6 +820,90 @@ describe("what cleaning up worktrees must never delete", () => {
       expect(existsSync(path.join(repo, file))).toBe(true);
     });
 
+    it.each(["node_modules/pkg", "node_modules"])(
+      "does not take a file for a copy when the main checkout only links %s back to it",
+      async (link) => {
+        const { record, tip } = await merged();
+        const file = "node_modules/pkg/.env.local";
+        write(record, file, "KEY=only one\n");
+        mkdirSync(path.dirname(path.join(repo, link)), { recursive: true });
+        symlinkSync(path.join(record.path, link), path.join(repo, link));
+        expect(readFileSync(path.join(repo, file), "utf8")).toBe("KEY=only one\n");
+        expect(await status(record)).toMatchObject({ removable: false, ignoredFiles: [file] });
+        await survivesCleanup(record, tip);
+        expect(readFileSync(path.join(record.path, file), "utf8")).toBe("KEY=only one\n");
+      },
+    );
+
+    it.each([
+      "dist/cache.sqlite-wal",
+      "dist/cache.data-journal",
+      "dist/.ssh/secret.js",
+      "output/.env.png",
+      "output/.aws/test.png",
+    ])("asks before deleting %s, whatever it looks like", async (file) => {
+      const { record, tip } = await merged();
+      write(record, file);
+      write(record, `${file.split("/")[0]}/plain.png`);
+      expect(await status(record)).toMatchObject({
+        removable: false,
+        clearable: true,
+        ignoredFiles: [file],
+      });
+      await survivesCleanup(record, tip);
+      expect((await manager.leftoversPreview(repo, record.path)).leftovers.sensitive).toEqual([
+        file,
+      ]);
+    });
+
+    it("asks again when a database was written to after the review", async () => {
+      const { record } = await merged();
+      write(record, "dist/index.js");
+      const file = path.join(record.path, "dist/cache.sqlite");
+      const live = new Database(file);
+      try {
+        live.pragma("journal_mode = WAL");
+        live.exec("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('first')");
+        const { headCommit, leftovers } = await manager.leftoversPreview(repo, record.path);
+        expect(leftovers.sensitive).toContain("dist/cache.sqlite-wal");
+        live.exec("INSERT INTO notes VALUES ('second')");
+        await expect(
+          manager.remove(repo, {
+            path: record.path,
+            expectedCommit: headCommit,
+            leftovers: leftovers.confirmation,
+          }),
+        ).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(live.prepare("SELECT count(*) AS count FROM notes").get()).toEqual({ count: 2 });
+        expect(existsSync(file)).toBe(true);
+      } finally {
+        live.close();
+      }
+    });
+
+    it.each([
+      ["a .git file spelled .Git", "dist/tool", ".git", ".Git"],
+      ["a bare repository with a lower-case HEAD", "dist/mirror", "HEAD", "head"],
+    ])("never deletes %s", async (_, directory, from, to) => {
+      const { record, tip } = await merged();
+      const nested = path.join(record.path, directory);
+      mkdirSync(nested, { recursive: true });
+      await git(
+        nested,
+        "init",
+        "--quiet",
+        ...(from === "HEAD"
+          ? ["--bare"]
+          : ["--separate-git-dir", path.join(root, "elsewhere.git")]),
+      );
+      renameSync(path.join(nested, from), path.join(nested, to));
+      expect(readdirSync(nested)).toContain(to);
+      expect(await status(record)).toMatchObject({ removable: false });
+      await expect(manager.leftoversPreview(repo, record.path)).rejects.toThrow("另一个 Git 仓库");
+      await survivesCleanup(record, tip);
+      expect(readdirSync(nested)).toContain(to);
+    });
+
     it("does not follow links out of the directory", async () => {
       const { record } = await merged();
       const outside = path.join(root, "outside");
@@ -650,7 +926,7 @@ describe("what cleaning up worktrees must never delete", () => {
       await git(record.path, "commit", "-m", "tracked");
       await git(repo, "merge", "--ff-only", record.branch);
       write(record, "dist/other.js");
-      const unlink = vi.spyOn(userFsPromises, "unlink");
+      const unlink = vi.spyOn(userFs, "unlinkSync");
       await manager.scan();
       expect(existsSync(record.path)).toBe(false);
       expect(unlink.mock.calls.map(([file]) => path.basename(String(file)))).toEqual(["other.js"]);
@@ -886,13 +1162,10 @@ describe("what cleaning up worktrees must never delete", () => {
           if (args[2] === true) armed = true;
           return result;
         });
-        const lstat = userFsPromises.lstat;
-        vi.spyOn(userFsPromises, "lstat").mockImplementation((async (
-          ...args: Parameters<typeof lstat>
-        ) => {
-          const result = await lstat(...args);
-          if (armed && String(args[0]).startsWith(inside) && ++looks === 36)
-            writeFileSync(file, "late\n");
+        const lstat = userFs.lstatSync;
+        vi.spyOn(userFs, "lstatSync").mockImplementation(((...args: Parameters<typeof lstat>) => {
+          const result = lstat(...args);
+          if (armed && ++looks === 36) writeFileSync(file, "late\n");
           return result;
         }) as typeof lstat);
         await expect(
@@ -924,20 +1197,132 @@ describe("what cleaning up worktrees must never delete", () => {
             kind
           ]!,
         );
-        const unlink = userFsPromises.unlink;
-        let deleted = 0;
-        vi.spyOn(userFsPromises, "unlink").mockImplementation(async (file) => {
-          await unlink(file);
-          if (++deleted > 1) return;
-          if (kind === "a repository") mkdirSync(late);
-          else writeFileSync(late, "late\n");
-        });
+        whenDeleting(() =>
+          kind === "a repository" ? mkdirSync(late) : writeFileSync(late, "late\n"),
+        );
         await expect(removeManual(directory, confirmation)).rejects.toThrow("删到一半停下");
         expect(existsSync(late)).toBe(true);
         expect(existsSync(path.join(directory, "first.txt"))).toBe(true);
         expect(await branchExists("fix/by-hand")).toBe(true);
       },
     );
+
+    it.each(["dist", "dist/deep"])(
+      "stays inside the worktree when %s is swapped for a link half way",
+      async (swapped) => {
+        ignore("dist/");
+        const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
+        const outside = path.join(root, "outside");
+        const inside = path.join(directory, "dist/deep");
+        for (const folder of [outside, inside]) mkdirSync(folder, { recursive: true });
+        const names = Array.from({ length: 120 }, (_, index) => `${index}.js`);
+        for (const name of names) {
+          writeFileSync(path.join(inside, name), "built\n");
+          writeFileSync(path.join(outside, name), "keep\n");
+        }
+        mkdirSync(path.join(outside, "deep"));
+        for (const name of names) writeFileSync(path.join(outside, "deep", name), "keep\n");
+        const { confirmation } = await manager.manualPreview(repo, directory);
+        const home = process.cwd();
+        const fired = whenDeleting(() => {
+          renameSync(path.join(directory, swapped), path.join(directory, "moved"));
+          symlinkSync(outside, path.join(directory, swapped));
+        });
+        await expect(removeManual(directory, confirmation)).rejects.toThrow("删到一半停下");
+        expect(fired()).toBe(true);
+        expect(readdirSync(outside)).toHaveLength(121);
+        expect(readdirSync(path.join(outside, "deep"))).toHaveLength(120);
+        expect(existsSync(path.join(directory, "first.txt"))).toBe(true);
+        expect(await branchExists("fix/by-hand")).toBe(true);
+        expect(process.cwd()).toBe(home);
+      },
+    );
+
+    it("stops when the directory it is deleting was moved out and linked back", async () => {
+      ignore("dist/");
+      const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
+      const dist = path.join(directory, "dist");
+      const saved = path.join(root, "saved");
+      mkdirSync(dist);
+      for (let index = 0; index < 4_000; index++) writeFileSync(path.join(dist, `${index}.js`), "");
+      const { confirmation } = await manager.manualPreview(repo, directory);
+      whenDeleting(() => {
+        renameSync(dist, saved);
+        symlinkSync(saved, dist);
+      });
+      await expect(removeManual(directory, confirmation)).rejects.toThrow("删到一半停下");
+      expect(readdirSync(saved).length).toBeGreaterThan(0);
+      expect(existsSync(path.join(directory, "first.txt"))).toBe(true);
+    });
+
+    it.each(["a task", "a room", "turning automatic cleanup off"])(
+      "stops an automatic cleanup when %s gets in while files are being deleted",
+      async (kind) => {
+        ignore("dist/");
+        const record = await create();
+        const tip = await commitFile(record.path, "feature.txt", "done\n");
+        await git(repo, "merge", "--ff-only", record.branch);
+        mkdirSync(path.join(record.path, "dist"));
+        writeFileSync(path.join(record.path, "dist/index.js"), "x\n");
+        manager.setAutoCleanup("general", true);
+        const fired = whenDeleting(() => {
+          if (kind === "a task") active = ["task"];
+          else if (kind === "a room") database.createRoom({ id: "inside", workspace: record.path });
+          else manager.setAutoCleanup("general", false);
+        });
+        await manager.scan();
+        expect(fired()).toBe(true);
+        expect(readFileSync(path.join(record.path, "feature.txt"), "utf8")).toBe("done\n");
+        expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+        // 刚接手它的任务要能照常开工，不能记成清理中断
+        expect(manager.allRecords()).toMatchObject([{ id: record.id, phase: "ready" }]);
+        expect(manager.allRecords()[0]?.pendingRemoval).toBeUndefined();
+        if (kind !== "a task") return;
+        active = [];
+        await manager.scan();
+        expect(existsSync(record.path)).toBe(false);
+      },
+    );
+
+    it.each(["an agent", "a room"])(
+      "stops deleting a worktree Hive did not create when %s moves in",
+      async (kind) => {
+        ignore("dist/");
+        const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
+        mkdirSync(path.join(directory, "dist"));
+        writeFileSync(path.join(directory, "dist/index.js"), "x\n");
+        const { confirmation } = await manager.manualPreview(repo, directory);
+        whenDeleting(() => {
+          if (kind === "an agent") agentDirectories = [directory];
+          else database.createRoom({ id: "inside", workspace: directory });
+        });
+        await expect(removeManual(directory, confirmation)).rejects.toThrow("清理停下了");
+        expect(existsSync(path.join(directory, "first.txt"))).toBe(true);
+        expect(await branchExists("fix/by-hand")).toBe(true);
+      },
+    );
+
+    it("stops discarding when a task starts while files are being deleted", async () => {
+      ignore("dist/");
+      const record = await create();
+      const tip = await commitFile(record.path, "lost.txt", "lost\n");
+      mkdirSync(path.join(record.path, "dist"));
+      writeFileSync(path.join(record.path, "dist/index.js"), "x\n");
+      const preview = await manager.discardPreview(repo, record.path);
+      whenDeleting(() => (active = ["task"]));
+      await expect(
+        manager.discard(repo, {
+          path: record.path,
+          expectedCommit: preview.headCommit,
+          confirmation: preview.confirmation,
+          by: "Alice",
+        }),
+      ).rejects.toThrow("清理停下了");
+      expect(existsSync(path.join(record.path, "lost.txt"))).toBe(true);
+      expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+      expect(manager.allRecords()).toMatchObject([{ id: record.id, phase: "ready" }]);
+      expect(manager.allRecords()[0]?.discardFailed).toBeUndefined();
+    });
 
     it("asks again when a listed file was replaced by one that looks the same", async () => {
       ignore(".env");
@@ -971,26 +1356,19 @@ describe("what cleaning up worktrees must never delete", () => {
         const preview = await manager.manualPreview(repo, directory);
         expect(preview).toMatchObject({ total: 0, commits: [] });
         const drop = () =>
-          worktreeGit(repo, [
-            "-c",
-            "core.filesRefLockTimeout=0",
-            "update-ref",
-            "-d",
-            "refs/heads/temporary",
-          ]);
+          execFileSync(
+            "git",
+            ["-c", "core.filesRefLockTimeout=0", "update-ref", "-d", "refs/heads/temporary"],
+            { cwd: repo, stdio: "pipe" },
+          );
         if (when === "before the final checks") {
           after("manualScope", 2, drop);
           await expect(removeManual(directory, preview.confirmation)).rejects.toThrow("有变化");
           expect(await git(directory, "rev-parse", "HEAD")).toBe(tip);
         } else {
-          const unlink = userFsPromises.unlink;
-          let dropped: number | undefined;
-          vi.spyOn(userFsPromises, "unlink").mockImplementation(async (file) => {
-            dropped ??= (await drop()).code;
-            await unlink(file);
-          });
+          const fired = whenDeleting(() => expect(drop).toThrow());
           await removeManual(directory, preview.confirmation);
-          expect(dropped).not.toBe(0);
+          expect(fired()).toBe(true);
           expect(await git(repo, "rev-parse", "temporary")).toBe(tip);
         }
       },

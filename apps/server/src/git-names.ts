@@ -27,3 +27,11 @@ export function unquoteName(name: string): string {
       code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : (ESCAPES[code] ?? code),
     );
 }
+
+/**
+ * 名字归一到「在磁盘上可能是同一个文件」：macOS、Windows 上 Feat 和 feat 是同一个，组合字符的两种写法也是。
+ * 只用来决定要不要多留一个，宁可多认
+ */
+export function foldName(name: string): string {
+  return name.normalize("NFD").toUpperCase().toLowerCase().normalize("NFC");
+}

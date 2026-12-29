@@ -25,6 +25,7 @@ import {
   type WorktreeUnmatched,
 } from "@superhive/protocol";
 import { HiveDatabase, HiveError } from "./database.js";
+import { foldName } from "./git-names.js";
 import { gitOperationName, slowOps } from "./slow-ops.js";
 import { unmatchedOnTarget } from "./worktree-content.js";
 import { hiddenChanges } from "./worktree-hidden.js";
@@ -507,34 +508,21 @@ async function readRefs(repo: string, patterns: string[]): Promise<Map<string, s
 }
 
 /**
- * 分支名归一到「在磁盘上可能是同一个文件」：macOS、Windows 上 refs/heads/Feat 和 refs/heads/feat 是同一条，
- * 组合字符的两种写法也是。只用来决定要不要多留一条，宁可多认
- */
-function sameRefName(branch: string): string {
-  return branch.normalize("NFD").toUpperCase().toLowerCase().normalize("NFC");
-}
-
-/**
- * 任何清理都不能删的分支：默认分支、main、master，以及牵扯到符号引用的（自己是别名，或者有别名指着它）。
+ * 任何清理都不能删的分支：默认分支、main、master，以及牵扯到符号引用的（自己是别名，或者有别名指着它，标签也算）。
  */
 async function protectedBranches(repo: string, target: string): Promise<ReadonlySet<string>> {
-  const output = await git(repo, [
-    "for-each-ref",
-    "--format=%(symref)%00%(refname)",
-    "refs/heads/",
-    "refs/remotes/",
-  ]);
+  const output = await git(repo, ["for-each-ref", "--format=%(symref)%00%(refname)"]);
   const aliases = output
     .split("\n")
     .filter((line) => line && !line.startsWith("\0"))
     .flatMap((line) => line.split("\0"))
     .map((ref) => ref.replace(/^refs\/(?:heads|remotes\/[^/]+)\//, ""));
-  return new Set([target, "main", "master", ...aliases].map(sameRefName));
+  return new Set([target, "main", "master", ...aliases].map(foldName));
 }
 
 /** 名字里有解不出来的字节时，写回给 git 就成了另一条分支，也不能删 */
 function isProtected(branches: ReadonlySet<string>, branch: string): boolean {
-  return branches.has(sameRefName(branch)) || branch.includes("\uFFFD");
+  return branches.has(foldName(branch)) || branch.includes("\uFFFD");
 }
 
 /**
@@ -542,8 +530,8 @@ function isProtected(branches: ReadonlySet<string>, branch: string): boolean {
  * 或者有另一个名字在磁盘上和它是同一个文件
  */
 async function branchInUse(repo: string, branch: string): Promise<boolean> {
-  const name = sameRefName(branch);
-  const same = (other: string | undefined) => other !== undefined && sameRefName(other) === name;
+  const name = foldName(branch);
+  const same = (other: string | undefined) => other !== undefined && foldName(other) === name;
   if ((await checkouts(repo)).some((item) => same(item.branch))) return true;
   const refs = await readRefs(repo, ["refs/heads/"]);
   const spelled = [...refs.keys()].map((ref) => ref.slice("refs/heads/".length)).filter(same);
@@ -574,20 +562,16 @@ async function mergeTargets(repo: string, target: string): Promise<MergeTarget[]
   return targetsFrom(tips, target);
 }
 
-/** 主分支和核对时一样，一条都没动过 */
-async function sameTargets(repo: string, target: string, known: MergeTarget[]): Promise<boolean> {
-  const current = await mergeTargets(repo, target).catch(() => undefined);
-  return isDeepStrictEqual(current, known);
-}
-
 /**
- * 只验证目标引用，不写入提交。prepare 成功后 Git 会锁住这些引用，直到 abort 或管道关闭。
+ * 锁住目标引用再做事：prepare 成功后 Git 会一直锁着，直到 abort 或管道关闭。
  * 仅在删除前的短窗口持锁。若目标已经移动、被占用或 Git 不支持事务，本次放弃清理。
+ * 给了 branch 时，删这条分支也在同一个事务里：run 里调用 commit 才真的删，主分支动过就删不掉。
  */
 async function withVerifiedTarget<T>(
   record: Pick<ManagedWorktree, "repo" | "path" | "target">,
   targets: MergeTarget[],
-  run: (held: () => boolean) => Promise<T>,
+  run: (held: () => boolean, commit: () => Promise<boolean>) => Promise<T>,
+  branch?: Pick<MergeTarget, "ref" | "commit">,
 ): Promise<T> {
   const unsafe = () =>
     new TargetUnavailable(
@@ -596,7 +580,9 @@ async function withVerifiedTarget<T>(
     );
   if (
     !targets.length ||
-    targets.some(({ ref, commit }) => ref.includes("\0") || !/^[0-9a-f]+$/.test(commit))
+    [...targets, ...(branch ? [branch] : [])].some(
+      ({ ref, commit }) => ref.includes("\0") || !/^[0-9a-f]+$/.test(commit),
+    )
   )
     throw unsafe();
   const child = gitProcess(record.repo, [
@@ -610,34 +596,49 @@ async function withVerifiedTarget<T>(
   const held = () =>
     child.exitCode === null && child.signalCode === null && !child.killed && child.stdin.writable;
   child.stderr.resume();
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const fail = () => reject(unsafe());
-      timer = setTimeout(fail, GIT_TIMEOUT_MS);
-      child.on("error", fail);
-      child.stdin.on("error", fail);
-      child.once("close", fail);
-      let reply = "";
-      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-        reply += chunk;
-        if (reply.length > 1024) fail();
-        else if (/^start: ok\r?\nprepare: ok\r?\n$/.test(reply)) resolve();
-      });
-      child.stdin.write(
-        `start\0${targets.map(({ ref, commit }) => `verify ${ref}\0${commit}\0`).join("")}prepare\0`,
-      );
+  let replies = "";
+  let heard: () => void = () => undefined;
+  let failed = false;
+  const fail = () => {
+    failed = true;
+    heard();
+  };
+  child.on("error", fail);
+  child.stdin.on("error", fail);
+  child.once("close", fail);
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    replies += chunk;
+    if (replies.length > 1024) fail();
+    else heard();
+  });
+  /** 发一串命令，等 Git 逐条答「ok」 */
+  const ask = async (input: string, expected: string[]) => {
+    if (failed || !held()) return false;
+    replies = "";
+    const answer = expected.map((name) => `${name}: ok\n`).join("");
+    const timer = setTimeout(fail, GIT_TIMEOUT_MS);
+    const settled = new Promise<void>((resolve) => {
+      heard = () => {
+        if (failed || replies.replaceAll("\r", "") === answer) resolve();
+      };
     });
+    child.stdin.write(input);
+    await settled;
     clearTimeout(timer);
+    return !failed;
+  };
+  try {
+    const verify = targets.map(({ ref, commit }) => `verify ${ref}\0${commit}\0`).join("");
+    const remove = branch ? `option no-deref\0delete ${branch.ref}\0${branch.commit}\0` : "";
+    if (!(await ask(`start\0${verify}${remove}prepare\0`, ["start", "prepare"]))) throw unsafe();
     // 锁住以后再认一遍：加锁前刚被换成符号引用的，verify 看不出来
     const locked = await readRefs(
       record.repo,
       targets.map(({ ref }) => ref),
     );
     if (!held() || targets.some(({ ref, commit }) => locked.get(ref) !== commit)) throw unsafe();
-    return await run(held);
+    return await run(held, () => ask("commit\0", ["commit"]));
   } finally {
-    clearTimeout(timer);
     child.stdin.end("abort\0");
     const timeout = setTimeout(() => child.kill(), GIT_TIMEOUT_MS);
     await closed;
@@ -713,17 +714,19 @@ export async function worktreeRepository(workspace: string): Promise<Repository>
 /**
  * 删掉分支，前提是它还停在核对过的提交上：比对和删除在同一次引用更新里，中间有新提交就不删。
  * 不用 git branch -d：它只认提交号，变基、squash 合入的，或本机主分支没更新时都会拒绝；调用前已核实内容在主分支上，
- * 或者房主确认过要丢弃。
+ * 或者房主确认过要丢弃。主分支这时要么正锁着，要么用 targets 给出来，和删分支放进同一个事务里核对。
  */
 async function deleteVerifiedBranch(
-  record: Pick<ManagedWorktree, "repo" | "branch" | "target">,
+  record: Pick<ManagedWorktree, "repo" | "path" | "branch" | "target">,
   tip: string,
+  targets?: MergeTarget[],
 ): Promise<{ branchDeleted: boolean; branchError?: string }> {
   const retained = (text?: string) => ({
     branchDeleted: false,
     branchError:
       text ?? zhText(serverText("error.worktree.branchRetained", { branch: record.branch })),
   });
+  const ref = `refs/heads/${record.branch}`;
   try {
     if (isProtected(await protectedBranches(record.repo, record.target), record.branch))
       return retained(
@@ -731,14 +734,10 @@ async function deleteVerifiedBranch(
       );
     // git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个
     if (await branchInUse(record.repo, record.branch)) return retained();
-    const deletion = await worktreeGit(record.repo, [
-      "update-ref",
-      "--no-deref",
-      "-d",
-      `refs/heads/${record.branch}`,
-      tip,
-    ]);
-    if (deletion.code !== 0) return retained();
+    const deleted = targets
+      ? await withVerifiedTarget(record, targets, (_, commit) => commit(), { ref, commit: tip })
+      : (await worktreeGit(record.repo, ["update-ref", "--no-deref", "-d", ref, tip])).code === 0;
+    if (!deleted) return retained();
     // 和 git branch -d 一样，把这条分支的上游配置也清掉；没配置过会报错，不用管
     await worktreeGit(record.repo, [
       "config",
@@ -748,7 +747,46 @@ async function deleteVerifiedBranch(
     ]).catch(() => undefined);
     return { branchDeleted: true };
   } catch (error) {
+    if (error instanceof TargetUnavailable) return retained();
     return retained(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * 取一次远端主分支。先取到只有这里用的临时引用，再换到 ref 上：取要好几秒，直接往 ref 里取的话，
+ * 它这期间被改成指向本机分支的符号引用，就会盖掉那条分支。
+ */
+async function fetchTarget(repo: string, branch: string, ref: string): Promise<boolean> {
+  const temporary = `refs/superhive/fetched/${randomUUID()}`;
+  try {
+    const { code } = await worktreeGit(repo, [
+      // 新版 Git 会顺手改 origin/HEAD，那会换掉默认分支
+      "-c",
+      "remote.origin.followRemoteHEAD=never",
+      "fetch",
+      // 不套用仓库里配置的映射：有人把 main 映射到了本机分支，取一次就会盖掉它
+      "--refmap=",
+      "--no-prune",
+      "--quiet",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-auto-gc",
+      "--no-write-fetch-head",
+      "origin",
+      `+refs/heads/${branch}:${temporary}`,
+    ]);
+    if (code !== 0) return false;
+    const refs = await readRefs(repo, [ref, temporary]);
+    const [known, fetched] = [refs.get(ref), refs.get(temporary)];
+    if (!known || !fetched) return false;
+    if (known === fetched) return true;
+    // --no-deref：就算刚刚又变成了符号引用，换掉的也是它自己，不是它指着的分支
+    const update = ["update-ref", "--no-deref", "-m", "fetch origin", ref, fetched, known];
+    return (await worktreeGit(repo, update)).code === 0;
+  } catch {
+    return false;
+  } finally {
+    await worktreeGit(repo, ["update-ref", "--no-deref", "-d", temporary]).catch(() => undefined);
   }
 }
 
@@ -810,6 +848,16 @@ function interruptedRemoval(record: ManagedWorktree, headCommit: string) {
     pending.headCommit === headCommit
     ? pending
     : undefined;
+}
+
+/** 忽略文件删完了，目录却又被用上，或者主分支、登记、清理设置有变化：目录和分支都留着 */
+class RemovalInterrupted extends HiveError {}
+
+function removalInterrupted(directory: string) {
+  return new RemovalInterrupted(
+    "WORKTREE_UNSAFE",
+    serverText("error.worktree.removalInterrupted", { path: directory }),
+  );
 }
 
 function reviewLegacy(record: ManagedWorktree) {
@@ -1609,7 +1657,7 @@ export class WorktreeManager {
           listed.some(
             (entry) =>
               entry.path === record.path ||
-              (entry.branch && sameRefName(entry.branch) === sameRefName(record.branch)),
+              (entry.branch && foldName(entry.branch) === foldName(record.branch)),
           )
         )
           return false;
@@ -3045,9 +3093,9 @@ export class WorktreeManager {
       matches: (branch: string, tip: string) =>
         entries.includes(`# branch.head ${branch}`) && entries.includes(`# branch.oid ${tip}`),
       settled,
-      /** 逐个删掉忽略文件，再看一遍：应该一个都不剩，别的和核对时一样。不一样就抛 UnexpectedFile */
-      removeIgnored: async (reviewed: ReviewedFiles) => {
-        await removeIgnored(directory, ignored, reviewed, main);
+      removeIgnored: (reviewed: ReviewedFiles) => removeIgnored(directory, ignored, reviewed, main),
+      /** 忽略文件删完以后再看一遍：应该一个都不剩，别的和核对时一样。不一样就抛 UnexpectedFile */
+      cleared: async () => {
         const left = await look();
         const kept = entries.filter((entry) => !isIgnored(entry));
         if (isDeepStrictEqual(left, { ...snapshot, entries: kept })) return;
@@ -3060,16 +3108,22 @@ export class WorktreeManager {
 
   /**
    * 删掉整个目录，之前的核对都要已经通过。git 只拦没提交的改动和未跟踪的文件，忽略文件会不声不响地带走，
-   * 所以先自己逐个认、逐个删，剩下的交给 git worktree remove。不加 --force：这时冒出改动，git 会拒绝
+   * 所以先自己逐个认、逐个删，剩下的交给 git worktree remove。不加 --force：这时冒出改动，git 会拒绝。
+   *
+   * 逐个删可能要好几秒，这期间目录可能又被用上。所以删完再核对一次能不能清：ready 先做要等的检查，
+   * 再返回最后同步比一遍的那一步，紧接着就动手。不能清了要自己抛错；这时目录和分支都还在
    */
   private async removeCheckout(
     repo: string,
     directory: string,
     changes: Awaited<ReturnType<WorktreeManager["changes"]>>,
     reviewed: ReviewedFiles = new Map(),
+    ready: () => Promise<() => void>,
   ): Promise<void> {
     try {
       await changes.removeIgnored(reviewed);
+      const [confirm] = await Promise.all([ready(), changes.cleared()]);
+      confirm();
     } catch (error) {
       if (!(error instanceof UnexpectedFile)) throw error;
       throw new HiveError(
@@ -3336,7 +3390,7 @@ export class WorktreeManager {
           const elsewhere = (await checkouts(record.repo)).some(
             (item) =>
               item.branch &&
-              sameRefName(item.branch) === sameRefName(record.branch) &&
+              foldName(item.branch) === foldName(record.branch) &&
               item.path !== record.path,
           );
           if (elsewhere || !(await branchExists(record.repo, record.branch)))
@@ -3352,7 +3406,7 @@ export class WorktreeManager {
           await validateBranch(record.repo, branch);
           await this.refuseProtected(repository, branch);
           const taken = this.records(record.repo).some(
-            (item) => item.id !== record.id && sameRefName(item.branch) === sameRefName(branch),
+            (item) => item.id !== record.id && foldName(item.branch) === foldName(branch),
           );
           if (taken)
             throw new HiveError(
@@ -3490,6 +3544,13 @@ export class WorktreeManager {
         const { status: merge, evidence } = await this.merged(record, tip, targets);
         if (!merge.merged || !evidence) throw unsafe();
         const paths = input.automatic ? await this.workspacePaths() : undefined;
+        const occupied = () =>
+          this.dependencyJobs.has(record.id) || this.options.activeInvocations(record).length !== 0;
+        /** 登记、批次和自动清理的条件还都成立。都是同步的，放在动手前最后一步 */
+        const allowed = (current = paths) =>
+          this.stillRegistered(record) &&
+          (!input.batchId || !!this.cleanupBatch(input.batchId)) &&
+          (!current || this.canAutoRemove(record, tip, current));
         // 在申请目标锁前先确认文件状态，避免让耗时的合入计算、工作区解析阻塞主仓写入。
         // 申请期间也可能出现 .env 等 Git 默认可删的文件，拿到锁后连同当前登记再查一遍。
         const recheck = async (final = false) => {
@@ -3511,19 +3572,14 @@ export class WorktreeManager {
           // 逐个核对文件可能要好几秒，动手前最后再看一眼。之后到 git worktree remove 之间不再等别的
           if (final && !(await this.settled(record, gitDir, changes, input.legacyCheckout)))
             throw unsafe();
-          const occupied =
-            this.dependencyJobs.has(record.id) ||
-            this.options.activeInvocations(record).length !== 0;
-          if (occupied && automaticBatch) throw new CleanupDeferred();
+          if (occupied() && automaticBatch) throw new CleanupDeferred();
           if (
             changes.dirty ||
             changes.untracked ||
             !changes.matches(record.branch, tip) ||
             (changes.ignoredFiles.length && !kept) ||
-            !this.stillRegistered(record) ||
-            (input.batchId && !this.cleanupBatch(input.batchId)) ||
-            occupied ||
-            (paths && !this.canAutoRemove(record, tip, paths))
+            occupied() ||
+            !allowed()
           )
             throw unsafe();
           return { changes, kept };
@@ -3548,6 +3604,18 @@ export class WorktreeManager {
             if (changes.missingTracked.length || !held()) throw unsafe();
           }
           leftovers = kept?.leftovers;
+          const interrupted = () =>
+            automaticBatch && occupied() ? new CleanupDeferred() : removalInterrupted(record.path);
+          const ready = async () => {
+            const [same, current] = await Promise.all([
+              this.sameCheckout(record, gitDir, input.legacyCheckout),
+              paths && this.workspacePaths(),
+            ]);
+            return () => {
+              if (!same || occupied() || !allowed(current) || !held()) throw interrupted();
+            };
+          };
+          const { phase } = record;
           // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
           delete record.discardFailed;
           record.pendingRemoval =
@@ -3564,12 +3632,9 @@ export class WorktreeManager {
           record.phase = "removing";
           this.save(record);
           try {
-            await this.removeCheckout(record.repo, record.path, changes, kept?.reviewed);
+            await this.removeCheckout(record.repo, record.path, changes, kept?.reviewed, ready);
           } catch (error) {
-            if (this.stillRegistered(record)) {
-              record.phase = "error";
-              this.save(record);
-            }
+            if (this.stillRegistered(record)) this.stopRemoval(record, phase, error);
             throw error;
           }
           if (input.deleteBranch === false) return { removed: true as const, branchDeleted: false };
@@ -3583,14 +3648,9 @@ export class WorktreeManager {
                 }),
           };
         });
-        // reftable 持锁时不能删任何分支。放开后确认主分支没动过，再删一次。
-        if (
-          input.deleteBranch !== false &&
-          !result.branchDeleted &&
-          this.stillRegistered(record) &&
-          (await commit(record.repo, evidence.ref).catch(() => undefined)) === evidence.commit
-        )
-          result = { removed: true, ...(await deleteVerifiedBranch(record, tip)) };
+        // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过。
+        if (input.deleteBranch !== false && !result.branchDeleted && this.stillRegistered(record))
+          result = { removed: true, ...(await deleteVerifiedBranch(record, tip, [evidence])) };
         if (this.stillRegistered(record)) this.finishRemoval(record, false, result);
         // 提交号不在主分支上的分支删了就只能靠提交号找回；残留文件删了找不回来。两种都留个底
         if (leftovers || (result.branchDeleted && merge.mergeMethod !== "ancestor"))
@@ -3777,12 +3837,45 @@ export class WorktreeManager {
     changes: { settled: () => Promise<boolean> },
     legacyCheckout: string | undefined,
   ): Promise<boolean> {
-    const [same, marker, operation] = await Promise.all([
+    const [files, checkout] = await Promise.all([
       changes.settled(),
+      this.sameCheckout(record, gitDir, legacyCheckout),
+    ]);
+    return files && checkout;
+  }
+
+  /** 还是核对过的那个目录，也没有变基、合并做到一半 */
+  private async sameCheckout(
+    record: ManagedWorktree,
+    gitDir: string,
+    legacyCheckout: string | undefined,
+  ): Promise<boolean> {
+    const [marker, operation] = await Promise.all([
       this.checkoutMarker(record, gitDir),
       gitOperation(gitDir),
     ]);
-    return same && marker === legacyCheckout && !operation;
+    return marker === legacyCheckout && !operation;
+  }
+
+  /**
+   * 清理停下来了，记下现在的状态。只删了忽略文件、还没动目录就被别的事打断的，目录照样能用，恢复成原样，
+   * 不然刚接手它的任务开不了工；其余的记成清理中断
+   */
+  private stopRemoval(
+    record: ManagedWorktree,
+    phase: ManagedWorktree["phase"],
+    error: unknown,
+    discarding = false,
+  ): void {
+    const interrupted = error instanceof CleanupDeferred || error instanceof RemovalInterrupted;
+    if (interrupted && phase === "ready") {
+      record.phase = "ready";
+      delete record.pendingRemoval;
+    } else {
+      record.phase = "error";
+      if (discarding) record.discardFailed = true;
+    }
+    this.save(record);
   }
 
   /**
@@ -3904,9 +3997,9 @@ export class WorktreeManager {
         if (changes.dirty || changes.untracked || !changes.matches(record.branch, tip) || !idle())
           throw unsafe();
         await refuseSubmodules(record, gitDir);
-        const deleteBranch = async () =>
+        const deleteBranch = async (unlocked?: MergeTarget[]) =>
           this.stillRegistered(record)
-            ? deleteVerifiedBranch(record, tip)
+            ? deleteVerifiedBranch(record, tip, unlocked)
             : {
                 branchDeleted: false,
                 branchError: zhText(serverText("error.worktree.identity", { path: record.path })),
@@ -3919,19 +4012,22 @@ export class WorktreeManager {
             if (!(await this.settled(record, gitDir, changes, input.legacyCheckout)) || !idle())
               throw unsafe();
             if (!held()) throw changed();
+            const ready = async () => {
+              const same = await this.sameCheckout(record, gitDir, input.legacyCheckout);
+              return () => {
+                if (!same || !idle() || !held()) throw removalInterrupted(record.path);
+              };
+            };
+            const { phase } = record;
             delete record.pendingRemoval;
             delete record.discardFailed;
             record.discardRevision = randomUUID();
             record.phase = "removing";
             this.save(record);
             try {
-              await this.removeCheckout(record.repo, record.path, changes, kept?.reviewed);
+              await this.removeCheckout(record.repo, record.path, changes, kept?.reviewed, ready);
             } catch (error) {
-              if (this.stillRegistered(record)) {
-                record.phase = "error";
-                record.discardFailed = true;
-                this.save(record);
-              }
+              if (this.stillRegistered(record)) this.stopRemoval(record, phase, error, true);
               throw error;
             }
             return held() ? deleteBranch() : { branchDeleted: false };
@@ -3939,9 +4035,8 @@ export class WorktreeManager {
         ).catch((error: unknown) => {
           throw error instanceof TargetUnavailable ? changed() : error;
         });
-        // reftable 持锁时不能删任何分支。放开后确认主分支没动过，再删一次。
-        if (!branchDeleted && (await sameTargets(record.repo, record.target, targets)))
-          ({ branchDeleted, branchError } = await deleteBranch());
+        // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过。
+        if (!branchDeleted) ({ branchDeleted, branchError } = await deleteBranch(targets));
         branchError ??= branchDeleted
           ? undefined
           : zhText(serverText("error.worktree.branchRetained", { branch: record.branch }));
@@ -3991,33 +4086,13 @@ export class WorktreeManager {
     if (!state) this.remotes.set(repository.commonDir, (state = {}));
     if (refresh && !this.options.readOnly && !this.closed) {
       const current = state;
-      current.running ??= worktreeGit(repository.repo, [
-        // 新版 Git 会顺手改 origin/HEAD，那会换掉默认分支
-        "-c",
-        "remote.origin.followRemoteHEAD=never",
-        "fetch",
-        // 不套用仓库里配置的映射：有人把 main 映射到了本机分支，取一次就会盖掉它
-        "--refmap=",
-        "--no-prune",
-        "--quiet",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--no-auto-gc",
-        "--no-write-fetch-head",
-        "origin",
-        `+refs/heads/${repository.target}:${ref}`,
-      ])
-        .then(
-          ({ code }) => code === 0,
-          () => false,
-        )
-        .then((ok) => {
-          delete current.running;
-          if (ok) {
-            current.checkedAt = new Date().toISOString();
-            delete current.failed;
-          } else current.failed = true;
-        });
+      current.running ??= fetchTarget(repository.repo, repository.target, ref).then((ok) => {
+        delete current.running;
+        if (ok) {
+          current.checkedAt = new Date().toISOString();
+          delete current.failed;
+        } else current.failed = true;
+      });
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([
         current.running,
@@ -4088,14 +4163,14 @@ export class WorktreeManager {
     );
     const records = this.records(repository.repo);
     const paths = new Set(records.map((record) => record.path));
-    const branches = new Set(records.map((record) => sameRefName(record.branch)));
+    const branches = new Set(records.map((record) => foldName(record.branch)));
     const ids = new Set(this.allRecords().map((record) => record.id));
     return present.flatMap(({ item, real, id }) =>
       real &&
       !paths.has(real) &&
       !paths.has(item.path) &&
       !(id && ids.has(id)) &&
-      !(item.branch && branches.has(sameRefName(item.branch)))
+      !(item.branch && branches.has(foldName(item.branch)))
         ? // 有 Hive 的标记却不在这里的登记里：可能是另一个 Hive 建的，占用情况这边看不到
           [{ ...item, ...(id ? { otherHive: true as const } : {}) }]
         : [],
@@ -4270,6 +4345,7 @@ export class WorktreeManager {
           directory,
           instance,
           item.branch ?? null,
+          item.otherHive ?? null,
           branchKept,
           head,
           merge.merged,
@@ -4316,28 +4392,29 @@ export class WorktreeManager {
     return found.find(({ ref }) => ref.startsWith("refs/remotes/")) ?? found[0];
   }
 
-  /** 动手删之前的最后一眼，见 settled()。占用最后同步再比一次：设置刚改过的也算 */
-  private async manualSettled(
+  /**
+   * 还是核对过的那个目录、那个提交，也没有别人在用。要等的先查，返回最后同步比一次的那一步：
+   * 设置刚改过的也算有变化
+   */
+  private async manualUnchanged(
     repository: Repository,
-    { item, head, instance, changes }: Awaited<ReturnType<WorktreeManager["manualScope"]>>,
-  ): Promise<boolean> {
+    { item, instance }: Awaited<ReturnType<WorktreeManager["manualScope"]>>,
+  ): Promise<() => boolean> {
     const configured = this.configuredDirectories();
-    const [same, listed, identity, occupied] = await Promise.all([
-      changes.settled(),
+    const [listed, identity, occupied] = await Promise.all([
       this.manualCheckouts(repository),
       this.manualIdentity(repository, item.path),
       this.occupiedDirectories(configured),
     ]);
-    const current = listed.find((entry) => entry.path === item.path);
-    return (
-      same &&
-      isDeepStrictEqual(current, item) &&
-      current?.head === head &&
+    const same =
+      isDeepStrictEqual(
+        listed.find((entry) => entry.path === item.path),
+        item,
+      ) &&
       identity.instance === instance &&
       !identity.operation &&
-      !occupied.some((entry) => containsWorkspace(item.path, entry)) &&
-      isDeepStrictEqual(this.configuredDirectories(), configured)
-    );
+      !occupied.some((entry) => containsWorkspace(item.path, entry));
+    return () => same && isDeepStrictEqual(this.configuredDirectories(), configured);
   }
 
   async manualPreview(workspace: string, directory: string): Promise<ManualWorktreePreview> {
@@ -4379,18 +4456,27 @@ export class WorktreeManager {
       const { targets, holder } = scope;
       const locks = holder ? [...targets, holder] : targets;
       const record = { repo: repository.repo, path: input.path, target: repository.target };
-      const target = repository.target;
       const removed = await withVerifiedTarget(record, locks, async (held) => {
         // 主分支锁住了，合入情况不会再变；目录、提交、文件和占用可能在核对期间变过，最后再看一眼
-        if (!(await this.manualSettled(repository, scope)) || !held()) throw changed();
-        await this.removeCheckout(repository.repo, input.path, scope.changes, scope.reviewed);
+        const [unchanged, settled] = await Promise.all([
+          this.manualUnchanged(repository, scope),
+          scope.changes.settled(),
+        ]);
+        if (!settled || !unchanged() || !held()) throw changed();
+        const { changes, reviewed } = scope;
+        await this.removeCheckout(repository.repo, input.path, changes, reviewed, async () => {
+          const still = await this.manualUnchanged(repository, scope);
+          return () => {
+            if (!still() || !held()) throw removalInterrupted(input.path);
+          };
+        });
         this.manualCache.delete(input.path);
         const branch = scope.branchKept ? undefined : scope.item.branch;
         return {
           branch,
           result:
             branch && held()
-              ? await deleteVerifiedBranch({ repo: repository.repo, branch, target }, scope.head)
+              ? await deleteVerifiedBranch({ ...record, branch }, scope.head)
               : { branchDeleted: false },
         };
       }).catch((error: unknown) => {
@@ -4398,13 +4484,9 @@ export class WorktreeManager {
       });
       const { branch } = removed;
       let result: { branchDeleted: boolean; branchError?: string } = removed.result;
-      // reftable 持锁时不能删任何分支。放开后确认主分支没动过，再删一次
-      if (
-        branch &&
-        !result.branchDeleted &&
-        (await sameTargets(repository.repo, repository.target, targets))
-      )
-        result = await deleteVerifiedBranch({ repo: repository.repo, branch, target }, scope.head);
+      // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过
+      if (branch && !result.branchDeleted)
+        result = await deleteVerifiedBranch({ ...record, branch }, scope.head, targets);
       this.options.audit?.(
         zhText(
           serverText("worktree.manualRemoved", {

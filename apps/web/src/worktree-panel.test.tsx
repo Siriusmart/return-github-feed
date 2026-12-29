@@ -484,14 +484,17 @@ describe("WorktreePanel", () => {
       expect(screen.getAllByRole("button", { name: /^查看并删除 / })).toHaveLength(2);
     });
 
-    it("leaves out a selected one whose preview is no longer merged", async () => {
+    it.each([
+      ["is no longer merged", { merged: false }],
+      ["shows another Hive's marker", { otherHive: true as const }],
+    ])("leaves out a selected one whose preview %s", async (_, change) => {
       const client = api();
       let rows = [manual("one"), manual("two")];
       client.manualWorktrees.mockImplementation(async () => rows);
       client.manualWorktreePreview.mockImplementation(async (_roomId, path) => {
-        // 列表还是旧的，取预览时才发现有了新提交
-        rows = [manual("one"), manual("two", { merged: false })];
-        return { ...manualPreview(path), merged: path.endsWith("one") };
+        // 列表还是旧的，取预览时才发现变了
+        rows = [manual("one"), manual("two", change)];
+        return { ...manualPreview(path), ...(path.endsWith("two") ? change : {}) };
       });
       render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
       fireEvent.click(await screen.findByText("选择已合入的（2）"));

@@ -93,7 +93,7 @@ export function ManualWorktrees({
       const next: ManualWorktreePreview[] = [];
       for (const path of paths) next.push(await manualWorktreePreview(roomId, path));
       if (current !== request.current) return;
-      const kept = batch ? next.filter((item) => item.merged) : next;
+      const kept = batch ? next.filter((item) => item.merged && !item.otherHive) : next;
       const skipped = next.filter((item) => !kept.includes(item));
       // 单独点开的不算进多选，取消后也不会混进下一批
       setSelected(batch ? kept.map((item) => item.path) : []);
@@ -101,7 +101,7 @@ export function ManualWorktrees({
       if (skipped.length) {
         await reload(true);
         setError(
-          t("这些目录现在有没合入的提交，没放进这一批。要删就单独点「查看并删除」：{0}", {
+          t("这些目录现在不能一起删，没放进这一批。要删就单独点「查看并删除」：{0}", {
             0: skipped.map((item) => item.path).join(t("、")),
           }),
         );
@@ -242,7 +242,7 @@ export function ManualWorktrees({
                 {!preview.branch
                   ? t("只删目录，它不在任何分支上。")
                   : preview.branchKept
-                    ? t("只删目录，分支 {0} 会留着：它是主分支，或者和别的分支名是同一条。", {
+                    ? t("只删目录，分支 {0} 会留着：它是主分支，或者有别名指着它。", {
                         0: preview.branch,
                       })
                     : t("目录和分支 {0} 一起删掉。", { 0: preview.branch })}

@@ -1,4 +1,4 @@
-import * as nodeFs from "node:fs";
+import nodeFs from "node:fs";
 import { createRequire } from "node:module";
 
 type Fs = typeof nodeFs;

@@ -1,9 +1,11 @@
-import type { BigIntStats, Dirent } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { WorktreeLeftovers } from "@superhive/protocol";
+import { foldName } from "./git-names.js";
 import { isSensitivePath } from "./workspace-files.js";
-import { userFsPromises } from "./user-fs.js";
+import { userFs, userFsPromises } from "./user-fs.js";
 
 /** 清单和本地配置各最多列几条；其余只给数量 */
 const LIST_LIMIT = 50;
@@ -61,7 +63,9 @@ const LOCAL_ONLY = [
   /\.local(\.[^.]+)?$/i,
   /^local\.(properties|settings\.json|ya?ml|toml)$/i,
   /^\.(envrc|dev\.vars)(\..+)?$/i,
-  /\.(db|sqlite3?)$/i,
+  /\.(db3?|s3db|sqlite[23]?|duckdb)(\.wal)?$/i,
+  // 数据库刚写进去的内容先放在旁边这几个文件里，数据库自己叫什么、变没变都看不出来
+  /-(wal|shm|journal)$/i,
 ];
 
 export function isLocalOnly(relative: string): boolean {
@@ -69,17 +73,32 @@ export function isLocalOnly(relative: string): boolean {
   return isSensitivePath(relative) || LOCAL_ONLY.some((pattern) => pattern.test(name));
 }
 
-/** 源码里的 secrets.ts 编译出来就叫 secrets.js，不是密钥。.env.js、config.local.js 这类照样算本地配置 */
 const COMPILED_SECRETS = /^secrets?\.(d\.)?[cm]?[jt]sx?(\.map)?$/i;
 
+/**
+ * 依赖和构建产物里，按名字看能重新生成的。源码里的 secrets.ts 编译出来就叫 secrets.js，不是密钥；
+ * .env.js、config.local.js 这类，还有放在 .ssh 这种目录里的，照样算本地配置
+ */
+function regenerable(relative: string): boolean {
+  const { dir, base } = path.posix.parse(relative);
+  return (
+    !isLocalOnly(relative) || (COMPILED_SECRETS.test(base) && !isSensitivePath(`${dir}/index.js`))
+  );
+}
+
+/** 截图目录里可以随目录一起删的：图片、录屏，但名字或所在目录像密钥、本地配置的不算 */
+const disposableScreenshot = (relative: string) =>
+  screenshotArtifact(path.posix.basename(relative)) && !isLocalOnly(relative);
+
 const REPOSITORY_NAMES = new Set([".git", ".hg", ".jj", ".svn"]);
+/** macOS、Windows 上 .Git 和 .git 是同一个文件，Git 照样认 */
+const isRepositoryName = (name: string) => REPOSITORY_NAMES.has(foldName(name));
 
 /** 这个目录是另一个仓库：有自己的 .git，或者本身就是裸仓库 */
 function isRepository(names: string[]): boolean {
-  return (
-    names.some((name) => REPOSITORY_NAMES.has(name)) ||
-    ["HEAD", "objects", "refs"].every((name) => names.includes(name))
-  );
+  if (names.some(isRepositoryName)) return true;
+  const folded = new Set(names.map(foldName));
+  return ["head", "objects", "refs"].every((name) => folded.has(name));
 }
 
 /** 一个文件现在的样子。换成同名、同大小、同修改时间的另一个文件，inode 或 ctime 也会不一样 */
@@ -92,10 +111,23 @@ const gone = (error: NodeJS.ErrnoException) => error.code === "ENOENT";
 /** 主工作区在哪。很少用得上，用到才去问 git */
 export type Main = () => Promise<string>;
 
-/** 主工作区同一个位置有一模一样的一份：依赖包自带的文件，删了也还有 */
-async function sameInMain(checkout: string, main: Main, relative: string): Promise<boolean> {
+/**
+ * 主工作区同一个位置有一模一样的一份：依赖包自带的文件，删了也还有。那一份得实实在在放在主工作区里：
+ * 中间隔着软链的，可能指回来就是要删的这一份
+ */
+async function keptInMain(checkout: string, main: Main, relative: string): Promise<boolean> {
   try {
-    const files = [path.join(checkout, relative), path.join(await main(), relative)];
+    const [root, removed] = await Promise.all([
+      userFsPromises.realpath(await main()),
+      userFsPromises.realpath(checkout),
+    ]);
+    const copy = path.join(root, relative);
+    if (
+      (await userFsPromises.realpath(copy)) !== copy ||
+      (copy + path.sep).startsWith(removed + path.sep)
+    )
+      return false;
+    const files = [path.join(checkout, relative), copy];
     const [own, other] = await Promise.all(files.map((file) => userFsPromises.lstat(file)));
     if (!own!.isFile() || !other!.isFile() || own!.size !== other!.size) return false;
     if (own!.size > SAME_FILE_LIMIT) return false;
@@ -108,8 +140,8 @@ async function sameInMain(checkout: string, main: Main, relative: string): Promi
 
 /** 依赖和构建产物里，删了找不回来的文件 */
 async function precious(checkout: string, relative: string, main: Main): Promise<boolean> {
-  if (!isLocalOnly(relative) || COMPILED_SECRETS.test(path.posix.basename(relative))) return false;
-  return !(inDependencies(relative) && (await sameInMain(checkout, main, relative)));
+  if (regenerable(relative)) return false;
+  return !(inDependencies(relative) && (await keptInMain(checkout, main, relative)));
 }
 
 /**
@@ -185,7 +217,7 @@ async function screenshotBlockers(checkout: string): Promise<string[]> {
       const child = `${relative}${entry.name}`;
       if (entry.isDirectory()) {
         if (!(await walk(`${child}/`))) return false;
-      } else if (!entry.isFile() || !screenshotArtifact(entry.name)) blockers.push(child);
+      } else if (!entry.isFile() || !disposableScreenshot(child)) blockers.push(child);
     }
     return true;
   };
@@ -263,7 +295,7 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
         }),
       );
       for (const { relative, info, children } of found) {
-        if (REPOSITORY_NAMES.has(path.posix.basename(relative)))
+        if (isRepositoryName(path.posix.basename(relative)))
           return { ok: false, reason: "repository", path: path.posix.dirname(relative) };
         if (children) {
           if (isRepository(children)) return { ok: false, reason: "repository", path: relative };
@@ -308,39 +340,213 @@ export class UnexpectedFile extends Error {
 
 /** 目录删空的时候又冒出能重新生成的文件（还在打包），再删几遍 */
 const EMPTY_ATTEMPTS = 3;
+/** 一口气最多删多久就让一让：删文件是同步的，别的请求要等它 */
+const SLICE_MS = 8;
 
-/** 最多同时跑几个，出过错以后就不再开始新的 */
-function limited(limit: number) {
-  const waiting: Array<() => void> = [];
-  let running = 0;
-  let failure: unknown;
-  return async <T>(work: () => Promise<T>): Promise<T> => {
-    if (running >= limit) await new Promise<void>((resolve) => waiting.push(resolve));
-    running++;
-    try {
-      if (failure) throw failure;
-      return await work();
-    } catch (error) {
-      failure ??= error;
-      throw error;
-    } finally {
-      running--;
-      waiting.shift()?.();
+/** 任务目录里的一个目录，和看到它时的身份 */
+type Place = { relative: string; dev: bigint; ino: bigint };
+/** 依赖、构建产物和截图按名字认；其余只删房主看过、样子没变的 */
+type Rule = "generated" | "screenshots" | "reviewed";
+/** 中间可以停下来让一让的一段活；要等的（读主工作区那一份）交出去等 */
+type Work<T = void> = Generator<Promise<boolean> | undefined, T, boolean | undefined>;
+
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
+
+/**
+ * 在任务目录里删东西。按完整路径删的话，路径中间哪一层随时可能被换成软链（打包时常把 dist 整个换掉），
+ * 删掉的就是别处的文件。所以先把进程的工作目录切进要删的那一层，确认还是当初看到的那个目录，再只用文件名操作：
+ * 这时外面怎么改名、换软链，动的都还是它。工作目录是整个进程共用的，因此进去以后全是同步操作，出来之前切回去。
+ *
+ * Windows 上工作目录的路径不能太长，那里改成每动一个文件之前确认一遍所在的目录。
+ */
+class Remover {
+  private readonly root: Place;
+  /** 任务目录真正的位置，软链都解开以后的 */
+  private base: string | undefined;
+  /** 现在在哪个目录里，已经确认过 */
+  private here: Place | undefined;
+  private left = false;
+
+  constructor(
+    private readonly checkout: string,
+    private readonly reviewed: ReviewedFiles,
+    private readonly main: Main,
+  ) {
+    const { dev, ino } = userFs.statSync(checkout, { bigint: true });
+    this.root = { relative: "", dev, ino };
+  }
+
+  async run(work: Work): Promise<void> {
+    let answer: boolean | undefined;
+    for (;;) {
+      const until = performance.now() + SLICE_MS;
+      let step: IteratorResult<Promise<boolean> | undefined, void>;
+      const home = workingDirectory();
+      try {
+        do {
+          step = work.next(answer);
+          answer = undefined;
+        } while (!step.done && !step.value && performance.now() < until);
+      } finally {
+        this.here = undefined;
+        if (this.left) returnTo(home ?? path.parse(this.checkout).root);
+        this.left = false;
+      }
+      if (step.done) return;
+      answer = await (step.value ?? setImmediate(undefined));
     }
-  };
+  }
+
+  *remove(entry: string, rule: Rule): Work {
+    let parent = this.root;
+    const parts = entry.replace(/\/$/, "").split("/");
+    const name = parts.pop()!;
+    for (const part of parts) {
+      const next = this.directory(parent, part);
+      if (!next) return;
+      parent = next;
+    }
+    if (entry.endsWith("/")) yield* this.removeDirectory(parent, name, rule);
+    else yield* this.removeFile(parent, name, rule);
+  }
+
+  private *removeDirectory(parent: Place, name: string, rule: Rule): Work {
+    for (let attempt = 0; attempt < EMPTY_ATTEMPTS; attempt++) {
+      const directory = this.directory(parent, name);
+      if (!directory) return;
+      yield* this.empty(directory, rule);
+      if (!this.enter(parent)) return;
+      try {
+        // 只删得掉空目录：列完以后又冒出来的会留在里面，再来一遍就看得到
+        return userFs.rmdirSync(this.at(name));
+      } catch (error) {
+        const code = codeOf(error);
+        if (code === "ENOENT") return;
+        if (code === "ENOTDIR") throw new UnexpectedFile(directory.relative);
+        if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+      }
+    }
+    throw new UnexpectedFile(`${join(parent, name)}/`);
+  }
+
+  private *empty(directory: Place, rule: Rule): Work {
+    if (!this.enter(directory)) return;
+    const children = userFs.readdirSync(this.at("."), { withFileTypes: true });
+    if (isRepository(children.map((child) => child.name)))
+      throw new UnexpectedFile(`${directory.relative}/`);
+    for (const child of children) {
+      yield;
+      if (child.isDirectory()) yield* this.removeDirectory(directory, child.name, rule);
+      else yield* this.removeFile(directory, child.name, rule);
+    }
+  }
+
+  private *removeFile(parent: Place, name: string, rule: Rule): Work {
+    const relative = join(parent, name);
+    const looks = this.look(parent, name);
+    if (!looks) return;
+    if (looks.isDirectory()) throw new UnexpectedFile(relative);
+    const byName =
+      SCREENSHOT_NOISE.has(name) ||
+      (rule === "generated" && regenerable(relative)) ||
+      (rule === "screenshots" && looks.isFile() && disposableScreenshot(relative));
+    const stamp = stampOf(looks);
+    if (!byName && this.reviewed.get(relative) !== stamp) {
+      const copied =
+        rule === "generated" &&
+        inDependencies(relative) &&
+        (yield keptInMain(this.checkout, this.main, relative));
+      // 等的时候可能又变了，那就不是刚才比过的那一份
+      const now = copied && this.look(parent, name);
+      if (!now || stampOf(now) !== stamp) throw new UnexpectedFile(relative);
+    }
+    const file = this.at(name);
+    try {
+      userFs.unlinkSync(file);
+    } catch (error) {
+      if (codeOf(error) === "ENOENT") return;
+      // Windows 删不掉只读文件，目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身
+      if (process.platform !== "win32" || codeOf(error) !== "EPERM") throw error;
+      if (looks.isSymbolicLink()) return userFs.rmdirSync(file);
+      userFs.chmodSync(file, 0o666);
+      userFs.unlinkSync(file);
+    }
+  }
+
+  /** 里面的一个目录。换成了软链的话，里面就是别处的东西 */
+  private directory(parent: Place, name: string): Place | undefined {
+    const info = this.look(parent, name);
+    if (!info) return undefined;
+    const relative = join(parent, name);
+    if (!info.isDirectory()) throw new UnexpectedFile(relative);
+    return { relative, dev: info.dev, ino: info.ino };
+  }
+
+  private look(parent: Place, name: string): BigIntStats | undefined {
+    if (!this.enter(parent)) return undefined;
+    return userFs.lstatSync(this.at(name), { bigint: true, throwIfNoEntry: false });
+  }
+
+  /**
+   * 走进这个目录。已经没了返回 false；同一个路径上换成了别的目录就停下。还是那个目录，但被挪到外面、
+   * 再用软链指回来的，也停下：那是有人要留着它
+   */
+  private enter(directory: Place): boolean {
+    if (this.here === directory && pinned) return true;
+    this.here = undefined;
+    const absolute = path.join(this.checkout, directory.relative);
+    try {
+      if (pinned) {
+        process.chdir(absolute);
+        this.left = true;
+      }
+      const { dev, ino } = userFs.statSync(pinned ? "." : absolute, { bigint: true });
+      const real = pinned ? process.cwd() : userFs.realpathSync.native(absolute);
+      if (directory === this.root) this.base ??= real;
+      if (
+        dev !== directory.dev ||
+        ino !== directory.ino ||
+        real !== path.join(this.base!, directory.relative)
+      )
+        throw new UnexpectedFile(directory.relative);
+    } catch (error) {
+      if (codeOf(error) === "ENOENT") return false;
+      throw codeOf(error) === "ENOTDIR" ? new UnexpectedFile(directory.relative) : error;
+    }
+    this.here = directory;
+    return true;
+  }
+
+  private at(name: string): string {
+    return pinned ? name : path.join(this.checkout, this.here!.relative, name);
+  }
 }
 
-/** 等全部停下来再报错：不能外面以为已经停了，里面还在删 */
-async function settle(work: Array<Promise<void>>): Promise<void> {
-  const failed = (await Promise.allSettled(work)).find((result) => result.status === "rejected");
-  if (failed) throw failed.reason;
+const pinned = process.platform !== "win32";
+const join = (parent: Place, name: string) =>
+  parent.relative ? `${parent.relative}/${name}` : name;
+
+/** 启动 Server 的那个目录可能已经被删了 */
+function workingDirectory(): string | undefined {
+  try {
+    return process.cwd();
+  } catch {
+    return undefined;
+  }
+}
+
+function returnTo(home: string): void {
+  try {
+    process.chdir(home);
+  } catch {
+    process.chdir(path.parse(home).root);
+  }
 }
 
 /**
  * 逐个删掉忽略文件（ignored 是 git 给的路径）。git 不拦忽略文件，整个交给 `git worktree remove`，
- * 核对之后才冒出来的 .env 会被一起带走。所以自己删，删每一个之前当场再认一次：
- * 依赖、构建产物和截图按名字认；其余只删房主看过、样子没变的。遇到不认识的就停下，抛 UnexpectedFile。
- * 目录只在空了以后删（rmdir），列完目录才冒出来的会让它删不掉，再列一遍就看得到。不跟随软链。
+ * 核对之后才冒出来的 .env 会被一起带走。所以自己删，删每一个之前当场再认一次，遇到不认识的就停下，
+ * 抛 UnexpectedFile。不跟随软链，也不会删到任务目录外面（见 Remover）。
  */
 export async function removeIgnored(
   checkout: string,
@@ -348,71 +554,7 @@ export async function removeIgnored(
   reviewed: ReviewedFiles,
   main: Main,
 ): Promise<void> {
-  const io = limited(STAT_CONCURRENCY);
-  type Rule = "generated" | "screenshots" | "reviewed";
-  const expected = async (relative: string, rule: Rule, isFile: boolean) => {
-    if (rule === "generated" && !(await precious(checkout, relative, main))) return true;
-    const name = path.posix.basename(relative);
-    if (rule === "screenshots" ? isFile && screenshotArtifact(name) : SCREENSHOT_NOISE.has(name))
-      return true;
-    const info = await userFsPromises.lstat(path.join(checkout, relative), { bigint: true });
-    return reviewed.get(relative) === stampOf(info);
-  };
-  const removeFile = async (relative: string, rule: Rule, isFile: boolean) => {
-    const absolute = path.join(checkout, relative);
-    try {
-      if (!(await expected(relative, rule, isFile))) throw new UnexpectedFile(relative);
-      await userFsPromises.unlink(absolute);
-    } catch (error) {
-      const { code } = error as NodeJS.ErrnoException;
-      if (code === "ENOENT") return;
-      // Windows 删不掉只读文件，目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身
-      if (process.platform !== "win32" || code !== "EPERM") throw error;
-      if ((await userFsPromises.lstat(absolute)).isSymbolicLink())
-        return userFsPromises.rmdir(absolute);
-      await userFsPromises.chmod(absolute, 0o666);
-      await userFsPromises.unlink(absolute);
-    }
-  };
-  const list = async (relative: string): Promise<Dirent[] | undefined> => {
-    const absolute = path.join(checkout, relative);
-    try {
-      // 换成了软链的话，里面就是别处的东西
-      if (!(await userFsPromises.lstat(absolute)).isDirectory()) throw new UnexpectedFile(relative);
-      return await userFsPromises.readdir(absolute, { withFileTypes: true });
-    } catch (error) {
-      if (gone(error as NodeJS.ErrnoException)) return undefined;
-      throw error;
-    }
-  };
-  const removeDirectory = async (relative: string, rule: Rule): Promise<void> => {
-    for (let attempt = 0; attempt < EMPTY_ATTEMPTS; attempt++) {
-      const children = await io(() => list(relative));
-      if (!children) return;
-      if (isRepository(children.map((child) => child.name)))
-        await io(() => Promise.reject(new UnexpectedFile(`${relative}/`)));
-      await settle(
-        children.map((child) => {
-          const name = `${relative}/${child.name}`;
-          return child.isDirectory()
-            ? removeDirectory(name, rule)
-            : io(() => removeFile(name, rule, child.isFile()));
-        }),
-      );
-      const empty = await io(() =>
-        userFsPromises.rmdir(path.join(checkout, relative)).then(
-          () => true,
-          (error: NodeJS.ErrnoException) => {
-            if (error.code === "ENOTEMPTY" || error.code === "EEXIST") return false;
-            if (gone(error)) return true;
-            throw error;
-          },
-        ),
-      );
-      if (empty) return;
-    }
-    throw new UnexpectedFile(`${relative}/`);
-  };
+  const remover = new Remover(checkout, reviewed, main);
   // 里层的先删：外层目录可能只是个容器，除了里面那些忽略文件不该再有别的
   for (const entry of [...ignored].sort((left, right) => right.length - left.length)) {
     const rule = disposableIgnored(entry)
@@ -420,8 +562,6 @@ export async function removeIgnored(
       : entry === SCREENSHOT_DIRECTORY
         ? "screenshots"
         : "reviewed";
-    const relative = entry.replace(/\/$/, "");
-    if (entry.endsWith("/")) await removeDirectory(relative, rule);
-    else await io(() => removeFile(relative, rule, true));
+    await remover.run(remover.remove(entry, rule));
   }
 }
