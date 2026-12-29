@@ -147,7 +147,7 @@ export const worktreeLeftoversSchema = z.object({
   bytes: z.number().nonnegative(),
   sensitive: z.array(z.string()),
   sensitiveOmitted: z.number().int().nonnegative(),
-  /** 绑定清单里每个文件的路径、大小和修改时间。确认时原样带回，有变化就不删 */
+  /** 绑定清单里每个文件的路径和当时的样子（大小、修改时间、是不是同一个文件）。确认时原样带回，有变化就不删 */
   confirmation: confirmationSchema,
 });
 
@@ -173,6 +173,8 @@ export const worktreeDiscardPreviewSchema = z.object({
   equivalent: z.number().int().positive().optional(),
   /** 本次预览的凭据，绑定全部将丢弃的提交（含没列出的）和当时的丢弃次数。确认时原样带回 */
   confirmation: z.string(),
+  /** 提交太多，或者有认不出来的文件名：没能逐个核对是不是已经在主分支上，commits 按全部会丢列 */
+  unverified: z.literal(true).optional(),
   /** 改动太多、或含有比不了的二进制文件时没有这一项 */
   unmatched: worktreeUnmatchedSchema.optional(),
   leftovers: worktreeLeftoversSchema.optional(),
@@ -220,6 +222,8 @@ export const manualWorktreeSchema = z.object({
   operation: z.enum(["rebase", "am", "bisect"]).optional(),
   /** 不能删的原因：被 git 锁住、是某个房间或 Agent 的工作目录 */
   blocked: z.enum(["locked", "workspace"]).optional(),
+  /** 带着 Hive 的标记，却不在这个 Hive 的登记里：可能是另一个 Hive 建的，那边有没有任务在用这里看不到 */
+  otherHive: z.literal(true).optional(),
   /** 最近一次提交或切换分支的时间 */
   activeAt: z.string().datetime().optional(),
   /** 干净、空闲，房主看过清单后可以删；没合入的会列出要丢的提交 */
@@ -231,8 +235,9 @@ export const manualWorktreePreviewSchema = worktreeDiscardPreviewSchema.extend({
   path: z.string(),
   branch: z.string().optional(),
   merged: z.boolean(),
-  /** 分支不会跟着删：它是主分支 */
+  /** 分支不会跟着删：它是主分支，或者牵扯到别名 */
   branchKept: z.literal(true).optional(),
+  otherHive: z.literal(true).optional(),
 });
 
 export const manualWorktreePathSchema = z.object({ path: z.string().min(1).max(4096) });

@@ -1385,7 +1385,8 @@ describe("managed worktrees", () => {
         });
         const original = await manager.discardPreview(repo, w.path);
         await expect(discard(original)).rejects.toMatchObject({
-          code: "WORKTREE_GIT_FAILED",
+          code: "WORKTREE_UNSAFE",
+          message: expect.stringContaining(file),
         });
         spy.mockRestore();
         manager = new WorktreeManager({ database, activeInvocations: () => active });
@@ -3588,7 +3589,7 @@ describe("managed worktrees", () => {
         rollback: () => git(repo, "reset", "--hard", base),
       };
     }
-    /** 动手删除前冒出一个临时文件，Git 拒绝移除；随后把文件移走 */
+    /** 动手删除前冒出一个临时文件，删除停下；随后把文件移走 */
     async function failOnce(w: ManagedWorktree, attempt: () => Promise<unknown>) {
       const file = path.join(w.path, "late.txt");
       const internals = manager as unknown as { save: (record: ManagedWorktree) => void };
@@ -3597,7 +3598,10 @@ describe("managed worktrees", () => {
         save(record);
         if (record.phase === "removing") writeFileSync(file, "keep");
       });
-      await expect(attempt()).rejects.toMatchObject({ code: "WORKTREE_GIT_FAILED" });
+      await expect(attempt()).rejects.toMatchObject({
+        code: "WORKTREE_UNSAFE",
+        message: expect.stringContaining(file),
+      });
       spy.mockRestore();
       rmSync(file);
     }

@@ -104,8 +104,8 @@ export async function unmatchedOnTarget(
   // 要核对的文件最后和分叉时一样：改了又改回去，或者压根没有要看的
   if (wanted && !files.length) return { target: target.name, total: 0, files: [], omitted: 0 };
   const binary = stats.map((stat) => stat.startsWith("-\t"));
-  // cat-file 一行一个，带换行的文件名没法问
-  if (!files.length || files.length > FILE_LIMIT || files.some((file) => file.includes("\n")))
+  // cat-file 一行一个，带换行的文件名没法问；名字有解不出来的字节时问到的不是它，会当成两边都没有
+  if (!files.length || files.length > FILE_LIMIT || files.some((file) => /[\n\uFFFD]/.test(file)))
     return undefined;
   const history = await run([
     "--literal-pathspecs",

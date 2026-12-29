@@ -1,11 +1,19 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { readableName } from "./git-names.js";
 import { userFsPromises } from "./user-fs.js";
 
-type RunGit = (cwd: string, args: string[], input?: string) => Promise<string>;
+type RunGit = (
+  cwd: string,
+  args: string[],
+  input?: string,
+  encoding?: "utf8" | "latin1",
+) => Promise<string>;
 type Info = Awaited<ReturnType<typeof userFsPromises.lstat>>;
 
 const STAT_CONCURRENCY = 16;
+/** 一条命令最多带多长的文件名：Windows 的命令行上限是 32K */
+const ARGUMENT_LIMIT = 8_000;
 
 /**
  * 有没有被 Git 藏起来的本地修改。标了 assume-unchanged 或 skip-worktree 的文件改了以后，`git status` 说干净，
@@ -13,27 +21,32 @@ const STAT_CONCURRENCY = 16;
  */
 export async function hiddenChanges(directory: string, git: RunGit): Promise<boolean> {
   // 小写的标记是 assume-unchanged，S 是 skip-worktree
-  const flagged = (await git(directory, ["ls-files", "-v", "-z"]))
+  const flagged = (await git(directory, ["ls-files", "-v", "-z"], undefined, "latin1"))
     .split("\0")
     .filter((entry) => /^(?:[a-z]|S) /.test(entry))
-    .map((entry) => ({ file: entry.slice(2), sparse: entry[0]!.toUpperCase() === "S" }));
+    .map((entry) => ({ raw: entry.slice(2), sparse: entry[0]!.toUpperCase() === "S" }));
   if (!flagged.length) return false;
 
-  const present: Array<{ file: string; info: Info }> = [];
+  const present: Array<{ raw: string; file: string; info: Info }> = [];
   for (let start = 0; start < flagged.length; start += STAT_CONCURRENCY) {
     const found = await Promise.all(
-      flagged.slice(start, start + STAT_CONCURRENCY).map(async ({ file, sparse }) => {
-        const info = await userFsPromises
-          .lstat(path.join(directory, file))
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-            return undefined;
-          });
-        return { file, sparse, info };
+      flagged.slice(start, start + STAT_CONCURRENCY).map(async ({ raw, sparse }) => {
+        const file = readableName(raw);
+        const info =
+          file !== undefined &&
+          (await userFsPromises
+            .lstat(path.join(directory, file))
+            .catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+              return undefined;
+            }));
+        return { raw, file, sparse, info };
       }),
     );
-    for (const { file, sparse, info } of found) {
-      if (info) present.push({ file, info });
+    for (const { raw, file, sparse, info } of found) {
+      // 名字解不出来就没法核对，当成改过
+      if (file === undefined || info === false) return true;
+      if (info) present.push({ raw, file, info });
       // 稀疏检出的文件本来就不在磁盘上；别的不见了就是删过
       else if (!sparse) return true;
     }
@@ -41,7 +54,7 @@ export async function hiddenChanges(directory: string, git: RunGit): Promise<boo
   if (!present.length) return false;
 
   const index = new Map(
-    (await git(directory, ["ls-files", "-s", "-z"]))
+    (await git(directory, ["ls-files", "-s", "-z"], undefined, "latin1"))
       .split("\0")
       .filter(Boolean)
       .map((entry) => {
@@ -51,8 +64,8 @@ export async function hiddenChanges(directory: string, git: RunGit): Promise<boo
       }),
   );
   const files: Array<{ file: string; id: string }> = [];
-  for (const { file, info } of present) {
-    const known = index.get(file);
+  for (const { raw, file, info } of present) {
+    const known = index.get(raw);
     if (!known) return true;
     if (known.mode === "120000" && info.isSymbolicLink()) {
       const target = await userFsPromises.readlink(path.join(directory, file), "buffer");
@@ -67,20 +80,23 @@ export async function hiddenChanges(directory: string, git: RunGit): Promise<boo
     if (
       !info.isFile() ||
       !known.mode.startsWith("100") ||
-      (process.platform !== "win32" && executable !== (known.mode === "100755")) ||
-      // hash-object 按行读文件名
-      file.includes("\n")
+      (process.platform !== "win32" && executable !== (known.mode === "100755"))
     )
       return true;
     files.push({ file, id: known.id });
   }
-  if (!files.length) return false;
-  // 和提交时一样先过换行、LFS 这类转换，再算对象号
-  const ids = await git(
-    directory,
-    ["hash-object", "--stdin-paths"],
-    files.map(({ file }) => `${file}\n`).join(""),
-  );
-  const current = ids.split("\n");
-  return files.some(({ id }, position) => current[position] !== id);
+  // 和提交时一样先过换行、LFS 这类转换，再算对象号。文件名走参数：--stdin-paths 会把带引号的名字当成转义
+  for (let start = 0; start < files.length;) {
+    const batch: typeof files = [];
+    for (let length = 0; start < files.length; start++) {
+      length += files[start]!.file.length + 1;
+      if (batch.length && length > ARGUMENT_LIMIT) break;
+      batch.push(files[start]!);
+    }
+    const ids = (
+      await git(directory, ["hash-object", "--", ...batch.map(({ file }) => file)])
+    ).split("\n");
+    if (batch.some(({ id }, position) => ids[position] !== id)) return true;
+  }
+  return false;
 }

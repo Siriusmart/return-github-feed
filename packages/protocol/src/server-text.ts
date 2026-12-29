@@ -280,21 +280,25 @@ export const serverTexts = {
     zh: "不能一起删：{path} 里的文件太多，没法逐个核对。请先自己清掉它。",
     en: "Can't remove this together: {path} contains too many files to check one by one. Please clear it yourself first.",
   },
+  "error.worktree.removalStopped": {
+    zh: "删到一半停下了：核对之后 {path} 又有变化，已留下。之前删掉的只有依赖、构建产物、截图和你确认过的文件。请先看一眼它，再重新核对、清理。",
+    en: "Stopped part-way: {path} appeared or changed after the check, so it was kept. Only dependencies, build output, screenshots and files you confirmed had been removed by then. Look at it first, then review and clean up again.",
+  },
   "error.worktree.manualGone": {
     zh: "找不到这个工作树，可能已经删掉了，或者已经由 Hive 登记。请刷新列表。{path}",
     en: "This worktree wasn't found. It may have been removed, or Hive may have registered it. Refresh the list. {path}",
   },
   "error.worktree.onProtectedBranch": {
-    zh: "这个目录现在停在主分支 {branch} 上，不会清理。要清理，先在目录里切回任务分支。",
-    en: "This directory is on the main branch {branch}, so it won't be cleaned up. Switch it back to a task branch first.",
+    zh: "这个目录停在主分支 {branch}（或主分支的别名）上，不会清理。要清理，先在目录里切回任务分支。",
+    en: "This directory is on the main branch {branch} or an alias of it, so it won't be cleaned up. Switch it back to a task branch first.",
   },
   "error.worktree.registerProtected": {
-    zh: "{branch} 是主分支，不能登记成任务分支：任务分支合入后会跟着目录一起删。请换一条分支。",
-    en: "{branch} is the main branch and can't be registered as a task branch, because task branches are deleted with their directory after merging. Use another branch.",
+    zh: "{branch} 是主分支或它的别名，不能登记成任务分支：任务分支合入后会跟着目录一起删。请换一条分支。",
+    en: "{branch} is the main branch or an alias of it and can't be registered as a task branch, because task branches are deleted with their directory after merging. Use another branch.",
   },
   "error.worktree.branchProtected": {
-    zh: "目录已清理。{branch} 是主分支，已保留。",
-    en: "The checkout was removed. {branch} is the main branch and was kept.",
+    zh: "目录已清理。{branch} 是主分支或它的别名，已保留。",
+    en: "The checkout was removed. {branch} is the main branch or an alias of it and was kept.",
   },
   "error.worktree.manualUnsafe": {
     zh: "没有删除：里面有没提交的改动或文件、被 git 锁住，或者是某个房间、Agent 的工作目录。{path}",

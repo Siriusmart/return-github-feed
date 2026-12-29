@@ -11,6 +11,7 @@ import {
   LeftoverReview,
   useSensitiveConfirm,
 } from "./worktree-review";
+import { Tooltip } from "./tooltip";
 
 type ManualApi = Pick<
   LocalAgentsState,
@@ -21,8 +22,9 @@ const errorText = (reason: unknown) => (reason instanceof Error ? reason.message
 const label = (item: Pick<ManualWorktree, "branch" | "headCommit">) =>
   item.branch ?? t("不在分支上（{0}）", { 0: item.headCommit?.slice(0, 7) ?? "?" });
 
-/** 只有已合入的能多选一起删；没合入的会丢提交，要单独点开看过再删 */
-const batchable = (item: ManualWorktree | undefined) => Boolean(item?.removable && item.merged);
+/** 只有已合入的能多选一起删。没合入的会丢提交，可能是别的 Hive 在用的也要先问一声，都得单独点开看过再删 */
+const batchable = (item: ManualWorktree | undefined) =>
+  Boolean(item?.removable && item.merged && !item.otherHive);
 
 /**
  * 仓库里不是 Hive 建的工作树。Hive 不接管、不自动清理，只让房主看过清单后删掉；
@@ -179,6 +181,11 @@ export function ManualWorktrees({
                         : t("是房间或 Agent 的工作目录")}
                     </span>
                   )}
+                  {item.otherHive && (
+                    <Tooltip content={t("里面有没有那边的任务在跑，这里看不到")}>
+                      <span className="warning">{t("可能是别的 Hive 建的")}</span>
+                    </Tooltip>
+                  )}
                   {item.activeAt && (
                     <span>
                       {t("最近提交或切换分支：{0}", {
@@ -235,9 +242,18 @@ export function ManualWorktrees({
                 {!preview.branch
                   ? t("只删目录，它不在任何分支上。")
                   : preview.branchKept
-                    ? t("只删目录，主分支 {0} 会留着。", { 0: preview.branch })
+                    ? t("只删目录，分支 {0} 会留着：它是主分支，或者和别的分支名是同一条。", {
+                        0: preview.branch,
+                      })
                     : t("目录和分支 {0} 一起删掉。", { 0: preview.branch })}
               </p>
+              {preview.otherHive && (
+                <p className="worktree-caution">
+                  {t(
+                    "它带着 Hive 的标记，却不在这个 Hive 的登记里，可能是另一个 Hive 建的。先到那边确认没有任务在用它，再删。",
+                  )}
+                </p>
+              )}
               {!preview.merged && preview.total > 0 && (
                 <>
                   <strong>{t("还没认出已合入，这些提交会跟着丢掉：")}</strong>

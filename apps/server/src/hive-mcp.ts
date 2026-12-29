@@ -1561,7 +1561,7 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
     {
       title: "Remove a managed worktree safely",
       description:
-        "只清理 Hive 登记、已合入、无改动/未跟踪文件/挡住清理的忽略文件且没有任务占用的 worktree；无 force。node_modules 和构建产物随目录一起删，软链只删链接本身。核实已合入后分支默认一起删（deleteBranch=false 保留）；分支刚有新提交时保留并说明。留有忽略文件、或构建产物里混着本地配置和别的 Git 仓库的会拒绝，请房主在「管理任务目录」里看过清单再删。只能在房主授权清理的本机任务里调用；邀请时允许直接让 Agent 干活的访客发起的任务也能用，但只能清这位访客自己任务开的目录。不要每次回复都清理。",
+        "只清理 Hive 登记、已合入、无改动/未跟踪文件/挡住清理的忽略文件且没有任务占用的 worktree；无 force。node_modules 和构建产物随目录一起删，软链只删链接本身。核实已合入后分支默认一起删（deleteBranch=false 保留）；分支刚有新提交时保留并说明。留有忽略文件、或依赖和构建产物里混着本地配置、别的 Git 仓库的会拒绝，请房主在「管理任务目录」里看过清单再删。只能在房主授权清理的本机任务里调用；邀请时允许直接让 Agent 干活的访客发起的任务也能用，但只能清这位访客自己任务开的目录。不要每次回复都清理。",
       inputSchema: removeWorktreeRequestSchema.shape,
     },
     async (input) => {

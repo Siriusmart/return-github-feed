@@ -163,13 +163,21 @@ function UnmatchedNote({ unmatched }: { unmatched: WorktreeUnmatched | undefined
 export function DiscardReview({
   preview,
 }: {
-  preview: Pick<WorktreeDiscardPreview, "commits" | "total" | "equivalent" | "unmatched">;
+  preview: Pick<
+    WorktreeDiscardPreview,
+    "commits" | "total" | "equivalent" | "unmatched" | "unverified"
+  >;
 }) {
   const equivalent = preview.equivalent ?? 0;
   const omitted = preview.total - equivalent - preview.commits.length;
   return (
     <>
       <UnmatchedNote unmatched={preview.unmatched} />
+      {preview.unverified && (
+        <p className="worktree-caution">
+          {t("没能逐个核对这些提交是不是已经在主分支上，下面按全部会丢来列。删之前请自己确认。")}
+        </p>
+      )}
       <ul className="worktree-discard-commits">
         {preview.commits.map((commit) => (
           <li key={commit.hash}>

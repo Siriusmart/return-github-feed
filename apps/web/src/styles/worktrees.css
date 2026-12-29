@@ -254,6 +254,10 @@
   color: var(--accent);
 }
 
+.worktree-panel .worktree-caution {
+  color: var(--warning);
+}
+
 .worktree-manual-preview {
   padding-top: 9px;
   border-top: 1px solid var(--border);

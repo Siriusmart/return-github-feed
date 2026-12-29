@@ -407,6 +407,12 @@ describe("WorktreePanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
     await screen.findByText(/逐行核对过：这条分支改过的内容在 origin\/main 上都能找到/);
     expect(screen.getByLabelText("这些文件我确认不要了")).toHaveProperty("checked", false);
+    expect(screen.queryByText(/没能逐个核对/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    // 提交太多没核对完：直接说，不当成已经都有了
+    client.worktreeDiscardPreview.mockResolvedValueOnce({ ...preview, unverified: true });
+    fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
+    await screen.findByText(/没能逐个核对这些提交/);
   });
 
   describe("directories Hive did not create", () => {
@@ -497,6 +503,26 @@ describe("WorktreePanel", () => {
       expect(client.removeManualWorktree.mock.calls).toEqual([
         ["general", manualPreview("/repo-wt/one")],
       ]);
+    });
+
+    it("points out one that another Hive may be using and keeps it out of batches", async () => {
+      const client = api();
+      client.manualWorktrees.mockResolvedValue([
+        manual("mine"),
+        manual("theirs", { otherHive: true }),
+      ]);
+      client.manualWorktreePreview.mockImplementation(async (_roomId, path) => ({
+        ...manualPreview(path),
+        otherHive: true,
+      }));
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      await screen.findByText("可能是别的 Hive 建的");
+      expect(screen.getByLabelText("选择目录 /repo-wt/theirs")).toHaveProperty("disabled", true);
+      expect(screen.getByText("选择已合入的（1）")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "查看并删除 /repo-wt/theirs" }));
+      await screen.findByText(/先到那边确认没有任务在用它/);
+      fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+      await waitFor(() => expect(client.removeManualWorktree).toHaveBeenCalledOnce());
     });
 
     it("asks about local settings separately for each one", async () => {
