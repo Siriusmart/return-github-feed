@@ -8,7 +8,7 @@ import type { RoomDeletePreview, RoomSummary } from "@superhive/protocol";
 import { AgentRoomSettings } from "./agent-room-scope";
 import { RoomDialog } from "./room-dialog";
 import { AUTO_LEAD } from "./lead-agent";
-import type { LocalAgentsState } from "./local-agents";
+import { createRoomStorageUpdates, type LocalAgentsState } from "./local-agents";
 
 const room: RoomSummary = {
   id: "product",
@@ -143,7 +143,7 @@ describe("房间设置 → 自动清理已合入的任务目录", () => {
       ownerAccess: true,
       canManage: true,
       roomStorage: () => new Promise(() => undefined),
-      roomStorageUpdates: { subscribe: () => () => undefined },
+      roomStorageUpdates: createRoomStorageUpdates(),
       worktrees: vi.fn(async (id: string) => ({
         worktrees: [],
         autoCleanup: settings.get(id) ?? false,

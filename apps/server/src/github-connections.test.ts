@@ -157,7 +157,7 @@ describe("GitHub connections", () => {
     const { github, db, a, b } = setup();
     const c = await github.connect("Org/Repo", [b]);
     const grant = github.inRoom(b.id)[0]!;
-    db.connection().prepare("DELETE FROM rooms WHERE id=?").run(b.id);
+    db.deleteRoomRecords(b.id);
     db.createRoom({ id: b.id });
     expect(github.isActive(grant.id)).toBe(false);
     expect(github.inRoom(b.id)).toEqual([]);
