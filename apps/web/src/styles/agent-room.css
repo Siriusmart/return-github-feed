@@ -500,6 +500,12 @@
   justify-content: flex-end;
   gap: 8px;
 }
+.office-lookup {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
 .office-output .trace-text .message-body {
   font-size: inherit;
 }

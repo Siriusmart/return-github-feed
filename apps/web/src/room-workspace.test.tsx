@@ -416,7 +416,15 @@ describe("RoomWorkspace", () => {
     }
   });
 
-  it.each([0, 40])("从 3D 输出跳回原文，焦点跟到目标消息并保留草稿（相隔 %i 条）", async (gap) => {
+  it.each([
+    { gap: 0, mode: "已加载" },
+    { gap: 40, mode: "已加载" },
+    { gap: 120, mode: "补拉成功" },
+    { gap: 120, mode: "请求失败" },
+    { gap: 120, mode: "消息失效" },
+    { gap: 120, mode: "取消定位" },
+    { gap: 120, mode: "关闭面板" },
+  ])("从 3D 输出定位原文保留焦点和草稿（$mode，相隔 $gap 条）", async ({ gap, mode }) => {
     Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
@@ -435,7 +443,7 @@ describe("RoomWorkspace", () => {
       const history = Array.from({ length: gap }, (_, i) =>
         message("general", i + 2, "中间消息 " + i),
       );
-      const socket = connect("general", [first, ...history, answer]);
+      const socket = connect("general", [first, ...history, answer].slice(-100));
       act(() => {
         socket.receive({ type: "presence.changed", participant: bot });
         out.current!.workspace.composer.setDraft("保留这份草稿");
@@ -445,13 +453,56 @@ describe("RoomWorkspace", () => {
       act(() => container.querySelector<HTMLButtonElement>(".office-screen")!.click());
       const dialog = within(document.querySelector<HTMLElement>(".office-output")!);
       const link = await dialog.findByRole("button", { name: "回到原文" });
+      let finish!: (response: Response) => void;
+      if (mode !== "已加载") {
+        fetchMock.mockReturnValueOnce(
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+        );
+      }
       link.focus();
       fireEvent.click(link);
+      if (mode !== "已加载") {
+        expect(document.activeElement).toBe(link);
+        expect(dialog.getByText("正在加载更早的消息…")).toBeTruthy();
+        fireEvent.keyDown(link, { key: "Tab" });
+        const cancel = dialog.getByRole("button", { name: "取消" });
+        expect(document.activeElement).toBe(cancel);
+        if (mode === "取消定位") fireEvent.click(cancel);
+        if (mode === "关闭面板") fireEvent.keyDown(cancel, { key: "Escape" });
+        finish(
+          mode === "请求失败"
+            ? new Response(null, { status: 503 })
+            : Response.json({
+                messages: mode === "消息失效" ? [] : [first, ...history],
+                latestSeq: answer.seq,
+              }),
+        );
+      }
       await settle();
-      const root = container.querySelector(".message-list")!.shadowRoot!;
-      const article = root.querySelector(`article[data-message-id="${first.id}"]`)!;
-      expect(article.classList.contains("highlighted")).toBe(true);
-      expect(root.activeElement).toBe(article);
+      if (mode === "已加载" || mode === "补拉成功") {
+        const root = container.querySelector(".message-list")!.shadowRoot!;
+        const article = root.querySelector(`article[data-message-id="${first.id}"]`)!;
+        expect(article.classList.contains("highlighted")).toBe(true);
+        expect(root.activeElement).toBe(article);
+      } else {
+        expect(out.current!.workspace.roomViewOpen).toBe(true);
+        if (mode === "关闭面板") {
+          expect(document.querySelector(".office-output")).toBeNull();
+        } else {
+          expect(document.querySelector(".office-output")?.contains(document.activeElement)).toBe(
+            true,
+          );
+          if (mode === "取消定位") {
+            expect(dialog.queryByRole("status")).toBeNull();
+            expect(document.activeElement).toBe(link);
+          } else
+            expect(dialog.getByRole("alert").textContent).toContain(
+              mode === "请求失败" ? "503" : "不在了",
+            );
+        }
+      }
       expect(container.querySelector("textarea")?.value).toBe("保留这份草稿");
       expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
     } finally {

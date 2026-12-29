@@ -156,6 +156,55 @@ function delayNextPage() {
 }
 
 describe("attention message navigation", () => {
+  it("从弹窗跳到已有的子话题消息，弹窗卸载时仍能聚焦原文", async () => {
+    const child = message(8, { sessionId: crypto.randomUUID() });
+    const snapshot = [child, trigger];
+    const controller = new AbortController();
+    const onError = vi.fn();
+    const switchSession = vi.fn((sessionId?: string) => {
+      controller.abort();
+      view.rerender(<Harness snapshot={snapshot} sessionId={sessionId} />);
+    });
+    const view = render(<Harness snapshot={snapshot} switchSession={switchSession} />);
+    await act(async () =>
+      jump.locateMessage(
+        { messageId: child.id },
+        {
+          focus: true,
+          dialog: { signal: controller.signal, onError },
+        },
+      ),
+    );
+    expect(switchSession).toHaveBeenCalledWith(child.sessionId);
+    expect(document.activeElement?.getAttribute("data-message-id")).toBe(child.id);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "从输出面板查看任务，取消或请求失败都不跳走（取消 %s）",
+    async (cancel) => {
+      render(<Harness snapshot={[trigger]} />);
+      const controller = new AbortController();
+      const onError = vi.fn();
+      const finish = delayNextPage();
+      act(() =>
+        jump.locateAttention(invocation, undefined, {
+          focus: true,
+          dialog: { signal: controller.signal, onError },
+        }),
+      );
+      if (cancel) controller.abort();
+      await act(async () =>
+        finish(cancel ? respond([question]) : new Response(null, { status: 503 })),
+      );
+      expect(jump.highlightedMessageId).toBeUndefined();
+      expect(latestMessages).toEqual([trigger]);
+      if (cancel) expect(onError).not.toHaveBeenCalled();
+      else expect(onError).toHaveBeenCalledWith(expect.stringContaining("503"));
+      expect(setError).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([200, 500])("新的定位优先，忽略旧请求的内容和错误 (%s)", async (status) => {
     const older = message(1);
     render(<Harness snapshot={[trigger]} />);

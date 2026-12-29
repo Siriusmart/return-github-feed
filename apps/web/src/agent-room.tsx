@@ -29,6 +29,7 @@ import duskBees from "./agent-loft/actors-dusk.webp";
 import { Button, IconButton } from "./button";
 import { isBlankPointerDown } from "./context-menu";
 import { returnFocus, useReturnFocusOnClose } from "./focus-return";
+import type { JumpDialog } from "./use-message-timeline";
 import { getLocale, t } from "./i18n";
 import { Input } from "./input";
 import { TraceLog } from "./live-trace";
@@ -44,9 +45,9 @@ import roomStyles from "./styles/agent-room.css?inline";
 
 type RoomProps = RoomSceneData & {
   traces?: ReadonlyMap<string, TraceStep[]>;
-  onLocateMessage?: ComponentProps<typeof MessageMarkdown>["onLocateMessage"];
+  onLocateMessage?: (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => void;
   onMessage: (message: ChatMessage) => void;
-  onTask: (task: Invocation) => void;
+  onTask: (task: Invocation, dialog?: JumpDialog) => void;
 };
 
 const darkTheme = () => document.documentElement.dataset.theme === "dark";
@@ -522,7 +523,6 @@ function Output({
   seat,
   left,
   traces,
-  locate,
   onMessage,
   onLocateMessage,
   onTask,
@@ -530,17 +530,44 @@ function Output({
 }: Pick<RoomProps, "traces" | "onMessage" | "onTask" | "onLocateMessage"> & {
   seat: Seat;
   left: boolean;
-  locate: () => void;
   close: () => void;
 }) {
   const { agent, output, task, request, attention } = seat;
   const title = t("{0} 的输出", { 0: agent.username });
   const steps = task && !task.messageRecalled && traces?.get(task.id);
   const dialog = useRef<HTMLDivElement>(null);
+  const lookup = useRef<AbortController | undefined>(undefined);
+  const [notice, setNotice] = useState<{ origin: Element | null; error?: string }>();
+  // 旧消息可能要补拉多页。查找期间不卸载弹窗，否则 Tab 会落到背后的草稿或附件按钮。
+  useLayoutEffect(() => {
+    setNotice(undefined);
+    return () => lookup.current?.abort();
+  }, [output?.id, task?.id, request?.id]);
+  const beginLookup = useCallback((): JumpDialog => {
+    lookup.current?.abort();
+    const controller = new AbortController();
+    lookup.current = controller;
+    const origin = document.activeElement;
+    setNotice({ origin });
+    return {
+      signal: controller.signal,
+      onError: (error) => {
+        if (!controller.signal.aborted) setNotice({ origin, error });
+      },
+    };
+  }, []);
+  const locateOriginal = useCallback(
+    (target: { messageId: string; messageSeq: number }) => onLocateMessage?.(target, beginLookup()),
+    [onLocateMessage, beginLookup],
+  );
+  function viewTask() {
+    if (request) onMessage(request);
+    else if (task) onTask(task, beginLookup());
+  }
   // 撤回消息、替换步骤或收回查看权限都可能移除焦点所在的控件。
   useLayoutEffect(() => {
     if (document.activeElement === document.body) dialog.current?.focus({ preventScroll: true });
-  }, [output, task, request, attention, steps]);
+  }, [output, task, request, attention, steps, notice]);
   return createPortal(
     <AppDialog
       dialogRef={dialog}
@@ -563,25 +590,44 @@ function Output({
       }
       onClose={close}
       footer={
-        (attention || task || output) && (
+        notice ? (
           <>
-            {attention ? (
-              <Button variant="primary" onClick={locate}>
-                {seat.label}
-              </Button>
-            ) : task ? (
-              <Button onClick={() => onTask(task)}>
-                <Icon name="activity" size={15} />
-                {t("查看任务")}
-              </Button>
-            ) : null}
-            {output && (
-              <Button onClick={() => onMessage(output)}>
-                <Icon name="message" size={15} />
-                {t("查看消息 #{0}", { 0: output.seq })}
-              </Button>
-            )}
+            <span className="office-lookup" role={notice.error ? "alert" : "status"}>
+              {notice.error ?? t("正在加载更早的消息…")}
+            </span>
+            <Button
+              key="dismiss-lookup"
+              onClick={() => {
+                lookup.current?.abort();
+                setNotice(undefined);
+                if (notice.origin instanceof HTMLElement && dialog.current?.contains(notice.origin))
+                  notice.origin.focus({ preventScroll: true });
+              }}
+            >
+              {notice.error ? t("返回") : t("取消")}
+            </Button>
           </>
+        ) : (
+          (attention || task || output) && (
+            <>
+              {attention ? (
+                <Button variant="primary" onClick={viewTask}>
+                  {seat.label}
+                </Button>
+              ) : task ? (
+                <Button onClick={viewTask}>
+                  <Icon name="activity" size={15} />
+                  {t("查看任务")}
+                </Button>
+              ) : null}
+              {output && (
+                <Button onClick={() => onMessage(output)}>
+                  <Icon name="message" size={15} />
+                  {t("查看消息 #{0}", { 0: output.seq })}
+                </Button>
+              )}
+            </>
+          )
         )
       }
     >
@@ -594,7 +640,7 @@ function Output({
           <OutputText
             key={output.id}
             content={visibleText(output)}
-            onLocateMessage={onLocateMessage}
+            onLocateMessage={onLocateMessage ? locateOriginal : undefined}
           />
           {output.attachments?.map((file) => (
             <p className="office-text" key={file.id}>
@@ -1120,7 +1166,6 @@ export default function AgentRoom(props: RoomProps) {
           onMessage={onMessage}
           onLocateMessage={onLocateMessage}
           onTask={onTask}
-          locate={() => locate(selected)}
           close={() => setId(undefined)}
         />
       )}

@@ -35,7 +35,7 @@ import { ShareBar, useShareSelection } from "./share-bar";
 import { WorkspacePanel, workspaceApi, type WorkspaceFocus } from "./workspace-panel";
 import { RefResolver, type RefTarget } from "./workspace-refs";
 import { reportTelemetryFeature } from "./telemetry";
-import { useMessageJump, useMessageWindow } from "./use-message-timeline";
+import { type JumpDialog, useMessageJump, useMessageWindow } from "./use-message-timeline";
 import { buildProgress, type ProgressPage } from "./progress";
 import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
@@ -633,10 +633,12 @@ export function useRoomWorkspace({
     },
     [],
   );
-  // 跳出 3D 后输出面板会卸载。和「查看消息」一样，把键盘焦点交给原文。
-  const locateMessageFromOutput = useCallback<typeof locateMessageFromMarkdown>((target) => {
-    void locateMessageRef.current(target, { focus: true });
-  }, []);
+  const locateMessageFromOutput = useCallback(
+    (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => {
+      void locateMessageRef.current(target, { focus: true, dialog });
+    },
+    [],
+  );
   const dockPreview = useCallback(
     (attachment: Attachment, origin: { senderId: string; seq: number }) => {
       // 窄屏右侧栏是抽屉：停靠着预览时由样式让它一直显示，不走抽屉的开关
@@ -1553,8 +1555,11 @@ export function RoomWorkspace({
                     username={username}
                     isOwner={isOwner}
                     onMessage={(message) => jump.jumpToMessage(message.id, { focus: true })}
-                    onTask={(task) =>
-                      jump.locateAttention(task, workspace.taskMessageSeq(task), { focus: true })
+                    onTask={(task, dialog) =>
+                      jump.locateAttention(task, workspace.taskMessageSeq(task), {
+                        focus: true,
+                        dialog,
+                      })
                     }
                   />
                 ) : (

@@ -35,7 +35,9 @@ export type FlashTargets = {
 };
 const EMPTY_FLASH: FlashTargets = { messageIds: new Set(), invocationIds: new Set() };
 
-type JumpOptions = { focus?: boolean; decisionId?: string };
+/** 在弹窗里补拉原文时，保留焦点和失败提示，关闭弹窗即取消本次定位。 */
+export type JumpDialog = { signal: AbortSignal; onError: (message: string) => void };
+type JumpOptions = { focus?: boolean; decisionId?: string; dialog?: JumpDialog | undefined };
 type JumpTarget = { id: string; options?: JumpOptions };
 type Navigation = { roomId: string };
 type CrossRoomTarget = { roomId: string; messageId: string; messageSeq?: number };
@@ -269,8 +271,8 @@ export function useMessageJump({
   // 手动切换或发起另一次定位时，旧请求和已排队的跳转一起失效。即使切回原会话也不能恢复旧请求。
   const navigationRef = useRef<Navigation>({ roomId: currentRoomId });
   const beginNavigation = useCallback(
-    (roomId: string) => {
-      onNavigate?.();
+    (roomId: string, dialog?: JumpDialog) => {
+      if (!dialog) onNavigate?.();
       searchAbortRef.current?.abort();
       searchAbortRef.current = undefined;
       const navigation = { roomId };
@@ -318,7 +320,7 @@ export function useMessageJump({
 
   function locateAttention(invocation: Invocation, triggerSeq?: number, options?: JumpOptions) {
     if (window.matchMedia?.("(max-width: 1100px)").matches) closeMobilePanel(false);
-    const navigation = beginNavigation(invocation.roomId);
+    const navigation = beginNavigation(invocation.roomId, options?.dialog);
     setAttentionJump({
       navigation,
       invocation,
@@ -342,8 +344,10 @@ export function useMessageJump({
     let cancelled = false;
     const { invocation, triggerSeq } = attentionJump;
     const { navigation } = attentionJump;
+    const dialog = attentionJump.options?.dialog;
     const valid = () =>
       !cancelled &&
+      !dialog?.signal.aborted &&
       navigationRef.current === navigation &&
       currentRoomIdRef.current === invocation.roomId;
     const request = async (query: string) => {
@@ -351,6 +355,7 @@ export function useMessageJump({
         `${base}/api/rooms/${encodeURIComponent(invocation.roomId)}/messages?${query}${invocation.sessionId ? "&sessionId=" + invocation.sessionId : ""}`,
         {
           headers: { Authorization: `Bearer ${authToken}` },
+          ...(dialog && { signal: dialog.signal }),
         },
       );
       if (response.status === 404) return undefined;
@@ -433,7 +438,7 @@ export function useMessageJump({
         combined.find((message) => message.id === invocation.messageId);
       setAttentionJump(undefined);
       if (!target) {
-        setGotoNotice(t("这条消息已经不在了，可能被撤回或房间被清空。"));
+        (dialog?.onError ?? setGotoNotice)(t("这条消息已经不在了，可能被撤回或房间被清空。"));
         return;
       }
       setMessages(combined);
@@ -442,7 +447,9 @@ export function useMessageJump({
     void resolve().catch((reason: unknown) => {
       if (!valid()) return;
       setAttentionJump(undefined);
-      setError(reason instanceof Error ? reason.message : String(reason));
+      const error = reason instanceof Error ? reason.message : String(reason);
+      if (dialog) return dialog.onError(error);
+      setError(error);
       const trigger = messagesRef.current.find((message) => message.id === invocation.messageId);
       if (trigger) setPendingLocate({ id: trigger.id, options: attentionJump.options, navigation });
     });
@@ -570,14 +577,23 @@ export function useMessageJump({
   });
 
   function jumpToMessage(messageId: string, options?: JumpOptions) {
+    if (options?.dialog?.signal.aborted) return;
     const currentMessages = messagesRef.current;
     const message = currentMessages.find((item) => item.id === messageId);
     if (!message) {
       if (switchSession) void locateMessage({ messageId }, options);
       return;
     }
-    const navigation = beginNavigation(currentRoomIdRef.current);
     const activeSessionId = sessionIdRef.current;
+    if (options?.dialog) {
+      if (message.deletedAt || (!switchSession && message.sessionId !== activeSessionId)) {
+        options.dialog.onError(t("这条消息已经不在了，可能被撤回或房间被清空。"));
+        return;
+      }
+      // 找到目标后再离开弹窗。跨会话定位不能被弹窗卸载时的取消信号打断。
+      options = { ...options, dialog: undefined };
+    }
+    const navigation = beginNavigation(currentRoomIdRef.current);
     if (switchSession && message.sessionId !== activeSessionId) {
       switchSession(message.sessionId);
       setPendingLocate({ id: messageId, options, navigation });
@@ -659,14 +675,21 @@ export function useMessageJump({
     const matches = (message: ChatMessage) =>
       target.messageId ? message.id === target.messageId : message.seq === target.messageSeq;
     const present = currentMessages.find(matches);
+    const dialog = options?.dialog;
     if (present) {
       jumpToMessage(present.id, options);
       return;
     }
-    if (!meta || !authToken) return;
+    if (!meta || !authToken) {
+      dialog?.onError(t("这条消息较早，不在最近加载的记录里。"));
+      return;
+    }
     const roomId = currentRoomIdRef.current;
-    const navigation = beginNavigation(roomId);
-    const valid = () => navigationRef.current === navigation && roomId === currentRoomIdRef.current;
+    const navigation = beginNavigation(roomId, dialog);
+    const valid = () =>
+      !dialog?.signal.aborted &&
+      navigationRef.current === navigation &&
+      roomId === currentRoomIdRef.current;
     let earliest = currentMessages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
     let scope: string | undefined;
     const latest = currentMessages.at(-1)?.seq;
@@ -687,7 +710,10 @@ export function useMessageJump({
             : "afterSeq=" + afterSeq;
         const response = await fetch(
           `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?${cursor}&limit=500${switchSession ? "&sessionId=" + (scope ?? "all") : ""}`,
-          { headers: { Authorization: `Bearer ${authToken}` } },
+          {
+            headers: { Authorization: `Bearer ${authToken}` },
+            ...(dialog && { signal: dialog.signal }),
+          },
         );
         if (!response.ok) throw new Error(t("消息加载失败 ({0})", { 0: response.status }));
         const payload = localizeServerPayload((await response.json()) as MessagesResponse);
@@ -715,14 +741,14 @@ export function useMessageJump({
       }
     } catch (reason) {
       if (!valid()) return;
-      setError(reason instanceof Error ? reason.message : String(reason));
+      (dialog?.onError ?? setError)(reason instanceof Error ? reason.message : String(reason));
       return;
     }
     if (!valid()) return;
     const found = loaded.find(matches);
-    if (!found) {
+    if (!found || (dialog && found.deletedAt)) {
       // 白板、待办、引用、消息链接、产物指着的旧消息被保留设置删掉了：说清是怎么没的
-      setGotoNotice(
+      (dialog?.onError ?? setGotoNotice)(
         target.messageSeq !== undefined && target.messageSeq <= pruned
           ? t("这条消息已按保留设置删除。")
           : t("这条消息已经不在了，可能被撤回或房间被清空。"),

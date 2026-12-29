@@ -820,7 +820,10 @@ describe("3D 房间操作与绘制", () => {
     expect(screen.getByRole("checkbox")).toHaveProperty("checked", true);
     expect(screen.getByRole("button", { name: "复制代码" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "原消息" }));
-    expect(view.onLocateMessage).toHaveBeenCalledWith({ messageId, messageSeq: 1 });
+    expect(view.onLocateMessage).toHaveBeenCalledWith(
+      { messageId, messageSeq: 1 },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it("外链图要点开才加载，替换按钮后 Esc 仍回到原工位，新消息不能沿用加载状态", async () => {
