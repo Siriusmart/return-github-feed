@@ -607,6 +607,28 @@
   justify-content: flex-end;
   gap: 8px;
 }
+.office-output .message-attachments {
+  grid-template-columns: minmax(0, 1fr);
+  margin-block: 10px;
+  max-width: 100%;
+}
+.office-output .message-images.count-3 .message-image {
+  min-height: 0;
+}
+/* 竖图的固有尺寸不能撑高网格轨道，否则即使 contain 也会裁掉底部。 */
+.office-output .message-image {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.office-output .message-image img {
+  object-fit: contain;
+}
+.office-output .message-file {
+  width: 100%;
+}
+.office-output .message-file-copy strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .office-lookup {
   flex: 1;
   min-width: 0;

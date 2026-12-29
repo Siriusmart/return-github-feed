@@ -40,12 +40,19 @@ import {
 import { plainPreview } from "./activity";
 import { taskFrom, taskTitle } from "./activity-tasks";
 import type { InvocationContext } from "./invocation-details";
-import { answerAwaits, awaitingAnswerLabel, attentionTarget, questionOf } from "./attention";
+import {
+  canHandleApproval,
+  answerAwaits,
+  awaitingAnswerLabel,
+  attentionTarget,
+  questionOf,
+} from "./attention";
 import { ThinkingCard, TraceRecap, cardAttention, showsLiveCard } from "./thinking-card";
 import { isMachineMessage, machinePreview, splitMentions } from "./machine-message";
 import { ShadowContent } from "./shadow-content";
 import { CollapsibleMessage } from "./collapsible-message";
 import { QuestionOptions, QuestionWithdrawnNote } from "./question-options";
+import { StudioMessageDialog } from "./studio-message-dialog";
 import { messageBodyContent } from "./server-text";
 import type { GuestAccess } from "./access-gate";
 import { MessageAttachments } from "./attachments";
@@ -217,6 +224,7 @@ export function MessageList({
   participants,
   invocations,
   traces,
+  canShowRoomTrace,
   pendingApprovals,
   agentAvatarByName,
   timeFormat,
@@ -274,6 +282,7 @@ export function MessageList({
   participants: Participant[];
   invocations: ReadonlyMap<string, Invocation>;
   traces: ReadonlyMap<string, TraceStep[]>;
+  canShowRoomTrace?: boolean;
   pendingApprovals: ReadonlySet<string>;
   agentAvatarByName: ReadonlyMap<string, string | undefined>;
   timeFormat: TimeFormat;
@@ -390,6 +399,22 @@ export function MessageList({
     () => new Map(messages.map((message) => [message.id, message])),
     [messages],
   );
+  const detail = covered && jump.studioMessage ? messageById.get(jump.studioMessage.id) : undefined;
+  // 外层编辑器或其他弹窗接手时先让出焦点，避免键盘在详情遮罩后操作。
+  function handoff<Args extends unknown[], Result>(action: (...args: Args) => Result) {
+    if (!detail) return action;
+    return (...args: Args) => {
+      jump.closeStudioMessage();
+      return action(...args);
+    };
+  }
+  const viewProcess: typeof jump.jumpToProcess = (id, origin) => {
+    if (!covered) return jump.jumpToProcess(id, origin);
+    const host = cardHostOf.get(id);
+    if (!host) return false;
+    jumpToMessage(host);
+    return true;
+  };
   // 展开着的「这一轮过程」回顾：回复的右键「看这一轮过程」从这里打开
   const [openRecapIds, setOpenRecapIds] = useState<ReadonlySet<string>>(() => new Set());
   // 未从外部受控时（例如独立单测）在本地维护同轮过程与紧邻回执的展开集合
@@ -437,17 +462,19 @@ export function MessageList({
   /** 展开回复上方的过程回顾并滚到它 */
   const revealRecap = useCallback(
     (invocationId: string) => {
-      scroll.releaseBottomPin();
+      if (!covered) scroll.releaseBottomPin();
       setRecapOpen(invocationId, true);
       window.requestAnimationFrame(() => {
-        const list = messageListRef.current;
+        const list = covered
+          ? document.querySelector(".studio-message-body")
+          : messageListRef.current;
         const root = list?.shadowRoot ?? list;
         root
           ?.querySelector<HTMLElement>(`.trace-recap[data-invocation-id="${invocationId}"]`)
           ?.scrollIntoView({ block: "nearest" });
       });
     },
-    [scroll, setRecapOpen, messageListRef],
+    [scroll, setRecapOpen, messageListRef, covered],
   );
   /** 展开同轮折叠过程栏并滚到它（回复右键「看这一轮过程」） */
   const revealTurnProcess = useCallback(
@@ -468,7 +495,13 @@ export function MessageList({
     },
     [scroll, updateExpandedTurnIds, setRecapOpen, messageListRef],
   );
-  const traceAllowed = !guest || guest.showTrace !== false;
+  const traceAllowed = canShowRoomTrace ?? (!guest || guest.showTrace !== false);
+  // 菜单保存的是打开时的操作快照，收回权限时同步移除旧入口。
+  const previousTraceAllowed = useRef(traceAllowed);
+  useLayoutEffect(() => {
+    if (previousTraceAllowed.current && !traceAllowed) openContextMenu(undefined);
+    previousTraceAllowed.current = traceAllowed;
+  }, [traceAllowed, openContextMenu]);
   // 访客邀请没开「可以 @ Agent」时，菜单里不给 @ Agent、引用 Agent 也不自动补 @
   const canMentionAgents = !guest || guest.allowAgents !== false;
   /**
@@ -603,7 +636,7 @@ export function MessageList({
       : undefined,
     onViewChanges:
       canViewWorkspace && currentRoomWorkspace
-        ? (invocation: Invocation) => openWorkspaceFor(invocation.agentName)
+        ? (invocation: Invocation) => handoff(openWorkspaceFor)(invocation.agentName)
         : undefined,
   };
   const renderInvocations = (items: Invocation[], inline = false, recalled = false) =>
@@ -614,12 +647,12 @@ export function MessageList({
         inline={inline}
         invocations={items}
         allInvocations={invocations}
-        onInspect={inspect}
+        onInspect={handoff(inspect)}
         onViewProcess={(invocation) => {
           const card = processCardOf.get(invocation.id);
           // 卡片就挂在这条消息正下方时不用跳
           return card && !inline && cardHostOf.get(card) !== invocation.messageId
-            ? () => jump.jumpToProcess(card, { invocationIds: [invocation.id] })
+            ? () => viewProcess(card, { invocationIds: [invocation.id] })
             : undefined;
         }}
         flashedIds={jump.flash.invocationIds}
@@ -662,7 +695,7 @@ export function MessageList({
         batchIds={batch.map((item) => item.id)}
         traceAllowed={traceAllowed}
         actions={inlineIds.has(invocation.id) && renderInvocations([invocation], true)}
-        onExpand={scroll.releaseBottomPin}
+        {...(!covered && { onExpand: scroll.releaseBottomPin })}
         onAvatarMenu={(event) =>
           openSenderMenu(event, {
             id: invocation.agentId,
@@ -695,7 +728,10 @@ export function MessageList({
                 !readOnly &&
                 canMentionAgents &&
                 invocation.agentName.toLocaleLowerCase() !== username.toLocaleLowerCase()
-                  ? () => composer.appendMention(invocation.agentName)
+                  ? () => {
+                      if (detail) jump.closeStudioMessage();
+                      composer.appendMention(invocation.agentName);
+                    }
                   : undefined,
               copySelection: (text) => void actions.copyPlainText(text),
               stop: stoppable ? () => actions.cancelInvocation(live) : undefined,
@@ -738,6 +774,7 @@ export function MessageList({
     {
       separated = false,
       withDivider = true,
+      studio = false,
       suppressCards = false,
       suppressRecap = false,
       extraInvocations = [],
@@ -745,6 +782,7 @@ export function MessageList({
     }: {
       separated?: boolean;
       withDivider?: boolean;
+      studio?: boolean;
       suppressCards?: boolean;
       suppressRecap?: boolean;
       extraInvocations?: Invocation[];
@@ -752,7 +790,14 @@ export function MessageList({
     } = {},
   ) => {
     const grouped = groupedWithPrevious && !separated;
-    const target = questionTargets.get(message.id);
+    const target =
+      questionTargets.get(message.id) ??
+      (studio && message.kind === "question" && message.parentMessageId
+        ? waitingInvocationForQuestion(
+            message,
+            invocationsByMessage.get(message.parentMessageId) ?? [],
+          )
+        : undefined);
     const remaining = [
       ...(invocationsByMessage.get(message.id) ?? []).filter((item) => !inlineIds.has(item.id)),
       ...extraInvocations,
@@ -805,14 +850,26 @@ export function MessageList({
             invocationRow={renderInvocations(remaining, false, Boolean(message.deletedAt))}
             questionActivityId={target?.id}
             questionActions={
-              target && waitingOnQuestion.has(target.id) && renderInvocations([target], true)
+              target &&
+              (waitingOnQuestion.has(target.id) ||
+                (studio && !target.messageRecalled && !recalledMessageIds.has(target.messageId))) &&
+              renderInvocations([target], true)
             }
             replyTarget={replyTargetOf(message)}
             replySource={message.deletedAt ? undefined : invocationByReply.get(message.id)}
             quoteState={quoteStateOf(message)}
-            jump={jump}
+            jump={studio ? { ...jump, jumpToProcess: viewProcess } : jump}
             share={share}
-            composer={composer}
+            composer={
+              studio
+                ? {
+                    ...composer,
+                    answerQuestion: handoff(composer.answerQuestion),
+                    quoteMessage: handoff(composer.quoteMessage),
+                    appendMention: handoff(composer.appendMention),
+                  }
+                : composer
+            }
             actions={actions}
             currentRoomWorkspace={currentRoomWorkspace}
             username={username}
@@ -835,12 +892,13 @@ export function MessageList({
             onRevealTurnProcess={onRevealTurnProcess}
             releaseBottomPin={scroll.releaseBottomPin}
             locateMessageFromMarkdown={locateMessageFromMarkdown}
-            onRecordTodo={onRecordTodo}
-            onContinueSession={onContinueSession}
-            onQuoteInMain={onQuoteInMain}
+            onRecordTodo={onRecordTodo && handoff(onRecordTodo)}
+            onContinueSession={onContinueSession && handoff(onContinueSession)}
+            onQuoteInMain={onQuoteInMain && handoff(onQuoteInMain)}
+            studio={studio}
             dockPreview={dockPreview}
             canViewWorkspace={canViewWorkspace}
-            openWorkspaceFor={openWorkspaceFor}
+            openWorkspaceFor={handoff(openWorkspaceFor)}
           />
         )}
         {/* 在处理这条消息的 Agent：过程卡就挂在它下面，回复出来后收成回复上方的一行 */}
@@ -1191,13 +1249,27 @@ export function MessageList({
           </div>
         </div>
       </ShadowContent>
+      {detail && (
+        <StudioMessageDialog
+          key={detail.id}
+          seq={detail.seq}
+          decisionId={jump.studioMessage?.decisionId}
+          seenTargets={seenTargets}
+          onSeenOnScreen={onSeenOnScreen}
+          onClose={jump.closeStudioMessage}
+        >
+          {renderEntry({ message: detail, newDay: false, grouped: false }, { studio: true })}
+        </StudioMessageDialog>
+      )}
     </div>
   );
 }
 
 function messageListOf(element: HTMLElement) {
   const root = element.getRootNode();
-  return root instanceof ShadowRoot ? root.host : element.closest(".message-list");
+  return root instanceof ShadowRoot
+    ? root.host
+    : element.closest(".message-list,.studio-message-body");
 }
 
 /** 菜单和撤回确认都可能在首行滚走后关闭。不能让下一次回车操作屏外的按钮。 */
@@ -1243,6 +1315,7 @@ function returnMessageFocus(article: HTMLElement, trigger: HTMLElement | undefin
 
 /** 对话流里的一条消息：头像与名字、正文（Agent 之间的往来默认收成一行）、附件、提问选项、任务状态和操作按钮 */
 function MessageItem({
+  studio,
   message,
   readOnly,
   grouped,
@@ -1295,6 +1368,7 @@ function MessageItem({
   membersByName: ReadonlyMap<string, Participant>;
   timeOptions: TimeOptions;
   invocationsByMessage: ReadonlyMap<string, Invocation[]>;
+  studio: boolean;
   choiceAnswers: ReadonlyMap<string, QuestionAnswer>;
   loadedMessageIds: ReadonlySet<string>;
   processCardOf: ReadonlyMap<string, string>;
@@ -1380,9 +1454,16 @@ function MessageItem({
     !message.deletedAt &&
     !message.withdrawn &&
     (message.approval ? pendingApprovals.has(message.id) : Boolean(pendingQuestion));
-  const questionLabel = pendingQuestion
-    ? awaitingAnswerLabel(answerAwaits(pendingQuestion, { username, isOwner }))
-    : t("等你回答");
+  const canAnswer = canHandleApproval(message, participants, username, isOwner);
+  const questionLabel = !canAnswer
+    ? message.approval?.ask
+      ? t("待回答")
+      : t("待放行")
+    : pendingQuestion
+      ? awaitingAnswerLabel(answerAwaits(pendingQuestion, { username, isOwner }))
+      : studio && message.approval && !message.approval.ask
+        ? t("等你放行")
+        : t("等你回答");
   const rawQuestion =
     waiting && message.text?.key === "question.ask" ? message.text.params?.question : undefined;
   const bodyContent = messageBodyContent(message);
@@ -1448,7 +1529,12 @@ function MessageItem({
   const [recallPoint, setRecallPoint] = useState<PopoverPoint>();
   const restoreRecallFocus = useRef(false);
   const confirmingRecall =
-    !message.deletedAt && !shareMode && !readOnly && self && recallCandidateId === message.id;
+    !message.deletedAt &&
+    !shareMode &&
+    !readOnly &&
+    self &&
+    recallCandidateId === message.id &&
+    (studio || !jump.studioMessage);
   const cancelRecall = () => {
     restoreRecallFocus.current = true;
     setRecallCandidateId(undefined);
@@ -1525,10 +1611,10 @@ function MessageItem({
           !readOnly && !self && (message.senderType === "human" || canMentionAgents)
             ? () => appendMention(message.senderName)
             : undefined,
-        showProcess: onRevealTurnProcess
-          ? onRevealTurnProcess
-          : !traceAllowed
-            ? undefined
+        showProcess: !traceAllowed
+          ? undefined
+          : onRevealTurnProcess
+            ? onRevealTurnProcess
             : replySource && replySteps?.length
               ? () => revealRecap(replySource.id)
               : cardInvocation
@@ -1933,7 +2019,7 @@ function MessageItem({
               ? t("你撤回了一条消息")
               : t("{0} 撤回了一条消息", { 0: message.senderName })}
           </p>
-        ) : isMachine && !openMachineIds.has(message.id) ? (
+        ) : isMachine && !studio && !openMachineIds.has(message.id) ? (
           (() => {
             const preview = machinePreview(message);
             return (
@@ -1968,7 +2054,7 @@ function MessageItem({
         ) : (
           message.content && (
             <div className={`message-body ${mailNotice && !quoteState ? "mail-notice-body" : ""}`}>
-              {isMachine && (
+              {isMachine && !studio && (
                 <Pressable
                   className="message-machine-collapse"
                   aria-expanded={true}
@@ -2023,7 +2109,7 @@ function MessageItem({
                     expandOnLocate={
                       pendingJumpId === message.id || highlightedMessageId === message.id
                     }
-                    forceExpanded={shareMode}
+                    forceExpanded={shareMode || studio}
                     onToggle={releaseBottomPin}
                   >
                     <Suspense
@@ -2036,6 +2122,7 @@ function MessageItem({
                       <MentionMembers.Provider value={membersByName}>
                         <MessageMarkdown
                           content={quoteState?.body ?? displayContent}
+                          deferImages={studio}
                           onLocateMessage={locateMessageFromMarkdown}
                         />
                       </MentionMembers.Provider>
@@ -2051,15 +2138,17 @@ function MessageItem({
         )}
         {!message.deletedAt && message.attachments?.length ? (
           <MessageAttachments
+            studio={studio}
             attachments={message.attachments}
             base={base}
             token={authToken}
-            onDock={(attachment) =>
-              dockPreview(attachment, {
-                senderId: message.senderId,
-                seq: message.seq,
-              })
-            }
+            {...(!studio && {
+              onDock: (attachment: Attachment) =>
+                dockPreview(attachment, {
+                  senderId: message.senderId,
+                  seq: message.seq,
+                }),
+            })}
           />
         ) : null}
         {message.question && !message.deletedAt && (
@@ -2069,7 +2158,7 @@ function MessageItem({
             labelInHeader
             {...(message.withdrawn ? { withdrawn: message.withdrawn } : {})}
             allowOther={!message.approval}
-            readOnly={readOnly}
+            readOnly={readOnly || !canAnswer}
             pending={pendingAnswers.has(message.id) && !choiceAnswers.has(message.id)}
             {...(choiceAnswers.get(message.id) ? { answer: choiceAnswers.get(message.id)! } : {})}
             onSubmit={(selected, other) => submitChoice(message, selected, other)}
@@ -2079,18 +2168,23 @@ function MessageItem({
           !message.question &&
           message.withdrawn &&
           !message.deletedAt && <QuestionWithdrawnNote withdrawal={message.withdrawn} />}
-        {!shareMode && !readOnly && !message.question && !message.withdrawn && pendingQuestion && (
-          <Pressable
-            className="question-answer"
-            aria-label={t("回答 {0} 的提问", { 0: message.senderName })}
-            onClick={(event) => {
-              event.stopPropagation();
-              answerQuestion(message);
-            }}
-          >
-            {answering?.id === message.id ? t("正在回答…") : t("回答")}
-          </Pressable>
-        )}
+        {!shareMode &&
+          !readOnly &&
+          !message.question &&
+          canAnswer &&
+          waiting &&
+          (pendingQuestion || (studio && message.approval?.ask === "text")) && (
+            <Pressable
+              className="question-answer"
+              aria-label={t("回答 {0} 的提问", { 0: message.senderName })}
+              onClick={(event) => {
+                event.stopPropagation();
+                answerQuestion(message);
+              }}
+            >
+              {answering?.id === message.id ? t("正在回答…") : t("回答")}
+            </Pressable>
+          )}
         {invocationRow}
         {(invocationsByMessage.get(message.id) ?? [])
           .filter(

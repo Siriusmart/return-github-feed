@@ -1,6 +1,6 @@
 /* 工作室把两列常驻面板换成临时抽屉，保留用户原来的对话布局。 */
 .app-shell:has(.chat-panel[data-studio]),
-.studio-chat-dialog {
+:is(.studio-chat-dialog, .studio-message-dialog) {
   --studio-paper: #fff9ee;
   --studio-ink: #493020;
   --studio-muted: #795c43;
@@ -11,7 +11,7 @@
 }
 
 :root[data-theme="dark"] .app-shell:has(.chat-panel[data-studio]),
-:root[data-theme="dark"] .studio-chat-dialog {
+:root[data-theme="dark"] :is(.studio-chat-dialog, .studio-message-dialog) {
   --studio-paper: #2c2938;
   --studio-ink: #ffedcf;
   --studio-muted: #d6c6bc;
@@ -184,5 +184,78 @@
 @media (prefers-reduced-motion: reduce) {
   .app-shell:has(.chat-panel[data-studio]) .workspace .mobile-open {
     animation: none;
+  }
+}
+
+.app-dialog.studio-message-dialog {
+  --text: var(--studio-ink);
+  --text-secondary: var(--studio-muted);
+  --bg-hover: color-mix(in srgb, var(--studio-accent) 9%, transparent);
+  --border-light: var(--studio-line);
+  border: 1px solid var(--studio-line);
+  background: var(--studio-paper);
+  color: var(--studio-ink);
+}
+.studio-message-dialog > .app-dialog-header {
+  background: var(--studio-chrome);
+  border-bottom: 1px solid var(--studio-line);
+}
+.studio-message-dialog > .app-dialog-header > .icon {
+  color: var(--studio-accent);
+}
+.studio-message-body {
+  overscroll-behavior: contain;
+  scroll-padding-block: 20px;
+}
+.studio-message-body .message {
+  margin-block: 0;
+}
+
+.studio-message-dialog .share-bar {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+.studio-share-list {
+  overscroll-behavior: contain;
+  scroll-padding-block: 20px;
+}
+.studio-share-item {
+  display: flex;
+  gap: 10px;
+  align-items: start;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.studio-share-item:is(:hover, :has(:checked)) {
+  background: var(--bg-hover);
+}
+.studio-share-item > .checkbox {
+  margin-top: 3px;
+}
+.studio-share-item small {
+  color: var(--text-secondary);
+}
+.studio-share-item > span > span {
+  display: block;
+  white-space: pre-wrap;
+  margin-top: 4px;
+}
+@media (max-width: 720px) {
+  .app-dialog.studio-message-dialog {
+    height: auto;
+    max-height: min(88dvh, 100dvh - env(safe-area-inset-top));
+    align-self: end;
+    padding-top: 0;
+    border-radius: 22px 22px 0 0;
+  }
+  .studio-message-dialog .share-count {
+    margin-right: 0;
+  }
+  .studio-message-dialog .app-dialog-footer {
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
   }
 }

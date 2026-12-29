@@ -2194,6 +2194,12 @@ export function App({
   function closeProgress() {
     setProgressPanel(undefined);
     const trigger = progressTriggerRef.current;
+    // 工作室里跳原文时，先把入口交给接下来打开的弹窗，方便关上后回焦。
+    // 延迟到下一帧会从消息详情或进展抽屉抢走焦点。
+    if (workspace.roomViewOpen) {
+      returnFocus(panelTrigger(trigger));
+      return;
+    }
     window.requestAnimationFrame(() => panelTrigger(trigger)?.focus());
   }
 
@@ -2207,10 +2213,10 @@ export function App({
   useEffect(() => {
     const room = boardDestination.current;
     boardDestination.current = undefined;
-    if (!room || room !== currentRoomId || workspace.roomViewOpen || awayFromLocal) return;
+    if (!room || room !== currentRoomId || awayFromLocal) return;
     if (previewDocked) closeDockedPreview();
     setSidePanelTab("whiteboard");
-    if (window.matchMedia?.("(max-width: 1100px)").matches) {
+    if (workspace.roomViewOpen || window.matchMedia?.("(max-width: 1100px)").matches) {
       lastPanelTriggerRef.current = document.querySelector<HTMLButtonElement>(
         "#main-content .members-drawer-toggle",
       );
@@ -2232,7 +2238,7 @@ export function App({
       return;
     }
     if (workspace.roomViewOpen && entry.roomId !== currentRoomId) {
-      // 切房会退出工作室。等目标对话接管右侧栏，再打开它自己的进展页。
+      // 换房会收起原来的抽屉，等目标工作室就绪再打开它的进展页。
       boardDestination.current = entry.roomId;
       switchRoom(entry.roomId);
       return;
@@ -2360,6 +2366,8 @@ export function App({
       setShortcutsOpen(true);
     },
   };
+  const studioDialogOpen =
+    workspace.roomViewOpen && Boolean(jump.studioMessage || workspace.share.shareMode);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const id = matchShortcut(event);
@@ -2367,11 +2375,14 @@ export function App({
       // 单键 ? 不打断别的弹窗（它们自己处理按键）
       if (event.key === "?" && document.querySelector("dialog[open], [aria-modal='true']")) return;
       event.preventDefault();
+      // 工位输出、详情和分享还有可能打开上层菜单或预览。此时不在背后唤起全局面板，
+      // 也不把 ⌘P 等按键留给浏览器。
+      if (studioDialogOpen || document.querySelector(".office-output")) return;
       shortcutActionsRef.current?.[id]();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [studioDialogOpen]);
 
   function roomNameOf(roomId: string, id?: string) {
     const room = rooms.find((item) => item.id === roomId);
@@ -4086,10 +4097,24 @@ export function App({
       participants.find(
         (item) => item.username.toLocaleLowerCase() === sender.name.toLocaleLowerCase(),
       );
+    const items = memberMenuItems(participant, participant?.username ?? sender.name);
     setContextMenu({
       ...contextMenuPoint(event),
       title: participant?.username ?? sender.name,
-      items: memberMenuItems(participant, participant?.username ?? sender.name),
+      // 成员菜单可把焦点交给输入框、任务或设置。先关闭消息，避免挡住真正接收按键的界面。
+      items: jump.studioMessage
+        ? items.map((item): ContextMenuItem =>
+            item === "separator"
+              ? item
+              : {
+                  ...item,
+                  onSelect: (click) => {
+                    jump.closeStudioMessage();
+                    item.onSelect(click);
+                  },
+                },
+          )
+        : items,
     });
   }
 

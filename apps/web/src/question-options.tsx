@@ -7,6 +7,7 @@ import { storedSendShortcut } from "./app-storage";
 import { effectiveSendShortcut } from "./touch-input";
 import { Checkbox } from "./checkbox";
 import { Pressable } from "./pressable";
+import { Tooltip } from "./tooltip";
 
 /** 提问的 Agent 收回了这条提问：一行说明，原因原样当纯文本显示 */
 export function QuestionWithdrawnNote({ withdrawal }: { withdrawal: QuestionWithdrawal }) {
@@ -63,7 +64,7 @@ export function QuestionOptions({
     onSubmit(selected, otherOpen && otherText ? otherText : undefined);
   };
 
-  return (
+  const options = (
     <div
       className={`question-options ${spec.multiple ? "multiple" : "single"} ${editable ? "" : "locked"}`}
       role="group"
@@ -180,5 +181,10 @@ export function QuestionOptions({
         <span className="question-options-note">{t("已通过文字回答或已停止等待")}</span>
       )}
     </div>
+  );
+  return readOnly && waiting && !answer && !withdrawn ? (
+    <Tooltip content={t("当前账号只能查看这个请求")}>{options}</Tooltip>
+  ) : (
+    options
   );
 }

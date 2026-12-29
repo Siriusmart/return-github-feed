@@ -451,6 +451,63 @@ describe("文件预览", () => {
     sha256: "0".repeat(64),
   });
 
+  it.each(["图片", "文件"])("3D 消息详情中的%s预览接管 Tab，关闭后回到原附件", async (kind) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("预览内容")),
+    );
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:studio-preview" }));
+    const image = {
+      id: "00000000-0000-4000-8000-0000000000f7",
+      name: "图.png",
+      kind: "image" as const,
+      mime: "image/png",
+      size: 10,
+      sha256: "0".repeat(64),
+    };
+    render(
+      <MessageAttachments
+        studio
+        attachments={[
+          image,
+          { ...image, id: "00000000-0000-4000-8000-0000000000f8", name: "另一张.png" },
+          file("00000000-0000-4000-8000-0000000000f9", "稿.txt", "text", "text/plain"),
+        ]}
+        base="http://hive"
+        token="t"
+      />,
+    );
+    const trigger = screen.getByRole("button", {
+      name: kind === "图片" ? "查看图片 图.png" : "预览 稿.txt",
+    });
+    await vi.waitFor(() => expect(trigger).toHaveProperty("disabled", false));
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog");
+    const close = within(dialog).getByRole("button", { name: "关闭" });
+    expect(document.activeElement).toBe(close);
+    // jsdom 没有布局，模拟可见的预览工具栏。
+    const buttons = [...dialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+    for (const button of buttons)
+      Object.defineProperty(button, "getClientRects", { value: () => [{}] });
+    fireEvent.keyDown(close, { key: "Tab" });
+    expect(document.activeElement).toBe(buttons[0]);
+    fireEvent.keyDown(buttons[0]!, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(close);
+    // 点击正文后，下一次 Tab 仍留在预览内。
+    dialog.focus();
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(close);
+    if (kind === "图片") {
+      fireEvent.keyDown(close, { key: "ArrowRight" });
+      expect(screen.getByRole("dialog", { name: "另一张.png" })).toBe(dialog);
+      fireEvent.keyDown(close, { key: "Escape" });
+    } else fireEvent.click(close);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("Markdown、代码和 PDF 在页面内预览，其他文件照旧下载", async () => {
     vi.stubGlobal(
       "fetch",

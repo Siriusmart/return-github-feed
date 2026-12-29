@@ -50,7 +50,7 @@ function progressAt(task: Invocation, traces: Data["traces"]) {
   ]);
 }
 
-/** 用户可以停在执行过程里。只检查这条回复的正文或附件名，保留当前滚动位置。 */
+/** 用户可以停在执行过程里。只检查这条回复的正文或附件，保留当前滚动位置。 */
 export function useVisibleOutput(
   body: RefObject<HTMLElement | null>,
   messageId: string | undefined,

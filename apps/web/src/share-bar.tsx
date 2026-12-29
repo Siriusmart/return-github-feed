@@ -1,4 +1,10 @@
-import { Suspense, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AppDialog } from "./app-dialog";
+import { Input } from "./input";
+import { Checkbox } from "./checkbox";
+import { SELECT_FILTER_THRESHOLD } from "./select";
+import { messageBodyContent } from "./server-text";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage } from "@superhive/protocol";
 import { buildShareMarkdown, downloadFile, formatShareTimestamp, shareFilename } from "./share";
 import { copyTextToClipboard } from "./clipboard";
@@ -26,13 +32,17 @@ export function useShareSelection({
   currentRoomId,
   currentRoomName,
   captureShareScroll,
+  studioScope,
 }: {
+  studioScope?: string | undefined;
   messages: ChatMessage[];
   currentRoomId: string;
   currentRoomName: string;
   captureShareScroll: (entering: boolean) => (() => void) | undefined;
 }) {
-  const [shareMode, setSharing] = useState(false);
+  // 工作室的分享选区只在当前房间、当前会话有效，且不触碰底下对话流的滚动位置。
+  const [sharing, setSharing] = useState<{ scope?: string | undefined }>();
+  const shareMode = Boolean(sharing);
   const restoreScroll = useRef<(() => void) | undefined>(undefined);
   const [selectedMessageIds, setSelectedMessageIds] = useState<ReadonlySet<string>>(new Set());
   const [shareBusy, setShareBusy] = useState(false);
@@ -45,8 +55,8 @@ export function useShareSelection({
 
   function setShareMode(next: boolean) {
     if (next === shareMode) return;
-    restoreScroll.current = captureShareScroll(next);
-    setSharing(next);
+    if (!studioScope && !sharing?.scope) restoreScroll.current = captureShareScroll(next);
+    setSharing(next ? { scope: studioScope } : undefined);
   }
 
   useLayoutEffect(() => {
@@ -66,12 +76,25 @@ export function useShareSelection({
     });
   }
 
-  function toggleSelectAllMessages() {
-    setSelectedMessageIds((previous) =>
-      previous.size === messages.length
-        ? new Set()
-        : new Set(messages.map((message) => message.id)),
-    );
+  function toggleSelectAllMessages(scope?: readonly ChatMessage[]) {
+    if (!scope) {
+      setSelectedMessageIds((previous) =>
+        previous.size === messages.length
+          ? new Set()
+          : new Set(messages.map((message) => message.id)),
+      );
+      return;
+    }
+    // 工作室里的全选只作用于筛选结果，不改变其他已选消息。
+    setSelectedMessageIds((previous) => {
+      const clear = scope.every(({ id }) => previous.has(id));
+      const next = new Set(previous);
+      for (const { id } of scope) {
+        if (clear) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
   }
 
   function exitShareMode() {
@@ -79,6 +102,8 @@ export function useShareSelection({
     setSelectedMessageIds(new Set());
     setShareFeedback(undefined);
   }
+
+  if (sharing && sharing.scope !== studioScope) exitShareMode();
 
   async function copyShareMarkdown() {
     try {
@@ -102,11 +127,15 @@ export function useShareSelection({
   async function exportShareImage() {
     const node = shareCardRef.current;
     if (!node) return;
+    // 工作室弹窗可能在加载导出模块或绘制图片时已关闭，脱离页面的卡片没有尺寸。
+    const dismissed = () => studioScope !== undefined && shareCardRef.current !== node;
     setShareBusy(true);
     setShareFeedback(undefined);
     try {
       const { toPng } = await import("html-to-image");
+      if (dismissed()) return;
       const dataUrl = await toPng(node, { pixelRatio: 2 });
+      if (dismissed()) return;
       const anchor = document.createElement("a");
       anchor.href = dataUrl;
       anchor.download = shareFilename(currentRoomId, "png");
@@ -115,7 +144,7 @@ export function useShareSelection({
       anchor.remove();
       setShareFeedback(t("图片已导出"));
     } catch {
-      setShareFeedback(t("图片导出失败，请重试。"));
+      if (!dismissed()) setShareFeedback(t("图片导出失败，请重试。"));
     } finally {
       setShareBusy(false);
     }
@@ -146,7 +175,9 @@ export function ShareBar({
   messages,
   currentRoomName,
   agentAvatarByName,
+  studio = false,
 }: {
+  studio?: boolean;
   share: ShareSelection;
   messages: ChatMessage[];
   currentRoomName: string;
@@ -173,8 +204,14 @@ export function ShareBar({
           <span className="share-count" role="status">
             {t("已选 {0} 条", { 0: selectedMessages.length })}
           </span>
-          <Button onClick={toggleSelectAllMessages}>
-            {messages.length > 0 && selectedMessageIds.size === messages.length
+          <Button
+            onClick={() => toggleSelectAllMessages(studio ? messages : undefined)}
+            disabled={studio && !messages.length}
+          >
+            {messages.length > 0 &&
+            (studio
+              ? messages.every(({ id }) => selectedMessageIds.has(id))
+              : selectedMessageIds.size === messages.length)
               ? t("清空")
               : t("全选")}
           </Button>
@@ -202,12 +239,12 @@ export function ShareBar({
             </span>
           )}
           <Button variant="ghost" className="share-exit" onClick={exitShareMode}>
-            {t("退出")}
+            {studio ? t("关闭") : t("退出")}
           </Button>
         </div>
       )}
       {shareMode && selectedMessages.length > 0 && (
-        <div className="share-card-stage" aria-hidden="true">
+        <div className="share-card-stage" aria-hidden="true" inert={studio}>
           <div ref={shareCardRef} className="share-card">
             <header className="share-card-header">
               <strong># {currentRoomName}</strong>
@@ -267,7 +304,7 @@ export function ShareBar({
                         <Suspense
                           fallback={<p className="message-body-fallback">{message.content}</p>}
                         >
-                          <MessageMarkdown content={message.content} />
+                          <MessageMarkdown content={message.content} deferImages={studio} />
                         </Suspense>
                       )}
                     </div>
@@ -283,5 +320,87 @@ export function ShareBar({
         </div>
       )}
     </>
+  );
+}
+
+/** 用当前话题已加载的消息选择分享内容，和对话流共用选区及导出逻辑。 */
+export function StudioShareDialog(props: Parameters<typeof ShareBar>[0]) {
+  if (!props.share.shareMode) return null;
+  return <StudioSharePicker {...props} />;
+}
+
+function StudioSharePicker(props: Parameters<typeof ShareBar>[0]) {
+  const { messages, share } = props;
+  const dialog = useRef<HTMLDivElement>(null);
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLocaleLowerCase();
+  const rows = useMemo(
+    () =>
+      messages
+        .filter((m) => !m.deletedAt)
+        .reverse()
+        .map((m) => ({
+          message: m,
+          text: [messageBodyContent(m), ...(m.attachments ?? []).map((a) => a.name)]
+            .filter(Boolean)
+            .join("\n"),
+        })),
+    [messages],
+  );
+  const shown = needle
+    ? rows.filter(({ message, text }) =>
+        [message.senderName, "#" + message.seq, text].some((part) =>
+          part.toLocaleLowerCase().includes(needle),
+        ),
+      )
+    : rows;
+  useEffect(() => {
+    // 等「更多」菜单归还焦点并由 AppDialog 记录入口。撤回移除勾选行或导出禁用按钮时，
+    // 焦点回到弹窗本身，让 Esc 和 Tab 仍然可用，避免回车触发别的操作。
+    const panel = dialog.current;
+    const active = document.activeElement;
+    if (active === document.body || (active?.matches(":disabled") && panel?.contains(active)))
+      panel?.focus({ preventScroll: true });
+  }, [rows, query, share.shareBusy, share.selectedMessages]);
+  return createPortal(
+    <AppDialog
+      size="md"
+      dialogRef={dialog}
+      title={t("分享对话")}
+      className="studio-message-dialog"
+      bodyClassName="studio-share-list"
+      tabThroughButtons
+      toolbar={
+        (rows.length > SELECT_FILTER_THRESHOLD || query) && (
+          <Input
+            type="search"
+            value={query}
+            aria-label={t("搜索消息")}
+            placeholder={t("搜索消息")}
+            onClear={() => setQuery("")}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        )
+      }
+      footer={<ShareBar {...props} studio messages={shown.map(({ message }) => message)} />}
+      onClose={share.exitShareMode}
+    >
+      {shown.map(({ message, text }) => (
+        <label className="studio-share-item" key={message.id}>
+          <Checkbox
+            checked={share.selectedMessageIds.has(message.id)}
+            onChange={() => share.toggleMessageSelected(message.id)}
+          />
+          <span>
+            <strong>{message.senderName}</strong> <small>#{message.seq}</small>
+            <span dir="auto">{text}</span>
+          </span>
+        </label>
+      ))}
+      {!shown.length && (
+        <p role="status">{needle ? t("没有找到，换个词试试。") : t("这个范围里还没有消息。")}</p>
+      )}
+    </AppDialog>,
+    document.body,
   );
 }

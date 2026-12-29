@@ -123,6 +123,7 @@ const fakeLocal = {
 } as unknown as LocalAgentsState;
 const emptyMap = new Map();
 const spies = {
+  setContextMenu: vi.fn(),
   refreshRooms: vi.fn(async () => undefined),
   switchRoom: vi.fn(),
   upsertRoom: vi.fn(),
@@ -273,7 +274,7 @@ function Workspace({
       openRoomDialog={noOp}
       openSenderMenu={noOp}
       openMemberMenu={noOp}
-      setContextMenu={noOp}
+      setContextMenu={spies.setContextMenu}
       attention={{ seenTargets: [], markSeenOnScreen: noOp }}
     />
   );
@@ -416,7 +417,7 @@ describe("RoomWorkspace", () => {
     }
   });
 
-  it("按需打开 3D 房间，保留原对话 DOM，定位消息或切换来源时卸载场景", async () => {
+  it("3D 定位保留原场景和对话阅读窗口，顶部切换才回对话，不跨来源沿用", async () => {
     Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
@@ -434,7 +435,16 @@ describe("RoomWorkspace", () => {
       expect(log.style.height).toBe("640.5px");
       expect(log.style.width).toBe("800px");
       expect(log.getAttribute("aria-live")).toBe("off");
+      const scene = container.querySelector(".agent-room");
       act(() => out.current!.workspace.jump.jumpToMessage(first.id));
+      const detail = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+      expect(detail.textContent).toContain(first.content);
+      expect(log.hasAttribute("inert")).toBe(true);
+      expect(container.querySelector(".agent-room")).toBe(scene);
+      fireEvent.keyDown(detail, { key: "Escape" });
+      expect(document.querySelector(".studio-message-dialog")).toBeNull();
+      expect(container.querySelector(".agent-room")).toBe(scene);
+      act(() => toggle.click());
       expect(log.hasAttribute("inert")).toBe(false);
       expect(log.style.height).toBe("");
       expect(log.style.width).toBe("");
@@ -442,6 +452,9 @@ describe("RoomWorkspace", () => {
       expect(container.querySelector(".agent-room")).toBeNull();
       act(() => toggle.click());
       expect(container.querySelector(".agent-room")).toBeTruthy();
+      enter(LOCAL, "garden");
+      expect(out.current!.workspace.roomViewOpen).toBe(true);
+      expect(container.querySelector(".agent-room")).not.toBe(scene);
       enter(REMOTE, "general");
       expect(container.querySelector(".agent-room")).toBeNull();
       expect(out.current!.workspace.roomViewOpen).toBe(false);
@@ -517,10 +530,18 @@ describe("RoomWorkspace", () => {
       }
       await settle();
       if (mode === "已加载" || mode === "补拉成功") {
-        const root = container.querySelector(".message-list")!.shadowRoot!;
-        const article = root.querySelector(`article[data-message-id="${first.id}"]`)!;
-        expect(article.classList.contains("highlighted")).toBe(true);
-        expect(root.activeElement).toBe(article);
+        const detail = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+        expect(document.querySelector(".office-output")).toBeNull();
+        expect(
+          detail.querySelector(`article[data-message-id="${first.id}"]`)?.textContent,
+        ).toContain(first.content);
+        expect(document.activeElement).toBe(detail);
+        expect(container.querySelector(".message-list")!.hasAttribute("inert")).toBe(true);
+        expect(out.current!.workspace.roomViewOpen).toBe(true);
+        expect(out.current!.workspace.jump.pendingJumpId).toBeUndefined();
+        fireEvent.keyDown(detail, { key: "Escape" });
+        expect(document.querySelector(".studio-message-dialog")).toBeNull();
+        expect(container.querySelector(".agent-room")).toBeTruthy();
       } else {
         expect(out.current!.workspace.roomViewOpen).toBe(true);
         if (mode === "关闭面板") {
@@ -544,6 +565,390 @@ describe("RoomWorkspace", () => {
       canvas.mockRestore();
       delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
+  });
+
+  it("分享只操作当前 3D 房间的选区，筛选后全选不包含隐藏消息，切换房间清空选择", async () => {
+    Element.prototype.scrollIntoView = noOp;
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { out, container, enter, findByText } = mount(LOCAL);
+      const messages = Array.from({ length: 12 }, (_, n) =>
+        message("general", n + 1, (n < 2 ? "计划" : "日常") + n),
+      );
+      connect("general", messages);
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      await findByText("房间里还没有 Agent");
+      const studio = container.querySelector(".agent-room");
+      const button = container.querySelector<HTMLButtonElement>(".share-fab")!;
+      button.focus();
+      fireEvent.click(button);
+      const panel = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+      const picker = within(panel);
+      expect(picker.getAllByRole("checkbox")).toHaveLength(12);
+      fireEvent.click(picker.getAllByRole("checkbox")[0]!);
+      fireEvent.change(picker.getByRole("searchbox"), { target: { value: "计划" } });
+      expect(picker.getAllByRole("checkbox")).toHaveLength(2);
+      fireEvent.click(picker.getByText("全选"));
+      expect(out.current!.workspace.share.selectedMessages.map((m) => m.seq)).toEqual([1, 2, 12]);
+      fireEvent.click(picker.getByText("清空"));
+      expect(out.current!.workspace.share.selectedMessages.map((m) => m.seq)).toEqual([12]);
+      fireEvent.keyDown(panel, { key: "Escape" });
+      expect(document.querySelector(".studio-share-list")).toBeNull();
+      expect(container.querySelector(".agent-room")).toBe(studio);
+      expect(document.activeElement).toBe(button);
+      fireEvent.click(button);
+      fireEvent.click(
+        within(document.querySelector<HTMLElement>(".studio-message-dialog")!).getByText("全选"),
+      );
+      enter(LOCAL, "garden");
+      expect(out.current!.workspace.share.selectedMessageIds.size).toBe(0);
+      expect(document.querySelector(".studio-share-list")).toBeNull();
+      expect(out.current!.workspace.roomViewOpen).toBe(true);
+    } finally {
+      canvas.mockRestore();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  const guestSessionId = "00000000-0000-4000-8000-000000000001";
+  const guest: RoomSource = {
+    ...LOCAL,
+    self: {
+      username: "Alice",
+      isOwner: false,
+      guest: {
+        role: "guest",
+        kind: "human",
+        sessionId: guestSessionId,
+        roomId: "general",
+        username: "Alice",
+        token: "guest",
+        expiresAt: null,
+        allowAgents: true,
+        showTrace: true,
+      },
+    },
+  };
+
+  describe("3D 房间处理提问和权限申请", () => {
+    beforeEach(() => {
+      Element.prototype.scrollIntoView = noOp;
+      const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+      return () => {
+        canvas.mockRestore();
+        delete (Element.prototype as Partial<Element>).scrollIntoView;
+      };
+    });
+
+    async function openRequest(kind: "单选" | "多选" | "放行" | "文字" | "运行中填空") {
+      const { out, container, findByText } = mount(LOCAL);
+      const bot = { ...person("general", "Helper"), type: "agent", status: "busy" };
+      const first = message("general", 1, "@Helper 设计展览地图");
+      const request = kind === "放行" || kind === "运行中填空";
+      const options = kind === "放行" ? ["允许", "拒绝"] : ["入口", "休息区", "出口"];
+      const question: ChatMessage = {
+        ...message("general", 2, kind === "放行" ? "允许修改地图吗？" : "需要标注哪里？"),
+        id: "00000000-0000-4000-8000-000000000002",
+        kind: "question",
+        parentMessageId: first.id,
+        senderId: bot.id,
+        senderName: bot.username,
+        senderType: "agent",
+        question:
+          kind === "文字" || kind === "运行中填空"
+            ? undefined
+            : {
+                multiple: kind === "多选",
+                options: options.map((label, index) => ({ key: "ABC"[index]!, label })),
+              },
+        approval: request
+          ? {
+              requestId: "00000000-0000-4000-8000-000000000003",
+              tool: "map",
+              ask: kind === "运行中填空" ? "text" : undefined,
+            }
+          : undefined,
+      };
+      const socket = connect("general", [first]);
+      act(() => {
+        socket.receive({ type: "presence.changed", participant: bot });
+        socket.receive({ type: "message.created", message: question });
+        socket.receive({
+          type: "invocation.updated",
+          invocation: {
+            id: "task",
+            roomId: "general",
+            messageId: first.id,
+            agentId: bot.id,
+            agentName: bot.username,
+            requesterName: "Alice",
+            requesterType: "human",
+            attempts: 1,
+            createdAt: first.createdAt,
+            updatedAt: first.createdAt,
+            status: request ? "running" : "waiting_human",
+            ...(!request && { questionMessageId: question.id, questionSeq: question.seq }),
+          },
+        });
+        out.current!.workspace.composer.setDraft("未发送的草稿");
+      });
+      const sent = () =>
+        socket.sent.filter((e) => e.type === "message.send" || e.type === "question.answer");
+      fireEvent.click(container.querySelector(".room-view-toggle")!);
+      const bell = await findByText("1 个待处理");
+      const scene = container.querySelector(".agent-room");
+      expect(scene).toBeTruthy();
+      fireEvent.click(bell);
+      const pending = within(document.querySelector<HTMLElement>(".office-requests")!);
+      fireEvent.click(
+        pending.getByRole("button", {
+          name: kind === "放行" ? "Helper · 待放行" : "Helper · 待回答",
+        }),
+      );
+      await settle();
+      const dialog = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+      expect(dialog.textContent).toContain(question.content);
+      expect(document.activeElement).toBe(dialog);
+      fireEvent.keyDown(dialog, { key: "Enter" });
+      expect(sent()).toEqual([]);
+      const editor = container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+      const inRoom = () => {
+        expect(container.querySelector(".agent-room")).toBe(scene);
+        expect(container.querySelector(".message-list")!.hasAttribute("inert")).toBe(true);
+        expect(editor.value).toBe("未发送的草稿");
+      };
+      inRoom();
+      return { socket, question, dialog, sent, inRoom, editor };
+    }
+
+    it.each([
+      ["单选", "出口", "C"],
+      ["放行", "允许", "A"],
+      ["放行", "拒绝", "B"],
+    ] as const)("%s 点选「%s」只提交一次，关闭后保留场景和草稿", async (kind, label, key) => {
+      const { dialog, question, sent, inRoom } = await openRequest(kind);
+      if (kind === "放行") expect(within(dialog).queryByText("其它回答")).toBeNull();
+      const choice = within(dialog).getByText(label).closest("button")!;
+      fireEvent.click(choice);
+      expect(choice.disabled).toBe(true);
+      fireEvent.click(choice);
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(dialog.isConnected).toBe(false);
+      inRoom();
+      expect(sent()).toEqual([
+        expect.objectContaining({
+          type: "question.answer",
+          questionMessageId: question.id,
+          selected: [key],
+        }),
+      ]);
+    });
+
+    it("多选勾选时不提交，确认后按选项顺序交回原问题", async () => {
+      const { dialog, question, sent, inRoom } = await openRequest("多选");
+      const form = within(dialog);
+      fireEvent.click(form.getByText("出口"));
+      fireEvent.click(form.getByText("入口"));
+      expect(sent()).toEqual([]);
+      fireEvent.click(form.getByRole("button", { name: "提交回答" }));
+      expect(sent()).toEqual([
+        expect.objectContaining({
+          type: "question.answer",
+          questionMessageId: question.id,
+          selected: ["A", "C"],
+        }),
+      ]);
+      inRoom();
+    });
+
+    it.each(["text", "choice", "approve"] as const)(
+      "访客只能处理自己带入的 Agent 申请（%s）",
+      async (kind) => {
+        const { container, out, findByText } = mount(guest);
+        const socket = connect("general", []);
+        const agent = { ...person("general", "Helper"), type: "agent", status: "busy" };
+        const q: ChatMessage = {
+          ...message("general", 2, "这份地图如何标注？"),
+          id: "00000000-0000-4000-8000-000000000004",
+          kind: "question",
+          senderId: agent.id,
+          senderName: agent.username,
+          senderType: "agent",
+          question:
+            kind === "text"
+              ? undefined
+              : {
+                  multiple: false,
+                  options: [
+                    { key: "A", label: "是" },
+                    { key: "B", label: "否" },
+                  ],
+                },
+          approval: {
+            requestId: "request",
+            tool: "test",
+            ask: kind === "approve" ? undefined : kind,
+          },
+        };
+        function sponsor(sponsorName: string) {
+          act(() =>
+            socket.receive({
+              type: "presence.changed",
+              participant: {
+                ...agent,
+                access: {
+                  kind: "guest",
+                  sessionId: "00000000-0000-4000-8000-000000000002",
+                  expiresAt: null,
+                  sponsorName,
+                },
+              },
+            }),
+          );
+        }
+        sponsor("Bob");
+        act(() => socket.receive({ type: "message.created", message: q }));
+        fireEvent.click(container.querySelector(".room-view-toggle")!);
+        await findByText("工作中", { selector: ".office-state" });
+        act(() => out.current!.workspace.jump.jumpToMessage(q.id));
+        const dialog = document.querySelector<HTMLElement>(".studio-message-dialog")!;
+        expect(dialog.textContent).toContain(q.content);
+        const active = () =>
+          dialog.querySelectorAll("button.question-option:enabled, button.question-answer").length;
+        expect(active()).toBe(0);
+        expect(out.current!.workspace.actionableApprovals.has(q.id)).toBe(false);
+        sponsor("alice");
+        expect(out.current!.workspace.actionableApprovals.has(q.id)).toBe(true);
+        expect(active()).toBe(kind === "text" ? 1 : 2);
+        sponsor("Bob");
+        expect(active()).toBe(0);
+        expect(out.current!.workspace.actionableApprovals.has(q.id)).toBe(false);
+      },
+    );
+
+    it("提交途中服务端拒绝迟到的回答，留在工作室找回文字，不会转作普通消息", async () => {
+      const { socket, question, dialog, sent, editor } = await openRequest("运行中填空");
+      fireEvent.click(within(dialog).getByRole("button", { name: "回答 Helper 的提问" }));
+      fireEvent.input(editor, { target: { value: "迟到的文字" } });
+      const send = document.querySelector<HTMLButtonElement>(".composer-send")!;
+      fireEvent.click(send);
+      expect(sent()).toHaveLength(1);
+      act(() => {
+        socket.receive({
+          type: "approval.updated",
+          messageId: question.id,
+          roomId: question.roomId,
+          state: "expired",
+        });
+        socket.receive({
+          type: "error",
+          code: "QUESTION_CLOSED",
+          message: "提问已结束",
+          clientMessageId: sent()[0]!.clientMessageId,
+        });
+      });
+      const notice = document.querySelector<HTMLElement>(".composer-answering")!;
+      expect(notice.textContent).toContain("提问已结束");
+      fireEvent.click(within(notice).getByRole("button", { name: "放回输入框" }));
+      expect(editor.value).toBe("迟到的文字");
+      expect(send.disabled).toBe(true);
+      expect(document.querySelector(".agent-room")).toBeTruthy();
+      expect(sent()).toHaveLength(1);
+    });
+
+    it.each(["answered", "cancelled", "withdrawn"] as const)(
+      "输入文字后问题失效（%s），不再提交或改发公开消息，保留草稿",
+      async (state) => {
+        const { dialog, question, sent, editor, socket } = await openRequest(
+          state === "withdrawn" ? "文字" : "运行中填空",
+        );
+        fireEvent.click(within(dialog).getByRole("button", { name: "回答 Helper 的提问" }));
+        fireEvent.input(editor, { target: { value: "保留这段文字" } });
+        const send = document.querySelector<HTMLButtonElement>(".composer-send")!;
+        expect(send.disabled).toBe(false);
+        act(() =>
+          socket.receive(
+            state === "withdrawn"
+              ? {
+                  type: "message.updated",
+                  message: { ...question, withdrawn: { reason: "已改期", at: question.createdAt } },
+                }
+              : {
+                  type: "approval.updated",
+                  roomId: question.roomId,
+                  messageId: question.id,
+                  state: state === "answered" ? "allowed" : "expired",
+                },
+          ),
+        );
+        expect(send.disabled).toBe(true);
+        expect(document.querySelector(".composer-answering")?.textContent).toContain("未发送");
+        fireEvent.click(send);
+        fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+        fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+        expect(editor.value).toBe("保留这段文字");
+        expect(sent()).toEqual([]);
+        fireEvent.click(within(document.body).getByRole("button", { name: "转为普通草稿" }));
+        expect(document.activeElement).toBe(editor);
+        expect(send.disabled).toBe(false);
+        expect(editor.value).toBe("保留这段文字");
+        expect(sent()).toEqual([]);
+        fireEvent.click(send);
+        expect(sent()).toHaveLength(1);
+        expect(sent()[0]).not.toHaveProperty("replyToMessageId");
+      },
+    );
+
+    it.each(["文字", "运行中填空"] as const)(
+      "%s 问题交给当前编辑器，主动发送才回复原问题",
+      async (kind) => {
+        const { dialog, question, sent, inRoom, editor } = await openRequest(kind);
+        fireEvent.click(within(dialog).getByRole("button", { name: "回答 Helper 的提问" }));
+        expect(dialog.isConnected).toBe(false);
+        inRoom();
+        expect(sent()).toEqual([]);
+        fireEvent.input(editor, { target: { value: "加上无障碍路线" } });
+        fireEvent.click(document.querySelector(".composer-send")!);
+        expect(sent()).toEqual([
+          expect.objectContaining({
+            type: "message.send",
+            replyToMessageId: question.id,
+            content: "加上无障碍路线",
+          }),
+        ]);
+        expect(document.querySelector(".agent-room")).toBeTruthy();
+      },
+    );
+
+    it.each(["单选", "放行"] as const)(
+      "%s 弹窗打开时提问被收回或申请过期，旧选项立即失效",
+      async (kind) => {
+        const { socket, question, dialog, inRoom, sent } = await openRequest(kind);
+        const choice = dialog.querySelector<HTMLButtonElement>(".question-option")!;
+        act(() => {
+          choice.focus();
+          socket.receive(
+            kind === "放行"
+              ? {
+                  type: "approval.updated",
+                  roomId: question.roomId,
+                  messageId: question.id,
+                  state: "expired",
+                }
+              : {
+                  type: "message.updated",
+                  message: { ...question, withdrawn: { reason: "改期", at: question.createdAt } },
+                },
+          );
+        });
+        expect(choice.disabled).toBe(true);
+        expect(document.activeElement).toBe(dialog);
+        fireEvent.click(choice);
+        fireEvent.keyDown(dialog, { key: "Escape" });
+        expect(sent()).toEqual([]);
+        inRoom();
+      },
+    );
   });
 
   it("3D 房间只收起空输入栏，展开或起草时恢复工具栏，切回对话保留编辑器和未发草稿", async () => {
@@ -654,29 +1059,10 @@ describe("RoomWorkspace", () => {
     }
   });
 
-  it("访客查看工位时被收回过程权限，已打开的屏幕也立即隐藏过程", async () => {
+  it.each(["工位", "消息详情"])("访客查看%s时被收回过程权限，立即隐藏过程", async (panel) => {
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
-      const sessionId = "00000000-0000-4000-8000-000000000001";
-      const guest: RoomSource = {
-        ...LOCAL,
-        self: {
-          username: "Alice",
-          isOwner: false,
-          guest: {
-            role: "guest",
-            kind: "human",
-            sessionId,
-            roomId: "general",
-            username: "Alice",
-            token: "guest",
-            expiresAt: null,
-            allowAgents: true,
-            showTrace: true,
-          },
-        },
-      };
-      const { container, findByText } = mount(guest);
+      const { container, findByText, out } = mount(guest);
       const first = message("general", 1, "执行任务");
       const socket = connect("general", [first]);
       const bot = { ...person("general", "Helper"), type: "agent", status: "busy" };
@@ -705,7 +1091,29 @@ describe("RoomWorkspace", () => {
       });
       act(() => container.querySelector<HTMLButtonElement>(".room-view-toggle")!.click());
       await findByText("工作中", { selector: ".office-state" });
-      act(() => container.querySelector<HTMLButtonElement>(".office-screen")!.click());
+      const reply: ChatMessage = {
+        ...message("general", 2, "任务已完成"),
+        senderId: bot.id,
+        senderName: bot.username,
+        senderType: "agent",
+      };
+      const openReply = () => {
+        act(() => out.current!.workspace.jump.jumpToMessage(reply.id));
+        return document.querySelector<HTMLElement>(".studio-message-dialog")!;
+      };
+      if (panel === "消息详情") {
+        act(() => {
+          socket.receive({ type: "message.created", message: reply });
+          socket.receive({
+            type: "invocation.updated",
+            invocation: { ...invocation, status: "completed", replyMessageId: reply.id },
+          });
+        });
+        const detail = openReply();
+        fireEvent.click(detail.querySelector(".trace-recap-toggle")!);
+      } else {
+        act(() => container.querySelector<HTMLButtonElement>(".office-screen")!.click());
+      }
       const dialog = within(document.querySelector<HTMLElement>(".app-dialog")!);
       expect(dialog.getByText("运行中的步骤")).toBeTruthy();
       act(() =>
@@ -713,12 +1121,23 @@ describe("RoomWorkspace", () => {
           type: "presence.changed",
           participant: {
             ...person("general"),
-            access: { kind: "guest", sessionId, expiresAt: null, showTrace: false },
+            access: { kind: "guest", sessionId: guestSessionId, expiresAt: null, showTrace: false },
           },
         }),
       );
       expect(dialog.queryByText("运行中的步骤")).toBeNull();
-      expect(dialog.getByText("（暂无输出）")).toBeTruthy();
+      expect(spies.setContextMenu).toHaveBeenCalledWith(undefined);
+      if (panel === "工位") {
+        expect(dialog.getByText("（暂无输出）")).toBeTruthy();
+      } else {
+        expect(dialog.getByText(reply.content)).toBeTruthy();
+        expect(document.querySelector(".studio-message-dialog .trace-recap")).toBeNull();
+        fireEvent.keyDown(document.querySelector(".studio-message-dialog")!, { key: "Escape" });
+        expect(document.querySelector(".studio-message-dialog")).toBeNull();
+        const reopened = openReply();
+        expect(reopened.textContent).toContain(reply.content);
+        expect(reopened.querySelector(".trace-recap")).toBeNull();
+      }
     } finally {
       canvas.mockRestore();
     }

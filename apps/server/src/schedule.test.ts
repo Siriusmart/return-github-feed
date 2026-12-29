@@ -2130,6 +2130,180 @@ describe("progress messages", () => {
 });
 
 describe("runtime approvals", () => {
+  async function askText(agent: Peer, human: Peer, messageId: string, requestId: string) {
+    agent.send({
+      type: "approval.request",
+      messageId,
+      requestId,
+      tool: "extension:deploy",
+      summary: "请输入环境名",
+      text: true,
+      timeoutMs: 30_000,
+    });
+    return messageOf(
+      await human.next(
+        (e) => e.type === "message.created" && e.message.approval?.requestId === requestId,
+      ),
+    );
+  }
+
+  async function textQuestion() {
+    const room = await executingRoom();
+    const requestId = "00000000-0000-4000-8000-00000000b005";
+    const question = await askText(room.helper, room.alice, room.trigger.id, requestId);
+    const database = (room.app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const answer = (clientMessageId: string) => ({
+      type: "message.send",
+      replyToMessageId: question.id,
+      clientMessageId,
+      content: clientMessageId,
+    });
+    const replies = () =>
+      database.getMessages("general").filter((m) => m.replyToMessageId === question.id);
+    return { ...room, question, requestId, answer, replies, database };
+  }
+
+  it("accepts only the first concurrent runtime text answer and acknowledges its retry", async () => {
+    const { join, alice, helper, answer, question, requestId, replies } = await textQuestion();
+    const { peer: bob } = await join("Bob", "human");
+    alice.send(answer("staging"));
+    bob.send(answer("production"));
+    const created = (e: ServerEvent) =>
+      e.type === "message.created" && e.message.replyToMessageId === question.id;
+    const winner = messageOf(await alice.next(created));
+    expect(messageOf(await bob.next(created)).id).toBe(winner.id);
+    const aliceWon = winner.content === "staging";
+    const first = aliceWon ? alice : bob;
+    const second = aliceWon ? bob : alice;
+    expect(await second.next((e) => e.type === "error")).toMatchObject({
+      code: "QUESTION_CLOSED",
+      clientMessageId: aliceWon ? "production" : "staging",
+    });
+    expect(
+      await helper.next((e) => e.type === "approval.decision" && e.requestId === requestId),
+    ).toMatchObject({ allow: true, text: winner.content });
+    first.send(answer(winner.content));
+    expect(messageOf(await first.next(created)).id).toBe(winner.id);
+    expect(replies().map((m) => m.id)).toEqual([winner.id]);
+
+    // 只引用已回答的问题、正常提及 Agent 都可以，不应再次把文字当成回答。
+    first.send({
+      type: "message.send",
+      clientMessageId: "quote",
+      content: "@helper 再检查一次",
+      quotedMessageId: question.id,
+    });
+    expect(await helper.next((e) => e.type === "agent.mentioned")).toMatchObject({
+      message: { clientMessageId: "quote", quote: { messageId: question.id } },
+    });
+    expect(replies()).toHaveLength(1);
+  });
+
+  it.each([
+    ["cancelled", "QUESTION_CLOSED"],
+    ["ended", "QUESTION_CLOSED"],
+    ["expired", "QUESTION_CLOSED"],
+    ["recalled", "QUESTION_NOT_FOUND"],
+    ["pruned", "QUESTION_NOT_FOUND"],
+  ])("never posts a late runtime text answer after the question is %s", async (state, code) => {
+    const { alice, helper, trigger, question, requestId, answer, replies, advance, database } =
+      await textQuestion();
+    if (state === "recalled") {
+      helper.send({ type: "message.delete", messageId: question.id });
+      await alice.next((e) => e.type === "message.deleted" && e.message.id === question.id);
+    } else if (state === "pruned") {
+      database.deleteMessagesById([question.id]);
+    } else if (state === "expired") {
+      // 先到截止时间，定时器还没执行，例如电脑刚从睡眠中恢复。
+      advance(30_000);
+    } else {
+      if (state === "cancelled") helper.send({ type: "approval.cancel", requestId });
+      else helper.send({ type: "invocation.report", messageId: trigger.id, status: "completed" });
+      await alice.next((e) => e.type === "approval.updated" && e.messageId === question.id);
+    }
+    alice.send(answer("late"));
+    expect(
+      await alice.next(
+        (e) => e.type === "error" || (e.type === "message.created" && e.message.content === "late"),
+      ),
+    ).toMatchObject({ code, clientMessageId: "late" });
+    expect(replies()).toEqual([]);
+    if (state === "expired")
+      expect(
+        await alice.next((e) => e.type === "approval.updated" && e.messageId === question.id),
+      ).toMatchObject({ state: "expired" });
+  });
+
+  it("rejects a stale target after switching sessions or rooms", async () => {
+    const { alice, answer, database, replies } = await textQuestion();
+    alice.send({
+      ...answer("wrong-session"),
+      sessionId: database.createSession("general", "旁支"),
+    });
+    expect(await alice.next((e) => e.type === "error")).toMatchObject({
+      code: "SESSION_MISMATCH",
+      clientMessageId: "wrong-session",
+    });
+    database.createRoom({ id: "side", name: "侧室" });
+    alice.send({ type: "room.switch", roomId: "side" });
+    await alice.next((e) => e.type === "room.snapshot" && e.self.roomId === "side");
+    alice.send(answer("wrong-room"));
+    expect(await alice.next((e) => e.type === "error")).toMatchObject({
+      code: "QUESTION_NOT_FOUND",
+      clientMessageId: "wrong-room",
+    });
+    expect(database.getMessages("side")).toEqual([]);
+    expect(replies()).toEqual([]);
+  });
+
+  it("lets guests answer runtime text questions only for agents they sponsor", async () => {
+    const { alice, helper, app, join, answer, replies, requestId } = await textQuestion();
+    const invite = await app.inject({
+      method: "POST",
+      url: "/api/rooms/general/invites",
+      headers: { authorization: "Bearer test-token" },
+      payload: { expiresInMinutes: 60, allowAgents: true },
+    });
+    const redeemed = await app.inject({
+      method: "POST",
+      url: "/api/invites/redeem",
+      payload: { token: invite.json().token, username: "Carol" },
+    });
+    const token = redeemed.json<{ token: string }>().token;
+    const { peer: guest } = await join("Carol", "human", token);
+    guest.send(answer("guest"));
+    expect(
+      await guest.next((e) => e.type === "error" || e.type === "message.created"),
+    ).toMatchObject({
+      code: "FORBIDDEN",
+      clientMessageId: "guest",
+    });
+    expect(replies()).toEqual([]);
+    alice.send(answer("owner"));
+    expect(
+      await helper.next((e) => e.type === "approval.decision" && e.requestId === requestId),
+    ).toMatchObject({ allow: true, text: "owner" });
+    expect(replies().map((m) => m.content)).toEqual(["owner"]);
+
+    const bot = await app.inject({
+      method: "POST",
+      url: "/api/guest-agents",
+      headers: { authorization: "Bearer " + token },
+      payload: { username: "carol-bot" },
+    });
+    const { peer: agent } = await join("carol-bot", "agent", bot.json<{ token: string }>().token);
+    guest.send({ type: "message.send", content: "@carol-bot 运行", clientMessageId: "run" });
+    const task = await agent.next((e) => e.type === "agent.mentioned");
+    if (task.type !== "agent.mentioned") throw new Error("No task");
+    const own = "00000000-0000-4000-8000-00000000b006";
+    agent.send({ type: "invocation.report", messageId: task.message.id, status: "running" });
+    const question = await askText(agent, guest, task.message.id, own);
+    guest.send({ ...answer("sponsored"), replyToMessageId: question.id });
+    expect(
+      await agent.next((e) => e.type === "approval.decision" && e.requestId === own),
+    ).toMatchObject({ allow: true, text: "sponsored" });
+  });
+
   it.each([
     { length: 3999, prefix: "" },
     { length: 4000, prefix: "" },

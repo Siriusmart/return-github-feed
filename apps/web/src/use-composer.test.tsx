@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import type { ChatMessage } from "@superhive/protocol";
+import { storedUsernameKey, draftStorageKey } from "./app-storage";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { desktopBridge, type DesktopPickedFile } from "./desktop-bridge";
@@ -70,6 +72,77 @@ function fileInput() {
   const click = vi.spyOn(input, "click").mockImplementation(() => undefined);
   return { input, click };
 }
+
+it("恢复回答草稿时重新核对目标，提问失效、没加载或不再有权回答时禁止发送", () => {
+  const question: ChatMessage = {
+    id: "requested",
+    kind: "question",
+    roomId: "general",
+    seq: 1,
+    senderId: "helper",
+    senderName: "Helper",
+    senderType: "agent",
+    content: "请补充说明",
+    mentions: [],
+    hopCount: 0,
+    traceId: "run",
+    createdAt: "2026-12-15T00:00:00Z",
+    approval: { requestId: "request", tool: "test", ask: "text" },
+  };
+  const send = vi.fn();
+  const interceptCommand = vi.fn(() => true);
+  const socket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
+  const mount = (loaded: boolean, allowed: boolean) =>
+    renderHook(() =>
+      useComposer({
+        username: "rd",
+        currentRoomId: "general",
+        participants: [],
+        messages: loaded ? [question] : [],
+        invocations: new Map(),
+        actionableApprovals: new Set(allowed ? [question.id] : []),
+        autoSaveDraft: true,
+        sendShortcut: "enter",
+        richComposer: false,
+        currentLeadAgent: undefined,
+        base: "http://hive",
+        authToken: "t",
+        socketRef: { current: socket },
+        interceptCommand,
+      }),
+    );
+  localStorage.setItem(storedUsernameKey, "rd");
+  try {
+    const first = mount(true, true);
+    act(() => {
+      first.result.current.answerQuestion(question);
+      first.result.current.setDraft("/run 保留文字");
+    });
+    first.unmount();
+    for (const loaded of [true, false]) {
+      const { result, unmount } = mount(loaded, false);
+      expect(result.current.draft).toBe("/run 保留文字");
+      expect(result.current.answerNotice).toBeTruthy();
+      expect(result.current.canSend).toBe(false);
+      act(() => result.current.sendMessage());
+      expect(send).not.toHaveBeenCalled();
+      expect(interceptCommand).not.toHaveBeenCalled();
+      unmount();
+    }
+    const { result } = mount(true, true);
+    expect(result.current.answering?.id).toBe(question.id);
+    act(() => result.current.sendMessage());
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(send.mock.calls[0]![0] as string)).toMatchObject({
+      replyToMessageId: question.id,
+      content: "/run 保留文字",
+    });
+    expect(interceptCommand).not.toHaveBeenCalled();
+    expect(localStorage.getItem(draftStorageKey("rd", "general"))).toBeNull();
+  } finally {
+    localStorage.clear();
+  }
+});
 
 describe("附件按钮选文件", () => {
   it("浏览器里照旧点开 <input type=file>", () => {

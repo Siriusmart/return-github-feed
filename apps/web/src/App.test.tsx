@@ -11283,6 +11283,106 @@ describe("App mention autocomplete", () => {
     expect(within(dialog).queryByRole("checkbox", { name: /访客查看工作区/ })).toBeNull();
   });
 
+  it("工作室从进展跳消息不抢回焦点，详情、分享和工位输出不在背后打开快捷键面板", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const bot = participant("00000000-0000-4000-8000-000000000105", "Worker", "agent");
+    const message: ChatMessage = {
+      id: "00000000-0000-4000-8000-000000000101",
+      roomId: self.roomId,
+      seq: 1,
+      senderId: self.id,
+      senderName: self.username,
+      senderType: "human",
+      content: "设计稿保留木色",
+      mentions: [],
+      traceId: "00000000-0000-4000-8000-000000000102",
+      hopCount: 0,
+      createdAt: self.joinedAt,
+    };
+    whiteboardApi.entries = [
+      {
+        id: "00000000-0000-4000-8000-000000000103",
+        roomId: self.roomId,
+        key: "design",
+        slot: "in_progress",
+        summary: "核对设计稿",
+        unblocks: [],
+        authorId: self.id,
+        authorName: self.username,
+        messageId: message.id,
+        messageSeq: message.seq,
+        createdAt: self.joinedAt,
+        updatedAt: self.joinedAt,
+      },
+    ];
+    const { container } = render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => {
+      socket.open();
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, { ...bot, status: "busy" }],
+        messages: [message],
+        latestSeq: 1,
+      });
+    });
+    const toggle = container.querySelector(".room-view-toggle")!;
+    fireEvent.click(toggle);
+    await waitFor(() => expect(container.querySelector(".agent-room")).toBeTruthy(), {
+      timeout: 6000,
+    });
+    const entry = within(container.querySelector<HTMLElement>(".studio-rail")!).getByRole(
+      "button",
+      { name: "进展" },
+    );
+    Object.defineProperty(entry, "getClientRects", { value: () => [new DOMRect()] });
+    fireEvent.click(entry);
+    const panel = await screen.findByRole("dialog", { name: "进展" });
+    fireEvent.click(await within(panel).findByRole("button", { name: /核对设计稿/ }));
+    // 让关进展产生的回焦任务在详情挂载后运行，模拟浏览器的下一帧。
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => frames.push(cb));
+    const locate = within(panel).getByRole("button", { name: /跳到/ });
+    act(() => locate.focus());
+    fireEvent.click(locate);
+    raf.mockRestore();
+    act(() => {
+      for (const frame of frames) frame(0);
+    });
+    const checkDialog = (selector = ".studio-message-dialog") => {
+      const dialog = document.querySelector<HTMLElement>(selector)!;
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      for (const key of ["k", "p", "j", "/"]) {
+        for (const modifier of ["metaKey", "ctrlKey"]) {
+          expect(fireEvent.keyDown(document.activeElement!, { key, [modifier]: true })).toBe(false);
+          expect(
+            document.querySelector(".activity-dialog, .goto-panel, .goto-toast, .shortcuts-panel"),
+          ).toBeNull();
+          expect(dialog.contains(document.activeElement)).toBe(true);
+        }
+      }
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(document.querySelector(selector)).toBeNull();
+    };
+    checkDialog();
+    expect(document.activeElement).toBe(entry);
+    fireEvent.click(container.querySelector(".share-fab")!);
+    expect(document.querySelector(".studio-share-list")).toBeTruthy();
+    checkDialog();
+    fireEvent.click(screen.getByRole("button", { name: /查看 Worker 的输出/ }));
+    checkDialog(".office-output");
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    expect(await screen.findByRole("dialog", { name: "搜索消息" })).toBeTruthy();
+    expect(socket.sent.some((raw) => JSON.parse(raw).type === "message.send")).toBe(false);
+  });
+
   it("「进展」是和「代码」同一种大面板：侧栏图标、右侧「所有房间」都能打开，再点入口关上，和「代码」互斥，Esc 关上后焦点回到入口", async () => {
     const user = userEvent.setup();
     localStorage.setItem("superhive.username", "Alice");

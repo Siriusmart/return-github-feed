@@ -63,6 +63,7 @@ import {
   clientErrorReportSchema,
   telemetryClientRequestSchema,
   parseMentions,
+  stripUnsafeCharacters,
   agentJoinsRoom,
   withAgentRoom,
   createRoomRequestSchema,
@@ -5286,7 +5287,25 @@ async function configureApp(
     // 同一 clientMessageId 的重试：收回之前已经发出去的那条照旧返回
     if (database.findMessageByClientId(participant.id, input.clientMessageId)) return;
     const question = database.getMessage(input.replyToMessageId);
-    if (question?.roomId === participant.roomId) return waitingForQuestion(question, "answer");
+    if (!question || question.roomId !== participant.roomId || question.deletedAt)
+      throw new HiveError("QUESTION_NOT_FOUND", serverText("error.question.notFound"));
+    if (question.approval?.ask !== "text") return waitingForQuestion(question, "answer");
+
+    // 执行中的填空题没有选项，整段回复就是答案。写入和广播前确认它仍能交回原请求，
+    // 不让别处已答、已过期或已收回的回答落成普通发言。普通引用走 quotedMessageId。
+    const requestId = approvalByQuestion.get(question.id);
+    const pending = requestId ? approvals.get(requestId) : undefined;
+    if (pending?.ask?.kind !== "text" || pending.questionId !== question.id)
+      throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+    // 电脑刚从睡眠中恢复时，回复可能先于已到期的定时器被处理。
+    if (pending.ask.expiresAt <= clock()) {
+      settleApproval(pending.requestId, "expired");
+      throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+    }
+    if (!canApprove(participant, pending))
+      throw new HiveError("FORBIDDEN", serverText("error.approval.forbidden"));
+    if (!stripUnsafeCharacters(input.content).trim())
+      throw new HiveError("INVALID_ANSWER", serverText("error.answer.empty"));
   }
 
   /**
@@ -5395,7 +5414,7 @@ async function configureApp(
     /** 由服务端自己执行的申请（代发邮件）：批了以后在这里做，不交回 Agent */
     onSettle?: (state: "allowed" | "denied" | "expired", by?: string) => void;
     /** 不是申请权限，是要人回答的问题：choice 选第几项（labels 是显示的选项），text 写一段文字 */
-    ask?: { kind: "choice"; labels: string[] } | { kind: "text" };
+    ask?: { kind: "choice"; labels: string[] } | { kind: "text"; expiresAt: number };
   };
 
   function requestApproval(
@@ -5464,7 +5483,7 @@ async function configureApp(
           }),
         }
       : event.text
-        ? { kind: "text" }
+        ? { kind: "text", expiresAt: clock() + timeoutMs }
         : undefined;
     const options =
       ask?.kind === "choice"
