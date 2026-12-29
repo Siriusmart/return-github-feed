@@ -49,7 +49,30 @@ function rule(text: string, selector: string): string {
 
 describe("工作区最小尺寸", () => {
   const studio = readFileSync(path.join(stylesDir, "agent-room-shell.css"), "utf8");
+  const room = readFileSync(path.join(stylesDir, "agent-room.css"), "utf8");
   const drawer = ".app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open";
+
+  it("3D 输入栏始终悬浮，只为可编辑房间预留一行，不随草稿高度改变取景", () => {
+    const css = lines(room);
+    const composer = rule(css, ".composer[data-studio]");
+    expect(composer).toContain("position: absolute;");
+    expect(composer).toContain("inset: auto 0 0;");
+    expect(composer).toContain("max-height: min(80%, 80dvh);");
+    expect(composer).toContain("padding-bottom: var(--studio-bottom);");
+    expect(rule(css, ".chat-views.in-room:has(~ .composer[data-studio])")).toContain(
+      "padding-bottom: calc(60px + var(--studio-bottom));",
+    );
+  });
+
+  it("悬浮输入栏的普通附件队列内部滚动，矮横屏只占一行", () => {
+    const queue = ".composer[data-studio] .composer-attachments:first-child";
+    const attachments = rule(lines(room), queue);
+    expect(attachments).toContain("overflow-y: auto;");
+    expect(attachments).toContain("overscroll-behavior: contain;");
+    expect(attachments).toContain("max-height: 132px;");
+    const short = lines(mediaBlocks(room, "(max-height: 480px)").join("\n"));
+    expect(rule("\n" + short, queue)).toContain("max-height: 68px;");
+  });
 
   it("工作室房间列表在常规高度也给键盘焦点留出滚动空间", () => {
     const base = lines(studio.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, ""));
