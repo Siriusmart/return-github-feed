@@ -1060,13 +1060,20 @@ export default function AgentRoom(props: RoomProps) {
   useLayoutEffect(() => {
     const area = floor.current;
     const main = area?.closest<HTMLElement>(".chat-main");
-    if (!hasReplay || !area || !main || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      main.style.setProperty("--studio-floor-height", `${area.clientHeight}px`);
-    });
-    observer.observe(area);
+    if (!hasReplay || !area || !main) return;
+    const measure = () => main.style.setProperty("--studio-floor-height", `${area.clientHeight}px`);
+    // 首次立即限高。后续调整放在观察回调之外，避免同轮触发更浅层的输入栏观察器。
+    measure();
+    let frame = 0;
+    const resize = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    };
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
+    observer?.observe(area);
     return () => {
-      observer.disconnect();
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
       main.style.removeProperty("--studio-floor-height");
     };
   }, [floor, hasReplay]);
