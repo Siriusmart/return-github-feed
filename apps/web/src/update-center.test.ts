@@ -5,7 +5,6 @@ import {
   dismissUpdateNotice,
   expandUpdateCard,
   registerNpmUpdateCheck,
-  resetAutoCardExpanded,
   resetUpdateCenter,
   showUpdateNotice,
   updateCenter,
@@ -37,15 +36,18 @@ describe("update center", () => {
   });
 
   it("进度卡片收起 / 展开与后台自动下载展开态；网页版检查只认最后注册的那一个", () => {
-    expect(updateCenter().autoCardExpanded).toBe(false);
+    expect(updateCenter().autoCardVersion).toBeUndefined();
     collapseUpdateCard();
     expect(updateCenter().cardCollapsed).toBe(true);
-    expect(updateCenter().autoCardExpanded).toBe(false);
+    expandUpdateCard("0.4.8");
+    expect(updateCenter()).toMatchObject({ cardCollapsed: false, autoCardVersion: "0.4.8" });
+    // 网页版展开时不带版本，不改桌面端记下的那一版
     expandUpdateCard();
-    expect(updateCenter().cardCollapsed).toBe(false);
-    expect(updateCenter().autoCardExpanded).toBe(true);
-    resetAutoCardExpanded();
-    expect(updateCenter().autoCardExpanded).toBe(false);
+    expect(updateCenter().autoCardVersion).toBe("0.4.8");
+    collapseUpdateCard();
+    expect(updateCenter()).toMatchObject({ cardCollapsed: true, autoCardVersion: undefined });
+    expandUpdateCard();
+    expect(updateCenter()).toMatchObject({ cardCollapsed: false, autoCardVersion: undefined });
     const a = vi.fn(async () => undefined);
     const b = vi.fn(async () => undefined);
     const offA = registerNpmUpdateCheck(a);

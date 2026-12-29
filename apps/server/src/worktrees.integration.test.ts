@@ -20,6 +20,9 @@ import { Peer } from "./test-peer.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 import type { SpawnAgent } from "./local-agents.js";
 
+// 每条都要真跑一串 git，单独跑就要两三秒，机器一忙会超过默认的 5 秒
+vi.setConfig({ testTimeout: 20_000 });
+
 type ToolResult = {
   isError?: boolean;
   structuredContent?: Record<string, unknown>;

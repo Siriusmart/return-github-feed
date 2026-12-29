@@ -64,6 +64,7 @@ import {
   type RoomRetention,
   type RoomStorage,
   type RoomDeletePreview,
+  type RoomDeleteRequest,
   type RoomDeleteResponse,
   type RoomClearOptions,
   runtimeCredentialFieldSchema,
@@ -255,7 +256,7 @@ export type LocalRoomActions = {
   /** 彻底删除房间，不用先归档（见 app.ts 的 deleteRoom）；via 是谁在操作（本机 / 哪台设备），写进删除日志 */
   deleteRoom?: (
     roomId: string,
-    input: { username: string; confirmName: string; via: string },
+    input: RoomDeleteRequest & { via: string },
   ) => Promise<RoomDeleteResponse["deleted"]>;
   roomDeletePreview?: (roomId: string) => Promise<RoomDeletePreview>;
   /** 消息保留、手动删除旧消息、占用多大（见 room-retention.ts） */

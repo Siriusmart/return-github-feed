@@ -3,6 +3,7 @@ import {
   serverText,
   type RoomClearOptions,
   type RoomDeletePreview,
+  type RoomDeleteRequest,
   type RoomPrunePreview,
   type RoomPruneResult,
   type RoomRetentionScope,
@@ -2180,8 +2181,9 @@ async function configureApp(
   function clearRoom(
     roomId: string,
     username: string,
-    options: RoomClearOptions = { whiteboard: "archive" },
+    { expectedCreatedAt, ...options }: RoomClearOptions = { whiteboard: "archive" },
   ) {
+    if (expectedCreatedAt !== undefined) requireRoomInstance(roomId, expectedCreatedAt);
     if (!database.getRoom(roomId))
       throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
     const actor = database.findParticipant(roomId, username);
@@ -2424,13 +2426,15 @@ async function configureApp(
    */
   async function deleteRoom(
     roomId: string,
-    input: { username: string; confirmName: string; via: string },
+    input: RoomDeleteRequest & { via: string },
   ): Promise<RoomDeleteResponse["deleted"]> {
+    if (input.expectedCreatedAt !== undefined) requireRoomInstance(roomId, input.expectedCreatedAt);
     const checked = deletableRoom(roomId);
     if (input.confirmName.trim() !== checked.room.name.trim())
       throw new HiveError("ROOM_DELETE_CONFIRM", serverText("error.room.deleteConfirm"));
     const plan = await worktreeHandoff(roomId);
-    // 等仓库识别的时候房间可能被恢复、被别人删了：再查一遍，之后一路同步做完
+    // 等仓库识别的时候房间可能被恢复、被别人删了又用同一个 ID 重建：再查一遍，之后一路同步做完
+    requireRoomInstance(roomId, checked.room.createdAt);
     const { room, fallback } = deletableRoom(roomId);
     // 群解绑在收尾里就做了：先数下来，记进删除日志
     const imGroups = imStore.groupsOfRoom(roomId).length;
@@ -2528,7 +2532,7 @@ async function configureApp(
     return deleted;
   }
 
-  /** 房间设置和任务目录都属于原房间。同一 ID 的新房间不能接收旧弹窗的写入。 */
+  /** 房间设置、清空、删除和任务目录都属于原房间。同一 ID 的新房间不能接收旧弹窗的操作。 */
   function requireRoomInstance(roomId: string, expectedCreatedAt?: string) {
     const room = database.getRoom(roomId);
     if (!room || (expectedCreatedAt !== undefined && room.createdAt !== expectedCreatedAt))

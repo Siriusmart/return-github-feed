@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteJoin } from "@superhive/protocol";
 import { RemoteJoinsGroup } from "./remote-joins-settings";
@@ -62,19 +62,19 @@ describe("设置 · 这台电脑 · 带到别处的 Agent：从侧栏点过来�
     const onLocated = vi.fn();
     render(<RemoteJoinsGroup local={local()} focusId="j1" onLocated={onLocated} />);
     const row = (await screen.findByText("guest-bot")).closest("li")!;
+    // 定位在 effect 里做，比那一行出现晚一步
+    await waitFor(() => expect(onLocated).toHaveBeenCalledTimes(1));
     expect(row.getAttribute("data-remote-join-id")).toBe("j1");
     expect(row.classList.contains("remote-join-flash")).toBe(true);
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "center" });
     expect(within(row).getAllByRole("button")[0]).toBe(document.activeElement);
-    expect(onLocated).toHaveBeenCalledTimes(1);
   });
 
   it("App 清掉记录后再打开设置（重新挂载）：不再滚、不闪、不抢焦点；没定位过的不动", async () => {
     const onLocated = vi.fn();
     // 记录没清：重新挂载会再定位一次（这是原来的毛病）
     render(<RemoteJoinsGroup local={local()} focusId="j1" onLocated={onLocated} />);
-    await screen.findByText("guest-bot");
-    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
     cleanup();
     scrollIntoView.mockClear();
     // App 在定位完成后清掉了记录：正常从齿轮打开设置，focusId 是 undefined

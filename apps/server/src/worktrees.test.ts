@@ -33,6 +33,9 @@ import {
   worktreeRepository,
 } from "./worktrees.js";
 
+// 每条都要真跑一串 git，单独跑就要两三秒，机器一忙会超过默认的 5 秒
+vi.setConfig({ testTimeout: 20_000 });
+
 /** 选中的任务目录的 id（没选中、或没沿用上次的目录时为 undefined） */
 const idOf = (value: unknown) => (value as { id?: string } | undefined)?.id;
 
