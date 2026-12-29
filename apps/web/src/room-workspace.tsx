@@ -260,6 +260,11 @@ export function useRoomWorkspace({
   );
   /* 右侧栏按房间记住：当前标签页、停靠的文件预览，切回来照旧（见 room-side-state） */
   const roomSide = useRoomSide(username, sourceRoomKey);
+  const [pluginTarget, setPluginTarget] = useState<{
+    pluginId: string;
+    roomId: string;
+    createdAt: string;
+  }>();
   // 工作室用临时抽屉，不覆盖普通聊天记住的标签、文件预览和折叠偏好。
   const [studioTab, setStudioTab] = useState<SidePanelTab>("members");
   const studioProgress = useState<ProgressPage>("summary");
@@ -277,6 +282,7 @@ export function useRoomWorkspace({
   const setTab = roomSide.setTab;
   const setSidePanelTab = useCallback(
     (tab: SetStateAction<SidePanelTab>) => {
+      setPluginTarget(undefined);
       if (studioOpen.current) {
         setStudioProgress("summary");
         setStudioTab(tab);
@@ -516,7 +522,7 @@ export function useRoomWorkspace({
   // 插件：当前房间能用的面板和 / 命令；批准、撤销后 Server 推 plugins.changed，重新取并卸掉失效的面板
   const [pluginsVersion, setPluginsVersion] = useState(0);
   const onPluginsChanged = useCallback(() => setPluginsVersion((value) => value + 1), []);
-  const plugins = useRoomPlugins({
+  const { plugins, ready: pluginsReady } = useRoomPlugins({
     base,
     // 别人的房间不取插件（本机转接不放行这个接口）
     authToken: remote ? undefined : authToken,
@@ -533,15 +539,59 @@ export function useRoomWorkspace({
   const [, setChatPlugin] = chatPlugin;
   const [pluginCommand, setPluginCommand] = useState<PluginCommandDispatch>();
   const pluginCommandNonce = useRef(0);
-  // 插件被撤销（或这个房间还没加载出插件）：「插件」标签页跟着消失，先显示成员，记下的选择不动
-  const sidePanelTab: SidePanelTab =
-    activeSideTab === "pinned" && !pinned
+  // 切房间后才能改目标房间的侧栏。刷新期间不挂载之前选中的面板，也不回退到列表第一项。
+  const openRoomPlugin = (pluginId: string, room: RoomSummary) => {
+    setPluginCommand(undefined);
+    setPluginTarget({ pluginId, roomId: room.id, createdAt: room.createdAt });
+    onPluginsChanged();
+    if (!studioOpen.current) setMembersCollapsed(false);
+    if (studioOpen.current || window.matchMedia?.("(max-width: 1100px)").matches)
+      setMobilePanel("members");
+  };
+  useEffect(() => {
+    if (!pluginTarget) return;
+    if (remote || !isOwner || !authToken || currentRoomId !== pluginTarget.roomId) {
+      setPluginTarget(undefined);
+      return;
+    }
+    if (!pluginsReady) return;
+    const plugin = plugins.find((item) => item.id === pluginTarget.pluginId);
+    const pin = pinned?.plugin.id === pluginTarget.pluginId;
+    const first = plugin?.panels[0];
+    if (!first || currentRoom?.archivedAt || currentRoom?.createdAt !== pluginTarget.createdAt) {
+      setSidePanelTab("members");
+      setGotoNotice(t("这个房间暂时无法打开该插件，请在「设置 → 插件」检查授权。"));
+      return;
+    }
+    setDockedPreview(undefined);
+    const nextPanel = pin ? pinned.key : pluginPanelKey(pluginTarget.pluginId, first.id);
+    if (studioOpen.current) setStudioPlugin(nextPanel);
+    else setChatPlugin(nextPanel);
+    setSidePanelTab(pin ? "pinned" : "plugins");
+  }, [
+    pluginTarget,
+    remote,
+    isOwner,
+    authToken,
+    currentRoomId,
+    currentRoom,
+    pluginsReady,
+    plugins,
+    pinned,
+    setDockedPreview,
+    setStudioPlugin,
+    setChatPlugin,
+    setSidePanelTab,
+    setGotoNotice,
+  ]);
+
+  // 唯一的面板被固定时，「插件」页签仍给出转到固定页签的入口。
+  const sidePanelTab: SidePanelTab = pluginTarget
+    ? "plugins"
+    : (activeSideTab === "pinned" && !pinned) ||
+        (activeSideTab === "plugins" && !rest.length && !pinned)
       ? "members"
-      : activeSideTab === "plugins" && !rest.length
-        ? pinned
-          ? "pinned"
-          : "members"
-        : activeSideTab;
+      : activeSideTab;
   /** 输入框里的 /命令：认出是插件声明的就交给它的面板，不当消息发出去 */
   const interceptPluginCommand = useCallback((content: string) => {
     const match = matchPluginCommand(content, pluginsRef.current);
@@ -1102,7 +1152,10 @@ export function useRoomWorkspace({
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
+    pluginsVersion,
     onPluginsChanged,
+    openingPlugin: Boolean(pluginTarget),
+    openRoomPlugin,
     insertPluginText,
     composer,
     jump,
@@ -1351,6 +1404,7 @@ export function RoomWorkspace({
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
+    openingPlugin,
     insertPluginText,
     composer,
     jump,
@@ -1778,10 +1832,11 @@ export function RoomWorkspace({
 
       {progressOverview}
 
-      {worktreesOpen && canManageWorktrees && (
+      {worktreesOpen && canManageWorktrees && currentRoom && (
         <WorktreePanel
-          key={currentRoomId}
+          key={JSON.stringify([currentRoomId, currentRoom.createdAt])}
           roomId={currentRoomId}
+          roomCreatedAt={currentRoom.createdAt}
           roomName={currentRoomName}
           api={local}
           onClose={() => {
@@ -1859,7 +1914,22 @@ export function RoomWorkspace({
         pinnedPlugin={
           pinned ? { title: pinned.title, panel: renderPlugin([pinned.plugin]) } : undefined
         }
-        pluginPanel={rest.length ? renderPlugin(rest) : undefined}
+        pluginPanel={
+          openingPlugin ? (
+            <p className="plugin-side-empty" role="status">
+              {t("正在打开插件面板…")}
+            </p>
+          ) : rest.length ? (
+            renderPlugin(rest)
+          ) : pinned ? (
+            <div className="plugin-side-empty">
+              <p>{t("「{0}」已固定在侧栏。", { 0: pinned.title })}</p>
+              <Button size="sm" onClick={() => setSidePanelTab("pinned")}>
+                {t("打开「{0}」", { 0: pinned.title })}
+              </Button>
+            </div>
+          ) : undefined
+        }
       />
     </>
   );

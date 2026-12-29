@@ -1,7 +1,7 @@
 import type { AgentRoomScope } from "@superhive/protocol";
 import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
 import { PLUGIN_ACCEPT, runtimeLoginRecoverySchema } from "@superhive/protocol";
-import type { PluginApproval, PluginRoomOption } from "./plugin-access";
+import type { PluginRoomOption } from "./plugin-access";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeServerPayload, serverError } from "./server-text";
 import type {
@@ -16,6 +16,7 @@ import type {
   IncidentSettings,
   IncidentsResponse,
   LocalPlugin,
+  PluginApproval,
   PluginInstallResponse,
   PluginMarketResponse,
   PluginMcpProvider,
@@ -124,6 +125,11 @@ export type RemoteJoinRequest = {
   model?: string;
 };
 
+type WorktreeCleanupInput = {
+  items: Array<{ id: string; headCommit: string; legacyCheckout?: string }>;
+  deleteBranch: boolean;
+};
+
 export type LocalAgentsState = {
   worktrees(
     roomId: string,
@@ -131,11 +137,12 @@ export type LocalAgentsState = {
   ): Promise<{
     worktrees: WorktreeStatus[];
     autoCleanup: boolean;
+    roomCreatedAt?: string;
     cleanupBatch?: { id: string; count: number } | null;
   }>;
   cleanupWorktrees(
     roomId: string,
-    input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
+    input: WorktreeCleanupInput,
   ): Promise<{
     results: Array<{
       id: string;
@@ -145,17 +152,22 @@ export type LocalAgentsState = {
       error?: string;
     }>;
   }>;
-  configureWorktreeCleanup(roomId: string, autoCleanup: boolean): Promise<void>;
+  configureWorktreeCleanup(
+    roomId: string,
+    autoCleanup: boolean,
+    expectedCreatedAt?: string,
+  ): Promise<void>;
   cleanWorktreeBatch(roomId: string, batchId: string): Promise<void>;
   /** 被换了分支的任务目录：restore=切回登记分支，adopt=按当前分支重新登记 */
   repairWorktree(roomId: string, id: string, action: "restore" | "adopt"): Promise<void>;
   /** 尚未合入的任务线丢弃前要确认的提交 */
   worktreeDiscardPreview(roomId: string, id: string): Promise<WorktreeDiscardPreview>;
-  /** 丢弃并删除尚未合入的任务线；headCommit 是确认时看到的分支提交，变了 Server 会拒绝 */
+  /** 丢弃并删除尚未合入的任务线；预览之后要丢弃的提交有变化，Server 会拒绝 */
   discardWorktree(
     roomId: string,
     id: string,
-    headCommit: string,
+    preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+    legacyCheckout?: string,
   ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
   enabled: boolean | undefined;
@@ -254,15 +266,16 @@ export type LocalAgentsState = {
   logs(id: string): Promise<string[]>;
   /** 列目录；drives 是 Windows 的「此电脑」（列出所有盘，盘符根目录往上一级） */
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
-  /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用 */
+  /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用。expectedCreatedAt 对不上就不清空（ROOM_CHANGED） */
   clearRoom(roomId: string, username: string, options?: RoomClearOptions): Promise<void>;
   /** 彻底删除前看一眼会删多少、什么会转走；只有房主（本机或房主设备）可用，不用先归档，默认房间不能删 */
   roomDeletePreview(roomId: string): Promise<RoomDeletePreview>;
-  /** 彻底删除已归档的房间，confirmName 是人输入的房间名；不可恢复 */
+  /** 彻底删除房间，confirmName 是人输入的房间名；不可恢复。expectedCreatedAt 对不上就不删（ROOM_CHANGED） */
   deleteRoom(
     roomId: string,
     username: string,
     confirmName: string,
+    expectedCreatedAt: string,
   ): Promise<RoomDeleteResponse["deleted"]>;
   /** 房间占多大、按什么保留（房间设置里的「消息保留」）；只有房主可用 */
   roomStorage(roomId: string): Promise<RoomStorage>;
@@ -303,6 +316,9 @@ export type LocalAgentsState = {
   updateSettings(
     id: string,
     settings: {
+      expectedModel?: string | null;
+      expectedDefaultModel?: string | null;
+      expectedEffort?: string | null;
       profileId?: string;
       profileRevision?: string;
       hiveTools?: "full" | "compact";
@@ -319,8 +335,8 @@ export type LocalAgentsState = {
   ): Promise<LocalAgent>;
   /** 改名：它手上有任务时 Server 拒绝；改好后用新名字重启 */
   rename(id: string, name: string): Promise<LocalAgent>;
-  /** 这个 Agent 的运行时能用的模型；refresh 时让 Server 重新拉 */
-  models(id: string, refresh?: boolean): Promise<LocalAgentModelsResponse>;
+  /** 成员设置按自己的目录列模型；重试时传原调用的房间，由 Server 解析工作区。 */
+  models(id: string, refresh?: boolean, roomId?: string): Promise<LocalAgentModelsResponse>;
   /** 房主自己用 hive join 接进来的 Agent：网页上设的模型、思考强度，它在不在线、Bridge 认不认 */
   remoteAgent(roomId: string, name: string): Promise<RemoteAgentState>;
   /** 改它的模型、思考强度：Server 存下、推给它的 Bridge，下一轮起生效 */
@@ -382,7 +398,7 @@ export type LocalAgentsState = {
     mcpProviders: PluginMcpProvider[];
     plugins: LocalPlugin[];
   }>;
-  grantPlugin(id: string, approval?: PluginApproval): Promise<LocalPlugin>;
+  grantPlugin(id: string, approval: PluginApproval): Promise<LocalPlugin>;
   revokePlugin(id: string): Promise<void>;
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
   pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
@@ -425,11 +441,12 @@ export type LocalAgentsState = {
   ): Promise<RuntimeCredentialsWithAgents>;
   /** 本机：Agent CLI 的配置面板（附加项、行为、MCP、提示词、原始文件） */
   runtimeConfig(provider: RuntimeCredentialProvider): Promise<RuntimeConfigResult>;
-  /** 本机：这个运行时按全局配置能选的模型（「接入」里的模型下拉）；refresh 让 Server 重新拉 */
+  /** 接入时按指定房间预览，cwd 仍为成员自己的工作目录。 */
   launchModels(
     provider: LocalAgentProvider,
     profileId?: string,
     cwd?: string,
+    roomId?: string,
   ): Promise<LocalAgentModelsResponse>;
   setHiveDefault(profileId: string): Promise<RuntimeProfilesResult>;
   runtimeModels(
@@ -439,6 +456,7 @@ export type LocalAgentsState = {
   updateRuntimeFields(
     provider: RuntimeCredentialProvider,
     values: Record<string, string | boolean | null>,
+    expectedModel?: string | null,
   ): Promise<RuntimeConfigResult>;
   putRuntimeMcp(
     provider: RuntimeCredentialProvider,
@@ -765,10 +783,7 @@ export function useLocalAgents(
     [request],
   );
   const cleanupWorktrees = useCallback(
-    async (
-      roomId: string,
-      input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
-    ) => {
+    async (roomId: string, input: WorktreeCleanupInput) => {
       const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/cleanup`, {
         method: "POST",
         body: JSON.stringify(input),
@@ -778,10 +793,10 @@ export function useLocalAgents(
     [request],
   );
   const configureWorktreeCleanup = useCallback(
-    async (roomId: string, autoCleanup: boolean) => {
+    async (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => {
       await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/settings`, {
         method: "PUT",
-        body: JSON.stringify({ autoCleanup }),
+        body: JSON.stringify({ autoCleanup, expectedCreatedAt }),
       });
     },
     [request],
@@ -816,10 +831,15 @@ export function useLocalAgents(
     [request],
   );
   const discardWorktree = useCallback(
-    async (roomId: string, id: string, headCommit: string) => {
+    async (
+      roomId: string,
+      id: string,
+      { headCommit, confirmation }: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+      legacyCheckout?: string,
+    ) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/discard`,
-        { method: "POST", body: JSON.stringify({ headCommit }) },
+        { method: "POST", body: JSON.stringify({ headCommit, confirmation, legacyCheckout }) },
       );
       return response.json();
     },
@@ -1094,10 +1114,10 @@ export function useLocalAgents(
   );
 
   const deleteRoom = useCallback(
-    async (roomId: string, username: string, confirmName: string) => {
+    async (roomId: string, username: string, confirmName: string, expectedCreatedAt: string) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/delete`, {
         method: "POST",
-        body: JSON.stringify({ username, confirmName }),
+        body: JSON.stringify({ username, confirmName, expectedCreatedAt }),
       });
       return ((await response.json()) as RoomDeleteResponse).deleted;
     },
@@ -1250,9 +1270,12 @@ export function useLocalAgents(
   );
 
   const models = useCallback(
-    async (id: string, refresh = false) => {
+    async (id: string, refresh = false, roomId?: string) => {
+      const query = new URLSearchParams();
+      if (refresh) query.set("refresh", "1");
+      if (roomId) query.set("roomId", roomId);
       const response = await request(
-        `/api/local/agents/${id}/models${refresh ? "?refresh=1" : ""}`,
+        `/api/local/agents/${id}/models${refresh || roomId ? "?" + query : ""}`,
       );
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },
@@ -1299,24 +1322,8 @@ export function useLocalAgents(
     [request, applyAgent],
   );
 
-  const updateSettings = useCallback(
-    async (
-      id: string,
-      settings: {
-        profileId?: string;
-        profileRevision?: string;
-        hiveTools?: "full" | "compact";
-        mcpDisabled?: string[];
-        autoSteer?: boolean;
-        model?: string | null;
-        effort?: string | null;
-        compactWindow?: ClaudeCompactWindow | null;
-        cacheTtl?: ClaudeCacheTtl | null;
-        access?: LocalAgent["access"];
-        cwd?: string;
-        avatar?: AgentAvatar | null;
-      },
-    ) => {
+  const updateSettings = useCallback<LocalAgentsState["updateSettings"]>(
+    async (id, settings) => {
       const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/settings`, {
         method: "PUT",
@@ -1463,10 +1470,10 @@ export function useLocalAgents(
     return { ...result, mcpProviders: result.mcpProviders ?? [] };
   }, [plugins]);
   const grantPlugin = useCallback(
-    async (id: string, approval?: PluginApproval) => {
+    async (id: string, approval: PluginApproval) => {
       const response = await request(`/api/local/plugins/${encodeURIComponent(id)}/grant`, {
         method: "POST",
-        ...(approval ? { body: JSON.stringify(approval) } : {}),
+        body: JSON.stringify(approval),
       });
       return ((await response.json()) as { plugin: LocalPlugin }).plugin;
     },
@@ -1811,10 +1818,10 @@ export function useLocalAgents(
     [configRequest],
   );
   const launchModels = useCallback(
-    async (provider: LocalAgentProvider, profileId?: string, cwd?: string) => {
+    async (provider: LocalAgentProvider, profileId?: string, cwd?: string, roomId?: string) => {
       const response = await request("/api/local/launch-models", {
         method: "POST",
-        body: JSON.stringify({ provider, profileId, cwd }),
+        body: JSON.stringify({ provider, profileId, cwd, roomId }),
       });
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },
@@ -1830,8 +1837,15 @@ export function useLocalAgents(
     [request],
   );
   const updateRuntimeFields = useCallback(
-    (provider: RuntimeCredentialProvider, values: Record<string, string | boolean | null>) =>
-      configRequest(`${provider}/fields`, { method: "PUT", body: JSON.stringify({ values }) }),
+    (
+      provider: RuntimeCredentialProvider,
+      values: Record<string, string | boolean | null>,
+      expectedModel?: string | null,
+    ) =>
+      configRequest(`${provider}/fields`, {
+        method: "PUT",
+        body: JSON.stringify({ values, expectedModel }),
+      }),
     [configRequest],
   );
   const putRuntimeMcp = useCallback(

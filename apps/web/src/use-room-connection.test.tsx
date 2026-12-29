@@ -3,7 +3,7 @@
 import { useRef, useState } from "react";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatMessage, MetaResponse, Participant, RoomSummary } from "@superhive/protocol";
+import type { ChatMessage, MetaResponse, Participant } from "@superhive/protocol";
 import { useRoomConnection } from "./use-room-connection";
 import { onMailFlagsChanged } from "./mail-api";
 import { onRemoteRoomsEvent } from "./remote-rooms-events";
@@ -97,7 +97,7 @@ const snapshot = (
 });
 const noOp = () => undefined;
 const pluginsChanged = vi.fn();
-const roomsChanged = vi.fn();
+const removeRoom = vi.fn();
 const roomDeleted = vi.fn();
 
 function useHarness() {
@@ -119,7 +119,7 @@ function useHarness() {
     refreshRooms: async () => undefined,
     switchRoom,
     upsertRoom: noOp,
-    setRooms: roomsChanged,
+    removeRoom,
     onAccessLost: noOp,
     setConnectionState,
     setError,
@@ -587,18 +587,16 @@ describe("single connection room navigation", () => {
   });
 
   it("drops a deleted room from the list and moves off it when it was the open one", () => {
-    roomsChanged.mockClear();
+    removeRoom.mockClear();
     roomDeleted.mockClear();
     const { result, socket } = start();
     act(() => result.current.switchRoom("second"));
     act(() => socket.receive(snapshot("second", [message("second", 2)])));
-    const listed = [{ id: "old" }, { id: "second" }, { id: "general" }] as RoomSummary[];
     // 删的是别的房间：只从列表里拿掉，不切房间
     act(() => socket.receive({ type: "room.deleted", roomId: "old", fallbackRoomId: "general" }));
     expect(result.current.currentRoomId).toBe("second");
     expect(roomDeleted).toHaveBeenCalledWith("old");
-    const dropOld = roomsChanged.mock.calls.at(-1)![0] as (rooms: RoomSummary[]) => RoomSummary[];
-    expect(dropOld(listed).map((item) => item.id)).toEqual(["second", "general"]);
+    expect(removeRoom).toHaveBeenCalledWith("old");
     // 删的是正看着的：切到 Server 给的去处并说明
     act(() =>
       socket.receive({ type: "room.deleted", roomId: "second", fallbackRoomId: "general" }),
@@ -608,12 +606,11 @@ describe("single connection room navigation", () => {
   });
 
   it("moves a guest off a room whose access ended and reconnects right away into the fallback", () => {
-    roomsChanged.mockClear();
+    removeRoom.mockClear();
     roomDeleted.mockClear();
     const { result, socket } = start();
     act(() => result.current.switchRoom("design"));
     act(() => socket.receive(snapshot("design", [message("design", 2)])));
-    const listed = [{ id: "general" }, { id: "design" }, { id: "ops" }] as RoomSummary[];
     // 别的房间结束了：只从侧栏拿掉，连接照旧
     act(() =>
       socket.receive({
@@ -625,8 +622,7 @@ describe("single connection room navigation", () => {
     );
     expect(result.current.currentRoomId).toBe("design");
     expect(roomDeleted).toHaveBeenCalledWith("ops");
-    const dropOps = roomsChanged.mock.calls.at(-1)![0] as (rooms: RoomSummary[]) => RoomSummary[];
-    expect(dropOps(listed).map((item) => item.id)).toEqual(["general", "design"]);
+    expect(removeRoom).toHaveBeenCalledWith("ops");
     // 正看着的房间结束了：换到还能进的房间并说明；Server 断开后不等退避，马上按新房间重连
     act(() =>
       socket.receive({

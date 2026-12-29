@@ -41,6 +41,26 @@
   border-radius: 8px;
 }
 
+.room-dialog .worktree-auto {
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.room-dialog .worktree-auto small {
+  font-size: var(--text-xs);
+}
+
+.worktree-auto-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--danger);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
 .worktree-row {
   display: flex;
   gap: 12px;

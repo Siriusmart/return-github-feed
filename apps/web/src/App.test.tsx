@@ -588,12 +588,19 @@ describe("App mention autocomplete", () => {
           }
           if (/\/api\/local\/rooms\/[^/]+\/attachments\/[^/]+\/open$/.test(url))
             return jsonResponse({ opened: true, name: "plan.md" });
-          if (url.includes("/api/local/worktrees/"))
+          if (url.includes("/api/local/worktrees/")) {
+            const settings = url.split("?")[0]!.replace(/\/settings$/, "") + "/settings";
+            const latest = localApi.requests
+              .filter((item) => item.url === settings && item.method === "PUT")
+              .at(-1);
+            const autoCleanup =
+              (latest?.body as { autoCleanup?: boolean } | undefined)?.autoCleanup ?? false;
             return jsonResponse({
               worktrees: [],
-              autoCleanup: false,
-              cleanupBatch: localApi.cleanupBatch,
+              autoCleanup,
+              cleanupBatch: autoCleanup ? null : localApi.cleanupBatch,
             });
+          }
         }
         if (url.includes("/api/mentions")) {
           return jsonResponse({ messages: crossRoom.mentions });
@@ -840,6 +847,258 @@ describe("App mention autocomplete", () => {
       }),
     );
     expect(document.querySelector(".connection")?.classList.contains("online")).toBe(true);
+  });
+
+  async function showPluginSettings(roomId: string, pinned: boolean) {
+    const target = roomSummary(roomId);
+    const plugin: PluginSummary = {
+      id: "kanban",
+      name: "任务看板",
+      apiVersion: 2,
+      version: "1.0.0",
+      revision: "r1",
+      description: "",
+      permissions: [],
+      commands: [],
+      pinned,
+      panels: [
+        { id: "main", title: "任务", entry: "main.html" },
+        { id: "board", title: "看板", entry: "board.html", placement: "side-tab" },
+      ],
+    };
+    const previousFetch = fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins"))
+          return jsonResponse({
+            dir: "/plugins",
+            rooms: [target],
+            mcpProviders: [],
+            plugins: [
+              {
+                ...plugin,
+                approvalVersion: "s1",
+                requested: [],
+                guests: false,
+                state: "enabled",
+                mcpServers: [],
+                grant: {
+                  revision: "r1",
+                  grantedAt: "now",
+                  version: "1.0.0",
+                  permissions: [],
+                  rooms: [
+                    {
+                      roomId,
+                      createdAt: target.createdAt,
+                      pin: pinned,
+                      owner: ["read"],
+                      guest: [],
+                      agent: [],
+                      guestAgent: [],
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        return previousFetch(input, init);
+      }),
+    );
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.members-collapsed", "true");
+    localApi.enabled = true;
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    const settings = within(screen.getByRole("dialog", { name: "偏好设置" }));
+    fireEvent.click(await settings.findByRole("tab", { name: /^插件/ }));
+    return { socket, plugin, open: await settings.findByRole("button", { name: "去房间打开" }) };
+  }
+
+  it("另一台设备替换插件时设置同步刷新，审批提交卡片上的清单、审批版本和授权时间", async () => {
+    const { socket, open } = await showPluginSettings("general", false);
+    const previousFetch = fetch;
+    const post = vi.fn();
+    const replacement = {
+      id: "kanban",
+      name: "替换后的看板",
+      version: "1.0.0",
+      revision: "new",
+      approvalVersion: "s2",
+      state: "needs-approval",
+      requested: ["room:read"],
+      guests: true,
+      mcpServers: [],
+      grant: { grantedAt: "previous", version: "1.0.0", permissions: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins"))
+          return jsonResponse({ dir: "/plugins", mcpProviders: [], plugins: [replacement] });
+        if (String(input).endsWith("/api/local/plugins/kanban/grant")) {
+          post(init?.method, JSON.parse(String(init?.body)));
+          return jsonResponse(
+            {
+              code: "PLUGIN_INVALID",
+              error: "插件或授权已更改",
+              text: { key: "error.plugin.approvalChanged" },
+            },
+            409,
+          );
+        }
+        return previousFetch(input, init);
+      }),
+    );
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    const settings = within(screen.getByRole("dialog", { name: "偏好设置" }));
+    expect(settings.getByText("替换后的看板")).toBeTruthy();
+    expect(open.isConnected).toBe(false);
+    await act(async () => {
+      fireEvent.click(settings.getByRole("button", { name: "重新批准" }));
+    });
+    expect(post).toHaveBeenCalledExactlyOnceWith("POST", {
+      revision: "new",
+      approvalVersion: "s2",
+      previous: "previous",
+    });
+    expect(settings.getByRole("status").textContent).toContain("重新核对权限");
+  });
+
+  it("另一台设备卸载后旧列表即使迟到也不能恢复打开入口", async () => {
+    const { socket, open } = await showPluginSettings("general", true);
+    const previousFetch = fetch;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let requests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/api/local/plugins")) {
+          if (++requests > 1) return jsonResponse({ dir: "/plugins", plugins: [] });
+          await pending;
+        }
+        return previousFetch(input, init);
+      }),
+    );
+    act(() => socket.serverEvent({ type: "plugins.changed" }));
+    expect(open.matches(":disabled")).toBe(true);
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    expect(open.isConnected).toBe(false);
+    await act(async () => release());
+    expect(screen.queryByRole("button", { name: "去房间打开" })).toBeNull();
+    expect(requests).toBe(2);
+  });
+
+  it("插件直达跨房间后选中实际固定的面板", async () => {
+    const { plugin, open } = await showPluginSettings("frontend", true);
+    pluginsApi.plugins = [plugin];
+    fireEvent.click(open);
+    await waitFor(() => expect(pluginsApi.frames).toHaveLength(1));
+    expect(pluginsApi.frames[0]).toContain("/api/rooms/frontend/plugins/kanban/panels/board/frame");
+    expect(screen.queryByRole("dialog", { name: "偏好设置" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "看板" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelector(".workspace.members-collapsed")).toBeNull();
+    // 临时展开不改动用户保存的折叠偏好。
+    expect(localStorage.getItem("superhive.members-collapsed")).toBe("true");
+  });
+
+  it("插件直达同一房间也刷新授权，打开指定插件并展开窄屏侧栏", async () => {
+    const { plugin, open } = await showPluginSettings("general", false);
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 1100px)",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    // 没有收到 plugins.changed，也不能从旧列表取默认面板。
+    pluginsApi.plugins = [{ ...plugin, id: "first" }, plugin];
+    fireEvent.click(open);
+    await waitFor(() => expect(pluginsApi.frames).toHaveLength(1));
+    expect(pluginsApi.frames[0]).toContain("/api/rooms/general/plugins/kanban/panels/main/frame");
+    expect(screen.getByRole("tab", { name: "插件" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelector(".members-panel.mobile-open")).not.toBeNull();
+  });
+
+  it("插件直达时若授权已撤销，不能误开另一个插件或在后续刷新中重试", async () => {
+    const { plugin, open, socket } = await showPluginSettings("general", true);
+    pluginsApi.plugins = [{ ...plugin, id: "other" }];
+    fireEvent.click(open);
+    await screen.findByText(/这个房间暂时无法打开该插件/);
+    pluginsApi.plugins = [plugin];
+    await act(async () => socket.serverEvent({ type: "plugins.changed" }));
+    expect(pluginsApi.frames).toEqual([]);
+  });
+
+  it("插件直达前发现同名房间已重建时留在设置，不申请面板地址", async () => {
+    const { plugin, open, socket } = await showPluginSettings("frontend", true);
+    pluginsApi.plugins = [plugin];
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: roomSummary("frontend", { createdAt: "2026-12-01T01:00:00.000Z" }),
+      }),
+    );
+    fireEvent.click(open);
+    await screen.findByText("房间已变更，请刷新后重新选择。");
+    expect(screen.getByRole("dialog", { name: "偏好设置" })).toBeTruthy();
+    expect(pluginsApi.frames).toEqual([]);
+  });
+
+  it("插件直达等待刷新时改选其他页签，迟到的列表不能抢回焦点", async () => {
+    const { plugin, open } = await showPluginSettings("frontend", true);
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const previousFetch = fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/rooms/frontend/plugins")
+          ? pending
+          : previousFetch(input, init),
+      ),
+    );
+    fireEvent.click(open);
+    await screen.findByText("正在打开插件面板…");
+    const progress = screen.getByRole("tab", { name: /进展/ });
+    fireEvent.click(progress);
+    await act(async () => release(jsonResponse({ plugins: [plugin] })));
+    await screen.findByRole("tab", { name: "看板" });
+    expect(progress.getAttribute("aria-selected")).toBe("true");
+    expect(pluginsApi.frames).toEqual([]);
+  });
+
+  it("只有固定面板时「插件」页签也能找到它，不重复加载面板", async () => {
+    const { plugin, socket } = await showPluginSettings("general", true);
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "偏好设置" })).getByRole("button", {
+        name: "关闭设置",
+      }),
+    );
+    pluginsApi.plugins = [{ ...plugin, panels: [plugin.panels[1]!] }];
+    act(() => socket.serverEvent({ type: "plugins.changed" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "插件" }));
+    expect(pluginsApi.frames).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "打开「看板」" }));
+    await waitFor(() => expect(pluginsApi.frames).toHaveLength(1));
+    expect(pluginsApi.frames[0]).toContain("/api/rooms/general/plugins/kanban/panels/board/frame");
   });
 
   it("已批准插件的面板出现在右侧栏，/ 命令交给面板不发消息，撤销后标签页消失", async () => {
@@ -2375,9 +2634,10 @@ describe("App mention autocomplete", () => {
     }
   });
 
-  it("本机房主从顶栏「⎇ 分支」下拉打开「任务目录」面板；房间设置里不再放任务目录清单", async () => {
+  async function renderWorktreeSettings() {
     const user = userEvent.setup();
     localApi.enabled = true;
+    localApi.cleanupBatch = { id: "00000000-0000-4000-8000-000000000093", count: 2 };
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");
     render(<App />);
@@ -2407,6 +2667,241 @@ describe("App mention autocomplete", () => {
         true,
       ),
     );
+    return { user, socket };
+  }
+
+  const cleanupSettingsRequests = (roomId: string) =>
+    localApi.requests.filter((item) =>
+      item.url.endsWith(`/api/local/worktrees/${roomId}/settings`),
+    );
+
+  it.each(["读取", "开关", "保存"])(
+    "漏收重建事件后，%s 发现已换房间时停用旧草稿的整个表单",
+    async (path) => {
+      const { user } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+      const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入/ });
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      const save = within(dialog).getByRole("button", { name: "保存" });
+      fireEvent.change(within(dialog).getByLabelText(/显示名称/), { target: { value: "旧草稿" } });
+      const original = globalThis.fetch;
+      const patches: unknown[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/rooms/general") && init?.method === "PATCH") {
+          patches.push(JSON.parse(String(init.body)));
+          return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+        }
+        if (url.endsWith("/api/local/worktrees/general/settings")) {
+          return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+        }
+        if (url.endsWith("/api/local/worktrees/general?notice=1")) {
+          return jsonResponse({ roomCreatedAt: "2026-12-27T00:00:00.000Z", autoCleanup: false });
+        }
+        return original(input, init);
+      });
+      if (path === "开关") {
+        await user.click(checkbox);
+        await user.click(screen.getByRole("button", { name: "开启" }));
+      } else if (path === "保存") {
+        await user.click(save);
+      } else {
+        fireEvent(document, new Event("visibilitychange"));
+      }
+      await waitFor(() => expect(dialog.querySelector("form")!.hasAttribute("inert")).toBe(true));
+      expect(save).toHaveProperty("disabled", true);
+      expect(checkbox).toHaveProperty("disabled", true);
+      expect(dialog.querySelector("header")?.textContent).toContain("原房间已删除或重建");
+      fireEvent.submit(dialog.querySelector("form")!);
+      if (path === "保存") {
+        expect(patches).toMatchObject([
+          { name: "旧草稿", expectedCreatedAt: roomSummary("general").createdAt },
+        ]);
+      } else expect(patches).toHaveLength(0);
+    },
+  );
+
+  it.each(["归档白板并清空", "只清空聊天", "删除"])(
+    "旧弹窗的%s带上房间创建时间，服务端说原房间变了就停用弹窗，不动列表里的新房间",
+    async (action) => {
+      const { user } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+      const original = globalThis.fetch;
+      const sent: unknown[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/local/rooms/frontend/delete-preview"))
+          return jsonResponse({
+            counts: { messages: 1 },
+            active: 0,
+            worktrees: { moved: 0, released: 0 },
+            imConnections: { count: 0 },
+          });
+        if (/\/api\/local\/rooms\/frontend\/(clear|delete)$/.test(url)) {
+          sent.push(JSON.parse(String(init!.body)));
+          return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+        }
+        return original(input, init);
+      });
+      const trigger = action === "删除" ? "删除房间" : "清空房间";
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: trigger })).toHaveProperty(
+          "disabled",
+          false,
+        ),
+      );
+      await user.click(within(dialog).getByRole("button", { name: trigger }));
+      if (action === "只清空聊天")
+        await user.click(within(dialog).getByRole("checkbox", { name: /同时归档当前白板/ }));
+      if (action === "删除")
+        await user.type(within(dialog).getByLabelText("输入房间名「frontend」确认"), "frontend");
+      const confirm = within(dialog).getByRole("button", {
+        name: action === "删除" ? "彻底删除" : "确认清空",
+      });
+      await waitFor(() => expect(confirm).toHaveProperty("disabled", false));
+      await user.click(confirm);
+      await waitFor(() => expect(dialog.querySelector("form")!.hasAttribute("inert")).toBe(true));
+      expect(dialog.querySelector("header")?.textContent).toContain("原房间已删除或重建");
+      expect(sent).toMatchObject([
+        { username: "Alice", expectedCreatedAt: roomSummary("frontend").createdAt },
+      ]);
+      expect(within(screen.getByLabelText("房间列表")).getByText("# frontend")).toBeTruthy();
+    },
+  );
+
+  it.each([true, false])(
+    "保存自动清理为 %s 后顶栏回读失败，重试开关时一起更新提醒",
+    async (enable) => {
+      const { user } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+      const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入/ });
+      const turnOn = async () => {
+        await user.click(checkbox);
+        await user.click(screen.getByRole("button", { name: "开启" }));
+      };
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      if (!enable) {
+        await turnOn();
+        await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+      }
+      const original = globalThis.fetch;
+      let offline = true;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (offline && String(input).endsWith("/api/local/worktrees/general?notice=1"))
+          return jsonResponse({ error: "回读失败" }, 503);
+        return original(input, init);
+      });
+      if (enable) await turnOn();
+      else await user.click(checkbox);
+      const retry = await within(dialog).findByRole("button", { name: "重试" });
+      expect(checkbox).toHaveProperty("disabled", true);
+      expect(screen.queryByText("清理这批目录")).toBeNull();
+      offline = false;
+      await user.click(retry);
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      expect(checkbox).toHaveProperty("checked", enable);
+      expect(screen.queryByText("清理这批目录") !== null).toBe(!enable);
+      expect(cleanupSettingsRequests("general")).toHaveLength(enable ? 1 : 2);
+    },
+  );
+
+  it.each([false, true])(
+    "归档途中关掉弹窗，完成后仍离开这个房间（已经去了别的房间：%s）",
+    async (moved) => {
+      const { user, socket } = await renderWorktreeSettings();
+      // jsdom 没有 scrollTo：切房恢复滚动位置时会调它
+      document.querySelector<HTMLElement>(".message-list")!.scrollTo = vi.fn();
+      act(() => socket.serverEvent({ type: "rooms.changed", room: roomSummary("docs") }));
+      const roomsPanel = screen.getByLabelText("房间列表");
+      await user.click(within(roomsPanel).getByText("# frontend"));
+      await waitFor(() => expect(location.hash).toBe("#frontend"));
+      await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+      const original = globalThis.fetch;
+      let finish!: (response: Response) => void;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/rooms/frontend") && init?.method === "PATCH"
+          ? new Promise<Response>((resolve) => (finish = resolve))
+          : original(input, init),
+      );
+      await user.click(within(dialog).getByRole("button", { name: "归档房间" }));
+      await user.click(within(dialog).getByRole("button", { name: "确认归档" }));
+      await waitFor(() => expect(finish).toBeTypeOf("function"));
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(dialog.isConnected).toBe(false));
+      if (moved) {
+        await user.click(within(roomsPanel).getByText("# docs"));
+        await waitFor(() => expect(location.hash).toBe("#docs"));
+      }
+      await act(async () =>
+        finish(
+          jsonResponse({
+            room: roomSummary("frontend", { archivedAt: "2026-12-29T00:00:00.000Z" }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(location.hash).toBe(moved ? "#docs" : "#general"));
+    },
+  );
+
+  it.each([200, 409])("旧表单保存迟到的 %s 回执不关闭或禁用新房间草稿", async (status) => {
+    const { user, socket } = await renderWorktreeSettings();
+    const open = async () => {
+      await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+      return screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+    };
+    const old = await open();
+    const original = globalThis.fetch;
+    let reply!: (result: Response) => void;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/api/rooms/frontend") && init?.method === "PATCH"
+        ? new Promise<Response>((resolve) => {
+            reply = resolve;
+          })
+        : original(input, init),
+    );
+    await user.click(within(old).getByRole("button", { name: "保存" }));
+    expect(reply).toBeDefined();
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: roomSummary("frontend", { createdAt: "2026-12-28T00:00:00.000Z" }),
+      }),
+    );
+    expect(old.isConnected).toBe(false);
+    const latest = await open();
+    fireEvent.change(within(latest).getByLabelText(/显示名称/), { target: { value: "新草稿" } });
+    await act(async () =>
+      reply(
+        status === 409
+          ? jsonResponse({ code: "ROOM_CHANGED" }, 409)
+          : jsonResponse({ room: roomSummary("frontend") }),
+      ),
+    );
+    expect(latest.isConnected).toBe(true);
+    expect(within(latest).getByLabelText(/显示名称/)).toHaveProperty("value", "新草稿");
+    expect(within(latest).getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+  });
+
+  it("长按 Esc 只取消开关确认，再次按下才关闭房间设置", async () => {
+    const { user } = await renderWorktreeSettings();
+    await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+    const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+    const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入/ });
+    await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+    await user.click(checkbox);
+    await user.keyboard("{Escape}");
+    fireEvent.keyDown(window, { key: "Escape", repeat: true });
+    expect(dialog.isConnected).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(dialog.isConnected).toBe(false);
+  });
+
+  it("房主从房间设置和任务目录管理同一个自动清理开关，清单只放在任务目录面板", async () => {
+    const { user } = await renderWorktreeSettings();
     const toggle = await screen.findByRole("button", { name: /^main/ });
     await user.click(toggle);
     await user.click(await screen.findByRole("button", { name: "管理任务目录" }));
@@ -2430,9 +2925,191 @@ describe("App mention autocomplete", () => {
 
     await user.click(screen.getByRole("button", { name: "管理房间 general" }));
     const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
-    expect(within(dialog).queryByRole("checkbox", { name: /自动清理/ })).toBeNull();
+    const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
     expect(within(dialog).queryByText("清理选中（0）")).toBeNull();
+    expect(screen.getByText("清理这批目录")).toBeTruthy();
+    await user.click(checkbox);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+    expect(document.activeElement).toBe(checkbox);
+    await user.click(checkbox);
+    await user.click(screen.getByRole("button", { name: "开启" }));
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+    const expectedCreatedAt = roomSummary("general").createdAt;
+    expect(cleanupSettingsRequests("general")).toMatchObject([
+      { method: "PUT", body: { autoCleanup: true, expectedCreatedAt } },
+    ]);
+    await waitFor(() => expect(screen.queryByText("清理这批目录")).toBeNull());
+    await user.click(within(dialog).getByRole("button", { name: "关闭" }));
+    await user.click(toggle);
+    await user.click(await screen.findByRole("button", { name: "管理任务目录" }));
+    const reopened = await screen.findByRole("dialog", { name: "任务目录" });
+    const panelCheckbox = within(reopened).getByRole("checkbox", { name: /自动清理/ });
+    await waitFor(() => expect(panelCheckbox).toHaveProperty("checked", true));
+    await user.click(panelCheckbox);
+    await screen.findByText("清理这批目录");
+    expect(cleanupSettingsRequests("general")).toMatchObject([
+      { method: "PUT", body: { autoCleanup: true, expectedCreatedAt } },
+      { method: "PUT", body: { autoCleanup: false, expectedCreatedAt } },
+    ]);
   });
+
+  it.each(["room.deleted", "rooms.changed"])(
+    "停在 general 时收到 %s，关闭旧 frontend 的设置和自动清理确认，重新打开只写新房间",
+    async (event) => {
+      const { user, socket } = await renderWorktreeSettings();
+      const openConfirmation = async () => {
+        await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+        const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+        const checkbox = within(dialog).getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+        await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+        await user.click(checkbox);
+        return screen.getByRole("dialog", { name: "确认开启自动清理" });
+      };
+      const oldConfirmation = await openConfirmation();
+      // 同一房间的普通更新不应打断确认。
+      act(() =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: roomSummary("frontend", { onlineCount: 2 }),
+        }),
+      );
+      expect(screen.getByRole("dialog", { name: "确认开启自动清理" })).toBe(oldConfirmation);
+      const expectedCreatedAt = "2026-12-01T01:00:00.000Z";
+      const recreate = () =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: roomSummary("frontend", { createdAt: expectedCreatedAt, workspace: "/new" }),
+        });
+      if (event === "room.deleted") {
+        act(() =>
+          socket.serverEvent({
+            type: "room.deleted",
+            roomId: "frontend",
+            fallbackRoomId: "general",
+          }),
+        );
+      } else {
+        act(recreate);
+      }
+      expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "房间设置 · # frontend" })).toBeNull();
+      expect(cleanupSettingsRequests("frontend")).toHaveLength(0);
+      if (event === "room.deleted") act(recreate);
+      const confirmation = await openConfirmation();
+      await user.click(within(confirmation).getByRole("button", { name: "开启" }));
+      expect(cleanupSettingsRequests("frontend")).toMatchObject([
+        { method: "PUT", body: { autoCleanup: true, expectedCreatedAt } },
+      ]);
+      expect(cleanupSettingsRequests("general")).toHaveLength(0);
+    },
+  );
+
+  it.each(["开启", "关闭"])(
+    "保存自动清理后（%s），其他房间的清理事件不影响当前房间顶栏提醒的回读",
+    async (action) => {
+      const { user, socket } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 general" }));
+      const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      const enable = async () => {
+        await user.click(checkbox);
+        await user.click(screen.getByRole("button", { name: "开启" }));
+      };
+      const hasNotice = () => screen.queryByText("清理这批目录") !== null;
+      const enabling = action === "开启";
+      if (!enabling) {
+        await enable();
+        await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+        await waitFor(() => expect(hasNotice()).toBe(false));
+      }
+      const original = globalThis.fetch;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let waiting = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await original(input, init);
+        if (
+          String(input).endsWith("/api/local/worktrees/general?notice=1") &&
+          cleanupSettingsRequests("general").length === (enabling ? 1 : 2)
+        ) {
+          waiting = true;
+          await gate;
+        }
+        return response;
+      });
+      if (enabling) await enable();
+      else await user.click(checkbox);
+      await waitFor(() => expect(waiting).toBe(true));
+      expect(hasNotice()).toBe(enabling);
+      act(() =>
+        socket.serverEvent({
+          type: "worktree.cleanup",
+          roomId: "frontend",
+          batchId: "00000000-0000-4000-8000-000000000094",
+          count: 3,
+          state: "available",
+          automatic: false,
+        }),
+      );
+      release();
+      await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+      expect(checkbox).toHaveProperty("checked", enabling);
+      await waitFor(() => expect(hasNotice()).toBe(!enabling));
+    },
+  );
+
+  it.each(["新建", "同 ID 重建", "漏收删除后重建"])(
+    "重连期间%s房间，迟到的旧列表不关闭有效设置或丢失草稿",
+    async (change) => {
+      const { user, socket } = await renderWorktreeSettings();
+      const original = globalThis.fetch;
+      let release!: (response: Response) => void;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/api/rooms?includeArchived=true")
+          ? new Promise<Response>((resolve) => (release = resolve))
+          : original(input, init),
+      );
+      const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+      act(() =>
+        socket.serverEvent({
+          type: "room.snapshot",
+          self,
+          participants: [self],
+          messages: [],
+          latestSeq: 0,
+        }),
+      );
+      expect(release).toBeDefined();
+      const id = change === "新建" ? "dev" : "frontend";
+      if (change === "同 ID 重建")
+        act(() =>
+          socket.serverEvent({ type: "room.deleted", roomId: id, fallbackRoomId: "general" }),
+        );
+      const room = roomSummary(id, { createdAt: "2026-12-01T01:00:00.000Z", workspace: "/new" });
+      act(() => socket.serverEvent({ type: "rooms.changed", room }));
+      await user.click(screen.getByRole("button", { name: `管理房间 ${id}` }));
+      const dialog = screen.getByRole("dialog", { name: `房间设置 · # ${id}` });
+      fireEvent.change(within(dialog).getByLabelText(/显示名称/), { target: { value: "草稿" } });
+      await user.click(within(dialog).getByRole("button", { name: "手动输入路径" }));
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "工作区" }), {
+        target: { value: "/draft" },
+      });
+      await act(async () =>
+        release(jsonResponse({ rooms: ["general", "frontend", "other"].map(pinnedSummary) })),
+      );
+      // 未变化的其他房间仍要从重连列表中加载。
+      expect(screen.getByRole("button", { name: "管理房间 other" })).toBeTruthy();
+      expect(dialog.isConnected).toBe(true);
+      expect(within(dialog).getByLabelText(/显示名称/)).toHaveProperty("value", "草稿");
+      expect(within(dialog).getByRole("textbox", { name: "工作区" })).toHaveProperty(
+        "value",
+        "/draft",
+      );
+      expect(cleanupSettingsRequests(id)).toHaveLength(0);
+    },
+  );
 
   it("再次选择当前房间时也关闭手机房间列表，并把焦点还给入口", async () => {
     localStorage.setItem("superhive.username", "Alice");
@@ -7171,6 +7848,120 @@ describe("App mention autocomplete", () => {
     }
   });
 
+  async function openRoomRetry() {
+    localApi.enabled = true;
+    const agent = localAgent({ provider: "codex", name: "rd-codex", status: "running" });
+    localApi.agents = [agent];
+    const original = globalThis.fetch;
+    const requests: URLSearchParams[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), location.href);
+      if (url.pathname !== `/api/local/agents/${agent.id}/models`) return original(input, init);
+      requests.push(url.searchParams);
+      const project = url.searchParams.get("roomId") === "general";
+      return jsonResponse({
+        source: "runtime",
+        models: [
+          {
+            id: project ? "small" : "astra",
+            isDefault: true,
+            efforts: project ? ["high"] : ["high", "ultra"],
+          },
+        ],
+        efforts: ["high", "ultra"],
+      });
+    });
+    const { socket, row, list, a, message, sessions } = await renderRoomSessions(true);
+    fireEvent.click(row("设计稿"));
+    const trigger = message(2, "设计正文", a);
+    const invocation: Invocation = {
+      id: "00000000-0000-4000-8000-0000000000a2",
+      roomId: trigger.roomId,
+      sessionId: a,
+      messageId: trigger.id,
+      agentId: agent.id,
+      agentName: agent.name,
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "failed",
+      attempts: 1,
+      createdAt: trigger.createdAt,
+      updatedAt: trigger.createdAt,
+    };
+    act(() => socket.serverEvent({ type: "invocation.updated", invocation }));
+    const actions = within(list() as unknown as HTMLElement);
+    fireEvent.click(await actions.findByRole("button", { name: "换个模型重试 @rd-codex" }));
+    const dialog = () => within(screen.getByRole("dialog", { name: "换个模型重试 @rd-codex" }));
+    const effort = () => dialog().findByRole("combobox", { name: "思考强度" });
+    await effort();
+    return { socket, requests, trigger, sessions, dialog, effort, invocation };
+  }
+
+  it("closes a retry on a room deep link and never retries on the new connection", async () => {
+    const { effort } = await openRoomRetry();
+    fireEvent.click(await effort());
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    const dialog = () => screen.queryByRole("dialog", { name: "换个模型重试 @rd-codex" });
+    const switchRoom = (hash: string) =>
+      act(() => {
+        window.history.replaceState(null, "", hash);
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+    switchRoom("#design");
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const next = FakeWebSocket.instances[1]!;
+    act(() => next.open());
+    const self = {
+      ...participant("00000000-0000-4000-8000-000000000001", "Alice", "human"),
+      roomId: "design",
+    };
+    act(() =>
+      next.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+    const stale = dialog();
+    if (stale) fireEvent.submit(stale);
+    expect(next.sent.map((event) => JSON.parse(event))).not.toContainEqual(
+      expect.objectContaining({ type: "invocation.retry" }),
+    );
+    expect(stale).toBeNull();
+    switchRoom("#general");
+    expect(dialog()).toBeNull();
+  });
+
+  it("loads and refreshes retry efforts for the failed invocation's room in a child session", async () => {
+    const { socket, requests, trigger, sessions, dialog, effort, invocation } =
+      await openRoomRetry();
+    expect(requests.at(-1)?.get("roomId")).toBe(trigger.roomId);
+    // 别的窗口切换了房间工作区，再次确认前不能沿用旧列表。
+    const count = requests.length;
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: { ...roomSummary("general"), latestSeq: 3, sessions, workspace: "/new-project" },
+      }),
+    );
+    await effort();
+    expect(requests).toHaveLength(count + 1);
+    fireEvent.click(dialog().getByRole("button", { name: "刷新" }));
+    fireEvent.click(await effort());
+    expect(requests.at(-1)?.get("roomId")).toBe(trigger.roomId);
+    expect(requests.at(-1)?.get("refresh")).toBe("1");
+    expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /high/ }));
+    fireEvent.click(dialog().getByRole("button", { name: /思考强度重试/ }));
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
+      type: "invocation.retry",
+      invocationId: invocation.id,
+      effort: "high",
+    });
+  });
+
   it("shows per-message invocation chips and sends retry, cancel, and budget actions", async () => {
     const user = userEvent.setup();
     localStorage.setItem("superhive.username", "Alice");
@@ -7725,7 +8516,12 @@ describe("App mention autocomplete", () => {
     await waitFor(() =>
       expect(
         localApi.requests.find((request) => request.url.endsWith("/rooms/general/clear"))?.body,
-      ).toEqual({ username: "Alice", whiteboard: "archive", entries: [] }),
+      ).toEqual({
+        username: "Alice",
+        expectedCreatedAt: roomSummary("general").createdAt,
+        whiteboard: "archive",
+        entries: [],
+      }),
     );
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "房间设置 · # general" })).toBeNull(),
@@ -7743,7 +8539,11 @@ describe("App mention autocomplete", () => {
     await waitFor(() =>
       expect(
         localApi.requests.find((request) => request.url.endsWith("/rooms/frontend/clear"))?.body,
-      ).toEqual({ username: "Alice", whiteboard: "keep" }),
+      ).toEqual({
+        username: "Alice",
+        expectedCreatedAt: roomSummary("frontend").createdAt,
+        whiteboard: "keep",
+      }),
     );
   });
 
@@ -10543,7 +11343,7 @@ describe("App mention autocomplete", () => {
     );
     expect(document.title.startsWith("(2) ")).toBe(true);
 
-    // 回到前台、但看的是别的房间：做完了在页面内提示，房间上标「完成未看」
+    // 回到前台、但看的是别的房间：做完了在页面内提示，房间行只标要处理的
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     act(() => {
       document.dispatchEvent(new Event("visibilitychange"));
@@ -10552,7 +11352,8 @@ describe("App mention autocomplete", () => {
     expect(FakeNotification.instances).toHaveLength(2);
     const toasts = screen.getByRole("region", { name: "任务提醒" });
     expect(within(toasts).getByText("frontend-agent 做完了")).toBeTruthy();
-    expect(screen.getByRole("img", { name: "# frontend：1 个任务需要处理" })).toBeTruthy();
+    const pending = screen.getByRole("img", { name: "# frontend：1 个任务需要处理" });
+    const row = pending.closest(".room-item-row")!;
     act(() =>
       socket.serverEvent({
         type: "invocation.updated",
@@ -10562,9 +11363,8 @@ describe("App mention autocomplete", () => {
         }),
       }),
     );
-    expect(
-      await screen.findByRole("img", { name: "# frontend：1 个任务做完了，还没看" }),
-    ).toBeTruthy();
+    expect(within(group).getByText("完成未看")).toBeTruthy();
+    expect(row.querySelector(".room-item-status")).toBeNull();
     // 没有要处理、也没有在跑的了：只剩做完未看，绿点，标题去掉数字（图标在 effect 里改，和上面一样要等）
     await waitFor(() =>
       expect(document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.dataset.badge).toBe(
@@ -10573,14 +11373,11 @@ describe("App mention autocomplete", () => {
     );
     expect(document.title.startsWith("(")).toBe(false);
 
-    // 点「查看」跳到那个房间；看过之后「完成未看」消失
-    // 点整条提示就跳过去，没有单独的「查看」按钮
+    // 点整条提示就跳过去，「需要你处理」里也收起这一条
     expect(within(toasts).queryByRole("button", { name: "查看" })).toBeNull();
     await user.click(within(toasts).getByRole("button", { name: /frontend-agent 做完了/ }));
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    await waitFor(() =>
-      expect(screen.queryByRole("img", { name: "# frontend：1 个任务做完了，还没看" })).toBeNull(),
-    );
+    expect(screen.queryByText("完成未看")).toBeNull();
     expect(within(toasts).queryByText("frontend-agent 做完了")).toBeNull();
   });
 
@@ -10642,16 +11439,13 @@ describe("App mention autocomplete", () => {
         within(toasts).queryByText(`${name} 做完了`),
       );
     expect(shown()).toEqual(["agent-a", "agent-b", "agent-c"]);
-    expect(
-      await screen.findByRole("img", { name: "# frontend：3 个任务做完了，还没看" }),
-    ).toBeTruthy();
+    expect(screen.queryByRole("img", { name: /个任务做完了，还没看/ })).toBeNull();
 
     // 读位置推来（不管是这台自己写上去又回传的，还是别的设备只是打开过那个房间）：不收
     act(() => socket.serverEvent({ type: "read-state.changed", rooms: { frontend: 50 } }));
     expect(shown()).toEqual(["agent-a", "agent-b", "agent-c"]);
-    expect(screen.getByRole("img", { name: "# frontend：3 个任务做完了，还没看" })).toBeTruthy();
 
-    // 别的设备上看过 agent-b 那条：只收它，房间上的 ✓ 跟着少一个
+    // 别的设备上看过 agent-b 那条，只收它
     act(() =>
       socket.serverEvent({
         type: "read-state.changed",
@@ -10660,9 +11454,6 @@ describe("App mention autocomplete", () => {
       }),
     );
     expect(shown()).toEqual(["agent-a", "agent-c"]);
-    expect(
-      await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" }),
-    ).toBeTruthy();
 
     // 点 agent-a 那条跳过去：只收它，同一个房间的 agent-c 还在；看过的写进已读状态
     await user.click(within(toasts).getByRole("button", { name: /agent-a 做完了/ }));
@@ -10691,10 +11482,9 @@ describe("App mention autocomplete", () => {
       }),
     );
     expect(shown()).toEqual(["agent-c"]);
-    expect(screen.getByRole("img", { name: "# frontend：1 个任务做完了，还没看" })).toBeTruthy();
   });
 
-  it("侧栏 ✓：悬停写清谁做完了；点 ✓ 跳到最早那条回复、再点跳下一条，跳过去不算看过；右键「标为已看」一次清掉、同步到别的设备（rd-mini #1494）", async () => {
+  it("房间行隐藏完成计数，仍能从「跳转」定位未看结果、右键标为已看并同步到别的设备", async () => {
     const user = userEvent.setup();
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");
@@ -10711,7 +11501,7 @@ describe("App mention autocomplete", () => {
     const task = (
       key: keyof typeof ids,
       status: Invocation["status"],
-      finishedAgoMs = 0,
+      finishedAgoMs = 600_000,
     ): Invocation =>
       ({
         id: ids[key],
@@ -10756,22 +11546,12 @@ describe("App mention autocomplete", () => {
         invocation: task("a", "completed", 30_000),
       });
     });
-    const mark = await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" });
-    expect(mark.closest(".room-item-row")?.classList.contains("has-task-pair")).toBe(true);
-    // 绿底的勾后面跟条数，不再是贴在一起的「✓2」
-    expect(mark.querySelector("svg")).toBeTruthy();
-    expect(mark.textContent).toBe("2");
-    await user.hover(mark);
-    const tip = await screen.findByRole("tooltip");
-    expect(within(tip).getByText("agent-b、agent-a 做完了 2 个任务，你还没看结果")).toBeTruthy();
-    expect(
-      within(tip).getByText(
-        "点 ✓ 从最早那条看起，再点跳下一条。回复在屏幕上停一会儿就算看过，也可以右键「标为已看」",
-      ),
-    ).toBeTruthy();
-    await user.unhover(mark);
+    const running = await screen.findByRole("img", { name: "# frontend：1 个任务进行中" });
+    const row = running.closest(".room-item-row")!;
+    expect(row.querySelectorAll(".room-task")).toHaveLength(1);
+    expect(row.classList.contains("has-task-pair")).toBe(false);
 
-    // 有 ✓ 的房间右键才有「标为已看」
+    // 只有存在未看结果的房间才有「标为已看」
     const roomsPanel = screen.getByLabelText("房间列表");
     fireEvent.contextMenu(within(roomsPanel).getByText("# general"), { clientX: 40, clientY: 80 });
     expect(
@@ -10789,19 +11569,23 @@ describe("App mention autocomplete", () => {
         unseenClearedAt: { frontend: iso(now - 45_000) },
       }),
     );
-    expect(
-      await screen.findByRole("img", { name: "# frontend：1 个任务做完了，还没看" }),
-    ).toBeTruthy();
+    expect(screen.queryByText("agent-b 做完了")).toBeNull();
+    expect(screen.getByText("agent-a 做完了")).toBeTruthy();
+    crossRoom.invocations = [];
     act(() =>
       socket.serverEvent({
         type: "invocation.updated",
         invocation: task("c", "completed", 10_000),
       }),
     );
-    const marked = await screen.findByRole("img", { name: "# frontend：2 个任务做完了，还没看" });
+    expect(row.querySelector(".room-item-status")).toBeNull();
+    expect(crossRoom.readStateWrites).toHaveLength(0);
 
-    // 点 ✓：切到那个房间、跳到最早那条（a）的回复并闪一下；不算看过，不写已读状态
-    await user.click(marked);
+    await user.click(screen.getByRole("button", { name: "跳转到房间、Agent 或任务" }));
+    const goto = within(await screen.findByRole("dialog", { name: "跳转到" }));
+    await user.type(goto.getByRole("combobox"), "完成未看");
+    expect(goto.getAllByRole("option")).toHaveLength(2);
+    await user.click(goto.getByRole("option", { name: /@agent-a · 完成未看/ }));
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const roomSocket = FakeWebSocket.instances[1]!;
     act(() => roomSocket.open());
@@ -10838,29 +11622,25 @@ describe("App mention autocomplete", () => {
         ?.shadowRoot?.querySelector(`[data-message-id="${id}"]`)
         ?.classList.contains("highlighted");
     await waitFor(() => expect(highlighted(reply("a"))).toBe(true));
-    expect(await screen.findByText("做完了还没看的第 1/2 条：agent-a · # frontend")).toBeTruthy();
-    // 再点跳下一条
-    await user.click(screen.getByRole("img", { name: "# frontend：2 个任务做完了，还没看" }));
-    await waitFor(() => expect(highlighted(reply("c"))).toBe(true));
-    expect(await screen.findByText("做完了还没看的第 2/2 条：agent-c · # frontend")).toBeTruthy();
-    expect(screen.getByRole("img", { name: "# frontend：2 个任务做完了，还没看" })).toBeTruthy();
-    expect(
-      crossRoom.readStateWrites.some(
-        (write) => (write as { seenInvocations?: string[] }).seenInvocations,
+    expect(screen.queryByText("agent-a 做完了")).toBeNull();
+    expect(screen.getByText("agent-c 做完了")).toBeTruthy();
+    await waitFor(() =>
+      expect(crossRoom.readStateWrites).toContainEqual(
+        expect.objectContaining({ seenInvocations: [`${ids.a}:unseen:1`] }),
       ),
-    ).toBe(false);
+    );
 
-    // 右键「标为已看」：一次清掉，按条和时间一起写回 Server，别的设备跟着收起
+    // 只剩 c，右键「标为已看」把它和房间的时间一起写回
     fireEvent.contextMenu(within(roomsPanel).getByText("# frontend"), {
       clientX: 40,
       clientY: 80,
     });
     fireEvent.click(
       within(screen.getByRole("menu", { name: "# frontend" })).getByRole("menuitem", {
-        name: /^标为已看\s*2 个做完的任务$/,
+        name: /^标为已看\s*1 个做完的任务$/,
       }),
     );
-    expect(screen.queryByRole("img", { name: /个任务做完了，还没看/ })).toBeNull();
+    expect(screen.queryByText("agent-c 做完了")).toBeNull();
     await waitFor(() =>
       expect(
         crossRoom.readStateWrites.find(
@@ -10871,9 +11651,72 @@ describe("App mention autocomplete", () => {
     const write = crossRoom.readStateWrites.find(
       (item) => (item as { unseenClearedAt?: unknown }).unseenClearedAt,
     ) as { seenInvocations: string[]; unseenClearedAt: Record<string, string> };
-    expect([...write.seenInvocations].sort()).toEqual([`${ids.a}:unseen:1`, `${ids.c}:unseen:1`]);
+    expect(write.seenInvocations).toEqual([`${ids.c}:unseen:1`]);
     expect(Object.keys(write.unseenClearedAt)).toEqual(["frontend"]);
     expect(write.unseenClearedAt.frontend! >= iso(now - 10_000)).toBe(true);
+  });
+
+  it("刷新后折叠组不显示完成计数，仍能整组标为已看且不清消息未读", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    const at = new Date().toISOString();
+    const done = (roomId: string, index: number) => ({
+      id: `00000000-0000-4000-8000-000000000${300 + index}`,
+      roomId,
+      messageId: "00000000-0000-4000-8000-000000000201",
+      agentId: "00000000-0000-4000-8000-000000000105",
+      agentName: "helper",
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "completed",
+      attempts: 1,
+      createdAt: at,
+      updatedAt: at,
+      finishedAt: at,
+    });
+    const build = Array.from({ length: 14 }, (_, index) => done("build", index));
+    const grouped = [...build, done("frontend", 14)];
+    localStorage.setItem(
+      "superhive.attention-unseen.alice",
+      JSON.stringify([...grouped, done("general", 15)]),
+    );
+    const original = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/api\/rooms(\?|$)/.test(String(input)) && !init?.method)
+        return jsonResponse({
+          rooms: [
+            roomSummary("general"),
+            roomSummary("build", { imGroups: 1 }),
+            roomSummary("frontend", { imGroups: 1, latestSeq: 3 }),
+          ],
+        });
+      return original(input, init);
+    });
+    render(<App />);
+    const toggle = await screen.findByRole("button", { name: /^飞书，2 个房间/ });
+    expect(toggle.getAttribute("aria-label")).toBe("飞书，2 个房间，1 个房间有未读消息");
+    expect(toggle.querySelector(".room-task")).toBeNull();
+    fireEvent.click(toggle);
+    const row = screen.getByText("# build").closest(".room-item-row")!;
+    expect(row.querySelector(".room-item-status")).toBeNull();
+    expect(screen.getByLabelText("# frontend 有未读消息")).toBeTruthy();
+    fireEvent.click(toggle);
+
+    fireEvent.contextMenu(toggle);
+    fireEvent.click(screen.getByRole("menuitem", { name: /^全部标为已看\s*15 个做完的任务$/ }));
+    await waitFor(() =>
+      expect(crossRoom.readStateWrites).toContainEqual({
+        seenInvocations: grouped.map((task) => `${task.id}:unseen:1`),
+        unseenClearedAt: { build: expect.any(String), frontend: expect.any(String) },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "飞书，2 个房间，1 个房间有未读消息" })).toBe(toggle);
+    fireEvent.contextMenu(toggle);
+    expect(screen.queryByRole("menuitem", { name: /全部标为已看/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "全部标为已读" })).toBeTruthy();
+    fireEvent.contextMenu(screen.getByText("# general"));
+    expect(screen.getByRole("menuitem", { name: /^标为已看\s*1 个做完的任务$/ })).toBeTruthy();
   });
 
   it("walks a first-time owner through connecting an agent, notifications and IM", async () => {

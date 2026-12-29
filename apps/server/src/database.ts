@@ -465,6 +465,8 @@ export type CreateMessageInput = {
   sessionId?: string;
   content: string;
   clientMessageId: string;
+  /** 服务端暂存调研问题时预留的 ID，发卡前也能据此收回 */
+  reservedQuestionId?: string;
   replyToMessageId?: string;
   parentMessageId?: string;
   /** 只由服务端设置（开启新话题、清空房间、委派与回执），客户端的普通消息没有 kind */
@@ -492,6 +494,39 @@ export type CreateMessageInput = {
   /** 与写消息在同一事务里执行（把附件绑定到这条消息）；抛错则整条消息不写入 */
   onInsert?: (messageId: string) => void;
 };
+
+/** 尚未公开的调研问题。只跟随本次执行，不进入 Invocation 或房间快照。 */
+export type DeferredQuestion = {
+  id: string;
+  clientMessageId: string;
+  question: string;
+  spec?: QuestionSpec;
+};
+// 每轮至多一张待发卡。已收回的各张卡只保留 ID 和幂等键，直到这一轮结束。
+type WithdrawnDraft = Pick<DeferredQuestion, "id" | "clientMessageId"> & { withdrawn: true };
+type QuestionDraft = (DeferredQuestion | WithdrawnDraft) & { retryKeys?: string[] };
+type QuestionState = { drafts: QuestionDraft[]; stopped?: true };
+
+function hasDraftKey(item: QuestionDraft, key: string) {
+  return item.clientMessageId === key || item.retryKeys?.includes(key);
+}
+
+function readQuestionState(value: string | null): QuestionState {
+  if (!value) return { drafts: [] };
+  const state = JSON.parse(value) as QuestionState | QuestionDraft | QuestionDraft[];
+  // 兼容升级前正在执行的调用，原先只存了单张卡或卡片列表。
+  if (Array.isArray(state)) return { drafts: state };
+  return "drafts" in state ? state : { drafts: [state] };
+}
+
+function retiredDraft(item: QuestionDraft): QuestionDraft {
+  return {
+    id: item.id,
+    clientMessageId: item.clientMessageId,
+    ...(item.retryKeys ? { retryKeys: item.retryKeys } : {}),
+    withdrawn: true,
+  };
+}
 
 /**
  * hive_room_post 替房主转到别的房间的派活：转发时那边的调用源头是 Agent，靠这条记录在那个房间也算房主本人发起。
@@ -918,10 +953,9 @@ export class HiveDatabase {
     this.db = new Database(filename);
     // 删掉的数据要能还给磁盘：auto_vacuum=0 时删了文件也不变小。新库建表前直接设成增量回收；
     // 老库要整理一次（VACUUM），在构造函数最后决定这次启动做不做（见 compactOnStartup）
-    const fresh =
-      this.db.pragma("auto_vacuum", { simple: true }) === 0 &&
-      !this.db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
-    if (fresh) this.db.pragma("auto_vacuum = INCREMENTAL");
+    const fresh = !this.db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    if (fresh && this.db.pragma("auto_vacuum", { simple: true }) === 0)
+      this.db.pragma("auto_vacuum = INCREMENTAL");
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     // 撤回会清空正文；secure_delete 让被覆盖的旧内容在页内被清零，而不是留在空闲空间里
@@ -987,6 +1021,10 @@ export class HiveDatabase {
         created_at TEXT NOT NULL,
         created_by TEXT,
         archived_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_worktree_preferences (
+        room_id TEXT PRIMARY KEY, auto_cleanup INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS invocations (
@@ -1109,7 +1147,7 @@ export class HiveDatabase {
         cwd TEXT
       );
       -- 删除日志：房主彻底删除房间时记一条（谁、什么时候、删了哪个房间、各删了多少条）。
-      -- 房间本身的记录都删掉了，只剩这一条；同一个 ID 有过删除记录时，加入房间不会再自动建出这个房间
+      -- 同一个 ID 有过删除记录时，加入房间不会再自动建出这个房间
       CREATE TABLE IF NOT EXISTS room_deletions (
         id TEXT PRIMARY KEY,
         room_id TEXT NOT NULL,
@@ -1302,6 +1340,8 @@ export class HiveDatabase {
       this.db.exec("ALTER TABLE invocations ADD COLUMN question_message_id TEXT");
       this.db.exec("ALTER TABLE invocations ADD COLUMN question_seq INTEGER");
     }
+    if (!invocationColumns.some((column) => column.name === "deferred_question"))
+      this.db.exec("ALTER TABLE invocations ADD COLUMN deferred_question TEXT");
     if (!invocationColumns.some((column) => column.name === "on_behalf_of_id")) {
       // 这件活实际替谁做（见 Invocation.onBehalfOf）：新调用建时写入，老数据按同样的规则补一遍
       this.db.exec("ALTER TABLE invocations ADD COLUMN on_behalf_of_id TEXT");
@@ -1437,18 +1477,19 @@ export class HiveDatabase {
       END;
     `);
     if (!ftsExists) this.db.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')");
-    const roomSeedTime = new Date().toISOString();
-    this.db
-      .prepare("INSERT OR IGNORE INTO rooms(id, name, created_at) VALUES('general', 'general', ?)")
-      .run(roomSeedTime);
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO rooms(id, name, created_at)
-         SELECT room_id, room_id, ? FROM (
-           SELECT room_id FROM participants UNION SELECT room_id FROM messages
-         )`,
-      )
-      .run(roomSeedTime);
+    if (fresh) {
+      this.createRoom({ id: "general" });
+    } else {
+      // 从老库恢复的房间沿用原设置，不能因为升级就开始清理历史任务目录。
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO rooms(id, name, created_at)
+           SELECT room_id, room_id, ? FROM (
+             SELECT 'general' AS room_id UNION SELECT room_id FROM participants UNION SELECT room_id FROM messages
+           )`,
+        )
+        .run(new Date().toISOString());
+    }
     this.db.prepare("UPDATE participants SET status = 'offline'").run();
     this.compactOnStartup();
   }
@@ -1805,15 +1846,15 @@ export class HiveDatabase {
   }
 
   /**
-   * 没归档、设了工作区的房间，只读 id 和工作区。定时看各房间分支变没变只要这两列：listRooms 要把所有消息
+   * 设了工作区的房间，默认跳过归档房间，只读 id 和工作区。定时看各房间分支变没变只要这两列：listRooms 要把所有消息
    * 按房间聚合一遍（几千条消息时要几十到几百毫秒），每 10 秒在主线程上跑一次不值
    */
-  listRoomWorkspaces(): Array<{ id: string; workspace: string }> {
+  listRoomWorkspaces(includeArchived = false): Array<{ id: string; workspace: string }> {
     return this.db
       .prepare(
-        "SELECT id, workspace FROM rooms WHERE archived_at IS NULL AND workspace IS NOT NULL AND workspace <> '' ORDER BY created_at, id",
+        "SELECT id, workspace FROM rooms WHERE (? OR archived_at IS NULL) AND workspace IS NOT NULL AND workspace <> '' ORDER BY created_at, id",
       )
-      .all() as Array<{ id: string; workspace: string }>;
+      .all(includeArchived ? 1 : 0) as Array<{ id: string; workspace: string }>;
   }
 
   getRoom(id: string): RoomSummary | undefined {
@@ -1830,17 +1871,30 @@ export class HiveDatabase {
   }): RoomSummary {
     const existing = this.db.prepare("SELECT id FROM rooms WHERE id = ?").get(input.id);
     if (existing) throw new HiveError("ROOM_EXISTS", serverText("error.room.exists"));
-    this.db
-      .prepare(
-        "INSERT INTO rooms(id, name, created_at, created_by, workspace) VALUES(?, ?, ?, ?, ?)",
-      )
-      .run(
-        input.id,
-        input.name ?? input.id,
-        new Date().toISOString(),
-        input.createdBy ?? null,
-        input.workspace ?? null,
-      );
+    this.db.transaction(() => {
+      // 创建时间区分同 ID 的不同房间，即使在同一毫秒重建或系统时间回拨也不能复用。
+      const previous = this.db
+        .prepare("DELETE FROM meta WHERE key = ? RETURNING value")
+        .get(`deleted-room-created-at:${input.id}`) as { value: string } | undefined;
+      const previousTime = previous ? Date.parse(previous.value) : NaN;
+      const now = Date.now();
+      const createdAt = new Date(previousTime >= now ? previousTime + 1 : now);
+      this.db
+        .prepare(
+          "INSERT INTO rooms(id, name, created_at, created_by, workspace) VALUES(?, ?, ?, ?, ?)",
+        )
+        .run(
+          input.id,
+          input.name ?? input.id,
+          createdAt.toISOString(),
+          input.createdBy ?? null,
+          input.workspace ?? null,
+        );
+      // 仅新房间默认开启。旧房间没有偏好行时仍然关闭。
+      this.db
+        .prepare("INSERT INTO managed_worktree_preferences(room_id, auto_cleanup) VALUES(?, 1)")
+        .run(input.id);
+    })();
     return this.getRoom(input.id)!;
   }
 
@@ -1902,6 +1956,7 @@ export class HiveDatabase {
     const whiteboard = run("DELETE FROM whiteboard_entries WHERE room_id = ?");
     const todos = run("DELETE FROM room_todos WHERE room_id = ?");
     run("DELETE FROM agent_usage WHERE room_id = ?");
+    run("DELETE FROM managed_worktree_preferences WHERE room_id = ?");
     run(
       "DELETE FROM read_positions WHERE room_id = ? OR substr(room_id,1,?) = ? OR substr(reader, 1, ?) = ?",
       roomId.length + 1,
@@ -1934,6 +1989,10 @@ export class HiveDatabase {
       const scope = agentRoomScopeSchema.parse(JSON.parse(row.room_scope));
       this.writeRoomScope(row.name, withAgentRoom(scope, roomId, scope.mode === "all"));
     }
+    // 只保留上一次创建时间，供重启后重建同 ID 房间时核对。
+    run(
+      "INSERT OR REPLACE INTO meta(key, value) SELECT 'deleted-room-created-at:' || id, created_at FROM rooms WHERE id = ?",
+    );
     this.db.prepare("DELETE FROM rooms WHERE id = ?").run(roomId);
     return { messages, invocations, whiteboard, todos, schedules, members };
   }
@@ -2586,6 +2645,8 @@ export class HiveDatabase {
       .prepare("SELECT * FROM messages WHERE sender_id = ? AND client_message_id = ?")
       .get(sender.id, input.clientMessageId) as MessageRow | undefined;
     if (existing) return { message: mapMessage(existing), created: false };
+    if (sender.type === "agent" && !input.reservedQuestionId)
+      this.checkQuestionReservation(sender.id, input.clientMessageId);
 
     let parent: ChatMessage | undefined;
     if (sender.type === "agent" && input.parentMessageId) {
@@ -2651,7 +2712,7 @@ export class HiveDatabase {
       quoted && quoted.roomId === sender.roomId && !quoted.deletedAt
         ? { messageId: quoted.id, seq: quoted.seq, senderName: quoted.senderName }
         : undefined;
-    const id = randomUUID();
+    const id = input.reservedQuestionId ?? randomUUID();
     // 话题分隔只是界面上的分界线，不唤醒任何人
     const mentions = input.kind === "topic" ? [] : parseMentions(content);
     const createdAt = new Date().toISOString();
@@ -3212,6 +3273,32 @@ export class HiveDatabase {
   }
 
   /**
+   * 提问前只查实际派给该 Agent、仍在排队的人类消息。不能靠 mentions 判断主 Agent 接话，
+   * 也不能靠工具收件箱的游标判断是否已核对。先只取索引，避免长队列一次拉出全部正文。
+   */
+  queuedHumanMessages(agent: Participant, afterSeq: number, sessionId?: string) {
+    const topic = this.currentTopicSeq(agent.roomId, sessionId ?? "main");
+    return this.db
+      .prepare(
+        `SELECT m.id, m.seq, i.attempts FROM invocations i JOIN messages m ON m.id = i.message_id
+         WHERE i.agent_id = ? AND i.status = 'queued'
+           AND m.room_id = ? AND m.session_id IS ? AND m.seq > ?
+           AND m.sender_type = 'human' AND m.kind IS NULL AND m.deleted_at IS NULL
+           AND CASE WHEN json_valid(m.meta) THEN
+             json_extract(m.meta, '$.text') IS NULL
+             AND NOT COALESCE(json_extract(m.meta, '$.via.passive'), 0)
+             AND NOT COALESCE(json_extract(m.meta, '$.via.bot'), 0)
+           ELSE 1 END
+         ORDER BY m.seq`,
+      )
+      .all(agent.id, agent.roomId, sessionId ?? null, Math.max(topic, afterSeq)) as Array<{
+      id: string;
+      seq: number;
+      attempts: number;
+    }>;
+  }
+
+  /**
    * 原子地把回执状态从 pending 推进到 next；返回 false 表示已被别处处理（例如 hive_wait 已取走结果），
    * 用来保证同一个子任务的结果只回执一次。
    */
@@ -3451,6 +3538,85 @@ export class HiveDatabase {
     return rows.map(mapInvocation);
   }
 
+  /** 发言幂等键属于发送者，不能让另一个会话抢占，导致本轮最终答复也无法提交。 */
+  private checkQuestionReservation(agentId: string, clientMessageId: string): void {
+    const rows = this.db
+      .prepare(
+        `SELECT deferred_question FROM invocations WHERE agent_id = ? AND deferred_question IS NOT NULL
+         AND (status IN ('running', 'cancelling')
+           OR (status = 'waiting_human' AND finished_at IS NULL)
+           OR (status = 'timed_out' AND resolution_kind IS NULL))`,
+      )
+      .all(agentId) as { deferred_question: string }[];
+    for (const row of rows) {
+      if (
+        readQuestionState(row.deferred_question).drafts.some((item) =>
+          hasDraftKey(item, clientMessageId),
+        )
+      )
+        throw new HiveError("CLIENT_MESSAGE_ID_IN_USE", serverText("error.request.invalid"));
+    }
+  }
+
+  private questionState(id: string, attempt?: number): QuestionState {
+    const row = this.db
+      .prepare("SELECT attempts, deferred_question FROM invocations WHERE id = ?")
+      .get(id) as { attempts: number; deferred_question: string | null } | undefined;
+    if (!row || (attempt !== undefined && row.attempts !== attempt))
+      return { stopped: true, drafts: [] };
+    return readQuestionState(row.deferred_question);
+  }
+
+  questionStopped(invocation: Invocation): boolean {
+    return (
+      invocation.status === "cancelling" ||
+      !!this.questionState(invocation.id, invocation.attempts).stopped
+    );
+  }
+
+  deferredQuestion(invocation: Invocation): DeferredQuestion | undefined {
+    const state = this.questionState(invocation.id, invocation.attempts);
+    if (state.stopped || invocation.status !== "running") return;
+    return state.drafts.find((item): item is DeferredQuestion => "question" in item);
+  }
+
+  setDeferredQuestion(
+    invocation: Invocation,
+    draft: DeferredQuestion,
+    key = draft.clientMessageId,
+  ): void {
+    const state = this.questionState(invocation.id, invocation.attempts);
+    if (state.stopped || invocation.status !== "running")
+      throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+    const { drafts } = state;
+    const existing = drafts.find((item) => item.id === draft.id);
+    if (existing && hasDraftKey(existing, key)) return;
+    this.checkQuestionReservation(invocation.agentId, key);
+    // 不同客户端可能为同一道题生成不同的键。共用一张卡，收回时所有键同时失效。
+    if (existing) (existing.retryKeys ??= []).push(key);
+    else drafts.push(draft);
+    this.db
+      .prepare(
+        "UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ? AND status = 'running'",
+      )
+      .run(JSON.stringify(state), invocation.id, invocation.attempts);
+  }
+
+  /** 收回、被即时提问替代或跟随引导移到新父消息时，旧调用均不再带出这张卡。 */
+  retireDeferredQuestion(invocation: Invocation, id: string): { already: boolean } | undefined {
+    const state = this.questionState(invocation.id, invocation.attempts);
+    const { drafts } = state;
+    const index = drafts.findIndex((item) => item.id === id);
+    const item = drafts[index];
+    if (!item) return undefined;
+    if ("withdrawn" in item) return { already: true };
+    drafts[index] = retiredDraft(item);
+    this.db
+      .prepare("UPDATE invocations SET deferred_question = ? WHERE id = ? AND attempts = ?")
+      .run(JSON.stringify(state), invocation.id, invocation.attempts);
+    return { already: false };
+  }
+
   updateInvocation(id: string, patch: InvocationPatch): Invocation {
     const columns: Record<Exclude<keyof InvocationPatch, "failure">, string> = {
       status: "status",
@@ -3470,6 +3636,19 @@ export class HiveDatabase {
     };
     const assignments: string[] = ["updated_at = ?"];
     const values: unknown[] = [new Date().toISOString()];
+    // 停止一条消息时，合批里的其他消息可能仍在执行。stopDeferred 和随后的心跳
+    // 会恢复 running，不能再把提问挂回这条消息，或让迟到的旧键转给同批的其他人。
+    if (
+      (patch.status && TERMINAL_INVOCATION_STATUSES.includes(patch.status)) ||
+      patch.finishedAt ||
+      patch.attempts !== undefined
+    ) {
+      assignments.push("deferred_question = NULL");
+    } else if (patch.status === "cancelling") {
+      const { drafts } = this.questionState(id);
+      assignments.push("deferred_question = ?");
+      values.push(JSON.stringify({ stopped: true, drafts: drafts.map(retiredDraft) }));
+    }
     // 状态一变（重试、迟到的结果等），之前的「已忽略 / 已被取代」就不再成立
     if (patch.status !== undefined) {
       assignments.push(
@@ -4653,8 +4832,8 @@ export class HiveDatabase {
     };
     this.db
       .prepare(
-        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id, hive_tools)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, effort, autostart, created_at, mcp_disabled, profile_id, hive_tools)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         config.id,
@@ -4664,6 +4843,7 @@ export class HiveDatabase {
         config.access,
         config.cwd,
         config.model,
+        config.effort ?? null,
         1,
         config.createdAt,
         JSON.stringify(config.mcpDisabled ?? []),

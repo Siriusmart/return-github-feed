@@ -1,5 +1,6 @@
 import {
   pluginResourcesSchema,
+  pluginRoomRefSchema,
   pluginRoomsSchema,
   pluginOperations,
   type PluginRecordsChanged,
@@ -176,6 +177,17 @@ export const pluginMcpGrantSchema = z.object({
 });
 export type PluginMcpGrant = z.infer<typeof pluginMcpGrantSchema>;
 
+/** 房主提交卡片上的清单摘要、审批版本和上次授权时间。仅 v2 按房间授权。 */
+export const pluginApprovalSchema = z
+  .object({
+    revision: z.string().min(1),
+    approvalVersion: z.string().min(1),
+    previous: z.string().nullable(),
+    rooms: pluginRoomsSchema.optional(),
+  })
+  .strict();
+export type PluginApproval = z.infer<typeof pluginApprovalSchema>;
+
 /** 房主批准过的状态：只放行批准时清单里申请的那些，清单后来多申请的不会自动生效 */
 export const pluginGrantSchema = z.object({
   revision: z.string().optional(),
@@ -254,6 +266,8 @@ export type PluginInstallSource = z.infer<typeof pluginInstallSourceSchema>;
 
 export const localPluginSchema = z.object({
   revision: z.string().optional(),
+  /** 只用于提交审批。撤销或重装后，即使清单未变也需要重新读取。 */
+  approvalVersion: z.string().min(1).optional(),
   apiVersion: z.number().optional(),
   ...englishMetadata,
   resources: pluginResourcesSchema.optional(),
@@ -274,6 +288,8 @@ export const localPluginSchema = z.object({
   commands: z.array(commandSchema).optional(),
   mcpServers: z.array(localPluginMcpSchema),
   grant: pluginGrantSchema.optional(),
+  /** 仅供房主逐房重审，不包含旧权限，也不授予任何访问权。 */
+  pendingRooms: z.array(pluginRoomRefSchema).optional(),
   /** enabled：已批准且清单没多申请；needs-approval：没批准或升级后多申请了；invalid：清单不合法或版本不兼容 */
   state: z.enum(["enabled", "needs-approval", "invalid"]),
   problem: z.string().optional(),

@@ -67,7 +67,6 @@ import {
 } from "./room-groups";
 import { Pressable } from "./pressable";
 import { RoomRunningMark, runningTasksLabel } from "./room-running";
-import { UnseenDoneMark, isUnseenDoneClick, unseenDoneTitle } from "./unseen-done";
 
 /** 浏览器里「下载客户端」指向的地方：GitHub Releases 最新版（有 Windows 安装包和 macOS dmg） */
 export const DESKTOP_DOWNLOAD_URL = "https://github.com/wangrongding/SuperHive/releases/latest";
@@ -111,7 +110,6 @@ export function RoomSidebar({
   roomNameOf,
   roomReorder,
   roomStatusOf,
-  openUnseenDone,
   roomsCloseRef,
   remote,
   openRemoteJoins,
@@ -188,8 +186,6 @@ export function RoomSidebar({
   roomReorder: ReturnType<typeof useRoomReorder>;
   /** 房间行右边的状态（和 renderRoomItem 同一个口径）：分组折叠后在组头上汇总 */
   roomStatusOf: (room: RoomSummary) => RoomRowStatus;
-  /** 点了折叠的分组标题上的 ✓：跳到这些房间里最早做完、你还没看的那条回复 */
-  openUnseenDone?: (roomIds: readonly string[]) => void;
   roomsCloseRef: RefObject<HTMLButtonElement | null>;
   /**
    * 别人的服务器上的房间：你进得去的已经并进 sidebarRooms，只有你的 Agent 在的留在最下面；
@@ -300,7 +296,6 @@ export function RoomSidebar({
         currentRoomId={currentRoomId}
         renderRoomItem={renderRoomItem}
         roomStatusOf={roomStatusOf}
-        {...(openUnseenDone ? { openUnseenDone } : {})}
         openMenu={openRoomGroupMenu}
         {...(pinned ? { pinned: { index, reorder: roomReorder, freezeProps } } : {})}
       />
@@ -720,7 +715,6 @@ function RoomGroupSection({
   currentRoomId,
   renderRoomItem,
   roomStatusOf,
-  openUnseenDone,
   openMenu,
   pinned,
 }: {
@@ -732,7 +726,6 @@ function RoomGroupSection({
   currentRoomId: string;
   renderRoomItem: (room: RoomSummary, index: number, pinned: boolean) => ReactNode;
   roomStatusOf: (room: RoomSummary) => RoomRowStatus;
-  openUnseenDone?: (roomIds: readonly string[]) => void;
   openMenu: (
     event: ReactMouseEvent<HTMLElement>,
     group: RoomGroupMenuTarget,
@@ -750,14 +743,12 @@ function RoomGroupSection({
   const label = roomGroupLabel(group);
   const shown = visibleGroupRooms(rooms, collapsed, currentRoomId);
   const hidden = collapsed ? rooms.filter((room) => room.id !== currentRoomId) : [];
-  const hiddenStatuses = hidden.map((room) => ({ room, status: roomStatusOf(room) }));
-  const summary = summarizeRoomGroup(hiddenStatuses.map(({ status }) => status));
+  const summary = summarizeRoomGroup(hidden.map(roomStatusOf));
   const badge = (count: number) => (count > 99 ? "99+" : count);
   const placement = pinned?.reorder.itemStyle(id, pinned.index);
   const reorderProps = pinned?.reorder.itemProps(id);
   const menu = (event: ReactMouseEvent<HTMLElement>, anchor?: HTMLElement) =>
     openMenu(event, { id, label, rooms, collapsed, toggle: onToggle }, anchor);
-  // 和房间行同一个规则：有要处理的就不再标做完没看的 ✓
   const text = {
     running: summary.running
       ? summary.runningAgents.length === summary.running
@@ -765,16 +756,10 @@ function RoomGroupSection({
         : t("{0} 个任务进行中", { 0: summary.running })
       : undefined,
     attention: summary.attention ? t("{0} 个任务需要处理", { 0: summary.attention }) : undefined,
-    done:
-      !summary.attention && summary.unseenDone
-        ? summary.unseenAgents.length === summary.unseenDone
-          ? unseenDoneTitle(summary.unseenAgents)
-          : t("{0} 个任务做完了，你还没看结果", { 0: summary.unseenDone })
-        : undefined,
     unread: summary.unread ? t("{0} 个房间有未读消息", { 0: summary.unread }) : undefined,
   };
-  const parts = [text.running, text.attention, text.done, text.unread].filter(
-    (part): part is string => Boolean(part),
+  const parts = [text.running, text.attention, text.unread].filter((part): part is string =>
+    Boolean(part),
   );
   return (
     <div
@@ -801,18 +786,7 @@ function RoomGroupSection({
               t("，"),
             )}
             {...(pinned ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" } : {})}
-            onClick={(event) => {
-              // 点的是 ✓：跳到藏起来的房间里最早那条没看的回复，分组不动
-              if (text.done && openUnseenDone && isUnseenDoneClick(event)) {
-                openUnseenDone(
-                  hiddenStatuses
-                    .filter(({ status }) => status.unseenDone > 0)
-                    .map(({ room }) => room.id),
-                );
-                return;
-              }
-              onToggle();
-            }}
+            onClick={onToggle}
           >
             <span className="room-group-chevron" aria-hidden="true">
               <Chevron />
@@ -835,18 +809,6 @@ function RoomGroupSection({
                 {text.attention && (
                   <Tooltip content={text.attention}>
                     <span className="room-task attention">{badge(summary.attention)}</span>
-                  </Tooltip>
-                )}
-                {text.done && (
-                  <Tooltip
-                    title={text.done}
-                    content={
-                      openUnseenDone
-                        ? t("点 ✓ 从最早那条看起，再点跳下一条；右键分组「全部标为已看」一次清掉")
-                        : t("右键分组「全部标为已看」一次清掉")
-                    }
-                  >
-                    <UnseenDoneMark count={summary.unseenDone} />
                   </Tooltip>
                 )}
                 {text.unread && (

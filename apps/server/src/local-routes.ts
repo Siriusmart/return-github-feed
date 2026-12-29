@@ -19,6 +19,7 @@ import { z } from "zod";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   agentRoomScopeSchema,
+  agentJoinsRoom,
   type AgentRoomScope,
   type LocalAgent,
   removeAgentMemberRequestSchema,
@@ -30,6 +31,7 @@ import {
   localAgentProviderSchema,
   repairWorktreeRequestSchema,
   discardWorktreeRequestSchema,
+  worktreeStatusSchema,
   restartLocalAgentRequestSchema,
   updateLocalAgentSettingsRequestSchema,
   updateRemoteAgentSettingsRequestSchema,
@@ -47,6 +49,7 @@ import {
   type RemoteAgentState,
   resumeCommand,
   roomClearRequestSchema,
+  roomIdSchema,
   roomDeleteRequestSchema,
   roomAttachmentQuotaRequestSchema,
   roomAttachmentRollingRequestSchema,
@@ -64,6 +67,7 @@ import {
   type RoomRetention,
   type RoomStorage,
   type RoomDeletePreview,
+  type RoomDeleteRequest,
   type RoomDeleteResponse,
   type RoomClearOptions,
   runtimeCredentialFieldSchema,
@@ -150,6 +154,7 @@ const ERROR_STATUS: Record<string, number> = {
   LOCAL_DIRECTORY_INVALID: 400,
   LOCAL_DIRECTORY_NOT_FOUND: 404,
   ROOM_NOT_FOUND: 404,
+  ROOM_CHANGED: 409,
   AGENT_ROOM_BUSY: 409,
   ROOM_SCOPE_INVALID: 400,
   ROOM_PROTECTED: 409,
@@ -174,6 +179,7 @@ const ERROR_STATUS: Record<string, number> = {
   LOCAL_AGENT_MCP_LIST_FAILED: 502,
   LOCAL_AGENT_BUSY: 409,
   LOCAL_AGENT_CONFIG_CHANGED: 409,
+  LOCAL_AGENT_MODEL_CHANGED: 409,
   RUNTIME_CREDENTIALS_NOT_EDITABLE: 409,
   RUNTIME_CREDENTIALS_UNREADABLE: 409,
   RUNTIME_CREDENTIALS_WRITE_FAILED: 500,
@@ -217,9 +223,12 @@ export type LocalRoomActions = {
     notice?: (roomId: string) => unknown;
     cleanup: (
       roomId: string,
-      input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
+      input: {
+        items: Array<{ id: string; headCommit: string; legacyCheckout?: string | undefined }>;
+        deleteBranch: boolean;
+      },
     ) => Promise<unknown>;
-    configure: (roomId: string, autoCleanup: boolean) => void;
+    configure: (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => void;
     request: (roomId: string, batchId: string) => boolean;
     /** 被换了分支的任务目录：切回登记分支，或按当前分支重新登记 */
     repair?: (roomId: string, id: string, action: "restore" | "adopt") => Promise<unknown>;
@@ -231,6 +240,8 @@ export type LocalRoomActions = {
       id: string,
       headCommit: string,
       by: string,
+      legacyCheckout?: string,
+      confirmation?: string,
     ) => Promise<{ branch: string; discarded: string[] }>;
   };
   /** 本机房主校验（含本机密钥校验，或 --trust-loopback）；默认 checkLocalOwnerRequest */
@@ -249,7 +260,7 @@ export type LocalRoomActions = {
   /** 彻底删除房间，不用先归档（见 app.ts 的 deleteRoom）；via 是谁在操作（本机 / 哪台设备），写进删除日志 */
   deleteRoom?: (
     roomId: string,
-    input: { username: string; confirmName: string; via: string },
+    input: RoomDeleteRequest & { via: string },
   ) => Promise<RoomDeleteResponse["deleted"]>;
   roomDeletePreview?: (roomId: string) => Promise<RoomDeletePreview>;
   /** 消息保留、手动删除旧消息、占用多大（见 room-retention.ts） */
@@ -727,6 +738,7 @@ export function registerLocalAgentRoutes(
               z.object({
                 id: z.string().uuid(),
                 headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+                legacyCheckout: worktreeStatusSchema.shape.legacyCheckout,
               }),
             )
             .min(1)
@@ -804,6 +816,8 @@ export function registerLocalAgentRoutes(
           id.data,
           input.data.headCommit,
           caller.kind === "device" ? `${caller.name}（房主设备）` : "本机房主",
+          input.data.legacyCheckout,
+          input.data.confirmation,
         );
         audit(
           request,
@@ -835,20 +849,30 @@ export function registerLocalAgentRoutes(
     async (request, reply) => {
       const caller = authorize(request, reply);
       if (!caller) return reply;
-      const input = z.object({ autoCleanup: z.boolean() }).safeParse(request.body);
+      const input = z
+        .object({
+          autoCleanup: z.boolean(),
+          expectedCreatedAt: z.string().min(1).max(128).optional(),
+        })
+        .safeParse(request.body);
       if (!input.success || !rooms.worktrees)
         return reply.code(400).send({ error: "Invalid cleanup settings" });
-      rooms.worktrees.configure(request.params.roomId, input.data.autoCleanup);
+      const { autoCleanup, expectedCreatedAt } = input.data;
+      try {
+        rooms.worktrees.configure(request.params.roomId, autoCleanup, expectedCreatedAt);
+      } catch (error) {
+        return fail(reply, error);
+      }
       audit(
         request,
         caller,
         {
           key: "im.worktree.autoAudit",
-          params: { enabled: String(input.data.autoCleanup) },
+          params: { enabled: String(autoCleanup) },
         },
         true,
       );
-      return input.data;
+      return { autoCleanup };
     },
   );
 
@@ -1457,6 +1481,7 @@ export function registerLocalAgentRoutes(
         input.data.profileId,
         input.data.refresh,
         input.data.cwd,
+        input.data.roomId ? rooms.roomWorkspace?.(input.data.roomId) : undefined,
       );
     } catch (error) {
       return fail(reply, error);
@@ -1494,7 +1519,13 @@ export function registerLocalAgentRoutes(
             roomIdentity.ownerName,
           );
       }
-      const agent = supervisor!.create(parsed.data);
+      const { previewRoomId, roomScope } = parsed.data;
+      if (previewRoomId && !agentJoinsRoom(roomScope, previewRoomId))
+        throw new HiveError("MEMBER_NOT_FOUND", serverText("error.member.notFound"));
+      const agent = supervisor!.create(
+        parsed.data,
+        previewRoomId ? rooms.roomWorkspace?.(previewRoomId) : undefined,
+      );
       if (roomIdentity) rooms.members?.agentAppearanceChanged?.(agent.name);
       audit(
         request,
@@ -1663,13 +1694,23 @@ export function registerLocalAgentRoutes(
   );
 
   /** 运行时能用的模型：Agent 设置里选模型、失败任务上「换个模型重试」用；?refresh=1 重新拉 */
-  app.get<{ Params: { id: string }; Querystring: { refresh?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { refresh?: string; roomId?: string } }>(
     "/api/local/agents/:id/models",
     async (request, reply) => {
-      const caller = authorize(request, reply);
-      if (!caller) return reply;
+      if (!authorize(request, reply)) return reply;
+      const room = roomIdSchema.optional().safeParse(request.query.roomId);
+      if (!room.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
-        return await supervisor!.models(request.params.id, request.query.refresh === "1");
+        const { id } = request.params;
+        if (room.data && !agentJoinsRoom(supervisor!.get(id).roomScope, room.data))
+          throw new HiveError("MEMBER_NOT_FOUND", serverText("error.member.notFound"));
+        // 子会话和主对话共用房间配置。只读服务器绑定的工作区，不使用客户端指定的路径。
+        return await supervisor!.models(
+          id,
+          request.query.refresh === "1",
+          room.data ? rooms.roomWorkspace?.(room.data) : undefined,
+        );
       } catch (error) {
         return fail(reply, error);
       }

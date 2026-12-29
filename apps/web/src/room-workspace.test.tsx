@@ -127,7 +127,7 @@ const spies = {
   refreshRooms: vi.fn(async () => undefined),
   switchRoom: vi.fn(),
   upsertRoom: vi.fn(),
-  setRooms: vi.fn(),
+  removeRoom: vi.fn(),
 };
 const globalEvents = {
   onInvocation: vi.fn(),
@@ -199,7 +199,7 @@ function Workspace({
     refreshRooms: spies.refreshRooms,
     switchRoom: spies.switchRoom,
     upsertRoom: spies.upsertRoom,
-    setRooms: spies.setRooms,
+    removeRoom: spies.removeRoom,
     onAccessLost: noOp,
     setConnectionState,
     setError,
@@ -1475,7 +1475,7 @@ describe("RoomWorkspace", () => {
       socket.receive({ type: "message.created", message: message("general", 2, "新的一条") });
     });
     expect(spies.refreshRooms).not.toHaveBeenCalled();
-    expect(spies.setRooms).not.toHaveBeenCalled();
+    expect(spies.removeRoom).not.toHaveBeenCalled();
     expect(spies.upsertRoom).not.toHaveBeenCalled();
     expect(spies.switchRoom).not.toHaveBeenCalled();
     for (const callback of Object.values(globalEvents)) expect(callback).not.toHaveBeenCalled();
@@ -1491,7 +1491,7 @@ describe("RoomWorkspace", () => {
     act(() =>
       socket.receive({ type: "room.deleted", roomId: "design", fallbackRoomId: "general" }),
     );
-    expect(spies.setRooms).toHaveBeenCalled();
+    expect(spies.removeRoom).toHaveBeenCalled();
     expect(globalEvents.onRoomDeleted).toHaveBeenCalledWith("design");
   });
 });

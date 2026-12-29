@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
@@ -8,6 +8,7 @@ import Database from "better-sqlite3";
 import type { ChatMessage, Invocation, RoomSummary, ServerEvent } from "@superhive/protocol";
 import { buildApp } from "./app.js";
 import { Peer } from "./test-peer.js";
+import { WorktreeManager } from "./worktrees.js";
 
 /**
  * 彻底删除房间（POST /api/local/rooms/:roomId/delete）：只有本机房主能删、只删已归档的、要输入房间名，
@@ -160,6 +161,113 @@ describe("彻底删除房间", () => {
 
     const messages = await api("GET", "/api/rooms/scratch/messages");
     expect(messages.body.messages).toHaveLength(1);
+  });
+
+  it("旧设置弹窗迟到的保存不能修改同 ID 重建的房间", async () => {
+    const { createRoom, remove, api, dir } = await start();
+    const url = "/api/rooms/dev";
+    const first = (await createRoom("dev", { workspace: dir })).body.room as RoomSummary;
+    const draft = { name: "旧草稿", workspace: dir, expectedCreatedAt: first.createdAt };
+    const changed = { status: 409, body: { code: "ROOM_CHANGED" } };
+    expect((await remove("dev", { username: "rd", confirmName: "dev" })).status).toBe(200);
+    const deleted = await api("PATCH", url, draft);
+    expect((await api("PATCH", url, { name: "旧客户端" })).status).toBe(404);
+
+    const next = (await createRoom("dev", { name: "新房间" })).body.room as RoomSummary;
+    expect(next.createdAt).not.toBe(first.createdAt);
+    expect(await api("PATCH", url, draft)).toMatchObject(changed);
+    expect(deleted).toMatchObject(changed);
+    expect(await api("PATCH", url, { ...draft, leadAgent: "absent" })).toMatchObject(changed);
+    const rooms = (await api("GET", "/api/rooms")).body.rooms as RoomSummary[];
+    const current = rooms.find((room) => room.id === "dev");
+    expect(current?.name).toBe("新房间");
+    expect(current?.workspace).toBeUndefined();
+
+    expect(
+      await api("PATCH", url, { name: "已保存", expectedCreatedAt: next.createdAt }),
+    ).toMatchObject({ status: 200, body: { room: { name: "已保存" } } });
+    expect((await api("PATCH", url, { name: "旧客户端" })).status).toBe(200);
+  });
+
+  it("旧弹窗的清空、删除不能作用到同 ID 重建的房间", async () => {
+    const { createRoom, remove, api, join, local } = await start();
+    const clear = (body: object) => api("POST", "/api/local/rooms/dev/clear", body, local);
+    const changed = { status: 409, body: { code: "ROOM_CHANGED" } };
+    const first = (await createRoom("dev")).body.room as RoomSummary;
+    const stale = { username: "rd", expectedCreatedAt: first.createdAt };
+    expect((await remove("dev", { ...stale, confirmName: "dev" })).status).toBe(200);
+    // 还没重建：原房间已经没了，同样按「原房间变了」处理
+    expect(await clear(stale)).toMatchObject(changed);
+    expect(await remove("dev", { ...stale, confirmName: "dev" })).toMatchObject(changed);
+
+    const next = (await createRoom("dev")).body.room as RoomSummary;
+    const peer = await join("rd", "human", "dev");
+    peer.send({ type: "message.send", clientMessageId: "keep", content: "新房间的消息" });
+    await peer.next((event) => event.type === "message.created");
+    expect(await clear(stale)).toMatchObject(changed);
+    expect(await clear({ ...stale, whiteboard: "keep" })).toMatchObject(changed);
+    expect(await remove("dev", { ...stale, confirmName: "dev" })).toMatchObject(changed);
+    for (const expectedCreatedAt of [null, 0, "", "not-a-date"]) {
+      expect((await clear({ username: "rd", expectedCreatedAt })).status).toBe(400);
+      const body = { username: "rd", confirmName: "dev", expectedCreatedAt };
+      expect((await remove("dev", body)).status).toBe(400);
+    }
+    const messages = async () =>
+      (await api("GET", "/api/rooms/dev/messages")).body.messages as { content: string }[];
+    expect((await messages()).map((message) => message.content)).toEqual(["新房间的消息"]);
+
+    // 当前房间的弹窗照常能清空、删除，不带创建时间的旧客户端也照旧
+    const fresh = { username: "rd", expectedCreatedAt: next.createdAt };
+    expect((await clear(fresh)).status).toBe(200);
+    expect((await clear({ username: "rd" })).status).toBe(200);
+    expect((await messages()).some((message) => message.content === "新房间的消息")).toBe(false);
+    expect((await remove("dev", { ...fresh, confirmName: "dev" })).status).toBe(200);
+  });
+
+  it.each([true, false])(
+    "删除时等仓库识别，期间房间被删掉重建，不能接着删新房间（带创建时间 %s）",
+    async (withCreatedAt) => {
+      const { createRoom, remove, api } = await start();
+      const first = (await createRoom("dev")).body.room as RoomSummary;
+      let release!: () => void;
+      let entered!: () => void;
+      const waiting = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const original = WorktreeManager.prototype.roomHandoff;
+      const spy = vi
+        .spyOn(WorktreeManager.prototype, "roomHandoff")
+        .mockImplementationOnce(async function (this: WorktreeManager, ...args) {
+          entered();
+          await gate;
+          return original.apply(this, args);
+        });
+      onTestFinished(() => spy.mockRestore());
+      const body = { username: "rd", confirmName: "dev" };
+      const slow = remove("dev", {
+        ...body,
+        ...(withCreatedAt ? { expectedCreatedAt: first.createdAt } : {}),
+      });
+      await waiting;
+      expect((await remove("dev", body)).status).toBe(200);
+      const next = (await createRoom("dev")).body.room as RoomSummary;
+      release();
+      expect(await slow).toMatchObject({ status: 409, body: { code: "ROOM_CHANGED" } });
+      const rooms = (await api("GET", "/api/rooms")).body.rooms as RoomSummary[];
+      expect(rooms.find((room) => room.id === "dev")?.createdAt).toBe(next.createdAt);
+    },
+  );
+
+  it("房间创建时间格式不合法或没有实际修改时拒绝保存", async () => {
+    const { api, createRoom } = await start();
+    const { createdAt } = (await createRoom("dev")).body.room as RoomSummary;
+    for (const expectedCreatedAt of [null, 0, "", "not-a-date"]) {
+      expect(
+        (await api("PATCH", "/api/rooms/dev", { name: "无效", expectedCreatedAt })).status,
+      ).toBe(400);
+    }
+    expect((await api("PATCH", "/api/rooms/dev", { expectedCreatedAt: createdAt })).status).toBe(
+      400,
+    );
   });
 
   it("没归档的房间直接删：不用先归档，房间里在线的 Agent、成员收到房间已删除后断开", async () => {
@@ -497,7 +605,7 @@ describe("彻底删除房间", () => {
       "INSERT INTO managed_worktree_session_focus(room_id, agent_name, session_scope, worktree_id) VALUES('scratch', 'worker', 'sess-1', ?)",
       worktreeId,
     );
-    insert("INSERT INTO managed_worktree_preferences(room_id, auto_cleanup) VALUES('scratch', 1)");
+    insert("UPDATE managed_worktree_preferences SET auto_cleanup = 0 WHERE room_id = 'scratch'");
     insert(
       "INSERT INTO managed_worktree_cleanup(id, record) VALUES(?, ?)",
       randomUUID(),

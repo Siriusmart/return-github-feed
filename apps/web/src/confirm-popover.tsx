@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { trapTab } from "./app-dialog";
 import { Button } from "./button";
 import { returnFocus } from "./focus-return";
 
@@ -120,8 +121,30 @@ export function ConfirmPopover({
       }
       onCancel();
     };
+    // 再点锚点时气泡仍然打开，焦点却已离开气泡。Tab 要回到气泡内，避免跳到外层表单。
+    const anchor = anchorRef.current;
+    const onAnchorKey = (event: KeyboardEvent) => {
+      if (
+        event.target !== anchor ||
+        event.key !== "Tab" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      const confirm = confirmButtonRef.current;
+      (event.shiftKey && confirm && !confirm.disabled ? confirm : cancelButtonRef.current)?.focus();
+    };
+    anchor?.addEventListener("keydown", onAnchorKey);
     document.addEventListener("pointerdown", onPointer, true);
-    return () => document.removeEventListener("pointerdown", onPointer, true);
+    return () => {
+      anchor?.removeEventListener("keydown", onAnchorKey);
+      document.removeEventListener("pointerdown", onPointer, true);
+    };
   }, [anchorRef, onCancel]);
 
   const portalTarget =
@@ -140,6 +163,18 @@ export function ConfirmPopover({
         ["--arrow-left" as string]: `${position?.arrowLeft ?? 0}px`,
       }}
       onKeyDown={(event) => {
+        // 用 Enter 打开气泡后焦点移到了确认按钮，长按时不能顺带确认。
+        if (event.key === "Enter" && event.repeat) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        // 气泡渲染在外层弹窗之外，Tab 进入页面后再按 Esc 会误关整个弹窗。
+        if (event.key === "Tab" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+          event.stopPropagation();
+          trapTab(event, event.currentTarget, true);
+          return;
+        }
         if (event.key !== "Escape") return;
         event.preventDefault();
         event.stopPropagation();

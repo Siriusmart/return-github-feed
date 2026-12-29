@@ -1024,6 +1024,63 @@ describe("DesktopUpdateEntry", () => {
         expect(screen.queryByRole("dialog")).toBeNull();
       });
 
+      const downloading = (version: string) => ({
+        ...withInstall({
+          available: true,
+          size: 156_000_000,
+          state: { phase: "downloading", received: 39_000_000, total: 156_000_000, auto: true },
+        }),
+        version,
+      });
+
+      it("进度刚出现就点（effect 还没跑），卡片照常展开", async () => {
+        const { api } = fakeApi(downloading("0.4.8"), true);
+        // act 会把 effect 一起跑完，真实浏览器里不会：关掉它，按钮一进页面就点
+        const env = globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean };
+        env.IS_REACT_ACT_ENVIRONMENT = false;
+        onTestFinished(() => {
+          env.IS_REACT_ACT_ENVIRONMENT = true;
+        });
+        const clicked = new Promise<void>((done) => {
+          const observer = new MutationObserver(() => {
+            const entry = screen.queryByRole("button", { name: "正在下载新版本 25%" });
+            if (!entry) return;
+            observer.disconnect();
+            fireEvent.click(entry);
+            done();
+          });
+          observer.observe(document.body, { childList: true, subtree: true });
+        });
+        renderDesktop(api);
+        await clicked;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(screen.getByRole("region", { name: "正在下载 0.4.8" })).toBeTruthy();
+      });
+
+      it("入口先拿到状态、点开后右下角才拿到，卡片照常展开", async () => {
+        const { api: entryApi } = fakeApi(downloading("0.4.8"), true);
+        const { api: cornerApi, push } = fakeApi(null, true);
+        render(
+          <>
+            <DesktopUpdateEntry api={entryApi} />
+            <UpdateCorner desktopApi={cornerApi} platform="darwin" />
+          </>,
+        );
+        fireEvent.click(await screen.findByRole("button", { name: "正在下载新版本 25%" }));
+        act(() => push(downloading("0.4.8")));
+        expect(screen.getByRole("region", { name: "正在下载 0.4.8" })).toBeTruthy();
+      });
+
+      it("点开过上一版的卡片，换成新版本后台下载时不自动弹出，再点才展开", async () => {
+        const { api, push } = fakeApi(downloading("0.4.8"), true);
+        renderDesktop(api);
+        fireEvent.click(await screen.findByRole("button", { name: "正在下载新版本 25%" }));
+        act(() => push(downloading("0.4.9")));
+        expect(screen.queryByRole("region")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "正在下载新版本 25%" }));
+        expect(screen.getByRole("region", { name: "正在下载 0.4.9" })).toBeTruthy();
+      });
+
       it("取消正在查看的后台自动下载后提示本版不再自动下载", async () => {
         const { api, push } = fakeApi(
           withInstall({

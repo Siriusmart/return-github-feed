@@ -398,7 +398,8 @@ export function useMessageJump({
         const earliest =
           messagesRef.current.find((m) => m.sessionId === invocation.sessionId)?.seq ??
           Number.MAX_SAFE_INTEGER;
-        let afterSeq = pending.messageSeq - 1;
+        // 调研分析与提问连续写入。答复已交付时多取前一条，免得跳转后只剩选项。
+        let afterSeq = Math.max(0, pending.messageSeq - (invocation.replyMessageId ? 2 : 1));
         for (
           let page = 0;
           page < 10 && (page === 0 || afterSeq + 1 < earliest) && valid();
@@ -410,6 +411,18 @@ export function useMessageJump({
           afterSeq = result.messages.at(-1)!.seq;
         }
         target = loaded.find((message) => message.id === pending.messageId && !message.deletedAt);
+      } else if (
+        question &&
+        target?.replyToMessageId &&
+        target.replyToMessageId === invocation.replyMessageId &&
+        !messagesRef.current.some((item) => item.id === invocation.replyMessageId)
+      ) {
+        // 快照刚好从这张卡开始。即使分析已撤回或补拉失败，也可以定位到已有的卡。
+        const page = await request(`afterSeq=${Math.max(0, target.seq - 2)}&limit=1`).catch(
+          () => undefined,
+        );
+        const reply = page?.messages[0];
+        if (reply?.id === target.replyToMessageId) loaded.push(reply);
       } else if (!target && !question) {
         const result = await request(`messageId=${encodeURIComponent(initial.messageId)}&limit=1`);
         loaded.push(...(result?.messages ?? []));

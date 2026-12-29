@@ -132,7 +132,7 @@ function mount() {
   const onSeen = vi.fn();
   const view = render(<Flow currentRoomId="general" attentionRef={attentionRef} onSeen={onSeen} />);
   const attention = () => attentionRef.current!;
-  // 不在那个房间时三条都做完了：三条提示、房间上三个「完成未看」
+  // 不在那个房间时三条都做完了，产生三条提示和三条「完成未看」记录
   act(() => {
     attention().seed(results.map((item) => ({ ...item, status: "running" }) as Invocation));
     for (const item of results) attention().observe(item);
@@ -198,7 +198,7 @@ describe("对话流里真看到结果才算看过", () => {
     expect(flow.attention().unseenByRoom.get(room)).toBe(2);
     expect(flow.onSeen).toHaveBeenCalledTimes(1);
 
-    // 停在第 2 条的回复上：差一点不收，停够了才收，房间上的 ✓ 一起少一个
+    // 停在第 2 条的回复上，停够了才收起提示和对应的「完成未看」记录
     show(flow.reply2(), 0.8);
     act(() => vi.advanceTimersByTime(seenDwellMs - 1));
     expect(flow.agents()).toEqual(["agent-2", "agent-3"]);

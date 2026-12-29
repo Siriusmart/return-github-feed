@@ -2560,7 +2560,7 @@ div.member[role="button"] {
   }
 }
 
-/* 最窄的分组行还要留出 99+ 和已完成数的位置。 */
+/* 最窄的分组行也要给进行中和待处理两个数字留出位置。 */
 @container room-row (max-width: 200px) {
   .has-task-pair .room-item-status {
     gap: 3px;
@@ -2570,7 +2570,7 @@ div.member[role="button"] {
     gap: 1px;
   }
 
-  .has-task-pair .room-task:is(.done, .attention) {
+  .has-task-pair .room-task.attention {
     padding-inline: 3px;
   }
 }

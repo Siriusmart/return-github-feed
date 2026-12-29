@@ -30,8 +30,16 @@ describe("skills/superhive/SKILL.md", () => {
   });
 
   it("该找人时立刻提问、长任务开工先报进度写在规则里", () => {
-    expect(AGENT_INSTRUCTIONS).toContain("18. 以下情况必须立刻用 hive_ask_human 找人");
-    expect(AGENT_INSTRUCTIONS).toContain("这条优先于「能自己判断的不要问」");
+    const rule = skillRules()
+      .split("\n")
+      .find((line) => line.startsWith("18. "));
+    expect(rule).toContain("提问前先核对本会话最新消息、排队补充和同一任务的原问答");
+    expect(rule).toContain("自行排查");
+    expect(rule).toContain("不自行加「仅限一次」");
+    expect(rule).toContain("授权撤销或失效后不得沿用");
+    expect(rule).toContain("新增账号权限、扩大对外操作范围");
+    expect(rule).toContain("必须立刻用 hive_ask_human 找人");
+    expect(rule).toContain("asked=false 表示未发出提问");
     expect(AGENT_INSTRUCTIONS).toContain("开工先用 hive_message_send 加 progress=true 发一条进度");
     // 提过的问题不用回答了马上收回，免得人再点一次又执行一遍（rd #10647）
     expect(AGENT_INSTRUCTIONS).toContain("马上用 hive_question_withdraw 收回并写明原因");
@@ -42,7 +50,9 @@ describe("skills/superhive/SKILL.md", () => {
       .split("\n")
       .find((line) => line.includes("是否启动新工作"));
     expect(rule).toContain("负责向人汇总");
-    expect(rule).toContain("答复前用 hive_ask_human");
+    expect(rule).toContain("hive_ask_human 传 afterReply=true");
+    expect(rule).toContain("先发正文，再发提问卡");
+    expect(rule).toContain("遇阻仍立即提问");
     expect(rule).toContain("先核对最新消息");
     expect(rule).toContain("只问一次");
     expect(rule).toContain("最先被点名的在线 Agent");

@@ -263,6 +263,21 @@ describe("hive join 接进来的 Agent 的设置", () => {
     expect(response.statusCode).toBe(401);
   });
 
+  it("persists and pushes Codex ultra and persistent verbatim, still rejecting unknown levels", async () => {
+    const { join, api } = await setup();
+    const { peer } = await join("remote-codex", { provider: "codex", features: ["settings"] });
+    await peer.next((event) => event.type === "agent.settings");
+    const url = `${base}/remote-codex`;
+    for (const effort of ["ultra", "persistent"]) {
+      const saved = await api("PUT", `${url}/settings`, { effort });
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json().settings.effort).toBe(effort);
+      expect(await peer.next((event) => event.type === "agent.settings")).toMatchObject({ effort });
+    }
+    expect((await api("PUT", `${url}/settings`, { effort: "turbo" })).statusCode).toBe(400);
+    expect((await api("GET", url)).json().settings.effort).toBe("persistent");
+  });
+
   it("远程 agy Agent 支持保存并推送思考强度，拒绝不支持的档位", async () => {
     const { join, api } = await setup();
     const { peer } = await join("rd-remote-agy", {

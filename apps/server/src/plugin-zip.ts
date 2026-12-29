@@ -98,7 +98,7 @@ export function extractPluginZip(archive: Buffer): Array<{ path: string; data: B
     throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "上传的文件不是有效的 ZIP 压缩包。");
   }
   if (archive.length > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
-    throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "ZIP 压缩包超过 5 MB 大小限制。");
+    throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "ZIP 压缩包超过 5 MiB 大小限制。");
   }
 
   const eocdOffset = findEocd(archive);
@@ -177,7 +177,7 @@ export function extractPluginZip(archive: Buffer): Array<{ path: string; data: B
     if (uncompressedSize > PLUGIN_MARKET_MAX_FILE_BYTES) {
       throw new PluginError(
         "PLUGIN_MARKET_INTEGRITY_FAILED",
-        `ZIP 内文件 ${rawPath} 超过单个文件 1 MB 上限。`,
+        `ZIP 内文件 ${rawPath} 超过单个文件 1 MiB 上限。`,
       );
     }
     rawEntries.push({
@@ -281,7 +281,7 @@ export function extractPluginZip(archive: Buffer): Array<{ path: string; data: B
     }
     totalBytes += data.length;
     if (totalBytes > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
-      throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件解压后总大小超过 5 MB 上限。");
+      throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件解压后总大小超过 5 MiB 上限。");
     }
     extracted.push({ path: relative, data });
   }

@@ -121,6 +121,105 @@ it("房间写入只更新提交的字段，迟到的创建或设置回包不还�
   expect(result.current.rooms).toEqual([]);
 });
 
+describe("重连期间房间列表迟到", () => {
+  const old = room("dev", 3);
+  const next = { ...old, name: "新房间", createdAt: at(1), workspace: "/work/new" };
+  const other = room("other", 2);
+
+  async function refreshing(initial: RoomSummary[]) {
+    installRooms(initial);
+    const { result } = renderList({});
+    await waitFor(() => expect(result.current.rooms).toEqual(initial));
+    let resolve!: (rooms: RoomSummary[]) => void;
+    installRooms(new Promise((done) => (resolve = done)));
+    const request = result.current.refreshRooms();
+    const finish = (rooms: RoomSummary[]) =>
+      act(async () => {
+        resolve(rooms);
+        await request;
+      });
+    return { result, finish };
+  }
+
+  it.each(["推送新建", "同 ID 重建", "漏收删除后重建", "本地新建"])(
+    "%s后保留新房间及其设置入口，同时接收其他房间",
+    async (change) => {
+      const initial = change.endsWith("重建") ? [old] : [];
+      const { result, finish } = await refreshing(initial);
+      if (change === "同 ID 重建")
+        act(() => result.current.setRooms((rooms) => rooms.filter((item) => item.id !== old.id)));
+      act(() => {
+        if (change === "本地新建") result.current.applyRoomWrite(next, "POST", {});
+        else result.current.upsertRoom({ type: "rooms.changed", room: next });
+      });
+      await finish([...initial, other]);
+      expect(result.current.rooms).toEqual([other, next]);
+    },
+  );
+
+  it("重建时不把旧房间的话题带到新房间", async () => {
+    const sessions = [
+      { id: "topic", title: "旧话题", archived: false, firstSeq: 1, latestSeq: 2, unreadSeq: 2 },
+    ];
+    const { result, finish } = await refreshing([{ ...old, sessions }]);
+    act(() => result.current.upsertRoom({ type: "rooms.changed", room: next }));
+    expect(result.current.rooms).toEqual([next]);
+    await finish([{ ...old, sessions }]);
+    expect(result.current.rooms).toEqual([next]);
+  });
+
+  it("迟到的删除回执、旧摘要及创建时间不符的修改回执不能覆盖新房间", async () => {
+    const { result, finish } = await refreshing([old]);
+    act(() => result.current.applyRoomWrite(next, "PATCH", { name: next.name }));
+    expect(result.current.rooms).toEqual([old]);
+    act(() => result.current.upsertRoom({ type: "rooms.changed", room: next }));
+    act(() => result.current.removeRoom(old.id, old.createdAt));
+    expect(result.current.rooms).toEqual([next]);
+    act(() => result.current.upsertRoom({ type: "rooms.changed", room: old }));
+    await finish([old]);
+    expect(result.current.rooms).toEqual([next]);
+    act(() => result.current.removeRoom(next.id, next.createdAt));
+    expect(result.current.rooms).toEqual([]);
+  });
+
+  it("重连列表能纠正推送遗漏的重建，即使期间收到旧房间摘要", async () => {
+    const { result, finish } = await refreshing([old]);
+    act(() => result.current.upsertRoom({ type: "rooms.changed", room: { ...old, name: "旧" } }));
+    await finish([next]);
+    expect(result.current.rooms).toEqual([next]);
+  });
+
+  it("不复活已删除的房间，不回退已更新的房间设置", async () => {
+    const { result, finish } = await refreshing([old, other]);
+    const renamed = { ...other, name: "已改名" };
+    act(() => {
+      result.current.setRooms((rooms) => rooms.filter((item) => item.id !== old.id));
+      result.current.removeRoom("unseen");
+      result.current.applyRoomWrite(renamed, "PATCH", { name: renamed.name });
+    });
+    await finish([old, other, room("unseen", 1)]);
+    expect(result.current.rooms).toEqual([renamed]);
+  });
+
+  it("整份新快照覆盖在途请求，后续重连仍可确认删除", async () => {
+    const { result, finish } = await refreshing([old]);
+    act(() => result.current.setRooms([next]));
+    await finish([old, other]);
+    expect(result.current.rooms).toEqual([next]);
+    installRooms([other]);
+    await act(() => result.current.refreshRooms());
+    expect(result.current.rooms).toEqual([other]);
+  });
+
+  it("两个重连请求先后发起，第二个先返回时第一个不再覆盖", async () => {
+    const { result, finish } = await refreshing([old]);
+    installRooms([next]);
+    await act(() => result.current.refreshRooms());
+    await finish([old]);
+    expect(result.current.rooms).toEqual([next]);
+  });
+});
+
 it("拉列表期间新建或删除子话题，迟到的响应不覆盖新目录，其他房间仍正常加载", async () => {
   const empty = room("general", 1);
   const full = {

@@ -27,7 +27,7 @@ export const reasoningEffortSchema = z
 /** 各运行时 CLI 接受的全部档位（由低到高）；具体模型能用哪几档以运行时列出的为准 */
 export const RUNTIME_REASONING_EFFORTS = {
   claude: ["low", "medium", "high", "xhigh", "max"],
-  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   copilot: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
   agy: ["none", "low", "medium", "high", "xhigh", "max"],
@@ -53,7 +53,7 @@ export function runtimeReasoningEfforts(provider: string): readonly string[] {
 }
 
 /** 档位的排序（未知的排在最后），用来把各处拿到的档位按由低到高显示 */
-const ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
+const ORDER: readonly string[] = ["off", ...RUNTIME_REASONING_EFFORTS.codex, "auto"];
 export function sortReasoningEfforts(efforts: Iterable<string>): string[] {
   const rank = (effort: string) => {
     const index = ORDER.indexOf(effort);

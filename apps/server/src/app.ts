@@ -7,6 +7,7 @@ import {
   serverText,
   type RoomClearOptions,
   type RoomDeletePreview,
+  type RoomDeleteRequest,
   type RoomPrunePreview,
   type RoomPruneResult,
   type RoomRetentionScope,
@@ -155,13 +156,17 @@ import {
   HiveError,
   TERMINAL_INVOCATION_STATUSES,
   type CreateMessageInput,
+  type CreateMessageResult,
+  type DeferredQuestion,
   type LocalAgentRename,
   type RoomRelay,
 } from "./database.js";
+import { ToolInputError } from "./tool-input-error.js";
 import { adaptGeminiToolList } from "./gemini-tool-schema.js";
 import {
   createHiveMcpServer,
   observeMcpToolList,
+  type AskHumanInput,
   type AttachmentReadResult,
   type CreateSessionResult,
   type InboxDigest,
@@ -190,7 +195,12 @@ import {
   PluginRecords,
   type PluginActor,
 } from "./plugin-records.js";
-import { PluginRegistry, registerPluginRoomRoutes, type PluginMarketService } from "./plugins.js";
+import {
+  PluginRegistry,
+  registerPluginRoomRoutes,
+  type PluginMarketService,
+  type PluginRegistryRoom,
+} from "./plugins.js";
 import { PluginMarket } from "./plugin-market.js";
 import { readOnlyGit, resolveInside } from "./workspace-files.js";
 import {
@@ -1116,13 +1126,13 @@ async function configureApp(
         ),
         onChange: pushPluginsChanged,
         // 不用 listRooms，避免每次操作都聚合全库的消息。
-        rooms: () =>
+        rooms: (includeArchived = false) =>
           database
             .connection()
             .prepare(
-              "SELECT id,name,created_at AS createdAt FROM rooms WHERE archived_at IS NULL ORDER BY created_at,id",
+              "SELECT id,name,created_at AS createdAt,archived_at AS archivedAt FROM rooms WHERE archived_at IS NULL OR ? ORDER BY created_at,id",
             )
-            .all() as Pick<RoomSummary, "id" | "name" | "createdAt">[],
+            .all(Number(includeArchived)) as PluginRegistryRoom[],
         checkSchema: (manifest, rooms) => checkPluginSchema(database.connection(), manifest, rooms),
       })
     : undefined;
@@ -2198,8 +2208,9 @@ async function configureApp(
   function clearRoom(
     roomId: string,
     username: string,
-    options: RoomClearOptions = { whiteboard: "archive" },
+    { expectedCreatedAt, ...options }: RoomClearOptions = { whiteboard: "archive" },
   ) {
+    if (expectedCreatedAt !== undefined) requireRoomInstance(roomId, expectedCreatedAt);
     if (!database.getRoom(roomId))
       throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
     const actor = database.findParticipant(roomId, username);
@@ -2460,13 +2471,15 @@ async function configureApp(
    */
   async function deleteRoom(
     roomId: string,
-    input: { username: string; confirmName: string; via: string },
+    input: RoomDeleteRequest & { via: string },
   ): Promise<RoomDeleteResponse["deleted"]> {
+    if (input.expectedCreatedAt !== undefined) requireRoomInstance(roomId, input.expectedCreatedAt);
     const checked = deletableRoom(roomId);
     if (input.confirmName.trim() !== checked.room.name.trim())
       throw new HiveError("ROOM_DELETE_CONFIRM", serverText("error.room.deleteConfirm"));
     const plan = await worktreeHandoff(roomId);
-    // 等仓库识别的时候房间可能被恢复、被别人删了：再查一遍，之后一路同步做完
+    // 等仓库识别的时候房间可能被恢复、被别人删了又用同一个 ID 重建：再查一遍，之后一路同步做完
+    requireRoomInstance(roomId, checked.room.createdAt);
     const { room, fallback } = deletableRoom(roomId);
     // 群解绑在收尾里就做了：先数下来，记进删除日志
     const imGroups = imStore.groupsOfRoom(roomId).length;
@@ -2563,6 +2576,14 @@ async function configureApp(
       "room deleted",
     );
     return deleted;
+  }
+
+  /** 房间设置、清空、删除和任务目录都属于原房间。同一 ID 的新房间不能接收旧弹窗的操作。 */
+  function requireRoomInstance(roomId: string, expectedCreatedAt?: string) {
+    const room = database.getRoom(roomId);
+    if (!room || (expectedCreatedAt !== undefined && room.createdAt !== expectedCreatedAt))
+      throw new HiveError("ROOM_CHANGED", serverText("error.room.notFound"));
+    return room;
   }
 
   /** 房间里登记的一条任务线；别的房间的一律当不存在 */
@@ -2873,22 +2894,32 @@ async function configureApp(
     },
     worktrees: {
       list: async (roomId, options) => {
-        const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: false };
+        const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
+        if (!workspace)
+          return { worktrees: [], roomCreatedAt, autoCleanup: worktrees.autoCleanup(roomId) };
         const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
+        // 清单查询期间同一 ID 可能已被新房间占用，不把旧清单和新设置拼在一起。
+        requireRoomInstance(roomId, roomCreatedAt);
         const batches = worktrees.roomBatches(roomId, statuses);
         return {
           worktrees: statuses,
+          roomCreatedAt,
           autoCleanup: worktrees.autoCleanup(roomId),
           cleanupBatch: batches[0] ? { id: batches[0].id, count: batches[0].items.length } : null,
         };
       },
       notice: (roomId) => {
-        const workspace = database.getRoom(roomId)?.workspace;
-        if (!workspace) return { worktrees: [], autoCleanup: false, cleanupBatch: null };
-        return { worktrees: [], ...worktrees.roomCleanupNotice(roomId) };
+        const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
+        if (!workspace)
+          return {
+            worktrees: [],
+            roomCreatedAt,
+            autoCleanup: worktrees.autoCleanup(roomId),
+            cleanupBatch: null,
+          };
+        return { worktrees: [], roomCreatedAt, ...worktrees.roomCleanupNotice(roomId) };
       },
       cleanup: async (roomId, input) => {
         const workspace = database.getRoom(roomId)?.workspace;
@@ -2909,7 +2940,9 @@ async function configureApp(
           try {
             const result = await worktrees.remove(workspace, {
               path: record.path,
+              expected: record,
               expectedCommit: selection.headCommit,
+              legacyCheckout: selection.legacyCheckout,
               deleteBranch: input.deleteBranch,
             });
             results.push({ id: selection.id, ...result });
@@ -2938,18 +2971,20 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.discardPreview(workspace, record.path);
       },
-      discard: async (roomId, id, headCommit, by) => {
+      discard: async (roomId, id, headCommit, by, legacyCheckout, confirmation) => {
         const { workspace, record } = roomWorktree(roomId, id);
         const result = await worktrees.discard(workspace, {
           path: record.path,
+          expected: record,
           expectedCommit: headCommit,
+          confirmation,
+          legacyCheckout,
           by,
         });
         return { ...result, branch: record.branch };
       },
-      configure: (roomId, enabled) => {
-        if (!database.getRoom(roomId))
-          throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+      configure: (roomId, enabled, expectedCreatedAt) => {
+        requireRoomInstance(roomId, expectedCreatedAt);
         worktrees.setAutoCleanup(roomId, enabled);
       },
       request: (roomId, batchId) => {
@@ -4538,11 +4573,27 @@ async function configureApp(
     batch?: Invocation[],
     sessionScope?: string,
   ): ChatMessage | undefined {
+    return executingTriggers(agent, batch, sessionScope).parent;
+  }
+
+  /** 合批或引导后，回复挂靠的消息可能晚于本轮首次触发。 */
+  function executingTriggers(
+    agent: Participant,
+    batch?: Invocation[],
+    sessionScope?: string,
+    purpose: "message" | "question" = "message",
+  ) {
     const resolved = batch ?? executingBatch(agent, sessionScope);
     let best: ChatMessage | undefined;
+    let firstSeq = Infinity;
     for (const invocation of resolved ?? []) {
       const trigger = database.getMessage(invocation.messageId);
       if (!trigger || trigger.roomId !== agent.roomId) continue;
+      // 首条触发被撤回或停止后不再挂提问，但它之后排队的补充仍要核对，所以先记序号再跳过。
+      firstSeq = Math.min(firstSeq, trigger.seq);
+      // 提问与 Bridge 交付正文时的 liveMessages 对齐。其他工具仍沿完整调用链计算预算。
+      if (purpose === "question" && (trigger.deletedAt || database.questionStopped(invocation)))
+        continue;
       if (
         !best ||
         trigger.hopCount > best.hopCount ||
@@ -4551,7 +4602,7 @@ async function configureApp(
         best = trigger;
       }
     }
-    return best;
+    return { parent: best, firstSeq };
   }
 
   /**
@@ -4606,6 +4657,30 @@ async function configureApp(
     return !stopping;
   }
 
+  /** 写入成功后再广播。调研答复和提问共用一次提交，两个客户端也会按相同顺序收到。 */
+  function publishMessage(
+    participant: Participant,
+    result: CreateMessageResult,
+    beforeQuestion?: Invocation,
+  ) {
+    const { message } = result;
+    broadcast(participant.roomId, { type: "message.created", message });
+    pushMentions(message);
+    if (result.participant) {
+      for (const connection of connections) {
+        if (connection.participant?.id === result.participant.id)
+          connection.participant = result.participant;
+      }
+      broadcast(participant.roomId, {
+        type: "presence.changed",
+        participant: withAccess(result.participant),
+      });
+    }
+    // 同一事务中的两条都已可见。只在卡片发出后公布最新序号，避免跨窗口提前提示。
+    if (!beforeQuestion) broadcastRoomActivity(participant.roomId);
+    imHub.onMessageCreated(message, beforeQuestion);
+  }
+
   function createAndDispatchMessage(
     participant: Participant,
     input: CreateMessageInput,
@@ -4619,6 +4694,8 @@ async function configureApp(
       fromTool?: boolean;
       /** 把已经发过的附件随本条消息一起转发。 */
       forward?: AttachmentForward | undefined;
+      /** 只有通过 Bridge 最终交付校验的正文才能带出暂存的提问。 */
+      finalFor?: Invocation;
       /**
        * hive_room_post 替房主转到另一个房间的派活：@ 到发送者自己也要派发。
        * Agent 在每个房间是不同的成员、各有各的会话，在 A 房间让「自己」去 B 房间干活是正常用法
@@ -4627,11 +4704,19 @@ async function configureApp(
     } = {},
   ) {
     const answered = answeredQuestion(participant, input);
-    const result = options.forward
-      ? attachments.forward(participant.roomId, options.forward, (copies) =>
-          database.createMessage(participant, { ...input, attachments: copies }),
-        )
-      : database.createMessage(participant, input);
+    const final = options.finalFor;
+    const pending =
+      final?.status === "running" && (input.content.trim() || input.attachments?.length)
+        ? pendingResearch(participant, final)
+        : undefined;
+    const pair = final && pending ? deliverResearch(participant, input, final, pending) : undefined;
+    const result =
+      pair?.reply ??
+      (options.forward
+        ? attachments.forward(participant.roomId, options.forward, (copies) =>
+            database.createMessage(participant, { ...input, attachments: copies }),
+          )
+        : database.createMessage(participant, input));
     if (!result.created) return result;
     const message = result.message;
     // 匿名使用统计：这天有人在用（心跳的 active）。定时任务的触发消息、房间提示虽以人的名义发出，那时人并不在场
@@ -4644,20 +4729,12 @@ async function configureApp(
       !message.via?.bot
     )
       telemetry?.humanMessage();
-    broadcast(participant.roomId, { type: "message.created", message });
-    pushMentions(message);
-    if (result.participant) {
-      for (const connection of connections) {
-        if (connection.participant?.id === result.participant.id)
-          connection.participant = result.participant;
-      }
-      broadcast(participant.roomId, {
-        type: "presence.changed",
-        participant: withAccess(result.participant),
-      });
+    publishMessage(participant, result, pair?.waiting);
+    if (pair) {
+      // 提问只通知人。正常答复里的提及仍走下方的派发和预算检查。
+      publishMessage(participant, pair.card);
+      emitInvocation(pair.waiting);
     }
-    broadcastRoomActivity(participant.roomId);
-    imHub.onMessageCreated(message);
     if (message.kind === "topic") {
       supersedeStale(message.roomId);
       forgetAgentSessions(message.roomId, message.sessionId ?? "main");
@@ -5211,14 +5288,36 @@ async function configureApp(
   }
 
   /**
-   * hive_ask_human：Agent 在执行中需要人拍板时，发一条提问并把当前调用转为等人回答。
+   * 引导并入本轮后，Bridge 可能把答复挂到更新的消息。只有明确上报的同批次、
+   * 同会话、同一道且各自轮次吻合的调用才可共用登记。旧接入仅认原调用。
+   */
+  function pendingResearch(agent: Participant, invocation: Invocation) {
+    const own = database.deferredQuestion(invocation);
+    if (own) return { source: invocation, draft: own };
+    const turn = onlineAgent(agent.roomId, agent.username)?.turn;
+    if (!turn || turn.size < 2 || turn.get(invocation.messageId) !== invocation.attempts) return;
+    if (database.questionStopped(invocation)) return;
+    const batch = executingBatch(agent, invocation.sessionId ?? "main");
+    if (!batch?.some((item) => item.id === invocation.id)) return;
+    for (const source of batch) {
+      if (
+        source.id === invocation.id ||
+        source.status !== "running" ||
+        source.laneKey !== invocation.laneKey
+      )
+        continue;
+      const draft = database.deferredQuestion(source);
+      if (!draft) continue;
+      const original = database.getMessage(source.messageId);
+      if (original && !original.deletedAt) return { source, draft };
+    }
+  }
+
+  /**
+   * hive_ask_human：执行中受阻时立即提问。调研待决策时只登记，正式交付后才发卡。
    * 这一轮照常结束、不占进程；人回复提问后由服务端以回答重新唤醒它，等待期间不算卡住。
    */
-  function askHuman(
-    agent: Participant,
-    input: { question: string; clientMessageId: string; options?: string[]; multiple?: boolean },
-    sessionScope?: string,
-  ) {
+  function askHuman(agent: Participant, input: AskHumanInput, sessionScope?: string) {
     const labels = (input.options ?? []).map((label) => label.replace(/\s+/g, " ").trim());
     if (labels.length > 0) {
       if (labels.length < 2 || labels.length > LIMITS.maxQuestionOptions) {
@@ -5246,11 +5345,80 @@ async function configureApp(
           multiple: input.multiple === true,
         }
       : undefined;
-    const parent = inferExecutingParent(agent, undefined, sessionScope);
+    const { parent, firstSeq } = executingTriggers(agent, undefined, sessionScope, "question");
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.agent.askOutsideTask"));
     }
+    const request = {
+      clientMessageId: input.clientMessageId,
+      question: input.question,
+      ...(spec ? { spec } : {}),
+    };
+    const pending = pendingResearch(agent, invocation);
+    if (input.afterReply) {
+      if (
+        invocation.status !== "running" ||
+        database.findMessageByClientId(agent.id, input.clientMessageId)
+      )
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      const previous = pending?.draft;
+      if (previous) {
+        if (
+          previous.question !== input.question ||
+          JSON.stringify(previous.spec) !== JSON.stringify(spec)
+        )
+          throw new ToolInputError(
+            `已登记调研提问（questionMessageId=${previous.id}）。需要更换时，请先用 hive_question_withdraw 收回原问题。`,
+          );
+        database.setDeferredQuestion(pending.source, previous, input.clientMessageId);
+        return { invocation: pending.source, deferredId: previous.id };
+      }
+    }
+    // 已发出的请求沿用下方的幂等和旧卡校验。新问题在写入、广播、推送前同步核对，
+    // 版本只表示 Agent 核对过哪批消息，不授予权限，也不把排队任务并入当前轮。
+    if (!database.findMessageByClientId(agent.id, input.clientMessageId)) {
+      // 旧 Bridge 不上报 turn，手上几条 running 未必属于同一轮，按实际挂靠的触发消息划界。
+      const afterSeq = onlineAgent(agent.roomId, agent.username)?.turn ? firstSeq : parent.seq;
+      const queued = database.queuedHumanMessages(agent, afterSeq, parent.sessionId);
+      const queueVersion = queued.length
+        ? createHash("sha256")
+            .update(JSON.stringify([invocation.id, invocation.attempts, queued]))
+            .digest("hex")
+        : undefined;
+      if (input.reviewedQueueVersion !== queueVersion) {
+        return { invocation, queued, queueVersion };
+      }
+    }
+    if (input.afterReply) {
+      const draft = { ...request, id: randomUUID() };
+      database.setDeferredQuestion(invocation, draft);
+      return { invocation, deferredId: draft.id };
+    }
+    const { message, created } = createAndDispatchMessage(
+      agent,
+      questionInput(invocation, request),
+      { inferredParent: true },
+    );
+    // 同一请求重发只返回原卡，不改变当前入口，也不能把已经结束的旧卡重新挂上来。
+    if (!created) {
+      if (waitingForQuestion(message)?.id !== invocation.id) {
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      }
+      return { invocation, message };
+    }
+    // 先确认即时提问已发出，再取消本轮待发卡，避免限流或无效请求误删登记。
+    if (pending) database.retireDeferredQuestion(pending.source, pending.draft.id);
+    return {
+      invocation: emitInvocation(waitForAnswer(invocation, message, input.question)),
+      message,
+    };
+  }
+
+  function questionInput(
+    invocation: Invocation,
+    { question, clientMessageId, spec }: Omit<DeferredQuestion, "id">,
+  ): CreateMessageInput {
     const asker =
       invocation.requesterType === "human"
         ? `@${invocation.requesterName} `
@@ -5264,7 +5432,7 @@ async function configureApp(
           })();
     const questionText = serverText("question.ask", {
       asker,
-      question: quoteWithoutMentions(input.question, LIMITS.maxMessageLength - 2_000),
+      question: quoteWithoutMentions(question, LIMITS.maxMessageLength - 2_000),
       choices: spec
         ? serverText("question.choices", {
             mode: serverText(spec.multiple ? "question.multiple" : "question.single"),
@@ -5274,43 +5442,66 @@ async function configureApp(
           })
         : "",
       hint: serverText(spec ? "question.hintOptions" : "question.hintReply", {
-        agent: agent.username,
+        agent: invocation.agentName,
       }),
     });
-    const { message, created } = createAndDispatchMessage(
-      agent,
-      {
-        // 问题里的 @ 换成全角：提问只发给人，不能借机唤醒其他 Agent
-        // 选项也逐行写进正文：不渲染选项的客户端和 Agent 读正文就能看懂、照样能手打回答
-        content: zhText(questionText),
-        text: questionText,
-        clientMessageId: input.clientMessageId,
-        parentMessageId: parent.id,
-        kind: "question",
-        questionAttempt: invocation.attempts,
-        ...(spec ? { question: spec } : {}),
-      },
-      { inferredParent: true },
-    );
-    // 同一请求重发只返回原卡，不改变当前入口，也不能把已经结束的旧卡重新挂上来。
-    if (!created) {
-      if (waitingForQuestion(message)?.id !== invocation.id) {
-        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
-      }
-      return { invocation, message };
-    }
-    const updated = emitInvocation(
-      database.updateInvocation(invocation.id, {
-        status: "waiting_human",
-        progress: null,
-        questionMessageId: message.id,
-        questionSeq: message.seq,
-        detail: serverText("invocation.waitingAnswer", {
-          question: input.question.replace(/\s+/g, " ").slice(0, 440),
-        }),
+    return {
+      // 选项也逐行写进正文，不渲染选项的客户端同样能手打回答。
+      content: zhText(questionText),
+      text: questionText,
+      clientMessageId,
+      parentMessageId: invocation.messageId,
+      kind: "question",
+      questionAttempt: invocation.attempts,
+      ...(spec ? { question: spec } : {}),
+    };
+  }
+
+  function waitForAnswer(
+    invocation: Invocation,
+    message: ChatMessage,
+    question: string,
+    reply?: ChatMessage,
+  ) {
+    return database.updateInvocation(invocation.id, {
+      status: "waiting_human",
+      progress: null,
+      questionMessageId: message.id,
+      questionSeq: message.seq,
+      detail: serverText("invocation.waitingAnswer", {
+        question: question.replace(/\s+/g, " ").slice(0, 440),
       }),
-    );
-    return { invocation: updated, message };
+      // 正文已交付，立刻点选也应续到下一轮，不能把回答插回正在收尾的旧一轮。
+      ...(reply ? { replyMessageId: reply.id, finishedAt: message.createdAt } : {}),
+    });
+  }
+
+  function deliverResearch(
+    agent: Participant,
+    input: CreateMessageInput,
+    final: Invocation,
+    { source, draft }: { source: Invocation; draft: DeferredQuestion },
+  ) {
+    // 同一个人的补充跟随 Bridge 选定的新父消息。其他人插入引导时不能把问题
+    // 和提醒转交给引导者，正文、卡片和等待状态仍一起挂到原发起人的调用。
+    const invocation = source.requesterId === final.requesterId ? final : source;
+    // 两条消息、附件绑定和等待状态一起提交。只剩一个发言名额时整体回滚，由 Bridge 重试。
+    return database.connection().transaction(() => {
+      const reply = database.createMessage(agent, {
+        ...input,
+        parentMessageId: invocation.messageId,
+      });
+      const card = database.createMessage(agent, {
+        ...questionInput(invocation, draft),
+        reservedQuestionId: draft.id,
+        replyToMessageId: reply.message.id,
+      });
+      if (!reply.created || !card.created)
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      if (source.id !== invocation.id) database.retireDeferredQuestion(source, draft.id);
+      const waiting = waitForAnswer(invocation, card.message, draft.question, reply.message);
+      return { reply, card, waiting };
+    })();
   }
 
   /** 回答已收回的提问（点选、手打回复、IM 里作答）一律拒，说清是谁收回的、为什么 */
@@ -5365,8 +5556,16 @@ async function configureApp(
     agent: Participant,
     input: { questionMessageId: string; reason: string },
     sessionId?: string,
-  ): { question: ChatMessage; invocation?: Invocation; already: boolean } {
+  ) {
     const question = database.getMessage(input.questionMessageId);
+    if (!question) {
+      for (const active of database.listExecutingInvocations(agent.id)) {
+        if (active.sessionId !== sessionId) continue;
+        const retired = database.retireDeferredQuestion(active, input.questionMessageId);
+        if (retired)
+          return { deferred: true as const, invocation: active, already: retired.already };
+      }
+    }
     if (
       !question ||
       question.roomId !== agent.roomId ||
@@ -11420,8 +11619,7 @@ async function configureApp(
           !isCurrentQuestion(question, task)
         )
           return undefined;
-        // replyMessageId 由 Bridge 上报。只认同一 Agent 在提问之后交付的有效答复。
-        // 提问已按当前房间和话题校验过，同房间里更晚的答复也在当前话题。
+        // 仅服务端成对写入的提问可关联前面的答复。旧卡的 Bridge 上报仍须晚于提问。
         const reply = database.getMessage(task.replyMessageId);
         if (
           !reply ||
@@ -11429,7 +11627,10 @@ async function configureApp(
           reply.kind ||
           reply.roomId !== question.roomId ||
           reply.sessionId !== question.sessionId ||
-          reply.seq <= question.seq ||
+          (reply.seq <= question.seq &&
+            (question.replyToMessageId !== reply.id ||
+              reply.parentMessageId !== question.parentMessageId ||
+              reply.seq < database.currentTopicSeq(participant.roomId, scope))) ||
           reply.createdAt > task.finishedAt ||
           reply.senderId !== question.senderId ||
           !reply.parentMessageId
@@ -11479,6 +11680,16 @@ async function configureApp(
         const sent = database.findMessageByClientId(participant.id, input.clientMessageId);
         if (sent && trigger && sent.sessionId !== sessionId)
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
+        // 提问卡只跟着最终回复发出。分析改用这个工具发、最后静默，登记的提问会不声不响地丢掉
+        if (!sent && !progress) {
+          for (const invocation of batch ?? []) {
+            const draft = database.deferredQuestion(invocation);
+            if (draft)
+              throw new ToolInputError(
+                `这条没有发出。已登记调研提问（questionMessageId=${draft.id}），提问卡只随最终回复发出，请把完整分析直接写进最终回复。中途进度传 progress=true，进度不算交付分析。确实要先用本工具发，就先用 hive_question_withdraw 收回登记，发完再省略 afterReply 直接提问。`,
+              );
+          }
+        }
         // 到消息和附件落库为止不让出执行权，同键重试直接复用已提交的消息。
         const forward = attachmentIds?.length
           ? { ids: attachmentIds, uploader: mcpUploader() }
@@ -13047,21 +13258,23 @@ async function configureApp(
         code: "ROOM_LEAD_INVALID",
       });
     }
-    // 主 Agent 只能是这个房间里的 Agent；按房间里的大小写存
-    let leadAgent = body.data.leadAgent;
-    if (leadAgent) {
-      const agent = database.findParticipant(params.data.roomId, leadAgent);
-      if (!agent || agent.type !== "agent" || agent.roomBlocked) {
-        return reply.code(400).send({
-          ...errorText(serverText("error.room.leadInvalid", { agent: leadAgent })),
-          code: "ROOM_LEAD_INVALID",
-        });
-      }
-      leadAgent = agent.username;
-    }
     try {
-      const { leadMode, agentChanges, ...patch } = body.data;
+      const { expectedCreatedAt, leadMode, agentChanges, ...patch } = body.data;
       const names = database.connection().transaction(() => {
+        if (expectedCreatedAt !== undefined)
+          requireRoomInstance(params.data.roomId, expectedCreatedAt);
+        // 主 Agent 只能是这个房间里的 Agent；按房间里的大小写存
+        let leadAgent = patch.leadAgent;
+        if (leadAgent) {
+          const agent = database.findParticipant(params.data.roomId, leadAgent);
+          if (!agent || agent.type !== "agent" || agent.roomBlocked) {
+            throw new HiveError(
+              "ROOM_LEAD_INVALID",
+              serverText("error.room.leadInvalid", { agent: leadAgent }),
+            );
+          }
+          leadAgent = agent.username;
+        }
         database.updateRoom(params.data.roomId, {
           ...patch,
           ...(body.data.workspace ? { workspace: roomWorkspace(body.data.workspace) } : {}),
@@ -13083,7 +13296,12 @@ async function configureApp(
       if (error instanceof HiveError && error.code === "ROOM_NOT_FOUND") {
         return reply.code(404).send(hiveErrorBody(error));
       }
-      if (error instanceof HiveError && error.code === "ROOM_PROTECTED") {
+      if (error instanceof HiveError && error.code === "ROOM_CHANGED")
+        return reply.code(409).send(hiveErrorBody(error));
+      if (
+        error instanceof HiveError &&
+        (error.code === "ROOM_PROTECTED" || error.code === "ROOM_LEAD_INVALID")
+      ) {
         return reply.code(400).send(hiveErrorBody(error));
       }
       if (error instanceof HiveError && error.code === "AGENT_ROOM_BUSY")
@@ -14129,6 +14347,7 @@ async function configureApp(
         }
         // 仅约束 Bridge 自动交付的新回复。已入库的同编号回复即使后来撤回也要确认；
         // 手动发言仍按 completeFromReply 的规则保留消息、停止后不再派发。
+        let finalFor: Invocation | undefined;
         if (participant.type === "agent" && event.requireActiveParent && event.parentMessageId) {
           const invocation = database.getInvocationFor(event.parentMessageId, participant.id);
           if (
@@ -14141,6 +14360,7 @@ async function configureApp(
           const parent = database.getMessage(event.parentMessageId);
           if (parent?.roomId === participant.roomId && parent.deletedAt)
             throw new HiveError("REPLY_RECALLED", serverText("error.message.replyRecalled"));
+          finalFor = invocation;
         }
         const attachmentIds = [...new Set(event.attachmentIds ?? [])];
         const claimed =
@@ -14166,7 +14386,7 @@ async function configureApp(
                 }
               : {}),
           },
-          event.steer ? { steer: true } : {},
+          { ...(event.steer ? { steer: true } : {}), ...(finalFor ? { finalFor } : {}) },
         );
         if (!result.created) {
           send(socket, { type: "message.created", message: result.message });

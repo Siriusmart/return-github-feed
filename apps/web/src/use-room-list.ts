@@ -36,9 +36,14 @@ function applyRoomPush(list: RoomList, event: RoomPush): RoomList {
   const changed = event.type === "rooms.changed";
   const id = changed ? event.room.id : event.roomId;
   const live = list.rooms.find((item) => item.id === id);
-  if (!live) {
-    return changed ? { ...list, rooms: sortRooms([...list.rooms, event.room]) } : list;
-  }
+  if (!live) return changed ? { ...list, rooms: sortRooms([...list.rooms, event.room]) } : list;
+  // 服务端重建同 ID 时递增创建时间。漏收删除通知也不能继承旧话题或被迟到的旧摘要替换。
+  if (changed && live.createdAt > event.room.createdAt) return list;
+  if (changed && live.createdAt !== event.room.createdAt)
+    return {
+      ...list,
+      rooms: sortRooms(list.rooms.map((item) => (item === live ? event.room : item))),
+    };
   const next = changed
     ? event.room
     : {
@@ -106,7 +111,8 @@ export function useRoomList({
   }, []);
   const roomsRef = useRef(rooms);
   roomsRef.current = rooms;
-  const refreshId = useRef(0);
+  // 只跟踪最新一次列表请求期间明确新增、修改或删除的房间，包含首次加载前的删除。
+  const refreshing = useRef<Set<string>>(undefined);
   /** 本机房间到过一次（拉取回来、或重连后服务端推来整份；有没有房间都算，空列表也是到了） */
   const [roomsLoaded, setRoomsLoaded] = useState(false);
   /**
@@ -114,7 +120,10 @@ export function useRoomList({
    */
   const setRoomsFromServer = useCallback<Dispatch<SetStateAction<RoomSummary[]>>>((value) => {
     setRooms(value);
-    if (typeof value !== "function") setRoomsLoaded(true);
+    if (typeof value !== "function") {
+      refreshing.current = undefined;
+      setRoomsLoaded(true);
+    }
   }, []);
   const { readSeqs, advance: advanceReadSeqs, sync: syncReadState } = readState;
   const [showArchivedRooms, setShowArchivedRooms] = useState(false);
@@ -234,6 +243,7 @@ export function useRoomList({
   );
 
   function upsertRoom(event: RoomPush) {
+    if (event.type === "rooms.changed") refreshing.current?.add(event.room.id);
     // 反过来，删除响应也可能先于较早的推送到达，不能复活已确认删除的 UUID。
     const source = event.type === "rooms.changed" ? event.room : event;
     if (sessionRemoved && source.sessions?.some((item) => sessionRemoved(item.id))) {
@@ -255,6 +265,8 @@ export function useRoomList({
     fields: Record<string, unknown>,
   ) {
     const before = rooms.find((item) => item.id === room.id);
+    if (method === "PATCH" && room.createdAt !== before?.createdAt) return;
+    refreshing.current?.add(room.id);
     setRooms((current) => {
       const live = current.find((item) => item.id === room.id);
       if (method === "POST") return live ? current : sortRooms([...current, room]);
@@ -280,35 +292,54 @@ export function useRoomList({
   }
 
   /** 房间被彻底删除：从列表里拿掉（置顶的位置由服务端随后推来的摘要更新） */
-  const removeRoom = useCallback((roomId: string) => {
-    setRooms((current) => current.filter((room) => room.id !== roomId));
+  const removeRoom = useCallback((roomId: string, expectedCreatedAt?: string) => {
+    refreshing.current?.add(roomId);
+    setRooms((current) =>
+      current.filter(
+        (room) => room.id !== roomId || (expectedCreatedAt && room.createdAt !== expectedCreatedAt),
+      ),
+    );
   }, []);
 
   const refreshRooms = useCallback(async () => {
     if (!meta || !authToken) return;
-    const id = ++refreshId.current;
+    const changed = new Set<string>();
+    refreshing.current = changed;
     const before = roomsRef.current;
-    const response = await fetch(`${base}/api/rooms?includeArchived=true`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (!response.ok) throw new Error(t("房间列表拉取失败 ({0})", { 0: response.status }));
-    const payload = (await response.json()) as RoomsResponse;
-    if (id !== refreshId.current) return;
+    let payload: RoomsResponse;
+    try {
+      const response = await fetch(`${base}/api/rooms?includeArchived=true`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!response.ok) throw new Error(t("房间列表拉取失败 ({0})", { 0: response.status }));
+      payload = (await response.json()) as RoomsResponse;
+    } catch (error) {
+      if (refreshing.current !== changed) return;
+      refreshing.current = undefined;
+      throw error;
+    }
+    if (refreshing.current !== changed) return;
+    refreshing.current = undefined;
     setRooms((current) => {
-      if (before === current) return sortRooms(payload.rooms);
-      // 拉取期间可能收到新建或删除通知。旧列表不能覆盖已更新的会话目录，
-      // 否则新话题会被误判为删除、刚删的又会重新出现。
+      if (before === current && !changed.size) return sortRooms(payload.rooms);
+      // 旧列表可能缺少新房间，也可能带回已删房间。按 ID 合并，只用它刷新未变的项。
       const initial = new Map(before.map((item) => [item.id, item]));
-      const latest = new Map(current.map((item) => [item.id, item]));
-      return sortRooms(
-        payload.rooms.map((room) => {
-          const live = latest.get(room.id);
-          const previous = initial.get(room.id);
-          return live && (live.sessions !== previous?.sessions || (!previous && room.sessions))
-            ? live
-            : room;
-        }),
-      );
+      const merged = new Map(payload.rooms.map((item) => [item.id, item]));
+      const present = new Set<string>();
+      for (const live of current) {
+        present.add(live.id);
+        const previous = initial.get(live.id);
+        const room = merged.get(live.id);
+        if (
+          (changed.has(live.id) && (!room || live.createdAt >= room.createdAt)) ||
+          (room?.createdAt === live.createdAt &&
+            (live.sessions !== previous?.sessions || (!previous && room.sessions)))
+        )
+          merged.set(live.id, live);
+      }
+      for (const id of merged.keys())
+        if (!present.has(id) && (initial.has(id) || changed.has(id))) merged.delete(id);
+      return sortRooms([...merged.values()]);
     });
     setRoomsLoaded(true);
     // 已读位置和 Server 对齐（打开页面、重连时）；对不上只影响未读标记，不报错

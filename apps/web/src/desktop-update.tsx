@@ -36,7 +36,6 @@ import {
   dismissUpdateNotice,
   expandUpdateCard,
   openDesktopUpdateDialog,
-  resetAutoCardExpanded,
   setDesktopDismissed,
   showUpdateNotice,
   updateCheckPending,
@@ -288,7 +287,7 @@ export function DesktopUpdateEntry({
       aria-haspopup="dialog"
       onClick={() => {
         // 下载中、下好了：展开右下角的进度卡片；还没开始、失败：打开弹窗看说明
-        if (inProgress(state)) expandUpdateCard();
+        if (inProgress(state)) expandUpdateCard(info.version);
         else openDesktopUpdateDialog();
       }}
     >
@@ -339,7 +338,7 @@ export async function checkDesktopUpdatesNow(api: DesktopUpdatesApi): Promise<vo
   if (!api.checkNow || updateCheckPending()) return;
   const known = await api.get().catch(() => null);
   if (known && inProgress(installOf(known, api)?.state)) {
-    expandUpdateCard();
+    expandUpdateCard(known.version);
     return;
   }
   const notice = showUpdateNotice("pending", t("正在检查更新…"));
@@ -351,7 +350,7 @@ export async function checkDesktopUpdatesNow(api: DesktopUpdatesApi): Promise<vo
         // 之前在这个页面里点过「忽略这个版本」：人主动来查，重新提示
         setDesktopDismissed(undefined);
         const next = await api.get().catch(() => null);
-        if (next && inProgress(installOf(next, api)?.state)) expandUpdateCard();
+        if (next && inProgress(installOf(next, api)?.state)) expandUpdateCard(next.version);
         else openDesktopUpdateDialog();
         return;
       }
@@ -386,44 +385,38 @@ export function DesktopUpdateLayer({
   const { info, api } = useDesktopUpdate(injected ?? desktopBridge()?.updates);
   const center = useUpdateCenter();
   const install = info && api ? installOf(info, api) : undefined;
+  const version = info?.version;
   const phase = install?.state.phase;
   const isAuto = Boolean(install && "auto" in install.state && install.state.auto === true);
   const wait = restartWaitOf(install);
   const previous = useRef(phase);
-  const previousVersion = useRef(info?.version);
   const previousWait = useRef(wait?.phase);
   // 点了「重启以更新」、桌面端说有 Agent 在忙：等人在卡片里选，名单是那一刻查到的
   const [asking, setAsking] = useState<string[]>();
   const [pending, setPending] = useState(false);
   const failure = install?.state.phase === "failed" ? install.state.reason : undefined;
   useEffect(() => {
-    if (previousVersion.current !== info?.version) {
-      previousVersion.current = info?.version;
-      resetAutoCardExpanded();
-    }
-  }, [info?.version]);
-  useEffect(() => {
     const before = previous.current;
     previous.current = phase;
     if ((before === "downloading" || before === "verifying") && phase !== before) {
       // 下载就绪总是温和展开「重启以更新」；后台自动下载中途切到校验或失败时保持静默不打扰
       if (phase === "ready") {
-        expandUpdateCard();
+        expandUpdateCard(version);
         reportDesktopUpdate("success");
       } else if (phase === "failed") {
-        if (!isAuto) expandUpdateCard();
+        if (!isAuto) expandUpdateCard(version);
         reportDesktopUpdate("failure", failure);
       } else if (!isAuto) {
-        expandUpdateCard();
+        expandUpdateCard(version);
       }
     }
-  }, [phase, failure, isAuto]);
+  }, [phase, failure, isAuto, version]);
   useEffect(() => {
     // 开始等（包括从菜单选的）、等到上限：卡片收起着也展开，免得错过
     const before = previousWait.current;
     previousWait.current = wait?.phase;
-    if (wait && wait.phase !== before) expandUpdateCard();
-  }, [wait]);
+    if (wait && wait.phase !== before) expandUpdateCard(version);
+  }, [wait, version]);
   if (!api || !info || center.desktopDismissed === info.version) return null;
   const state = install?.state ?? { phase: "idle" as const };
   const restart = async (choice: DesktopRestartChoice) => {
@@ -433,7 +426,7 @@ export function DesktopUpdateLayer({
       const result = await api.restart(choice);
       if (typeof result === "object" && result.status === "busy") {
         setAsking(result.agents);
-        expandUpdateCard();
+        expandUpdateCard(version);
       } else {
         setAsking(undefined);
       }
@@ -463,7 +456,7 @@ export function DesktopUpdateLayer({
   const showCard =
     !center.notice &&
     !center.cardCollapsed &&
-    (!silentAuto || center.autoCardExpanded) &&
+    (!silentAuto || center.autoCardVersion === info.version) &&
     (inProgress(state) || state.phase === "failed");
   return (
     <>
@@ -495,7 +488,7 @@ export function DesktopUpdateLayer({
             onRestart={() => {
               // 进度和要不要等 Agent 都在右下角的卡片里看
               closeDesktopUpdateDialog();
-              expandUpdateCard();
+              expandUpdateCard(info.version);
               void restart("check");
             }}
             onCancel={() => {
@@ -846,7 +839,7 @@ function DesktopUpdateDialog({
   const startInstall = () => {
     void api.install?.(info.version);
     close();
-    expandUpdateCard();
+    expandUpdateCard(info.version);
   };
 
   // 不能直接更新或失败时的主按钮：下载安装包
