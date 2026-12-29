@@ -162,6 +162,7 @@ import { RemoteRoomHost } from "./remote-room-host";
 import { BrowserNotificationPermission, browserNotificationPermission } from "./browser-notify";
 import { systemNoticeSource } from "./system-notify";
 import { AgentAccessMode, AgentSetupStep } from "./agent-setup";
+import { trapTab } from "./app-dialog";
 import { DragDotsGlyph, Icon } from "./app-icons";
 import {
   RoomRunningMark,
@@ -738,6 +739,7 @@ export function App({
       }),
   });
   const membersCloseRef = useRef<HTMLButtonElement>(null);
+  const remoteMembersCloseRef = useRef<HTMLButtonElement>(null);
   const roomsCloseRef = useRef<HTMLButtonElement>(null);
   const agentDialogRef = useRef<HTMLDivElement>(null);
   const agentDialogCloseRef = useRef<HTMLButtonElement>(null);
@@ -1145,12 +1147,29 @@ export function App({
   // 这个页面里发出过消息：统计的首次告知等到这时（或页面开了一会儿）再出
   const [messageSent, setMessageSent] = useState(false);
   const markMessageSent = useCallback(() => setMessageSent(true), []);
-  const closeMobilePanel = useCallback((restoreFocus = true) => {
-    setMobilePanel(undefined);
-    if (restoreFocus) {
-      window.requestAnimationFrame(() => lastPanelTriggerRef.current?.focus());
-    }
+  // 工作室里的二级面板会收起抽屉。关闭时优先回到打开抽屉的按钮，
+  // 若窗口变窄收起了左侧导航，就回到仍能操作的顶栏入口。
+  const panelTrigger = useCallback((origin: HTMLElement | null) => {
+    if (!origin || origin.getClientRects().length) return origin;
+    const studio = document.querySelector(".chat-panel[data-studio]");
+    if (!studio || !origin.closest(".rooms-panel, .members-panel, .studio-rail")) return origin;
+    const previous = lastPanelTriggerRef.current;
+    if (previous?.getClientRects().length) return previous;
+    return [
+      ...studio.querySelectorAll<HTMLElement>(
+        ".rooms-toggle, .members-drawer-toggle, .room-view-toggle",
+      ),
+    ].find((item) => item.getClientRects().length);
   }, []);
+  const closeMobilePanel = useCallback(
+    (restoreFocus = true) => {
+      setMobilePanel(undefined);
+      if (restoreFocus) {
+        window.requestAnimationFrame(() => returnFocus(panelTrigger(lastPanelTriggerRef.current)));
+      }
+    },
+    [panelTrigger],
+  );
 
   const openMobilePanel = useCallback((panel: MobilePanel, trigger: HTMLButtonElement) => {
     lastPanelTriggerRef.current = trigger;
@@ -1331,8 +1350,9 @@ export function App({
 
   useEffect(() => {
     if (!mobilePanel) return;
-    window.requestAnimationFrame(() => {
-      if (mobilePanel === "members") membersCloseRef.current?.focus();
+    const frame = window.requestAnimationFrame(() => {
+      if (mobilePanel === "members")
+        (nativeRemote ? remoteMembersCloseRef : membersCloseRef).current?.focus();
       if (mobilePanel === "rooms") roomsCloseRef.current?.focus();
     });
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -1341,14 +1361,19 @@ export function App({
       // 从抽屉里打开的弹窗盖在上面时，Esc 先交给弹窗关：抽屉这时收起会让弹窗重渲染、
       // 它自己的 Esc 监听在这次按键里被换掉，弹窗就关不上了
       if (
-        document.querySelector("dialog[open], [aria-modal='true'], .app-dialog-layer, .sheet-panel")
+        document.querySelector(
+          "dialog[open], [aria-modal='true'], .app-dialog-layer, .sheet-panel, .rooms-panel.mobile-open .user-menu",
+        )
       )
         return;
       closeMobilePanel();
     };
     window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [closeMobilePanel, mobilePanel]);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [closeMobilePanel, mobilePanel, nativeRemote]);
 
   // 附近的 SuperHive 发来的邀请和申请：只给房主页面，右上角弹卡片
   const nearbyOffers = useNearbyOffers(
@@ -1614,8 +1639,8 @@ export function App({
       setAgentDialogOpen(true);
       return;
     }
-    window.requestAnimationFrame(() => returnFocus(settingsTriggerRef.current));
-  }, []);
+    window.requestAnimationFrame(() => returnFocus(panelTrigger(settingsTriggerRef.current)));
+  }, [panelTrigger]);
 
   /** 接入 Agent 弹窗里的「安装、升级或调整配置」：先收起接入弹窗，打开设置的「Agent 运行时」 */
   const openRuntimeSettings = useCallback(
@@ -1645,8 +1670,14 @@ export function App({
     setSettingsOpen(false);
     setRuntimesFocus(undefined);
     setSidePanelTab("members");
-    setMembersCollapsed(false);
-    if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
+    const studioTrigger = document.querySelector<HTMLButtonElement>(
+      ".chat-panel[data-studio] .members-drawer-toggle",
+    );
+    if (studioTrigger) openMobilePanel("members", studioTrigger);
+    else {
+      setMembersCollapsed(false);
+      if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
+    }
   }, []);
 
   /** 大面板里点 CLI 名字：去设置「Agent 运行时」里那个 CLI 的配置 */
@@ -2163,7 +2194,7 @@ export function App({
   function closeProgress() {
     setProgressPanel(undefined);
     const trigger = progressTriggerRef.current;
-    window.requestAnimationFrame(() => trigger?.focus());
+    window.requestAnimationFrame(() => panelTrigger(trigger)?.focus());
   }
 
   /** 侧栏「进展」入口上的数：所有没归档房间的阻塞、进行中 */
@@ -2172,21 +2203,55 @@ export function App({
     [rooms, whiteboardOverview.entries],
   );
 
+  const boardDestination = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const room = boardDestination.current;
+    boardDestination.current = undefined;
+    if (!room || room !== currentRoomId || workspace.roomViewOpen || awayFromLocal) return;
+    if (previewDocked) closeDockedPreview();
+    setSidePanelTab("whiteboard");
+    if (window.matchMedia?.("(max-width: 1100px)").matches) {
+      lastPanelTriggerRef.current = document.querySelector<HTMLButtonElement>(
+        "#main-content .members-drawer-toggle",
+      );
+      setMobilePanel("members");
+    } else setMembersCollapsed(false);
+  }, [
+    currentRoomId,
+    workspace.roomViewOpen,
+    awayFromLocal,
+    setSidePanelTab,
+    previewDocked,
+    closeDockedPreview,
+  ]);
+
   /** 「进展」里点一条：跳到那个房间里登记它的那条消息；没记消息的打开那个房间右侧栏的「进展」 */
   function openWhiteboardEntry(entry: WhiteboardEntry) {
     if (entry.messageId) {
       openRoomMessage(entry.roomId, entry.messageId, entry.messageSeq);
       return;
     }
+    if (workspace.roomViewOpen && entry.roomId !== currentRoomId) {
+      // 切房会退出工作室。等目标对话接管右侧栏，再打开它自己的进展页。
+      boardDestination.current = entry.roomId;
+      switchRoom(entry.roomId);
+      return;
+    }
     if (entry.roomId !== currentRoomId) switchRoom(entry.roomId);
     setSidePanelTab("whiteboard");
-    // 窄屏右侧栏是抽屉：拉出来才看得到
-    if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
+    if (workspace.roomViewOpen) {
+      const origin = progressTriggerRef.current;
+      lastPanelTriggerRef.current =
+        origin instanceof HTMLButtonElement && origin.getClientRects().length
+          ? origin
+          : document.querySelector<HTMLButtonElement>("#main-content .members-drawer-toggle");
+      setMobilePanel("members");
+    } else if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
   }
 
   function closeActivity() {
     setActivityView(undefined);
-    activityTriggerRef.current?.focus();
+    panelTrigger(activityTriggerRef.current)?.focus();
   }
 
   /** 搜索、提及里点一条：带着序号，没载入的旧消息先补拉再跳（以前同房间的直接没反应） */
@@ -2244,7 +2309,7 @@ export function App({
 
   function closeSchedules(restoreFocus = true) {
     setSchedulesOpen(false);
-    if (restoreFocus) schedulesTriggerRef.current?.focus();
+    if (restoreFocus) panelTrigger(schedulesTriggerRef.current)?.focus();
   }
 
   // 全局快捷键：⌘K 搜索、⌘P 跳转、⌘J 下一个要处理的、? 或 ⌘/ 快捷键帮助（定义见 shortcuts.ts）
@@ -4218,6 +4283,18 @@ export function App({
       )}
 
       <section
+        onKeyDown={(event) => {
+          if (
+            !mobilePanel ||
+            event.key !== "Tab" ||
+            event.defaultPrevented ||
+            !(event.target instanceof Element)
+          )
+            return;
+          const drawer = event.target.closest<HTMLElement>(".mobile-open");
+          if (drawer && event.currentTarget.querySelector(".chat-panel[data-studio]"))
+            trapTab(event, drawer, true, true);
+        }}
         className={`workspace ${membersCollapsed && !previewDocked ? "members-collapsed" : ""} ${roomsCollapsed || embedded ? "rooms-collapsed" : ""} ${previewDocked ? "preview-docked" : ""} ${remoteFrame ? "remote-shown" : ""} ${nativeRemote ? "remote-native-shown" : ""}`}
         style={
           {
@@ -4227,6 +4304,42 @@ export function App({
           } as CSSProperties
         }
       >
+        {workspace.roomViewOpen && !embedded && (
+          <nav className="studio-rail" aria-label={t("快捷操作")}>
+            <IconButton
+              label={t("房间列表")}
+              onClick={(event) => openMobilePanel("rooms", event.currentTarget)}
+            >
+              <Icon name="hash" size={18} />
+            </IconButton>
+            <IconButton
+              label={t("搜索消息")}
+              onClick={(event) => openActivity("search", event.currentTarget)}
+            >
+              <Icon name="search" size={18} />
+            </IconButton>
+            <IconButton
+              label={
+                unreadMentionCount
+                  ? t("提及我，{0} 条未读", { 0: unreadMentionCount })
+                  : t("提及我")
+              }
+              onClick={(event) => openActivity("mentions", event.currentTarget)}
+            >
+              <Icon name="at" size={18} />
+              {unreadMentionCount > 0 && <span className="studio-dot" aria-hidden="true" />}
+            </IconButton>
+            <IconButton
+              label={t("Agent 任务")}
+              onClick={(event) => openActivity("tasks", event.currentTarget)}
+            >
+              <Icon name="activity" size={18} />
+            </IconButton>
+            <IconButton label={t("进展")} onClick={(event) => toggleProgress(event.currentTarget)}>
+              <Icon name="board" size={18} />
+            </IconButton>
+          </nav>
+        )}
         <RoomSidebar
           activeRoomCount={activeRoomCount}
           attention={attention}
@@ -4461,7 +4574,7 @@ export function App({
               panelWidths,
               resizePanel,
               collapsePanel,
-              membersCloseRef,
+              membersCloseRef: remoteMembersCloseRef,
               dismissNotificationPrompt,
               ensureNotificationPermission,
               setGotoNotice,
@@ -4717,7 +4830,7 @@ export function App({
           onTab={(tab) => setIncidentsView({ tab })}
           onClose={() => {
             setIncidentsView(undefined);
-            incidentsTriggerRef.current?.focus();
+            panelTrigger(incidentsTriggerRef.current)?.focus();
           }}
         />
       )}

@@ -383,6 +383,39 @@ describe("RoomWorkspace", () => {
     expect(out.current!.workspace.messageWindow.timeline.at(-1)?.message.seq).toBe(68);
   });
 
+  it("工作室只借用抽屉，不覆盖普通对话选中的进展页", async () => {
+    Element.prototype.scrollIntoView = noOp;
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { out, container, findByText } = mount(LOCAL);
+      connect("general", []);
+      const workspace = () => out.current!.workspace;
+      act(() => {
+        workspace().setSidePanelTab("whiteboard");
+        workspace().setProgressPage("todos");
+      });
+      const toggle = container.querySelector<HTMLButtonElement>(".room-view-toggle")!;
+      act(() => toggle.click());
+      await findByText("房间里还没有 Agent");
+      expect(container.querySelector(".chat-panel[data-studio]")).toBeTruthy();
+      expect(workspace().sidePanelTab).toBe("members");
+      act(() => {
+        workspace().setSidePanelTab("whiteboard");
+        workspace().setProgressPage("board");
+      });
+      expect(workspace().progressPage).toBe("board");
+      act(() => container.querySelector<HTMLButtonElement>(".members-drawer-toggle")!.click());
+      expect(workspace().sidePanelTab).toBe("members");
+      act(() => toggle.click());
+      expect(container.querySelector(".chat-panel[data-studio]")).toBeNull();
+      expect(workspace().sidePanelTab).toBe("whiteboard");
+      expect(workspace().progressPage).toBe("todos");
+    } finally {
+      canvas.mockRestore();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
   it("按需打开 3D 房间，保留原对话 DOM，定位消息或切换来源时卸载场景", async () => {
     Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -399,10 +432,12 @@ describe("RoomWorkspace", () => {
       await findByText("房间里还没有 Agent");
       expect(log.hasAttribute("inert")).toBe(true);
       expect(log.style.height).toBe("640.5px");
+      expect(log.style.width).toBe("800px");
       expect(log.getAttribute("aria-live")).toBe("off");
       act(() => out.current!.workspace.jump.jumpToMessage(first.id));
       expect(log.hasAttribute("inert")).toBe(false);
       expect(log.style.height).toBe("");
+      expect(log.style.width).toBe("");
       expect(container.querySelector(".message-list")).toBe(log);
       expect(container.querySelector(".agent-room")).toBeNull();
       act(() => toggle.click());

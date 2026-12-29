@@ -149,12 +149,16 @@ export function trapTab(
   event: KeyboardEvent<HTMLElement>,
   dialog: HTMLElement | null,
   tabThroughButtons = false,
+  visibleOnly = false,
 ) {
   if (!dialog || !(event.target instanceof Node) || !dialog.contains(event.target)) return;
   // 未选中的页签、收起的折叠块内部控件不参与循环。折叠标题始终可达。
-  const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+  const items = [
+    ...dialog.querySelectorAll<HTMLElement>(visibleOnly ? FOCUSABLE + ", iframe" : FOCUSABLE),
+  ].filter(
     (element) =>
       element.tabIndex >= 0 &&
+      (!visibleOnly || element.getClientRects().length > 0) &&
       !element.closest("[inert], [hidden], details:not([open]) > :not(summary)"),
   );
   if (items.length === 0) return;

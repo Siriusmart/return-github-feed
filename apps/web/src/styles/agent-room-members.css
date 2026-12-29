@@ -1,0 +1,116 @@
+/* 与工作室共用纸张、墨色和分隔线。忙碌、提醒和异常沿用侧栏的语义色。 */
+.studio-members :is(.studio-member-search, .member-summary, .member-list, .member-invite) {
+  --text: var(--studio-ink);
+  --text-secondary: var(--studio-muted);
+  --text-tertiary: var(--studio-muted);
+  --border: var(--studio-line);
+  --border-light: var(--studio-line);
+  --border-heavy: color-mix(in srgb, var(--studio-muted) 33%, transparent);
+  --bg-hover: color-mix(in srgb, var(--studio-accent) 10%, transparent);
+  --bg-active: color-mix(in srgb, var(--studio-accent) 17%, transparent);
+  --bg-elevated: color-mix(in srgb, var(--studio-paper) 92%, var(--bg-main));
+  color: var(--studio-ink);
+}
+
+.studio-members .studio-member-search {
+  flex: none;
+  margin: 10px 14px 2px;
+}
+
+.studio-members .studio-member-empty {
+  margin: 24px 12px;
+  text-align: center;
+  color: var(--studio-muted);
+  font-size: var(--text-sm);
+}
+
+.studio-members .member-summary {
+  margin-inline: 14px;
+  padding: 8px 0 0;
+}
+
+.studio-members .member-summary .member-section {
+  color: var(--studio-accent);
+}
+
+.studio-members .member-section > span {
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-members .member-list {
+  overscroll-behavior: contain;
+}
+
+.studio-members .member-list :is(.member-section, .offline-label) {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 12px 6px 5px;
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-members .member-list :is(.member-section, .offline-label)::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  margin-left: 10px;
+  background: var(--studio-line);
+}
+
+.studio-members .member:not(.muted) {
+  min-height: 48px;
+}
+
+.studio-members .member .avatar {
+  width: 30px;
+  height: 30px;
+}
+
+.studio-members .member.has-task .avatar {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--studio-accent) 24%, transparent);
+}
+
+.studio-members .member-invite {
+  gap: 6px;
+  margin-inline: 12px;
+  padding-top: 10px;
+}
+
+.studio-members .member-invite-action {
+  color: var(--studio-accent);
+  background: var(--bg-hover);
+}
+
+.studio-members .member-invite-action > .icon {
+  color: inherit;
+}
+
+.studio-members .member-invite-action:hover {
+  background: var(--bg-active);
+}
+
+/* 在办和待查看的成员显示同款小工位，原有图标缩成角标。 */
+.studio-members .member .avatar:has(.studio-portrait) {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  background: var(--bg-hover);
+}
+.studio-portrait {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background-repeat: no-repeat;
+  background-size: 600% 800%;
+}
+.studio-portrait + * {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 16px;
+  height: 16px;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--studio-paper);
+}

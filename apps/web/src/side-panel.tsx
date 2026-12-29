@@ -46,9 +46,14 @@ import { Button, IconButton } from "./button";
 import type { DockedPreview } from "./room-side-state";
 import { useLongPress } from "./long-press";
 import { Pressable } from "./pressable";
+import { useStudioMembers, DeskPortrait, type StudioDesks } from "./agent-room-members";
+import "./styles/agent-room-members.css";
 
 /** 右侧栏：成员、进展、定时三个标签页，或停靠在这里的文件预览 */
 export function SidePanel({
+  studio = false,
+  desks,
+  openDesk,
   roomWorkspace,
   roomWorkspaceKnown,
   accessNow,
@@ -107,6 +112,9 @@ export function SidePanel({
   todoCount = 0,
   openProgressOverview,
 }: {
+  studio?: boolean;
+  desks?: StudioDesks | undefined;
+  openDesk?: (id: string) => boolean;
   todoPanel?: ReactNode;
   todoCount?: number;
   /** 「进展」顶上的「所有房间」：打开「进展」看板大面板、从全部房间看起；只能看一个房间时不给 */
@@ -222,8 +230,10 @@ export function SidePanel({
   const progressHint = progressCount ? t("需要你处理 {0} 件", { 0: progressCount }) : t("进展");
   const reconnectHint = (participant: Participant) =>
     offlineReconnectHint(participant, { isOwner, local, localAgentNames, isRemovedMember });
+  const studioMembers = studio && sidePanelTab === "members" && !(previewDocked && dockedPreview);
+  const roster = useStudioMembers(studioMembers ? currentRoomId : undefined, online, offline);
   // 只按状态分组，组内沿用成员顺序，不随计时和进度更新重排。
-  const rows = online
+  const rows = roster.online
     .map((participant) => {
       const task =
         participant.type === "agent" ? agentTaskSummary(participant.username) : undefined;
@@ -238,17 +248,17 @@ export function SidePanel({
   const activeCount = rows.filter(({ rank }) => rank < 2).length;
   const hasDetails =
     activeCount > 0 ||
-    online.some((participant) => participant.type === "agent" && !participant.access);
+    roster.online.some((participant) => participant.type === "agent" && !participant.access);
   const offlineGroups = [
     {
       label: "离线 · {0}",
-      members: offline.filter((participant) => !isRemovedMember(participant)),
+      members: roster.offline.filter((participant) => !isRemovedMember(participant)),
     },
-    { label: "已移除 · {0}", members: offline.filter(isRemovedMember) },
+    { label: "已移除 · {0}", members: roster.offline.filter(isRemovedMember) },
   ];
   return (
     <aside
-      className={`members-panel panel ${mobilePanel === "members" ? "mobile-open" : ""}`}
+      className={`members-panel panel ${mobilePanel === "members" ? "mobile-open" : ""}${studioMembers ? " studio-members" : ""}`}
       aria-label={t("成员列表")}
     >
       {previewDocked && dockedPreview ? (
@@ -429,6 +439,7 @@ export function SidePanel({
             </div>
           ) : (
             <>
+              {roster.search}
               {rows.length > 0 && (
                 <div className="member-summary">
                   <h3 className="member-section">
@@ -451,11 +462,13 @@ export function SidePanel({
               )}
               <div
                 className="member-list"
+                ref={roster.list}
                 data-details={showDetails || undefined}
                 role="tabpanel"
                 id="side-panel-members"
                 aria-labelledby="side-tab-members"
               >
+                {roster.empty}
                 {rows.map(({ participant, task, busyFallback, rank }, index) => {
                   const active = rank < 2;
                   const model =
@@ -471,7 +484,13 @@ export function SidePanel({
                   const isAgent = participant.type === "agent";
                   const latestSeq =
                     isAgent && !task ? latestAgentMessageSeq(participant.username) : undefined;
+                  const deskRow =
+                    studioMembers && isAgent ? desks?.rows.get(participant.id) : undefined;
                   const activate = () => {
+                    if (deskRow !== undefined && openDesk?.(participant.id)) {
+                      closeMobilePanel(false);
+                      return;
+                    }
                     // 人类成员点按仍会 @ 并聚焦输入框；Agent 点按跳到在办任务或最近一条消息，抽屉关闭后焦点还给触发按钮。
                     closeMobilePanel(isAgent && mobilePanel === "members");
                     if (task) openAgentTask(participant.username);
@@ -482,7 +501,7 @@ export function SidePanel({
                     <Fragment key={participant.id}>
                       {activeCount > 0 && index === activeCount && (
                         <h3 className="member-section">
-                          {t("其他在线成员")} <span>{online.length - activeCount}</span>
+                          {t("其他在线成员")} <span>{rows.length - activeCount}</span>
                         </h3>
                       )}
                       <div
@@ -495,11 +514,13 @@ export function SidePanel({
                           Agent 悬停提示点击会跳到当前任务或最近一条消息，读屏聚焦时作为描述念出 */}
                         <Tooltip
                           content={
-                            task
-                              ? memberTaskHint(task)
-                              : isAgent
-                                ? memberLatestMessageHint(latestSeq)
-                                : undefined
+                            deskRow !== undefined
+                              ? t("查看 {0} 的输出", { 0: participant.username })
+                              : task
+                                ? memberTaskHint(task)
+                                : isAgent
+                                  ? memberLatestMessageHint(latestSeq)
+                                  : undefined
                           }
                         >
                           <div
@@ -523,6 +544,9 @@ export function SidePanel({
                               }
                               aria-hidden="true"
                             >
+                              {deskRow !== undefined && desks?.atlas && (
+                                <DeskPortrait atlas={desks.atlas} row={deskRow} />
+                              )}
                               <AvatarGlyph
                                 type={participant.type}
                                 name={participant.username}

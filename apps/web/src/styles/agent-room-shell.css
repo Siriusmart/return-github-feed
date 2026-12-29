@@ -1,0 +1,162 @@
+/* 工作室把两列常驻面板换成临时抽屉，保留用户原来的对话布局。 */
+.app-shell:has(.chat-panel[data-studio]) {
+  --studio-paper: #fff9ee;
+  --studio-ink: #493020;
+  --studio-muted: #795c43;
+  --studio-accent: #995208;
+  --studio-line: #84522e33;
+  --studio-chrome: #f9f4ea;
+  --studio-elevation: 0 9px 24px #6342221a, 0 2px 4px #57320b0a;
+}
+
+:root[data-theme="dark"] .app-shell:has(.chat-panel[data-studio]) {
+  --studio-paper: #2c2938;
+  --studio-ink: #ffedcf;
+  --studio-muted: #d6c6bc;
+  --studio-accent: #ffd083;
+  --studio-line: #ffe4bb33;
+  --studio-chrome: #191d2d;
+  --studio-elevation: 0 9px 28px #0808184d;
+}
+
+.workspace:has(.chat-panel[data-studio]),
+.workspace > .remote-native-room:has(> .chat-panel[data-studio]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.workspace > .remote-native-room:has(> .chat-panel[data-studio]) {
+  left: 0;
+  z-index: auto;
+}
+
+.chat-panel[data-studio] .chat-header,
+.app-shell:has(.chat-panel[data-studio]) :is(.rooms-panel, .members-panel, .status-bar),
+.studio-rail {
+  --text: var(--studio-ink);
+  --text-secondary: var(--studio-muted);
+  --text-tertiary: var(--studio-muted);
+  --border-light: var(--studio-line);
+  --bg-hover: color-mix(in srgb, var(--studio-accent) 10%, transparent);
+  --bg-active: color-mix(in srgb, var(--studio-accent) 16%, transparent);
+  color: var(--studio-ink);
+  background: var(--studio-chrome);
+}
+
+.chat-panel[data-studio] .chat-header {
+  border-color: var(--studio-line);
+}
+:root[data-titlebar="mac"] .workspace .chat-panel[data-studio] .chat-header {
+  padding-left: max(12px, var(--titlebar-inset-left));
+}
+:root[data-titlebar="overlay"] .workspace .chat-panel[data-studio] .chat-header {
+  padding-right: calc(12px + var(--titlebar-inset-right));
+}
+.chat-panel[data-studio] .header-button.desktop-only {
+  display: none;
+}
+.chat-panel[data-studio] .members-drawer-toggle {
+  display: inline-flex;
+}
+.studio-roster-label {
+  display: none;
+}
+@container chat-header (min-width: 660px) {
+  .studio-roster-label {
+    display: inline;
+  }
+  .chat-panel[data-studio] .members-drawer-toggle {
+    padding: 0 13px;
+    color: var(--studio-accent);
+    border: 1px solid var(--studio-line);
+    border-radius: 20px;
+    background: var(--studio-paper);
+  }
+  .chat-panel[data-studio] .members-drawer-toggle:hover {
+    background: var(--bg-active);
+  }
+}
+
+.app-shell:has(.chat-panel[data-studio]) > .panel-scrim {
+  display: block;
+  background: #16122238;
+}
+.app-shell:has(.chat-panel[data-studio]) .workspace :is(.members-panel, .rooms-panel) {
+  position: fixed;
+  display: none;
+  z-index: 50;
+  inset-block: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-bottom));
+  width: min(340px, calc(100vw - 16px));
+  border: 1px solid var(--studio-line);
+  background: var(--studio-paper);
+  --bg-sidebar: var(--studio-paper);
+  border-radius: 18px;
+  box-shadow: var(--shadow-dialog);
+  overscroll-behavior: contain;
+  overflow: hidden;
+}
+.app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open {
+  left: 8px;
+  display: flex;
+  animation: drawer-left 180ms var(--ease-out);
+}
+.app-shell:has(.chat-panel[data-studio]) .members-panel.mobile-open {
+  right: 8px;
+  display: flex;
+  animation: drawer-right 180ms var(--ease-out);
+}
+.workspace:has(.chat-panel[data-studio]) :is(.rooms-panel, .members-panel) .panel-resizer {
+  display: none;
+}
+.workspace:has(.chat-panel[data-studio]) :is(.rooms-panel, .members-panel) .btn.panel-close {
+  display: inline-flex;
+}
+
+.studio-rail {
+  display: none;
+}
+@media (min-width: 1101px) and (min-height: 580px) {
+  .studio-rail {
+    display: flex;
+    position: fixed;
+    top: 50%;
+    transform: translateY(-50%);
+    left: 16px;
+    z-index: 3;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px;
+    background: var(--studio-paper);
+    border: 1px solid var(--studio-line);
+    border-radius: 24px;
+    box-shadow: var(--studio-elevation);
+  }
+  .studio-rail .btn {
+    position: relative;
+  }
+  .studio-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    background: var(--studio-accent);
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+  .studio-rail ~ .chat-panel[data-studio] .office-floor {
+    margin-inline: 76px;
+  }
+}
+
+.chat-panel[data-studio] .hive-logo.compact {
+  color: var(--studio-accent);
+}
+.workspace:has(.chat-panel[data-studio]) .side-tabs {
+  background: var(--bg-hover);
+}
+.workspace:has(.chat-panel[data-studio]) .side-tabs::before {
+  background: var(--bg-active);
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-shell:has(.chat-panel[data-studio]) .workspace .mobile-open {
+    animation: none;
+  }
+}

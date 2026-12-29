@@ -88,6 +88,12 @@ function terminal(c: CanvasRenderingContext2D, tick: number, symbol: string, mir
 const cycle = [0, 1, 2, 1, 0, 5, 4, 5];
 const talking = [0, 1, 2, 1, 0, 4, 0, 4];
 const listening = [1, 2, 3, 2, 1, 5, 4, 5];
+export function deskSeed(name: string) {
+  let value = 0;
+  for (const ch of name) value = (value * 31 + ch.charCodeAt(0)) >>> 0;
+  return value;
+}
+
 export function drawSeat(
   c: CanvasRenderingContext2D,
   atlas: HTMLImageElement | undefined,
@@ -109,8 +115,7 @@ export function drawSeat(
   },
 ) {
   if (!atlas) return;
-  let seed = 0;
-  for (const ch of name) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const seed = deskSeed(name);
   // 图集第六行第一格是盖毯睡觉，剩余五格留给圆桌近侧朝向桌心的听众。
   const facingAway = nearSide && !speaker;
   const rows = {

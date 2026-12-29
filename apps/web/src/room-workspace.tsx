@@ -1,4 +1,6 @@
 import { sessionReadKey } from "@superhive/protocol";
+import "./styles/agent-room-shell.css";
+import type { StudioDesks } from "./agent-room-members";
 import { RoomCache, type RoomScrollPosition } from "./room-cache";
 import { SessionSummary, SessionTitle } from "./room-sessions";
 import {
@@ -193,7 +195,11 @@ export function useRoomWorkspace({
     changeWhiteboardArchive,
   } = room;
   const sessionId = sessionNav?.id;
-  const [roomView, setRoomView] = useState<{ key: string; chatHeight: number }>();
+  const [roomView, setRoomView] = useState<{
+    key: string;
+    chatHeight: number;
+    chatWidth: number;
+  }>();
   const viewKey = sessionReadKey(sourceRoomKey, sessionId);
   const roomViewOpen = active && roomView?.key === viewKey;
   if (roomView !== undefined && !roomViewOpen) setRoomView(undefined);
@@ -248,14 +254,32 @@ export function useRoomWorkspace({
   );
   /* 右侧栏按房间记住：当前标签页、停靠的文件预览，切回来照旧（见 room-side-state） */
   const roomSide = useRoomSide(username, sourceRoomKey);
-  const [progressPage, setProgressPage] = useState<ProgressPage>("summary");
+  // 工作室用临时抽屉，不覆盖普通聊天记住的标签、文件预览和折叠偏好。
+  const [studioTab, setStudioTab] = useState<SidePanelTab>("members");
+  const studioProgress = useState<ProgressPage>("summary");
+  const chatProgress = useState<ProgressPage>("summary");
+  const [progressPage, setProgressPage] = roomViewOpen ? studioProgress : chatProgress;
+  const studioOpen = useRef(roomViewOpen);
+  studioOpen.current = roomViewOpen;
+  const activeSideTab = roomViewOpen ? studioTab : roomSide.tab;
+  const [, setStudioProgress] = studioProgress;
+  const [, setChatProgress] = chatProgress;
+  useEffect(() => {
+    if (!roomViewOpen) return;
+    return () => closeMobilePanel(false);
+  }, [roomViewOpen, closeMobilePanel]);
   const setTab = roomSide.setTab;
   const setSidePanelTab = useCallback(
     (tab: SetStateAction<SidePanelTab>) => {
-      setProgressPage("summary");
-      setTab(tab);
+      if (studioOpen.current) {
+        setStudioProgress("summary");
+        setStudioTab(tab);
+      } else {
+        setChatProgress("summary");
+        setTab(tab);
+      }
     },
-    [setTab],
+    [setTab, setStudioProgress, setChatProgress],
   );
   const setDockedPreview = roomSide.setPreview;
   /** 有新附件或撤回时加一，产物面板和入口角标据此刷新 */
@@ -493,25 +517,30 @@ export function useRoomWorkspace({
   const pluginsRef = useRef(plugins);
   pluginsRef.current = plugins;
   const { pinned, rest } = pluginLayout(plugins);
-  const [activePluginPanel, setActivePluginPanel] = useState<PluginPanelKey>();
+  const chatPlugin = useState<PluginPanelKey>();
+  const studioPlugin = useState<PluginPanelKey>();
+  const [activePluginPanel, setActivePluginPanel] = roomViewOpen ? studioPlugin : chatPlugin;
+  const [, setStudioPlugin] = studioPlugin;
+  const [, setChatPlugin] = chatPlugin;
   const [pluginCommand, setPluginCommand] = useState<PluginCommandDispatch>();
   const pluginCommandNonce = useRef(0);
   // 插件被撤销（或这个房间还没加载出插件）：「插件」标签页跟着消失，先显示成员，记下的选择不动
   const sidePanelTab: SidePanelTab =
-    roomSide.tab === "pinned" && !pinned
+    activeSideTab === "pinned" && !pinned
       ? "members"
-      : roomSide.tab === "plugins" && !rest.length
+      : activeSideTab === "plugins" && !rest.length
         ? pinned
           ? "pinned"
           : "members"
-        : roomSide.tab;
+        : activeSideTab;
   /** 输入框里的 /命令：认出是插件声明的就交给它的面板，不当消息发出去 */
   const interceptPluginCommand = useCallback((content: string) => {
     const match = matchPluginCommand(content, pluginsRef.current);
     if (!match) return false;
     const key = pluginPanelKey(match.plugin.id, match.panel);
     const nonce = ++pluginCommandNonce.current;
-    setActivePluginPanel(key);
+    if (studioOpen.current) setStudioPlugin(key);
+    else setChatPlugin(key);
     setPluginCommand({
       key,
       name: match.name,
@@ -522,8 +551,9 @@ export function useRoomWorkspace({
         setPluginCommand((current) => (current?.nonce === nonce ? undefined : current)),
     });
     setSidePanelTab(pluginLayout(pluginsRef.current).pinned?.key === key ? "pinned" : "plugins");
-    setMembersCollapsed(false);
-    if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
+    if (!studioOpen.current) setMembersCollapsed(false);
+    if (studioOpen.current || window.matchMedia?.("(max-width: 1100px)").matches)
+      setMobilePanel("members");
     return true;
   }, []);
   // 自己发的消息先显示在列表末尾，等 Server 确认后换成正式消息
@@ -648,7 +678,7 @@ export function useRoomWorkspace({
     [],
   );
   const closeDockedPreview = useCallback(() => setDockedPreview(undefined), []);
-  const previewDocked = Boolean(dockedPreview && !dockedPreview.popped);
+  const previewDocked = !roomViewOpen && Boolean(dockedPreview && !dockedPreview.popped);
   // 停靠的文件出了新版本：同一个人在本房间后来又发了同名文件，取最新那份
   const dockedNewerVersion = useMemo(() => {
     if (!dockedPreview) return undefined;
@@ -718,9 +748,13 @@ export function useRoomWorkspace({
       if (currentRoomIdRef.current === message.roomId) {
         setSidePanelTab("whiteboard");
         setRecordTodoEpoch((epoch) => epoch + 1);
-        setProgressPage("todos");
-        setMembersCollapsed(false);
-        setMobilePanel("members");
+        if (studioOpen.current) setStudioProgress("todos");
+        else {
+          setChatProgress("todos");
+          setMembersCollapsed(false);
+        }
+        if (studioOpen.current || window.matchMedia?.("(max-width: 1100px)").matches)
+          setMobilePanel("members");
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -936,16 +970,20 @@ export function useRoomWorkspace({
     sourceRoomKey,
     AgentRoom,
     roomViewOpen,
-    // 隐藏输入框上方的忙碌名单时保留原阅读高度，否则浏览器会把接近底部的正文吸到底。
+    // 工作室会收起两侧栏和忙碌名单。保持原阅读宽高，避免重新换行或吸到底部。
+    coveredWidth: roomViewOpen ? roomView.chatWidth : undefined,
     coveredHeight: roomViewOpen ? roomView.chatHeight : undefined,
     setRoomViewOpen: (open: boolean) => {
+      if (open) closeMobilePanel(false);
       // 阅读历史时也固定首条消息，避免在房间里收信后上方的消息被滑动窗口裁掉。
       if (open && !nearBottomRef.current) messageWindow.holdWindow();
+      const rect = open ? scroll.messageListRef.current?.getBoundingClientRect() : undefined;
       setRoomView(
         open
           ? {
               key: viewKey,
-              chatHeight: scroll.messageListRef.current?.getBoundingClientRect().height ?? 0,
+              chatHeight: rect?.height ?? 0,
+              chatWidth: rect?.width ?? 0,
             }
           : undefined,
       );
@@ -1304,6 +1342,9 @@ export function RoomWorkspace({
   } = workspace;
   const { appendMention } = composer;
   const { roomViewOpen, setRoomViewOpen, AgentRoom } = workspace;
+  const studioRosterOpen = roomViewOpen && mobilePanel === "members" && sidePanelTab === "members";
+  const [studioDesks, setStudioDesks] = useState<StudioDesks>();
+  const openDeskRef = useRef<((id: string) => boolean) | null>(null);
   const { extendAgentBudget, removeWhiteboardEntry, startNewTopic } = actions;
   const { locateProgress } = jump;
   const online = participants.filter((participant) => participant.status !== "offline");
@@ -1376,6 +1417,7 @@ export function RoomWorkspace({
     <>
       <section
         className="chat-panel panel"
+        data-studio={roomViewOpen ? "" : undefined}
         // 别人的房间叠在本机房间上面：跳到正文的链接、焦点还认本机那一块
         {...(remote ? { "data-source": "remote" } : { id: "main-content" })}
         tabIndex={-1}
@@ -1395,7 +1437,10 @@ export function RoomWorkspace({
           setRoomsCollapsed={setRoomsCollapsed}
           hostRooms={hostRooms}
           mobilePanel={mobilePanel}
-          openMobilePanel={openMobilePanel}
+          openMobilePanel={(panel, trigger) => {
+            if (roomViewOpen && panel === "members") setSidePanelTab("members");
+            openMobilePanel(panel, trigger);
+          }}
           currentRoomName={currentRoomName}
           online={online}
           messages={messages}
@@ -1479,6 +1524,7 @@ export function RoomWorkspace({
             <div className={roomViewOpen ? "chat-views in-room" : "chat-views"}>
               <MessageList
                 coveredHeight={workspace.coveredHeight}
+                coveredWidth={workspace.coveredWidth}
                 scroll={scroll}
                 win={messageWindow}
                 earlier={earlierMessages}
@@ -1555,13 +1601,12 @@ export function RoomWorkspace({
                       epoch: artifactsEpoch,
                     }}
                     memberActions={studioActions}
+                    onDesks={studioRosterOpen ? setStudioDesks : undefined}
+                    openDeskRef={openDeskRef}
                     onBoard={(page, trigger) => {
-                      closeDockedPreview();
                       setSidePanelTab("whiteboard");
                       setProgressPage(page);
-                      if (window.matchMedia?.("(max-width: 1100px)").matches)
-                        openMobilePanel("members", trigger);
-                      else setMembersCollapsed(false);
+                      openMobilePanel("members", trigger);
                     }}
                     sessionId={sessionNav?.id}
                     participants={participants}
@@ -1712,6 +1757,9 @@ export function RoomWorkspace({
       )}
 
       <SidePanel
+        studio={studioRosterOpen}
+        desks={studioRosterOpen ? studioDesks : undefined}
+        openDesk={(id) => openDeskRef.current?.(id) ?? false}
         readOnly={readOnly}
         viewerId={todoProps.viewerId}
         openProgressOverview={openProgressOverview}

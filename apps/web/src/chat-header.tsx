@@ -27,7 +27,7 @@ import {
   type SettingsTab,
 } from "./app-storage";
 import { animateLayout } from "./ui-utils";
-import { Icon } from "./app-icons";
+import { HiveLogo, Icon } from "./app-icons";
 import { keepAwakeSummary } from "./host-settings";
 import type { ShareSelection } from "./share-bar";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./context-menu";
@@ -129,7 +129,12 @@ export function ChatHeader({
   // 菜单开着时按「更多」：菜单先因为点了外面自己关掉，这次点击不能再把它打开
   const moreWasOpen = useRef(false);
   const sidebarCollapsed = hostRooms ? hostRooms.collapsed : roomsCollapsed;
-  const roomsLabel = sidebarCollapsed ? t("显示房间列表") : t("隐藏房间列表");
+  const studioRooms = roomView?.open && !hostRooms;
+  const roomsLabel = studioRooms
+    ? t("打开房间列表")
+    : sidebarCollapsed
+      ? t("显示房间列表")
+      : t("隐藏房间列表");
   const rightPanelLabel = previewDocked
     ? t("收起右侧栏")
     : membersCollapsed
@@ -168,19 +173,22 @@ export function ChatHeader({
         <Pressable
           className={`header-button rooms-toggle ${hostRooms ? "host-rooms" : ""}`}
           aria-label={roomsLabel}
-          aria-pressed={!sidebarCollapsed}
-          onClick={() =>
-            hostRooms
-              ? hostRooms.toggle()
-              : animateLayout(() =>
-                  setRoomsCollapsed((current) => {
-                    localStorage.setItem(storedRoomsCollapsedKey, String(!current));
-                    return !current;
-                  }),
-                )
+          aria-pressed={studioRooms ? undefined : !sidebarCollapsed}
+          aria-expanded={studioRooms ? mobilePanel === "rooms" : undefined}
+          onClick={(event) =>
+            studioRooms
+              ? openMobilePanel("rooms", event.currentTarget)
+              : hostRooms
+                ? hostRooms.toggle()
+                : animateLayout(() =>
+                    setRoomsCollapsed((current) => {
+                      localStorage.setItem(storedRoomsCollapsedKey, String(!current));
+                      return !current;
+                    }),
+                  )
           }
         >
-          <Icon name="panel-left" size={17} />
+          {studioRooms ? <HiveLogo compact /> : <Icon name="panel-left" size={17} />}
         </Pressable>
       </Tooltip>
       {!hostRooms && (
@@ -190,7 +198,7 @@ export function ChatHeader({
           aria-expanded={mobilePanel === "rooms"}
           onClick={(event) => openMobilePanel("rooms", event.currentTarget)}
         >
-          <Icon name="hash" size={17} />
+          {studioRooms ? <HiveLogo compact /> : <Icon name="hash" size={17} />}
         </Pressable>
       )}
       <div className="chat-title">
@@ -437,6 +445,7 @@ export function ChatHeader({
             onClick={(event) => openMobilePanel("members", event.currentTarget)}
           >
             <Icon name="users" size={17} />
+            {roomView?.open && <span className="studio-roster-label">{t("成员")}</span>}
           </Pressable>
         </Tooltip>
         <Tooltip content={rightPanelLabel}>

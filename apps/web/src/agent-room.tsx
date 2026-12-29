@@ -7,6 +7,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -17,7 +18,8 @@ import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
 import { useRoomZoom } from "./agent-room-gestures";
-import { drawSeat, drawTable } from "./agent-room-art";
+import { deskSeed, drawSeat, drawTable } from "./agent-room-art";
+import type { StudioDesks } from "./agent-room-members";
 import { Icon } from "./app-icons";
 import { AvatarGlyph } from "./avatar";
 import { AppDialog } from "./app-dialog";
@@ -73,6 +75,8 @@ type RoomProps = RoomSceneData & {
   memberActions?: (member: Seat["agent"]) => ContextMenuItem[];
   activityScope?: string;
   activityHistory?: ActivityHistory;
+  onDesks?: ((desks?: StudioDesks) => void) | undefined;
+  openDeskRef?: RefObject<((id: string) => boolean) | null>;
   onBoard?: OpenBoard;
   traces?: ReadonlyMap<string, TraceStep[]>;
   onLocateMessage?: (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => void;
@@ -1061,6 +1065,30 @@ export default function AgentRoom(props: RoomProps) {
     openResult(item);
     setOutputLeft(rect.left + rect.width / 2 > window.innerWidth / 2);
   };
+  // 只在成员抽屉展开时同步可见工位。任务步骤或秒表变化不重建成员列表。
+  const { onDesks } = props;
+  const deskRows =
+    onDesks &&
+    JSON.stringify(
+      [...seats, ...held.values()]
+        .filter(matches)
+        .map(({ agent }) => [agent.id, choices.get(agent.id) ?? deskSeed(agent.username) % 3]),
+    );
+  const atlas = scene?.atlas.src;
+  useLayoutEffect(() => {
+    if (!onDesks || !deskRows) return;
+    onDesks({ atlas, rows: new Map(JSON.parse(deskRows)) });
+    return () => onDesks(undefined);
+  }, [onDesks, deskRows, atlas]);
+  useImperativeHandle(props.openDeskRef, () => (agent) => {
+    const screen = Array.from(
+      floor.current?.querySelectorAll<HTMLButtonElement>(".office-screen") ?? [],
+    ).find((el) => el.dataset.agentId === agent);
+    if (!screen) return false;
+    if (held.has(agent)) inspectResult(agent, true, screen);
+    else inspect(agent, true, screen);
+    return true;
+  });
   const station = ({ seat, spot: [x, bottom, size], mirror, nearSide }: PlacedSeat) => (
     <Station
       key={seat.agent.id}
