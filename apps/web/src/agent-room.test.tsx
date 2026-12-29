@@ -9,6 +9,7 @@ import type { ActivityHistory } from "./agent-room-history";
 import { floorPlan } from "./agent-room-layout";
 import { roomScene, type RoomSceneData } from "./agent-room-state";
 import { mergeTraceSteps } from "./live-trace";
+import { SheetPanel } from "./sheet-panel";
 
 vi.mock("./agent-room-art", () => ({ drawSeat: vi.fn(), drawTable: vi.fn() }));
 // Vitest 默认清空 CSS，用一条布局规则检查样式随模块一起挂载、卸载。
@@ -1466,6 +1467,168 @@ describe("3D 房间操作与绘制", () => {
       view.unmount();
     } finally {
       cover.remove();
+      vi.mocked(drawSeat).mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it("全屏大面板和窄屏大面板盖住时停画，还原为侧边抽屉或关闭后恢复，切远程房间时仅隐藏本机背景 3D", async () => {
+    const listeners = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(
+          public notify: (
+            entries: { target: Element; isIntersecting: boolean; boundingClientRect: DOMRect }[],
+          ) => void,
+        ) {}
+        observe(target: Element) {
+          listeners.set(target, (visible) =>
+            this.notify([
+              {
+                target,
+                isIntersecting: visible,
+                boundingClientRect: target.getBoundingClientRect(),
+              },
+            ]),
+          );
+        }
+        unobserve(target: Element) {
+          listeners.delete(target);
+        }
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      scale: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    const draws: number[] = [];
+    vi.mocked(drawSeat).mockImplementation(() => (time) => draws.push(time));
+    const originalWidth = window.innerWidth;
+    const setWidth = (width: number) => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+      window.dispatchEvent(new Event("resize"));
+    };
+    setWidth(1440);
+    localStorage.clear();
+    vi.useFakeTimers();
+    const callbacks = { onMessage: vi.fn(), onTask: vi.fn() };
+    try {
+      const show = (visible: boolean) => listeners.forEach((notify) => notify(visible));
+      const step = () => {
+        const before = draws.length;
+        vi.advanceTimersByTime(120);
+        return draws.length - before;
+      };
+
+      // 1. 真实 SheetPanel：默认全屏铺满时停画；还原为侧边抽屉后恢复；切回全屏再停；窄屏下抽屉同样铺满停画。
+      const sheetView = render(
+        <div className="workspace">
+          <div className="chat-panel">
+            <AgentRoom {...data([job("Bot")])} {...callbacks} />
+          </div>
+          <SheetPanel
+            storageKey="test-studio-cover"
+            icon={<span />}
+            title="产物"
+            closeLabel="关闭产物"
+            onClose={vi.fn()}
+          >
+            <div>内容</div>
+          </SheetPanel>
+        </div>,
+      );
+      show(true);
+      expect(step()).toBe(0);
+      const sheet = sheetView.container.querySelector(".sheet-panel")!;
+      expect(sheet.hasAttribute("data-maximized")).toBe(true);
+
+      // 还原为侧边面板（宽屏）：左侧 3D 露出，恢复动画。
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "还原为侧边面板" }));
+      });
+      expect(sheet.hasAttribute("data-maximized")).toBe(false);
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+
+      // 宽屏抽屉收窄到 <= 900px（CSS 铺满 100vw）：立即停画，拉宽回 1440px 后恢复。
+      await act(async () => setWidth(860));
+      expect(step()).toBe(0);
+      await act(async () => setWidth(1440));
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+
+      // 再次点击「占满整个窗口」：立即停画。
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "占满整个窗口" }));
+      });
+      expect(sheet.hasAttribute("data-maximized")).toBe(true);
+      expect(step()).toBe(0);
+
+      // 卸载 SheetPanel 后恢复动画。
+      await act(async () => {
+        sheetView.rerender(
+          <div className="workspace">
+            <div className="chat-panel">
+              <AgentRoom {...data([job("Bot")])} {...callbacks} />
+            </div>
+          </div>,
+        );
+      });
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+
+      // 2. 纯 class 切换 .sheet-panel.maximized 同样停画与恢复。
+      const plainSheet = document.createElement("aside");
+      plainSheet.className = "sheet-panel";
+      await act(async () => document.body.append(plainSheet));
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      await act(async () => plainSheet.classList.add("maximized"));
+      expect(step()).toBe(0);
+      await act(async () => plainSheet.classList.remove("maximized"));
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      await act(async () => plainSheet.remove());
+
+      // 3. 切远程房间：本机 workspace 挂 remote-shown / remote-native-shown 时停画，切回恢复。
+      const workspace = sheetView.container.querySelector(".workspace")!;
+      await act(async () => workspace.classList.add("remote-shown"));
+      expect(step()).toBe(0);
+      await act(async () => workspace.classList.remove("remote-shown"));
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+
+      await act(async () => workspace.classList.add("remote-native-shown"));
+      expect(step()).toBe(0);
+      await act(async () => workspace.classList.remove("remote-native-shown"));
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      sheetView.unmount();
+
+      // 4. 原生远程房间自己的前景 3D 不受 remote-native-shown 影响，但被 remote-shown 盖住时停画。
+      const remoteView = render(
+        <div className="workspace remote-native-shown">
+          <div className="remote-native-room">
+            <div className="chat-panel">
+              <AgentRoom {...data([job("Bot")])} {...callbacks} />
+            </div>
+          </div>
+        </div>,
+      );
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      const remoteWorkspace = remoteView.container.querySelector(".workspace")!;
+      await act(async () => remoteWorkspace.classList.add("remote-shown"));
+      expect(step()).toBe(0);
+      await act(async () => remoteWorkspace.classList.remove("remote-shown"));
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      remoteView.unmount();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+      localStorage.clear();
       vi.mocked(drawSeat).mockReset();
       vi.useRealTimers();
     }

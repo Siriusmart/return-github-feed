@@ -176,16 +176,44 @@ function useScenery(dark: boolean, large: boolean, initialActors: PreparedActors
   return { scene, failed, retry: () => retry((n) => n + 1) };
 }
 
-// 搜索、设置和侧栏的遮罩位于房间外。只在弹层进出时重查，避免每条消息都遍历整个页面。
-const coverSelector = MODAL_SELECTOR + ", .panel-scrim, .chat-main[inert]";
+// 搜索、设置、侧栏、全屏大面板和远程房间遮挡位于房间外。只在弹层进出或对应节点切状态时重查，避免每条消息都遍历整个页面。
+const coverSelector =
+  MODAL_SELECTOR +
+  ", .panel-scrim, .chat-main[inert], .sheet-panel.maximized, .sheet-panel[data-maximized]";
+const coverWatchSelector = coverSelector + ", .sheet-panel";
+const SHEET_FULLSCREEN_MAX_WIDTH = 900;
+
 function containsCover(nodes: NodeList) {
   return Array.from(nodes).some(
     (node) =>
-      node instanceof Element && (node.matches(coverSelector) || node.querySelector(coverSelector)),
+      node instanceof Element &&
+      (node.matches(coverWatchSelector) || node.querySelector(coverWatchSelector) !== null),
   );
 }
 
-function useRoomLighting(covered: boolean) {
+function isRoomCovered(room: HTMLElement | null) {
+  if (document.querySelector(coverSelector) !== null) return true;
+  // sheet-panel.css 在 900px 及以下将大面板铺满 100vw，即使未点全屏也会盖住整个房间。
+  if (
+    window.innerWidth > 0 &&
+    window.innerWidth <= SHEET_FULLSCREEN_MAX_WIDTH &&
+    document.querySelector(".sheet-panel") !== null
+  ) {
+    return true;
+  }
+  const workspace = room?.closest(".workspace");
+  if (
+    workspace &&
+    (workspace.classList.contains("remote-shown") ||
+      (workspace.classList.contains("remote-native-shown") &&
+        !room?.closest(".remote-native-room")))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function useRoomLighting(covered: boolean, roomRef: RefObject<HTMLElement | null>) {
   const [observe] = useState(createArtObserver);
   const [masked, setMasked] = useState(false);
   const [density, setDensity] = useState(window.devicePixelRatio);
@@ -195,27 +223,47 @@ function useRoomLighting(covered: boolean) {
   const [hidden, setHidden] = useState(document.hidden);
   useLayoutEffect(() => {
     if (covered || hidden || !motion) return;
-    const refresh = () => setMasked(document.querySelector(coverSelector) !== null);
+    const refresh = () => setMasked(isRoomCovered(roomRef.current));
+    const classTargets = new MutationObserver(refresh);
+    const syncClassTargets = () => {
+      classTargets.disconnect();
+      const workspace = roomRef.current?.closest(".workspace");
+      if (workspace) {
+        classTargets.observe(workspace, { attributes: true, attributeFilter: ["class"] });
+      }
+      for (const sheet of document.querySelectorAll(".sheet-panel")) {
+        classTargets.observe(sheet, { attributes: true, attributeFilter: ["class"] });
+      }
+    };
     const covers = new MutationObserver((changes) => {
-      if (
-        changes.some(
-          (change) =>
-            change.type === "attributes" ||
-            containsCover(change.addedNodes) ||
-            containsCover(change.removedNodes),
-        )
-      )
-        refresh();
+      let childChanged = false;
+      let shouldRefresh = false;
+      for (const change of changes) {
+        if (change.type === "attributes") {
+          shouldRefresh = true;
+        } else if (containsCover(change.addedNodes) || containsCover(change.removedNodes)) {
+          childChanged = true;
+          shouldRefresh = true;
+        }
+      }
+      if (childChanged) syncClassTargets();
+      if (shouldRefresh) refresh();
     });
     covers.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["open", "aria-modal", "inert"],
+      attributeFilter: ["open", "aria-modal", "inert", "data-maximized"],
     });
+    syncClassTargets();
     refresh();
-    return () => covers.disconnect();
-  }, [covered, hidden, motion]);
+    window.addEventListener("resize", refresh);
+    return () => {
+      covers.disconnect();
+      classTargets.disconnect();
+      window.removeEventListener("resize", refresh);
+    };
+  }, [covered, hidden, motion, roomRef]);
   useEffect(() => {
     const update = () => {
       setDark(darkTheme());
@@ -1064,12 +1112,14 @@ export default function AgentRoom(props: RoomProps) {
   const { choices, save } = useDeskLooks(
     "superhive.desk." + JSON.stringify([props.activityScope, roomId, username]),
   );
+  const roomRef = useRef<HTMLElement>(null);
   const activityButton = useRef<HTMLButtonElement>(null);
   const activityOrigin = useRef<HTMLButtonElement | null>(null);
   const lighting = useRoomLighting(
     Boolean(
       props.messageOpen || id || resultId || activityOpen || editing || (chat.open && !chat.wide),
     ),
+    roomRef,
   );
   const [pendingOpen, setPendingOpen] = useState(false);
   const pendingButton = useRef<HTMLButtonElement>(null);
@@ -1282,6 +1332,7 @@ export default function AgentRoom(props: RoomProps) {
   );
   return (
     <section
+      ref={roomRef}
       aria-label={t("3D 房间")}
       className="agent-room"
       onFocusCapture={({ target }) => {
