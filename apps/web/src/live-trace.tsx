@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Invocation, TraceStep } from "@superhive/protocol";
 import { localized, t } from "./i18n";
 import { Pressable } from "./pressable";
@@ -157,24 +157,36 @@ export function groupTraceSteps(steps: readonly TraceStep[]): TraceRow[] {
   return rows;
 }
 
-/** 中途说的话：默认只露三行，长了点开看全文 */
-function TraceText({ text }: { text: string }) {
+type TraceTextRenderer = (text: string, collapsed: boolean) => ReactNode;
+
+/** 中途说的话：默认只露三行，长了点开看全文。时钟每秒更新时不重新解析正文。 */
+const TraceText = memo(function TraceText({
+  text,
+  renderText,
+}: {
+  text: string;
+  renderText?: TraceTextRenderer;
+}) {
   const [open, setOpen] = useState(false);
   const long = text.length > 180 || text.split("\n").length > 3;
+  const collapsed = long && !open;
   return (
-    <div className={`trace-text${long && !open ? " clamped" : ""}`}>
-      <p>{text}</p>
+    <div className={`trace-text${collapsed ? " clamped" : ""}`}>
+      {renderText ? renderText(text, collapsed) : <p>{text}</p>}
       {long && (
-        <Pressable className="trace-text-toggle" onClick={() => setOpen(!open)}>
+        <Pressable
+          className="trace-text-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
           {open ? t("收起") : t("展开全文")}
         </Pressable>
       )}
     </div>
   );
-}
+});
 
 function StepLine({ step, now, live }: { step: TraceStep; now: number; live: boolean }) {
-  if (step.kind === "text") return <TraceText text={step.text ?? ""} />;
   // 调用已经结束、但这一步没收到结束事件：不再显示「进行中」，也不再计时
   const status = step.status === "running" && !live ? "stopped" : (step.status ?? "");
   if (step.kind === "thinking") {
@@ -254,10 +266,12 @@ export function TraceTimeline({
   now,
   live,
   idleSince,
+  renderText,
 }: {
   steps: readonly TraceStep[];
   now: number;
   live: boolean;
+  renderText?: TraceTextRenderer;
   /** 两步之间（见 idleSince）：最底下再加一行思考中 */
   idleSince?: number;
 }) {
@@ -266,6 +280,8 @@ export function TraceTimeline({
       {groupTraceSteps(steps).map((row) =>
         row.type === "group" ? (
           <GroupLine key={`g-${row.id}`} row={row} now={now} live={live} />
+        ) : row.step.kind === "text" ? (
+          <TraceText key={row.step.id} text={row.step.text ?? ""} renderText={renderText} />
         ) : (
           <StepLine key={row.step.id} step={row.step} now={now} live={live} />
         ),
@@ -297,7 +313,15 @@ export function useTraceClock(invocation: Invocation | undefined): number {
  * 调用详情里的执行过程（像终端一样滚动刷新）：房主和获准看过程的访客的页面会收到数据。
  * 新步骤自动滚到底；往上翻时停止跟随，回到底部再继续。结束后保留到刷新页面为止。
  */
-export function TraceLog({ invocation, steps }: { invocation: Invocation; steps: TraceStep[] }) {
+export function TraceLog({
+  invocation,
+  steps,
+  renderText,
+}: {
+  invocation: Invocation;
+  steps: TraceStep[];
+  renderText?: TraceTextRenderer;
+}) {
   const live = isLiveInvocation(invocation);
   const now = useTraceClock(invocation);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -333,7 +357,7 @@ export function TraceLog({ invocation, steps }: { invocation: Invocation; steps:
           followRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24;
         }}
       >
-        <TraceTimeline steps={steps} now={now} live={live} />
+        <TraceTimeline steps={steps} now={now} live={live} renderText={renderText} />
       </div>
     </section>
   );

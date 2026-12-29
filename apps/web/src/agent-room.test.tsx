@@ -295,7 +295,7 @@ function renderRoom(input: RoomInput) {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     scale: vi.fn(),
   } as unknown as CanvasRenderingContext2D);
-  const callbacks = { onMessage: vi.fn(), onTask: vi.fn() };
+  const callbacks = { onMessage: vi.fn(), onTask: vi.fn(), onLocateMessage: vi.fn() };
   const view = render(<AgentRoom {...input} {...callbacks} />);
   return {
     ...view,
@@ -699,6 +699,86 @@ describe("3D 房间操作与绘制", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(station);
+  });
+
+  it("输出复用对话流排版，引用消息和代码都有原操作，不重复展示上一层回复", async () => {
+    const messageId = "00000000-0000-4000-8000-000000000001";
+    const content = [
+      "> #1 · Alice",
+      "> 旧的引用",
+      "",
+      "## **进展**",
+      "",
+      "| 名称 | 结果 |",
+      "| --- | --- |",
+      "| 手机 | 通过 |",
+      "",
+      "- [x] 已核",
+      "",
+      "```ts",
+      "const n = 1",
+      "```",
+      "",
+      `[原消息](#message/${messageId}/1)`,
+    ].join("\n");
+    const view = renderRoom(data([job("Bot")], [msg(2, "Bot", { content })]));
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    const heading = await screen.findByRole("heading", { name: "进展" });
+    expect(heading.querySelector("strong")).toBeTruthy();
+    expect(screen.queryByText(/旧的引用/)).toBeNull();
+    expect(screen.getByRole("cell", { name: "通过" })).toBeTruthy();
+    expect(screen.getByRole("checkbox")).toHaveProperty("checked", true);
+    expect(screen.getByRole("button", { name: "复制代码" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "原消息" }));
+    expect(view.onLocateMessage).toHaveBeenCalledWith({ messageId, messageSeq: 1 });
+  });
+
+  it("外链图要点开才加载，替换按钮后 Esc 仍回到原工位，新消息不能沿用加载状态", async () => {
+    const output = (seq: number) =>
+      data([job("Bot")], [msg(seq, "Bot", { content: `![示意图](https://example.test/${seq})` })]);
+    const view = renderRoom(output(2));
+    const station = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    station.focus();
+    fireEvent.click(station);
+    const load = await screen.findByRole("button", { name: /点一下加载/ });
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.querySelector("img")).toBeNull();
+    load.focus();
+    fireEvent.click(load);
+    expect(dialog.querySelector("img")?.getAttribute("src")).toBe("https://example.test/2");
+    expect(document.activeElement).toBe(dialog);
+    view.update(output(3));
+    expect(dialog.querySelector("img")).toBeNull();
+    expect(screen.getByRole("button", { name: /点一下加载/ })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(station);
+  });
+
+  it("执行中的发言有排版，图和链接不可用，折叠时 Tab 跳过复制按钮，命令按原文显示", async () => {
+    const task = job("Bot");
+    const steps: TraceStep[] = [
+      {
+        id: "s",
+        kind: "text",
+        startedAt: stamp,
+        text: "**进度** [说明](https://example.test) ![图](https://example.test/p)\n\n```js\nlet i = 1\n```",
+      },
+      { id: "t", kind: "tool", tool: "command", startedAt: stamp, summary: "**命令**" },
+    ];
+    renderRoom({ ...data([task]), traces: new Map([[task.id, steps]]) });
+    fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+    const dialog = screen.getByRole("dialog");
+    const toggle = screen.getByRole("button", { name: "展开全文" });
+    expect((await screen.findByText("进度")).tagName).toBe("STRONG");
+    expect(dialog.querySelector("img, a")).toBeNull();
+    expect(dialog.querySelector(".trace-summary")?.textContent).toBe("**命令**");
+    const close = dialog.querySelector<HTMLButtonElement>(".app-dialog-close")!;
+    close.focus();
+    fireEvent.keyDown(close, { key: "Tab" });
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.click(toggle);
+    fireEvent.keyDown(toggle, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "复制代码" }));
   });
 
   it("同一成员的最新输出可更新，撤回时立即移除，关闭后焦点回到屏幕", () => {

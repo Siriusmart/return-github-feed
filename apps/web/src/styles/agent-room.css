@@ -1,3 +1,17 @@
+:is(.agent-room, .office-output, .composer[data-studio]) {
+  --studio-base: #f9f4ea;
+  --studio-panel: #fffcf6;
+  --studio-rim: #84522e36;
+  --studio-copy: #775438;
+  --studio-gold: #995208;
+}
+:root[data-theme="dark"] :is(.agent-room, .office-output, .composer[data-studio]) {
+  --studio-base: #191d2d;
+  --studio-panel: #292834;
+  --studio-rim: #ffe4bb33;
+  --studio-copy: #d4c5bc;
+  --studio-gold: #ffce84;
+}
 .agent-room {
   position: relative;
   min-width: 0;
@@ -10,7 +24,9 @@
   --rim: #84522e40;
   --muted: #80624f;
   --shadow: #79543930;
-  background: radial-gradient(ellipse at 45% 30%, #fffefb 32%, #f9f4ea);
+  background:
+    linear-gradient(to top, var(--studio-base), transparent 64px),
+    radial-gradient(ellipse at 45% 30%, #fffefb 32%, var(--studio-base));
 }
 :root[data-theme="dark"] .agent-room {
   --paper: #312d39;
@@ -18,7 +34,75 @@
   --rim: #ffeacf30;
   --muted: #dec7bb;
   --shadow: #0b0a2166;
-  background: radial-gradient(ellipse at 48% 35%, #353147, #191d2d 82%);
+  background:
+    linear-gradient(to top, var(--studio-base), transparent 64px),
+    radial-gradient(ellipse at 48% 35%, #353147, var(--studio-base) 82%);
+}
+
+/* 输入栏与房间共用底色。保留原有编辑器、操作顺序和会话草稿。 */
+.composer[data-studio] {
+  --studio-gutter: max(10px, 50% - 360px);
+  container: studio / inline-size;
+  width: 100%;
+  padding-inline: var(--studio-gutter);
+  padding-top: 6px;
+  background: var(--studio-base);
+}
+.composer[data-studio] .mention-menu {
+  display: flex;
+  flex-direction: column;
+  left: var(--studio-gutter);
+  max-width: calc(100% - 2 * var(--studio-gutter));
+  max-height: calc(var(--studio-menu-space, 60dvh) - var(--titlebar-safe-top, 0px));
+}
+@media (max-height: 480px) {
+  .composer[data-studio] .mention-menu-footer {
+    display: none;
+  }
+}
+.composer[data-studio] .composer-box:not(.drag-active) {
+  background: var(--studio-panel);
+  --chat-line: var(--studio-rim);
+  --text-tertiary: var(--studio-copy);
+}
+.composer[data-studio="compact"] {
+  --radius-composer: 32px;
+  --composer-placeholder-wrap: nowrap;
+  --composer-placeholder-mask: linear-gradient(to right, #000 calc(100% - 25px), transparent);
+}
+.composer[data-studio="compact"] .composer-box {
+  flex-direction: row;
+  align-items: center;
+}
+.composer[data-studio="compact"] .composer-input {
+  flex: 1;
+  min-width: 0;
+}
+.composer[data-studio="compact"] .composer-footer {
+  padding: 0 9px 0 0;
+  gap: 4px;
+}
+.composer[data-studio="compact"] .composer-expand > span {
+  display: none;
+}
+.composer[data-studio] .composer-actions {
+  margin-left: auto;
+}
+.composer[data-studio="editing"] .composer-footer {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.composer[data-studio] .composer-tool {
+  white-space: nowrap;
+}
+@container studio (max-width: 460px) {
+  .composer[data-studio="editing"] .composer-footer {
+    gap: 2px;
+    padding-inline: 6px;
+  }
+  .composer[data-studio] .composer-expand > span {
+    display: none;
+  }
 }
 .office-tools,
 .office-camera,
@@ -329,9 +413,104 @@
   font-size: var(--text-sm);
   pointer-events: none;
 }
-.office-caption {
-  color: var(--text-secondary);
+/* 输出浮在工位的另一侧，矮屏和手机留出上方场景。 */
+.app-dialog-layer:has(> .office-output) .app-dialog-scrim {
+  background: rgb(18 15 28 / 0.26);
+}
+.app-dialog.office-output {
+  background: var(--studio-panel);
+  box-shadow:
+    0 0 0 1px var(--studio-rim),
+    0 14px 56px #130e2340;
+  --bg-subtle: color-mix(in srgb, var(--studio-panel), var(--studio-copy) 7%);
+  --border-light: var(--studio-rim);
+}
+@media (min-width: 721px) {
+  .app-dialog.office-output {
+    justify-self: end;
+    width: clamp(336px, 42vw, 580px);
+  }
+  .app-dialog.office-output.on-left {
+    justify-self: start;
+  }
+}
+@media (max-width: 720px) {
+  .app-dialog.office-output {
+    height: auto;
+    max-height: min(88dvh, 100dvh - env(safe-area-inset-top));
+    align-self: end;
+    padding-top: 0;
+    border-radius: 22px 22px 0 0;
+  }
+  .office-output .app-dialog-footer {
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+}
+.office-output .app-dialog-header {
+  background: linear-gradient(to right, var(--warning-soft), transparent);
+  gap: 10px;
+}
+.office-output .app-dialog-header h2 {
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  max-height: min(6em, 28dvh);
+  overflow: auto;
+}
+.office-output-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  height: 32px;
+  background: var(--warning-soft);
+  color: var(--studio-gold);
+  border-radius: 10px;
+}
+.office-output-status {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--studio-copy);
   font-size: var(--text-sm);
+}
+.office-output-status[data-working="true"]::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+}
+@media (max-width: 390px) {
+  .office-output .app-dialog-header {
+    gap: 6px;
+  }
+  .office-output .app-dialog-header h2 {
+    font-size: var(--text-message);
+    line-height: 1.35;
+  }
+  .office-output-icon {
+    display: none;
+  }
+}
+.office-output .app-dialog-footer {
+  justify-content: flex-end;
+  gap: 8px;
+}
+.office-output .trace-text .message-body {
+  font-size: inherit;
+}
+.office-output .trace-text.clamped .message-body {
+  max-height: 4.95em;
+  overflow: hidden;
+}
+.office-caption {
+  display: block;
+  margin: 4px 0 10px;
+  color: var(--studio-copy);
+  font-size: var(--text-sm);
+}
+.message-body + .office-caption {
+  margin-top: 16px;
 }
 .office-text {
   white-space: pre-wrap;

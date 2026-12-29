@@ -172,21 +172,6 @@ export function useComposer({
         : [],
     [mentionContext, participants, username, recentMentions],
   );
-  // 候选面板贴着 @ 的位置弹出（输入框很宽时不用把视线挪回最左边）；靠右时往回收，不超出输入区
-  const mentionMenuRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const menu = mentionMenuRef.current;
-    const parent = menu?.offsetParent as HTMLElement | null | undefined;
-    if (!menu || !parent) return;
-    const anchorX = mentionContext?.anchorX;
-    if (anchorX === undefined) {
-      menu.style.left = "";
-      return;
-    }
-    const room = parent.clientWidth - menu.offsetWidth;
-    const left = anchorX - parent.getBoundingClientRect().left - 12;
-    menu.style.left = `${Math.max(0, Math.min(left, room))}px`;
-  }, [mentionContext]);
   // 点输入框和面板以外的地方就收起面板
   useEffect(() => {
     if (!mentionContext) return;
@@ -578,7 +563,6 @@ export function useComposer({
     addAttachments,
     openFilePicker,
     mentionSuggestions,
-    mentionMenuRef,
     draftTooLong,
     steerTargets,
     canSend,

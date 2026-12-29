@@ -474,13 +474,13 @@ button.invocation-summary:hover .invocation-agent {
   font-size: var(--text-sm);
 }
 
-.trace-text p {
+.trace-text > p {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.trace-text.clamped p {
+.trace-text.clamped > p {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;

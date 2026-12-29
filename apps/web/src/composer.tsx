@@ -1,4 +1,4 @@
-import { Suspense, lazy, type ReactNode } from "react";
+import { Suspense, lazy, useLayoutEffect, useRef, type ReactNode } from "react";
 import { MAX_MESSAGE_LENGTH, MESSAGE_LENGTH_WARNING_RATIO } from "./collapsible-message";
 import { highlightDraft } from "./draft-highlight";
 import { AttachmentQuotaNotice } from "./attachment-storage";
@@ -22,9 +22,42 @@ import { Pressable } from "./pressable";
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
 
+// 候选贴着 @，靠右时收回输入区。3D 输入栏有两侧留白，转屏和开关侧栏也要重新定位。
+function useMentionPosition(mention: ComposerState["mentionContext"], studio: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    const parent = menu?.offsetParent;
+    if (!menu || !(parent instanceof HTMLElement)) return;
+    if (!studio && mention?.anchorX === undefined) {
+      menu.style.left = "";
+      return;
+    }
+    const position = () => {
+      const bounds = parent.getBoundingClientRect();
+      const inset = studio ? parseFloat(getComputedStyle(parent).paddingLeft) : 0;
+      const room = parent.clientWidth - menu.offsetWidth - inset;
+      const left = mention?.anchorX === undefined ? inset : mention.anchorX - bounds.left - 12;
+      menu.style.left = `${Math.max(inset, Math.min(left, room))}px`;
+      if (studio) menu.style.setProperty("--studio-menu-space", `${bounds.top - 16}px`);
+    };
+    position();
+    if (!studio || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(position);
+    observer.observe(parent, { box: "border-box" });
+    window.addEventListener("resize", position);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", position);
+    };
+  }, [mention, studio]);
+  return ref;
+}
+
 /** 对话区底部：回到最新、@ 成员候选、回答提问提示、输入框和发送按钮 */
 export function Composer({
   composer,
+  studio = false,
   showJumpToBottom,
   pendingNewMessages,
   jumpToLatest,
@@ -38,6 +71,7 @@ export function Composer({
   status,
 }: {
   composer: ComposerState;
+  studio?: boolean;
   showJumpToBottom: boolean;
   pendingNewMessages: number;
   jumpToLatest: () => void;
@@ -79,7 +113,6 @@ export function Composer({
     addAttachments,
     openFilePicker,
     mentionSuggestions,
-    mentionMenuRef,
     draftTooLong,
     steerTargets,
     canSend,
@@ -89,8 +122,20 @@ export function Composer({
     handleComposerKey,
     chooseMention,
   } = composer;
+  const mentionMenuRef = useMentionPosition(mentionContext, studio);
   const composerPlaceholder =
     fingerTyping && !composer.leadAgent ? composer.shortPlaceholder : composer.composerPlaceholder;
+  // 3D 房间的空输入栏收为一行。仍是同一个编辑器，输入或展开后留出完整工具栏。
+  const compact =
+    studio &&
+    !draft &&
+    !composerExpanded &&
+    !composerPreview &&
+    !answering &&
+    !attachmentQueue.items.length &&
+    !attachmentNotice &&
+    !dragActive &&
+    !steerTargets.length;
   const plainComposerInput = (
     <>
       <div
@@ -139,6 +184,13 @@ export function Composer({
           updateMentionContext(event.currentTarget.value, event.currentTarget.selectionStart);
         }}
         onSelect={(event) => {
+          // 粘贴触发的延迟选区事件可能和 Esc 同批到达，不能把刚关闭的候选再打开。
+          if (
+            studio &&
+            event.nativeEvent instanceof KeyboardEvent &&
+            event.nativeEvent.key === "Escape"
+          )
+            return;
           // 翻到的旧消息以 @某人 结尾时不弹成员列表，否则方向键会被列表接走
           if (!composingRef.current && event.currentTarget.value !== browsingHistoryRef.current) {
             updateMentionContext(event.currentTarget.value, event.currentTarget.selectionStart);
@@ -191,7 +243,7 @@ export function Composer({
     </>
   );
   return (
-    <div className="composer">
+    <div className="composer" data-studio={studio ? (compact ? "compact" : "editing") : undefined}>
       {showJumpToBottom && !mentionContext && (
         <Tooltip content={t("回到最新消息")}>
           <Pressable className="jump-to-bottom" aria-label={t("滚动到底部")} onClick={jumpToLatest}>
@@ -457,7 +509,16 @@ export function Composer({
               <span>{composerExpanded ? t("收起") : t("展开")}</span>
             </Pressable>
           </Tooltip>
-          {!fingerTyping && (
+          {!fingerTyping && studio && (
+            <IconButton
+              label={t("更改发送快捷键")}
+              disabled={!onOpenSendSettings}
+              onClick={onOpenSendSettings}
+            >
+              <Icon name="keyboard" size={16} />
+            </IconButton>
+          )}
+          {!fingerTyping && !studio && (
             <span className="composer-hint">
               <Tooltip content={t("更改发送快捷键")}>
                 <Button

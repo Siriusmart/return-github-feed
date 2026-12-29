@@ -1,6 +1,8 @@
 import {
+  type ComponentProps,
   type CSSProperties,
   type RefObject,
+  Suspense,
   memo,
   useCallback,
   useEffect,
@@ -11,6 +13,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
+import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { Icon } from "./app-icons";
@@ -29,6 +32,7 @@ import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import { getLocale, t } from "./i18n";
 import { Input } from "./input";
 import { TraceLog } from "./live-trace";
+import { MessageMarkdown } from "./message-markdown-lazy";
 import { stripLeadingQuote } from "./message-quote";
 import { Popover } from "./popover";
 import { Pressable } from "./pressable";
@@ -40,6 +44,7 @@ import roomStyles from "./styles/agent-room.css?inline";
 
 type RoomProps = RoomSceneData & {
   traces?: ReadonlyMap<string, TraceStep[]>;
+  onLocateMessage?: ComponentProps<typeof MessageMarkdown>["onLocateMessage"];
   onMessage: (message: ChatMessage) => void;
   onTask: (task: Invocation) => void;
 };
@@ -341,7 +346,7 @@ const Station = memo(function Station({
   mirror: boolean;
   nearSide?: boolean;
   directory: boolean;
-  inspect: (id: string, fromCanvas: boolean) => void;
+  inspect: (id: string, fromCanvas: boolean, screen: HTMLElement) => void;
   locate?: () => void;
 } & Pick<Seat, "agent" | "mode" | "label" | "attention" | "speaker" | "error" | "working"> &
   Light) {
@@ -367,7 +372,9 @@ const Station = memo(function Station({
           aria-haspopup="dialog"
           aria-label={action + " · " + label}
           data-agent-id={agent.id}
-          onClick={(event) => inspect(agent.id, event.target instanceof HTMLCanvasElement)}
+          onClick={(event) =>
+            inspect(agent.id, event.target instanceof HTMLCanvasElement, event.currentTarget)
+          }
         >
           {directory && (
             <span aria-hidden="true" className="office-avatar">
@@ -476,19 +483,56 @@ function PendingTasks({
   );
 }
 
+function OutputText({
+  content,
+  collapsed,
+  ...options
+}: ComponentProps<typeof MessageMarkdown> & { collapsed?: boolean }) {
+  return (
+    <div
+      className="message-body"
+      inert={collapsed || undefined}
+      onClickCapture={(event) => {
+        // 图片占位按钮会原地换成图片，先把焦点放回弹窗，Esc 和 Tab 才不会落到背后。
+        if (
+          event.target instanceof Element &&
+          event.target.closest(".external-image-placeholder")
+        ) {
+          event.currentTarget
+            .closest<HTMLElement>('[role="dialog"]')
+            ?.focus({ preventScroll: true });
+        }
+      }}
+    >
+      <Suspense fallback={<p className="message-body-fallback">{content}</p>}>
+        <MessageMarkdown content={content} deferImages {...options} />
+      </Suspense>
+    </div>
+  );
+}
+
+// 步骤可能转述文件或网页。只排版，不启用其中的链接和图片，折叠时也不让复制按钮截走 Tab。
+function renderStepText(text: string, collapsed: boolean) {
+  return <OutputText content={text} inert collapsed={collapsed} />;
+}
+
 function Output({
   seat,
+  left,
   traces,
   locate,
   onMessage,
+  onLocateMessage,
   onTask,
   close,
-}: Pick<RoomProps, "traces" | "onMessage" | "onTask"> & {
+}: Pick<RoomProps, "traces" | "onMessage" | "onTask" | "onLocateMessage"> & {
   seat: Seat;
+  left: boolean;
   locate: () => void;
   close: () => void;
 }) {
   const { agent, output, task, request, attention } = seat;
+  const title = t("{0} 的输出", { 0: agent.username });
   const steps = task && !task.messageRecalled && traces?.get(task.id);
   const dialog = useRef<HTMLDivElement>(null);
   // 撤回消息、替换步骤或收回查看权限都可能移除焦点所在的控件。
@@ -500,7 +544,21 @@ function Output({
       dialogRef={dialog}
       tabThroughButtons
       size="sm"
-      title={t("{0} 的输出", { 0: agent.username })}
+      title={title}
+      className={left ? "office-output on-left" : "office-output"}
+      header={
+        <>
+          <span className="office-output-icon" aria-hidden="true">
+            <Icon name="terminal" size={18} />
+          </span>
+          <h2>{title}</h2>
+          {!attention && (
+            <span className="office-output-status" data-working={seat.working}>
+              {seat.label}
+            </span>
+          )}
+        </>
+      }
       onClose={close}
       footer={
         (attention || task || output) && (
@@ -510,10 +568,14 @@ function Output({
                 {seat.label}
               </Button>
             ) : task ? (
-              <Button onClick={() => onTask(task)}>{t("查看任务")}</Button>
+              <Button onClick={() => onTask(task)}>
+                <Icon name="activity" size={15} />
+                {t("查看任务")}
+              </Button>
             ) : null}
             {output && (
               <Button onClick={() => onMessage(output)}>
+                <Icon name="message" size={15} />
                 {t("查看消息 #{0}", { 0: output.seq })}
               </Button>
             )}
@@ -521,13 +583,17 @@ function Output({
         )
       }
     >
-      {request && <p className="office-text">{visibleText(request)}</p>}
+      {request && <OutputText key={request.id} content={visibleText(request)} inert />}
       {output && (
         <>
           <strong className="office-caption">
             {t("最近发言")} #{output.seq}
           </strong>
-          <p className="office-text">{visibleText(output)}</p>
+          <OutputText
+            key={output.id}
+            content={visibleText(output)}
+            onLocateMessage={onLocateMessage}
+          />
           {output.attachments?.map((file) => (
             <p className="office-text" key={file.id}>
               {file.name}
@@ -536,7 +602,7 @@ function Output({
         </>
       )}
       {task && steps && steps.length ? (
-        <TraceLog key={task.id} invocation={task} steps={steps} />
+        <TraceLog key={task.id} invocation={task} steps={steps} renderText={renderStepText} />
       ) : (
         !output && !request && <p className="office-text">{t("（暂无输出）")}</p>
       )}
@@ -688,6 +754,7 @@ export default function AgentRoom(props: RoomProps) {
     busyElsewhere,
     pendingApprovals,
     onMessage,
+    onLocateMessage,
     onTask,
     traces,
   } = props;
@@ -731,6 +798,7 @@ export default function AgentRoom(props: RoomProps) {
   );
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
+  const [outputLeft, setOutputLeft] = useState(false);
   const lighting = useRoomLighting(Boolean(id));
   const [pendingOpen, setPendingOpen] = useState(false);
   const pendingButton = useRef<HTMLButtonElement>(null);
@@ -784,8 +852,11 @@ export default function AgentRoom(props: RoomProps) {
     else if (seat.task) onTask(seat.task);
   }
   const inspect = useCallback(
-    (agent: string, fromCanvas: boolean) => {
+    (agent: string, fromCanvas: boolean, screen: HTMLElement) => {
       canvasAgent.current = fromCanvas ? agent : undefined;
+      // 打开时选另一侧，之后席位重排不挪动读到一半的面板。
+      const rect = screen.getBoundingClientRect();
+      setOutputLeft(rect.left + rect.width / 2 > window.innerWidth / 2);
       openedFrom(agent);
       setId(agent);
     },
@@ -859,6 +930,7 @@ export default function AgentRoom(props: RoomProps) {
             }}
             inspect={(agent) => {
               setPendingOpen(false);
+              setOutputLeft(false);
               setId(agent);
             }}
           />
@@ -974,7 +1046,7 @@ export default function AgentRoom(props: RoomProps) {
                     >
                       <Icon name="message" size={14} />
                       <span>
-                        <b>{speech.senderName}</b> {visibleText(speech).slice(0, 160)}
+                        <b>{speech.senderName}</b> {plainPreview(visibleText(speech)).slice(0, 160)}
                       </span>
                     </Button>
                   ),
@@ -995,8 +1067,10 @@ export default function AgentRoom(props: RoomProps) {
       {selected && (
         <Output
           seat={selected}
+          left={outputLeft}
           traces={traces}
           onMessage={onMessage}
+          onLocateMessage={onLocateMessage}
           onTask={onTask}
           locate={() => locate(selected)}
           close={() => setId(undefined)}

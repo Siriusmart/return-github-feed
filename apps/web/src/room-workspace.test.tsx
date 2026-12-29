@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { useRef, useState } from "react";
-import { act, cleanup, render, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, MetaResponse, Participant } from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
@@ -410,6 +410,61 @@ describe("RoomWorkspace", () => {
       enter(REMOTE, "general");
       expect(container.querySelector(".agent-room")).toBeNull();
       expect(out.current!.workspace.roomViewOpen).toBe(false);
+    } finally {
+      canvas.mockRestore();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  it("3D 房间只收起空输入栏，展开或起草时恢复工具栏，切回对话保留编辑器和未发草稿", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { out, container, findByText } = mount(LOCAL);
+      connect("general", []);
+      const toggle = container.querySelector<HTMLButtonElement>(".room-view-toggle")!;
+      const bar = container.querySelector<HTMLElement>(".composer")!;
+      const editor = bar.querySelector("textarea")!;
+      expect(bar.dataset.studio).toBeUndefined();
+      act(() => toggle.click());
+      await findByText("房间里还没有 Agent");
+      expect(bar.dataset.studio).toBe("compact");
+      act(() => out.current!.workspace.composer.setComposerExpanded(true));
+      expect(bar.dataset.studio).toBe("editing");
+      act(() => out.current!.workspace.composer.setComposerExpanded(false));
+      expect(bar.dataset.studio).toBe("compact");
+      act(() => out.current!.workspace.composer.setDraft("**保留这份草稿**"));
+      expect(bar.dataset.studio).toBe("editing");
+      act(() => toggle.click());
+      expect(bar.dataset.studio).toBeUndefined();
+      expect(container.querySelector(".composer textarea")).toBe(editor);
+      expect(editor.value).toBe("**保留这份草稿**");
+      act(() => toggle.click());
+      expect(bar.dataset.studio).toBe("editing");
+      expect(editor.value).toBe("**保留这份草稿**");
+    } finally {
+      canvas.mockRestore();
+    }
+  });
+
+  it("3D 房间一次插入提及词，按 Esc 收起候选并保留文本，即使此时选区才更新", async () => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    Element.prototype.scrollIntoView = noOp;
+    try {
+      const { container, findByText } = mount(LOCAL);
+      const socket = connect("general", []);
+      act(() => container.querySelector<HTMLButtonElement>(".room-view-toggle")!.click());
+      await findByText("房间里还没有 Agent");
+      act(() =>
+        socket.receive({ type: "presence.changed", participant: person("general", "Ben") }),
+      );
+      const editor = container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+      editor.focus();
+      fireEvent.input(editor, { target: { value: "@Be" } });
+      expect(container.querySelector(".mention-menu")).not.toBeNull();
+      fireEvent.keyDown(editor, { key: "Escape" });
+      expect(container.querySelector(".mention-menu")).toBeNull();
+      expect(editor.value).toBe("@Be");
+      expect(document.activeElement).toBe(editor);
     } finally {
       canvas.mockRestore();
       delete (Element.prototype as Partial<Element>).scrollIntoView;

@@ -1544,6 +1544,7 @@ export function RoomWorkspace({
                     busyElsewhere={workspace.otherSessionActiveAgents}
                     pendingApprovals={room.pendingApprovals}
                     traces={workspace.canShowRoomTrace ? room.traces : undefined}
+                    onLocateMessage={locateMessageFromMarkdown}
                     username={username}
                     isOwner={isOwner}
                     onMessage={(message) => jump.jumpToMessage(message.id, { focus: true })}
@@ -1580,6 +1581,7 @@ export function RoomWorkspace({
             ) : (
               <Composer
                 composer={composer}
+                studio={roomViewOpen}
                 {...(isOwner && !currentGuest && local.ownerAccess && !remote
                   ? { storageOwner: local }
                   : {})}
