@@ -467,6 +467,8 @@ export type CreateMessageInput = {
   clientMessageId: string;
   /** 服务端暂存调研问题时预留的 ID，发卡前也能据此收回 */
   reservedQuestionId?: string;
+  /** 任务结束时由服务端补发的提问：满了每分钟条数也要发，否则任务落不下来、提问也丢了 */
+  skipRateLimit?: boolean;
   replyToMessageId?: string;
   parentMessageId?: string;
   /** 只由服务端设置（开启新话题、清空房间、委派与回执），客户端的普通消息没有 kind */
@@ -2681,7 +2683,12 @@ export class HiveDatabase {
     const traceId = parent?.traceId ?? randomUUID();
     const hopCount = parent ? parent.hopCount + 1 : 0;
     // 子任务回执由服务端以被委派方名义代发、主 Agent 变动的提示由服务端以新主 Agent 名义代发，都不是它在发言，不占它每分钟的条数
-    if (sender.type === "agent" && input.kind !== "receipt" && input.kind !== "notice") {
+    if (
+      sender.type === "agent" &&
+      input.kind !== "receipt" &&
+      input.kind !== "notice" &&
+      !input.skipRateLimit
+    ) {
       const now = Date.now();
       const since = new Date(now - 60_000).toISOString();
       const recent = this.db
@@ -3570,7 +3577,8 @@ export class HiveDatabase {
 
   deferredQuestion(invocation: Invocation): DeferredQuestion | undefined {
     const state = this.questionState(invocation.id, invocation.attempts);
-    if (state.stopped || invocation.status !== "running") return;
+    // 结果未知的可能迟些才报完成（电脑睡眠、断线），登记留到那时
+    if (state.stopped || !["running", "timed_out"].includes(invocation.status)) return;
     return state.drafts.find((item): item is DeferredQuestion => "question" in item);
   }
 
