@@ -1081,7 +1081,9 @@ describe("ModelPicker with many models", () => {
       },
     ],
   };
-  it("keeps the automatic model input through refresh until the name is committed", () => {
+  const tick = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
+  it("keeps the automatic model input through refresh until the name is committed", async () => {
     const onCommit = vi.fn();
     const view = (data: LocalAgentModelsResponse | undefined, value: string) => (
       <ModelPicker
@@ -1104,8 +1106,64 @@ describe("ModelPicker with many models", () => {
     expect(onCommit).not.toHaveBeenCalled();
     fireEvent.blur(input);
     expect(onCommit).toHaveBeenCalledWith("gw-model-1");
-    expect(screen.queryByRole("textbox", { name: "模型名" })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "模型名" })).toBeNull());
     expect(screen.getByRole("combobox", { name: "模型" }).textContent).toContain("gw-model-1");
+  });
+
+  // 收起输入框会让下面的按钮上移，松手前就收起的话，正在点的那一下会落空
+  it.each(["pointerUp", "pointerCancel"] as const)(
+    "saves on blur but keeps the model input in place until the press ends (%s)",
+    async (end) => {
+      const onCommit = vi.fn();
+      const view = (value: string) => (
+        <>
+          <ModelPicker
+            aria-label="模型"
+            data={{ ...many, models: many.models.slice(0, 2) }}
+            value={value}
+            allowDefault
+            onChange={vi.fn()}
+            onCommit={onCommit}
+          />
+          <button>下面的按钮</button>
+        </>
+      );
+      const { rerender } = render(view("other"));
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      const below = screen.getByRole("button", { name: "下面的按钮" });
+      act(() => input.focus());
+      rerender(view("claude-haiku-5-5"));
+      fireEvent.pointerDown(below);
+      act(() => below.focus());
+      expect(onCommit.mock.calls).toEqual([["claude-haiku-5-5"]]);
+      await tick();
+      expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+      fireEvent[end](below);
+      expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+      await tick();
+      expect(screen.queryByRole("textbox", { name: "模型名" })).toBeNull();
+      expect(onCommit).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps the model input when it regains focus before the press ends", async () => {
+    const small = { ...many, models: many.models.slice(0, 2) };
+    const view = (value: string) => (
+      <ModelPicker aria-label="模型" data={small} value={value} allowDefault onChange={vi.fn()} />
+    );
+    const { rerender } = render(view("other"));
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    act(() => input.focus());
+    rerender(view("claude-haiku-5-5"));
+    fireEvent.pointerDown(document.body);
+    act(() => input.blur());
+    act(() => input.focus());
+    fireEvent.pointerUp(document.body);
+    await tick();
+    expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+    act(() => input.blur());
+    await tick();
+    expect(screen.queryByRole("textbox", { name: "模型名" })).toBeNull();
   });
 
   const open = (props: Partial<Parameters<typeof ModelPicker>[0]> = {}) => {

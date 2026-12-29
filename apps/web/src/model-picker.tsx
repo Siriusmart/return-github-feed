@@ -78,11 +78,35 @@ export function ModelPicker({
   // 人点了「手动输入」；列表到了以后当前值不在列表里也按手填显示
   const [custom, setCustom] = useState(false);
   // 自动出现的输入框也要等回车或失焦才收起。清空、匹配列表或刷新都可能发生在编辑途中。
-  const [typing, setTyping] = useState(false);
-  const commitInput = () => {
-    setTyping(false);
-    onCommit?.(value);
-  };
+  const [typing, setTyping] = useState<false | "focused" | "leaving">(false);
+  // 收起输入框，下面的内容会上移。失焦多半是正按着下面的按钮，松手前就收起，按钮挪走，这次点击就落空了，
+  // 所以等点按结束再收。触屏是抬手以后才失焦，click 紧跟着到，也要晚一拍。
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (!typing) return;
+    let timer: number | undefined;
+    const collapse = () => {
+      if (typing === "leaving") timer = window.setTimeout(() => setTyping(false));
+    };
+    const press = () => {
+      pressed.current = true;
+    };
+    const release = () => {
+      pressed.current = false;
+      collapse();
+    };
+    if (typing === "focused") pressed.current = false;
+    if (!pressed.current) collapse();
+    window.addEventListener("pointerdown", press, true);
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointerdown", press, true);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+    };
+  }, [typing]);
   const runtimeDefault = models.find((model) => model.isDefault);
   const options: SelectOption[] = [
     ...(allowDefault
@@ -215,16 +239,20 @@ export function ModelPicker({
           autoComplete="off"
           placeholder={t("模型名，例如 {0}", { 0: models[0]?.id ?? "gpt-5" })}
           aria-label={t("模型名")}
-          onFocus={() => setTyping(true)}
+          onFocus={() => setTyping("focused")}
           onChange={(event) => {
-            setTyping(true);
+            setTyping("focused");
             onChange(event.target.value);
           }}
-          onBlur={commitInput}
+          onBlur={() => {
+            setTyping("leaving");
+            onCommit?.(value);
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              commitInput();
+              setTyping(false);
+              onCommit?.(value);
             }
           }}
         />
