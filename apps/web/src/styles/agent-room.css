@@ -328,6 +328,30 @@
   border-radius: 50%;
   background: #3f9f76;
 }
+.office-tag .provider-logo {
+  display: none;
+}
+/* 留足姓名宽度才显示标识。提醒和异常仍优先显示感叹号。 */
+@container loft (min-width: 720px) {
+  .agent-room[data-directory="false"][data-hall="false"]
+    .office-station[data-mode="desk"]:not([data-state])
+    .office-tag:has(.provider-logo)::before {
+    display: none;
+  }
+  .agent-room[data-directory="false"][data-hall="false"]
+    .office-station[data-mode="desk"]:not([data-state])
+    .office-tag
+    .provider-logo {
+    display: block;
+    flex: none;
+    width: 1em;
+    height: 1em;
+  }
+}
+/* 同款形象、相同前缀也能用编号区分，bdi 保留姓名本身的阅读方向。 */
+.office-tag b[data-numbered] {
+  direction: rtl;
+}
 .office-tag b {
   min-width: 0;
   overflow: hidden;
@@ -766,11 +790,6 @@
     bottom: 82%;
     padding: 0 1px;
     line-height: 1;
-
-    /* 同名前缀的成员保留末尾编号。bdi 保持姓名本身的阅读方向。 */
-    b[data-numbered] {
-      direction: rtl;
-    }
   }
 }
 

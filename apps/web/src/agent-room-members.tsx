@@ -1,6 +1,7 @@
 import type { Participant } from "@superhive/protocol";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "./app-icons";
+import { LOOK_COUNT } from "./agent-room-looks";
 import { t } from "./i18n";
 import { Input } from "./input";
 import { SELECT_FILTER_THRESHOLD } from "./select";
@@ -12,13 +13,20 @@ export type StudioDesks = {
 };
 
 export function DeskPortrait({ atlas, row }: { atlas: string; row: number }) {
+  // 头像在最后一行的上半格。按半格计图集为 18×20，裁去透明边缘，给鲸尾留出上沿。
+  const columns = LOOK_COUNT * 2;
+  const crop = 0.78;
+  const left = (row + 0.11) / (columns - crop);
+  const top = (18 + 0.07) / (20 - crop);
   return (
     <span
       aria-hidden="true"
       className="studio-portrait"
+      data-look={row}
       style={{
         backgroundImage: 'url("' + atlas + '")',
-        backgroundPosition: "0 " + (100 * row) / 7 + "%",
+        backgroundSize: (100 * columns) / crop + "% " + 2000 / crop + "%",
+        backgroundPosition: 100 * left + "% " + 100 * top + "%",
       }}
     />
   );

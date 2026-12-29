@@ -1222,6 +1222,43 @@ describe("工位菜单、房间动态与布景", () => {
     },
   );
 
+  it("九款形象跟随成员标识，手选后保留，恢复自动采用最新标识", () => {
+    localStorage.clear();
+    const build = (avatar: "deepseek" | "claude") =>
+      data([job("Bot")], [], { participants: [bot("Bot", { avatar, provider: "codex" })] });
+    const view = renderRoom(build("deepseek"));
+    const seat = () => screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    function choose() {
+      fireEvent.contextMenu(seat());
+      fireEvent.click(screen.getByText("更换工位形象…"));
+    }
+    expect(seat().dataset.look).toBe("6");
+    choose();
+    expect(screen.getByText("按标识自动匹配 · 蓝鲸")).toBeTruthy();
+    expect(screen.getByRole("dialog").querySelectorAll(".office-look")).toHaveLength(9);
+    const filter = screen.getByRole("searchbox", { name: "搜索形象或标识" });
+    fireEvent.change(filter, { target: { value: "no-such-logo" } });
+    expect(screen.getByText("没有匹配的形象")).toBeTruthy();
+    fireEvent.change(filter, { target: { value: "  DeEpSeEk " } });
+    expect(screen.getByRole("dialog").querySelectorAll(".office-look")).toHaveLength(1);
+    expect(screen.getByText("蓝鲸").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(filter, { key: "Escape" });
+    expect(screen.getByRole("dialog").querySelectorAll(".office-look")).toHaveLength(9);
+    fireEvent.change(filter, { target: { value: "蜂" } });
+    fireEvent.click(screen.getByText("蜂王"));
+    fireEvent.click(screen.getByText("保存"));
+    view.update(build("claude"));
+    expect(seat().dataset.look).toBe("8");
+    choose();
+    expect(screen.getByText("手动选择 · 蜂王")).toBeTruthy();
+    fireEvent.click(screen.getByText("恢复自动"));
+    expect(screen.getByText("按标识自动匹配 · 赤狐")).toBeTruthy();
+    fireEvent.click(screen.getByText("保存"));
+    expect(seat().dataset.look).toBe("4");
+    expect(document.activeElement).toBe(seat());
+    localStorage.clear();
+  });
+
   it("允许在工位右击、按菜单键，取消不改外观，保存后重进仍保留", () => {
     localStorage.clear();
     const start = () => renderRoom(data([job("Bot")]));

@@ -102,9 +102,8 @@
   inset: 0;
   border-radius: 50%;
   background-repeat: no-repeat;
-  background-size: 600% 800%;
 }
-.studio-portrait + * {
+.studio-members .studio-portrait + * {
   position: absolute;
   right: -3px;
   bottom: -3px;

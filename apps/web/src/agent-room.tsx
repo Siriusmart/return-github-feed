@@ -18,7 +18,9 @@ import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
 import { useRoomZoom } from "./agent-room-gestures";
-import { deskSeed, drawSeat, drawTable } from "./agent-room-art";
+import { drawSeat, drawTable } from "./agent-room-art";
+import { automaticLook, deskLogo, LOOK_COUNT } from "./agent-room-looks";
+import { ProviderLogo } from "./provider-logos";
 import type { StudioDesks } from "./agent-room-members";
 import { Icon } from "./app-icons";
 import { AvatarGlyph } from "./avatar";
@@ -283,7 +285,11 @@ const Artwork = memo(function Artwork({
       if (!c) return;
       // 多人大厅的席位只占画面宽度的 5%。放大时仍沿用同一块位图。
       // 大工位与 tile 去掉一圈边距后的原始像素对齐，避免二次插值。
-      const size = atlas ? (small ? 160 : Math.max(1, atlas.naturalWidth / 6 - 2)) : 1;
+      const size = atlas
+        ? small
+          ? 160
+          : Math.max(1, atlas.naturalWidth / LOOK_COUNT / (part === "meeting" ? 2 : 1) - 2)
+        : 1;
       canvas.width = canvas.height = size;
       c.scale(size, size);
       if (part === "table") {
@@ -353,8 +359,10 @@ function place([x, bottom, size]: Spot) {
   } as CSSProperties;
 }
 function nameTag({ agent, label }: Pick<Seat, "agent" | "label">) {
+  const logo = deskLogo(agent);
   return (
     <>
+      {logo && <ProviderLogo provider={logo} />}
       <b data-numbered={/\D\d+$/.test(agent.username) || undefined}>
         <bdi>{agent.username}</bdi>
       </b>
@@ -438,6 +446,7 @@ const Station = memo(function Station({
       <Tooltip content={hint}>
         <Pressable
           className="office-screen"
+          data-look={appearance}
           aria-haspopup="dialog"
           aria-label={hint}
           {...trigger}
@@ -1067,12 +1076,11 @@ export default function AgentRoom(props: RoomProps) {
   };
   // 只在成员抽屉展开时同步可见工位。任务步骤或秒表变化不重建成员列表。
   const { onDesks } = props;
+  const lookFor = (agent: Seat["agent"]) => choices.get(agent.id) ?? automaticLook(agent);
   const deskRows =
     onDesks &&
     JSON.stringify(
-      [...seats, ...held.values()]
-        .filter(matches)
-        .map(({ agent }) => [agent.id, choices.get(agent.id) ?? deskSeed(agent.username) % 3]),
+      [...seats, ...held.values()].filter(matches).map(({ agent }) => [agent.id, lookFor(agent)]),
     );
   const atlas = scene?.atlas.src;
   useLayoutEffect(() => {
@@ -1112,7 +1120,7 @@ export default function AgentRoom(props: RoomProps) {
       menu={setMenu}
       longPress={longPress}
       update={held.has(seat.agent.id) ? "done" : badges.get(seat.agent.id)}
-      appearance={choices.get(seat.agent.id)}
+      appearance={lookFor(seat.agent)}
     />
   );
   const tableArt = (spot: Spot) => (

@@ -1,6 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Seat } from "./agent-room-state";
+import { automaticLook, deskLogo, LOOK_COUNT, matchLook } from "./agent-room-looks";
+import { DeskPortrait } from "./agent-room-members";
+import { ProviderLogo } from "./provider-logos";
 import type { CompletedSeat } from "./agent-room-activity";
 import { AppDialog } from "./app-dialog";
 import { Icon } from "./app-icons";
@@ -192,7 +195,13 @@ function readLooks(key: string) {
     const data: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
     if (Array.isArray(data))
       for (const pair of data) {
-        if (Array.isArray(pair) && typeof pair[0] === "string" && [0, 1, 2].includes(pair[1]))
+        if (
+          Array.isArray(pair) &&
+          typeof pair[0] === "string" &&
+          Number.isInteger(pair[1]) &&
+          pair[1] >= 0 &&
+          pair[1] < LOOK_COUNT
+        )
           choices.set(pair[0], pair[1]);
       }
   } catch {
@@ -234,6 +243,23 @@ export function DeskAppearance({
   close: () => void;
 }) {
   const [draft, setDraft] = useState(choice);
+  const [query, setQuery] = useState("");
+  const logo = deskLogo(seat.agent);
+  const selected = draft ?? automaticLook(seat.agent);
+  const names = [
+    t("耳机"),
+    t("眼镜"),
+    t("花朵"),
+    t("星航员"),
+    t("赤狐"),
+    t("星术师"),
+    t("蓝鲸"),
+    t("飞行员"),
+    t("蜂王"),
+  ];
+  const options = names
+    .map((name, n) => ({ name, n }))
+    .filter(({ name, n }) => matchLook(name, n, query));
   const [failed, setFailed] = useState(false);
   return createPortal(
     <AppDialog
@@ -242,11 +268,33 @@ export function DeskAppearance({
       title={t("{0} 的工位形象", { 0: seat.agent.username })}
       onClose={close}
       tabThroughButtons
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && query && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          setQuery("");
+        }
+      }}
+      toolbar={
+        names.length > SELECT_FILTER_THRESHOLD && (
+          <Input
+            type="search"
+            prefix={<Icon name="search" size={14} />}
+            value={query}
+            aria-label={t("搜索形象或标识")}
+            placeholder={t("搜索形象或标识")}
+            onChange={(event) => setQuery(event.target.value)}
+            onClear={() => setQuery("")}
+          />
+        )
+      }
       footer={
         <div className="dialog-actions">
           <Button
             variant="ghost"
-            onClick={() => setDraft(undefined)}
+            onClick={() => {
+              setDraft(undefined);
+              setQuery("");
+            }}
             aria-pressed={draft === undefined}
           >
             {t("恢复自动")}
@@ -260,29 +308,34 @@ export function DeskAppearance({
         </div>
       }
     >
+      <p className="office-match" aria-live="polite">
+        {logo && <ProviderLogo provider={logo} />}
+        {draft === undefined
+          ? logo
+            ? t("按标识自动匹配 · {0}", { 0: names[selected]! })
+            : t("按名字自动匹配 · {0}", { 0: names[selected]! })
+          : t("手动选择 · {0}", { 0: names[selected]! })}
+      </p>
       <div className="office-presets">
-        {[t("耳机"), t("眼镜"), t("花朵")].map((name, n) => (
+        {options.map(({ name, n }) => (
           <Pressable
             key={n}
             className="office-look"
-            aria-pressed={draft === n}
+            aria-pressed={selected === n}
             onClick={() => setDraft(n)}
           >
-            <span
-              aria-hidden="true"
-              style={{
-                backgroundImage: atlas ? 'url("' + atlas.src + '")' : undefined,
-                backgroundPosition: "0 " + (100 * n) / 7 + "%",
-              }}
-            />
+            {atlas && <DeskPortrait atlas={atlas.src} row={n} />}
+            {selected === n && <Icon name="check" size={15} />}
             {name}
           </Pressable>
         ))}
       </div>
-      <p className="office-quiet">
-        {draft === undefined && t("当前按名字自动分配。")}
-        {t("仅保存在本机，圆桌形象保持不变。")}
-      </p>
+      {options.length === 0 && (
+        <p role="status" className="office-quiet">
+          {t("没有匹配的形象")}
+        </p>
+      )}
+      <p className="office-quiet">{t("工位和圆桌共用，选择仅保存在本机。")}</p>
       {failed && <p role="alert">{t("无法保存工位形象，请检查本机存储权限")}</p>}
     </AppDialog>,
     document.body,

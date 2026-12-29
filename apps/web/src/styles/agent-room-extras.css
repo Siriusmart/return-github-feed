@@ -199,26 +199,52 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.office-match {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: var(--text-sm);
+  color: var(--studio-copy);
+}
+.office-match .provider-logo {
+  width: 16px;
+  height: 16px;
+}
 .office-presets {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 .office-look {
-  padding: 4px 3px 10px;
-  border: 1px solid var(--border-light);
+  position: relative;
+  padding: 3px 2px 7px;
+  border: 1px solid var(--studio-rim);
   border-radius: var(--radius-lg);
-  background: transparent;
-  color: inherit;
+  background: var(--studio-panel);
+  color: var(--studio-copy);
+  overflow-wrap: anywhere;
   cursor: pointer;
   font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
 }
-.office-look span {
+.office-look .studio-portrait {
   display: block;
+  position: relative;
+  width: min(100%, clamp(52px, 12dvh, 100px));
+  margin: 0 auto;
   aspect-ratio: 1;
-  background-size: 600% 800%;
+  border-radius: 0;
   background-repeat: no-repeat;
+}
+.office-look > svg {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 2px;
+  color: #412304;
+  background: #ffca64;
+  border-radius: 50%;
 }
 .office-result:is(:hover, :focus-visible),
 .office-look:is(:hover, :focus-visible) {
@@ -226,6 +252,7 @@
 }
 .office-look[aria-pressed="true"] {
   border-color: #ce8b24;
+  color: var(--studio-gold);
   background: #f5bc4a26;
   box-shadow: inset 0 0 0 1px #ce8b24;
 }

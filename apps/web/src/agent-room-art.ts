@@ -1,10 +1,18 @@
 import type { Seat } from "./agent-room-state";
+import { deskSeed, LOOK_COUNT } from "./agent-room-looks";
 
-// Blender 固定机位烘焙的六列动作图集。工位和圆桌使用不同姿态，
-// 最后一格是圆桌。房间只解码当前光照的一份图集，不需要 WebGL 上下文。
-function tile(c: CanvasRenderingContext2D, atlas: HTMLImageElement, row: number, col: number) {
-  const side = atlas.naturalWidth / 6;
-  c.drawImage(atlas, col * side + 1, row * side + 1, side - 2, side - 2, 0, 0, 1, 1);
+// 每列一款。前六行是打字，第 7–9 行依次为圆桌听众、发言者、近侧听众，
+// 圆桌动作按 2×2 排列。末行左边是半格头像，最右一格是桌子。
+function tile(
+  c: CanvasRenderingContext2D,
+  atlas: HTMLImageElement,
+  x: number,
+  y: number,
+  scale = 1,
+) {
+  const side = atlas.naturalWidth / LOOK_COUNT;
+  const size = side * scale - 2;
+  c.drawImage(atlas, x * side + 1, y * side + 1, size, size, 0, 0, 1, 1);
 }
 
 // 长边工位的桌脚、椅脚在去掉一像素留边后的图格中的位置和阴影半径。
@@ -51,7 +59,7 @@ function ground(c: CanvasRenderingContext2D, mode: Seat["mode"]) {
 }
 
 export function drawTable(c: CanvasRenderingContext2D, atlas: HTMLImageElement | undefined) {
-  if (atlas) tile(c, atlas, 7, 5);
+  if (atlas) tile(c, atlas, 8, 9);
 }
 
 const code = ["#ffd6a1", "#a3d6fd", "#70efca", "#fff5de", "#ebaeec"];
@@ -86,13 +94,9 @@ function terminal(c: CanvasRenderingContext2D, tick: number, symbol: string, mir
 }
 
 const cycle = [0, 1, 2, 1, 0, 5, 4, 5];
-const talking = [0, 1, 2, 1, 0, 4, 0, 4];
-const listening = [1, 2, 3, 2, 1, 5, 4, 5];
-export function deskSeed(name: string) {
-  let value = 0;
-  for (const ch of name) value = (value * 31 + ch.charCodeAt(0)) >>> 0;
-  return value;
-}
+const talking = [0, 1, 3, 1, 0, 3, 0, 1];
+const listening = [0, 1, 0, 3, 0, 3, 1, 0];
+const turned = [0, 1, 2, 1, 0, 3, 2, 3];
 
 export function drawSeat(
   c: CanvasRenderingContext2D,
@@ -116,21 +120,17 @@ export function drawSeat(
 ) {
   if (!atlas) return;
   const seed = deskSeed(name);
-  // 图集第六行第一格是盖毯睡觉，剩余五格留给圆桌近侧朝向桌心的听众。
-  const facingAway = nearSide && !speaker;
-  const rows = {
-    desk: appearance ?? seed % 3,
-    meeting: speaker ? 7 : facingAway ? 5 : 6,
-  };
-  const row = rows[mode];
-  const frames = speaker ? talking : facingAway ? listening : cycle;
+  const look = appearance ?? seed % LOOK_COUNT;
+  const facingAway = mode === "meeting" && nearSide && !speaker;
+  const frames = mode === "desk" ? cycle : speaker ? talking : facingAway ? turned : listening;
+  const blinkPose = mode === "desk" ? 3 : 2;
   const speed = working || speaker ? 8 : 3.6;
   let last = -1;
   const draw = (seconds: number) => {
     const time = seconds + (seed % 317) / 37;
     const tick = working ? Math.floor(time * 7) : 0;
     const blink = !facingAway && seconds > 0 && time % 4.33 < 0.164;
-    const pose = blink ? 3 : frames[Math.floor(time * speed) % frames.length]!;
+    const pose = blink ? blinkPose : frames[Math.floor(time * speed) % frames.length]!;
     const key = tick * 6 + pose;
     if (key === last) return;
     if (last !== -1) c.clearRect(0, 0, 1, 1);
@@ -141,9 +141,13 @@ export function drawSeat(
       c.scale(-1, 1);
     }
     ground(c, mode);
-    tile(c, atlas, row, pose);
-    if (mode === "desk")
+    if (mode === "desk") {
+      tile(c, atlas, look, pose);
       terminal(c, tick, attention ? "?" : error ? "!" : working ? "" : "…", mirror);
+    } else {
+      const row = speaker ? 7 : facingAway ? 8 : 6;
+      tile(c, atlas, look + (pose % 2) / 2, row + Math.floor(pose / 2) / 2, 0.5);
+    }
     c.restore();
   };
   draw(0);
