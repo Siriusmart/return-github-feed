@@ -3,6 +3,7 @@ import type { RoomDeletePreview, RoomSummary } from "@superhive/protocol";
 import { t } from "./i18n";
 import { Button } from "./button";
 import { Input } from "./input";
+import { isRoomChanged } from "./rooms";
 
 /** 会删掉的记录：只列有的，数字在前面好扫一眼 */
 export function deletionSummary(counts: RoomDeletePreview["counts"]): string {
@@ -65,12 +66,15 @@ export function RoomDeleteConfirmation({
   room,
   busy,
   loadPreview,
+  onRoomChanged,
   onCancel,
   onDelete,
 }: {
   room: RoomSummary;
   busy: boolean;
-  loadPreview: (roomId: string) => Promise<RoomDeletePreview>;
+  loadPreview: (roomId: string, expectedCreatedAt: string) => Promise<RoomDeletePreview>;
+  /** 同 ID 的房间已经重建：不显示新房间的数，由房间设置停用整个弹窗 */
+  onRoomChanged?: (() => void) | undefined;
   onCancel: () => void;
   onDelete: (confirmName: string) => void;
 }) {
@@ -88,15 +92,18 @@ export function RoomDeleteConfirmation({
     let alive = true;
     setPreview(undefined);
     setLoadError(undefined);
-    loadPreview(room.id).then(
+    loadPreview(room.id, room.createdAt).then(
       (loaded) => alive && setPreview(loaded),
-      (reason: unknown) =>
-        alive && setLoadError(reason instanceof Error ? reason.message : String(reason)),
+      (reason: unknown) => {
+        if (!alive) return;
+        if (isRoomChanged(reason)) onRoomChanged?.();
+        else setLoadError(reason instanceof Error ? reason.message : String(reason));
+      },
     );
     return () => {
       alive = false;
     };
-  }, [loadPreview, room.id]);
+  }, [loadPreview, room.id, room.createdAt, onRoomChanged]);
   // 统计拉到以后确认框会变高：再滚一次，按钮不被挤到视野外
   useEffect(() => {
     boxRef.current?.scrollIntoView?.({ block: "nearest" });

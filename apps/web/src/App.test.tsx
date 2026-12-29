@@ -2732,7 +2732,7 @@ describe("App mention autocomplete", () => {
       const sent: unknown[] = [];
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url.endsWith("/api/local/rooms/frontend/delete-preview"))
+        if (url.includes("/api/local/rooms/frontend/delete-preview"))
           return jsonResponse({
             counts: { messages: 1 },
             active: 0,
@@ -2770,6 +2770,26 @@ describe("App mention autocomplete", () => {
       expect(within(screen.getByLabelText("房间列表")).getByText("# frontend")).toBeTruthy();
     },
   );
+
+  it("展开删除确认时房间已被重建：不显示新房间的数，停用弹窗", async () => {
+    const { user } = await renderWorktreeSettings();
+    await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+    const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+    const original = globalThis.fetch;
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (!url.pathname.endsWith("/frontend/delete-preview")) return original(input, init);
+      asked.push(url.searchParams.get("expectedCreatedAt") ?? "");
+      return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+    });
+    const trigger = within(dialog).getByRole("button", { name: "删除房间" });
+    await waitFor(() => expect(trigger).toHaveProperty("disabled", false));
+    await user.click(trigger);
+    await waitFor(() => expect(dialog.querySelector("form")!.hasAttribute("inert")).toBe(true));
+    expect(dialog.querySelector("header")?.textContent).toContain("原房间已删除或重建");
+    expect(asked).toEqual([roomSummary("frontend").createdAt]);
+  });
 
   it.each([true, false])(
     "保存自动清理为 %s 后顶栏回读失败，重试开关时一起更新提醒",

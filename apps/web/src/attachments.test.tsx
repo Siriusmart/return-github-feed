@@ -125,6 +125,7 @@ describe("附件上传队列", () => {
     const notice = () => (
       <AttachmentQuotaNotice
         roomId="general"
+        roomCreatedAt={undefined}
         local={undefined}
         items={result.current.items}
         updateQuota={result.current.updateQuota}
@@ -223,6 +224,7 @@ describe("待发附件", () => {
       <>
         <AttachmentQuotaNotice
           roomId="general"
+          roomCreatedAt={undefined}
           local={undefined}
           items={items}
           updateQuota={vi.fn()}
