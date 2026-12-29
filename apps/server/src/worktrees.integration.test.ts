@@ -1796,6 +1796,70 @@ describe("worktree MCP permissions and bindings", () => {
     ).toEqual([]);
   }, 15_000);
 
+  it("lets only the owner review leftovers and worktrees Hive did not create, then remove them", async () => {
+    const { app, repo, git, join, mcp, run, finish } = await start();
+    const owner = await join("Alice", "human");
+    const helper = await join("helper", "agent");
+    const task = await run(owner, helper, "helper");
+    const call = await mcp("helper");
+    const worktree = (await call("hive_worktree_create", { slug: "logs" })).structuredContent!
+      .worktree as ManagedWorktree;
+    writeFileSync(path.join(repo, ".git/info/exclude"), "*.log\n");
+    writeFileSync(path.join(worktree.path, "dev.log"), "log\n");
+    await finish(owner, helper, task);
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
+    const headers = { "x-hive-owner": session.ownerToken };
+    const base = "/api/local/worktrees/general";
+    const post = (url: string, payload: object, auth: Record<string, string> = headers) =>
+      app.inject({ method: "POST", url: `${base}${url}`, headers: auth, payload });
+
+    const inventory = (await app.inject({ url: `${base}?fresh=1`, headers })).json();
+    expect(inventory).not.toHaveProperty("remote");
+    expect(inventory.worktrees[0]).toMatchObject({ removable: false, clearable: true });
+    const review = await app.inject({ url: `${base}/items/${worktree.id}/leftovers`, headers });
+    expect(review.json()).toMatchObject({ leftovers: { files: 1, items: [{ path: "dev.log" }] } });
+    const item = { id: worktree.id, headCommit: review.json().headCommit };
+    expect((await post("/cleanup", { items: [item] })).json().results).toMatchObject([
+      { removed: false },
+    ]);
+    expect(
+      (
+        await post("/cleanup", {
+          items: [{ ...item, leftovers: review.json().leftovers.confirmation }],
+        })
+      ).json().results,
+    ).toMatchObject([{ removed: true, branchDeleted: true }]);
+    expect(existsSync(worktree.path)).toBe(false);
+
+    const manual = path.join(path.dirname(repo), "by-hand");
+    await git(repo, ["worktree", "add", "-q", "-b", "fix/by-hand", manual]);
+    expect((await app.inject({ url: `${base}/manual`, headers })).json().worktrees).toMatchObject([
+      { path: manual, branch: "fix/by-hand", merged: true, removable: true },
+    ]);
+    const preview = (await post("/manual/preview", { path: manual })).json();
+    // 房间令牌、访客都看不到也删不了
+    for (const auth of [{ authorization: "Bearer test-token" }, {}] as Record<string, string>[]) {
+      for (const url of ["/manual", `/items/${worktree.id}/leftovers`])
+        expect((await app.inject({ url: `${base}${url}`, headers: auth })).statusCode).toBe(401);
+      expect((await post("/manual/preview", { path: manual }, auth)).statusCode).toBe(401);
+      expect((await post("/manual/remove", preview, auth)).statusCode).toBe(401);
+    }
+    expect((await post("/manual/remove", { path: manual })).statusCode).toBe(400);
+    expect((await post("/manual/preview", { path: repo })).statusCode).toBe(404);
+    const stale = await post("/manual/remove", { path: manual, confirmation: "0".repeat(64) });
+    expect(stale.statusCode).toBe(409);
+    expect(existsSync(manual)).toBe(true);
+    const removed = await post("/manual/remove", preview);
+    expect(removed.json()).toMatchObject({ removed: true, branchDeleted: true });
+    expect(existsSync(manual)).toBe(false);
+  }, 15_000);
+
   it("creates, reuses, reports occupancy and removes only after the original task finishes", async () => {
     const { repo, git, join, mcp, run, finish } = await start();
     const owner = await join("Alice", "human");

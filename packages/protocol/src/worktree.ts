@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+const mergeMethodSchema = z.enum(["ancestor", "patches", "squash"]).optional();
+const confirmationSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
 const legacyCheckoutSchema = z
   .string()
   .regex(/^[a-f0-9]{64}$/)
@@ -89,9 +92,18 @@ export const worktreeStatusSchema = z.object({
   /** 挡住清理的忽略文件（目录以 / 结尾），最多列前 20 条 */
   ignoredFiles: z.array(z.string()).optional(),
   merged: z.boolean(),
-  mergeMethod: z.enum(["ancestor", "patches", "squash"]).optional(),
+  mergeMethod: mergeMethodSchema,
+  /** 合入判断的依据：`origin/main` 这样的远端分支，或本机主分支 `main` */
+  mergedInto: z.string().optional(),
+  /** 有远端主分支，但只在本机主分支上找到了这些改动：还没推送 */
+  unpushed: z.literal(true).optional(),
   activeInvocationIds: z.array(z.string()),
   removable: z.boolean(),
+  /**
+   * 已合入、空闲，只被忽略文件（日志、安装包、本地配置等）挡着：房主看过清单、确认后可以连文件一起删。
+   * 自动清理和 Agent 都不走这条路
+   */
+  clearable: z.boolean().optional(),
   /**
    * 尚未合入、但目录干净、没有任务占用：房主可以确认后「丢弃并删除」（分支用 -D 删）。
    * 用于合入前被变基、提交号和补丁都对不上的任务线
@@ -115,23 +127,115 @@ export const repairWorktreeRequestSchema = z.object({
   action: z.enum(["restore", "adopt"]),
 });
 
-/** 丢弃并删除前要房主确认的提交：只在这条分支上、目标分支上没有的提交，最多列前 20 条 */
+/**
+ * 任务目录里会随目录一起删掉的忽略文件。目录折成一行，带文件数和大小；
+ * 像密钥或本地配置的（.env、证书等）不管藏在哪一层都单独列出来
+ */
+export const worktreeLeftoversSchema = z.object({
+  items: z.array(
+    z.object({
+      path: z.string(),
+      files: z.number().int().nonnegative(),
+      bytes: z.number().nonnegative(),
+    }),
+  ),
+  /** 没列进 items 的条目数 */
+  omitted: z.number().int().nonnegative(),
+  files: z.number().int().nonnegative(),
+  bytes: z.number().nonnegative(),
+  sensitive: z.array(z.string()),
+  sensitiveOmitted: z.number().int().nonnegative(),
+  /** 绑定清单里每个文件的路径、大小和修改时间。确认时原样带回，有变化就不删 */
+  confirmation: confirmationSchema,
+});
+
+export const worktreeLeftoversPreviewSchema = z.object({
+  headCommit: z.string(),
+  leftovers: worktreeLeftoversSchema,
+});
+
+/** 逐行核对：分支改过的行，有哪些在主分支上找不到。解过冲突后合入的，提交对不上，靠它判断有没有漏 */
+export const worktreeUnmatchedSchema = z.object({
+  target: z.string(),
+  total: z.number().int().nonnegative(),
+  files: z.array(z.object({ path: z.string(), lines: z.number().int().positive() })),
+  omitted: z.number().int().nonnegative(),
+});
+
+/** 丢弃并删除前要房主确认的提交：只在这条分支上、主分支上没有的提交，最多列前 20 条 */
 export const worktreeDiscardPreviewSchema = z.object({
   headCommit: z.string(),
   total: z.number().int().nonnegative(),
   commits: z.array(z.object({ hash: z.string(), subject: z.string() })),
+  /** total 里有几个的改动在主分支上有一模一样的：不列进 commits，丢了也不损失内容 */
+  equivalent: z.number().int().positive().optional(),
   /** 本次预览的凭据，绑定全部将丢弃的提交（含没列出的）和当时的丢弃次数。确认时原样带回 */
   confirmation: z.string(),
+  /** 改动太多、或含有比不了的二进制文件时没有这一项 */
+  unmatched: worktreeUnmatchedSchema.optional(),
+  leftovers: worktreeLeftoversSchema.optional(),
 });
 
 export const discardWorktreeRequestSchema = z.object({
   headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
   legacyCheckout: legacyCheckoutSchema,
   /** 旧页面不带这一项。丢弃找不回来，不能凭提交号放行，由 Server 提示重新预览 */
-  confirmation: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
+  confirmation: confirmationSchema.optional(),
+  /** 看过的残留文件清单（leftovers.confirmation）。目录里有忽略文件时必须带，否则拒绝 */
+  leftovers: confirmationSchema.optional(),
+});
+
+/** 房主在面板里选中要清理的任务目录。leftovers：确认过连同残留文件一起删 */
+export const cleanupWorktreesRequestSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        id: z.string().uuid(),
+        headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
+        legacyCheckout: legacyCheckoutSchema,
+        leftovers: confirmationSchema.optional(),
+      }),
+    )
+    .min(1)
+    .max(100),
+  deleteBranch: z.boolean().default(true),
+});
+
+/** 不是 Hive 建的工作树（自己跑 git worktree add 建的）。只在房主的面板里列出，不接管、不自动清理 */
+export const manualWorktreeSchema = z.object({
+  path: z.string(),
+  /** 没有表示停在某个提交上，不在任何分支上 */
+  branch: z.string().optional(),
+  headCommit: z.string().optional(),
+  dirty: z.boolean(),
+  untracked: z.boolean(),
+  ignored: z.boolean(),
+  merged: z.boolean(),
+  mergeMethod: mergeMethodSchema,
+  mergedInto: z.string().optional(),
+  unpushed: z.literal(true).optional(),
+  operation: z.enum(["rebase", "am", "bisect"]).optional(),
+  /** 不能删的原因：被 git 锁住、是某个房间或 Agent 的工作目录 */
+  blocked: z.enum(["locked", "workspace"]).optional(),
+  /** 最近一次提交或切换分支的时间 */
+  activeAt: z.string().datetime().optional(),
+  /** 干净、空闲，房主看过清单后可以删；没合入的会列出要丢的提交 */
+  removable: z.boolean(),
+  error: z.string().optional(),
+});
+
+export const manualWorktreePreviewSchema = worktreeDiscardPreviewSchema.extend({
+  path: z.string(),
+  branch: z.string().optional(),
+  merged: z.boolean(),
+  /** 分支不会跟着删：它是主分支 */
+  branchKept: z.literal(true).optional(),
+});
+
+export const manualWorktreePathSchema = z.object({ path: z.string().min(1).max(4096) });
+
+export const removeManualWorktreeRequestSchema = manualWorktreePathSchema.extend({
+  confirmation: confirmationSchema,
 });
 
 export const worktreeCleanupEventSchema = z.object({
@@ -150,3 +254,9 @@ export type WorktreeStatus = z.infer<typeof worktreeStatusSchema>;
 export type RepairWorktreeRequest = z.infer<typeof repairWorktreeRequestSchema>;
 export type WorktreeDiscardPreview = z.infer<typeof worktreeDiscardPreviewSchema>;
 export type WorktreeDependencies = z.infer<typeof worktreeDependenciesSchema>;
+export type WorktreeLeftovers = z.infer<typeof worktreeLeftoversSchema>;
+export type WorktreeLeftoversPreview = z.infer<typeof worktreeLeftoversPreviewSchema>;
+export type WorktreeUnmatched = z.infer<typeof worktreeUnmatchedSchema>;
+export type CleanupWorktreesRequest = z.infer<typeof cleanupWorktreesRequestSchema>;
+export type ManualWorktree = z.infer<typeof manualWorktreeSchema>;
+export type ManualWorktreePreview = z.infer<typeof manualWorktreePreviewSchema>;

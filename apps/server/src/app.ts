@@ -2560,6 +2560,12 @@ async function configureApp(
     return { workspace, record };
   }
 
+  function roomRepository(roomId: string): string {
+    const workspace = database.getRoom(roomId)?.workspace;
+    if (!workspace) throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+    return workspace;
+  }
+
   /** 我以访客身份加入的别人的房间（网页版侧栏列出）：沙箱、内存数据库默认不记 */
   const guestRoomsFile =
     options.guestRoomsFile === false
@@ -2855,6 +2861,8 @@ async function configureApp(
         const { workspace, createdAt: roomCreatedAt } = requireRoomInstance(roomId);
         if (!workspace)
           return { worktrees: [], roomCreatedAt, autoCleanup: worktrees.autoCleanup(roomId) };
+        // 先看远端主分支，再列清单：刚取到的最新提交这一次就能用上
+        const remote = await worktrees.remote(workspace, options?.fresh);
         const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
@@ -2864,6 +2872,7 @@ async function configureApp(
         return {
           worktrees: statuses,
           roomCreatedAt,
+          ...(remote ? { remote } : {}),
           autoCleanup: worktrees.autoCleanup(roomId),
           cleanupBatch: batches[0] ? { id: batches[0].id, count: batches[0].items.length } : null,
         };
@@ -2901,6 +2910,7 @@ async function configureApp(
               expected: record,
               expectedCommit: selection.headCommit,
               legacyCheckout: selection.legacyCheckout,
+              leftovers: selection.leftovers,
               deleteBranch: input.deleteBranch,
             });
             results.push({ id: selection.id, ...result });
@@ -2929,7 +2939,15 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.discardPreview(workspace, record.path);
       },
-      discard: async (roomId, id, headCommit, by, legacyCheckout, confirmation) => {
+      leftovers: async (roomId, id) => {
+        const { workspace, record } = roomWorktree(roomId, id);
+        return worktrees.leftoversPreview(workspace, record.path);
+      },
+      manual: async (roomId, options) => worktrees.manual(roomRepository(roomId), options),
+      manualPreview: async (roomId, path) => worktrees.manualPreview(roomRepository(roomId), path),
+      removeManual: async (roomId, input) =>
+        worktrees.removeManual(roomRepository(roomId), { ...input, roomId }),
+      discard: async (roomId, id, { headCommit, by, legacyCheckout, confirmation, leftovers }) => {
         const { workspace, record } = roomWorktree(roomId, id);
         const result = await worktrees.discard(workspace, {
           path: record.path,
@@ -2937,6 +2955,7 @@ async function configureApp(
           expectedCommit: headCommit,
           confirmation,
           legacyCheckout,
+          leftovers,
           by,
         });
         return { ...result, branch: record.branch };
@@ -6873,6 +6892,8 @@ async function configureApp(
       imHub.notifyWorktreeCleanup(batch);
     },
     activeInvocations: worktreeOccupancy(database),
+    agentDirectories: () =>
+      (localAgents?.list() ?? []).flatMap((agent) => (agent.cwd ? [agent.cwd] : [])),
     onBoardChanged: (roomId) => {
       for (const entry of database.listWhiteboard(roomId))
         broadcast(roomId, { type: "whiteboard.updated", entry });
@@ -12819,12 +12840,17 @@ async function configureApp(
           .allRecords()
           .filter((record) => record.roomId === roomId && record.phase !== "removing")
           .map(async (record) => {
-            const result = await readOnlyGit(
-              record.path,
-              ["merge-base", "--is-ancestor", "HEAD", target],
-              { timeoutMs: 5_000 },
-            ).catch(() => undefined);
-            if (result?.code === 0) merged.add(record.id);
+            // 本机主分支常常没更新，远端那条也要看
+            for (const ref of [`refs/heads/${target}`, `refs/remotes/origin/${target}`]) {
+              const result = await readOnlyGit(
+                record.path,
+                ["merge-base", "--is-ancestor", "HEAD", ref],
+                { timeoutMs: 5_000 },
+              ).catch(() => undefined);
+              if (result?.code !== 0) continue;
+              merged.add(record.id);
+              return;
+            }
           }),
       );
       return merged;

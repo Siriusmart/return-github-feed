@@ -1,0 +1,154 @@
+import type {
+  WorktreeDiscardPreview,
+  WorktreeLeftovers,
+  WorktreeStatus,
+  WorktreeUnmatched,
+} from "@superhive/protocol";
+import { Checkbox } from "./checkbox";
+import { t } from "./i18n";
+import { formatBytes } from "./workspace-diff";
+import { worktreeOperationLabel } from "./worktree-switcher";
+import { Tooltip } from "./tooltip";
+
+/** 合入、改动、残留这几项状态，Hive 登记的和手工建的目录说法一致 */
+export function CheckoutStatus({
+  item,
+}: {
+  item: Pick<
+    WorktreeStatus,
+    "merged" | "unpushed" | "operation" | "dirty" | "untracked" | "ignored"
+  >;
+}) {
+  return (
+    <>
+      <span className={item.merged ? "passed" : ""}>
+        {!item.merged
+          ? t("尚未合入")
+          : item.unpushed
+            ? t("已合入本机主分支，还没推送")
+            : t("已合入")}
+      </span>
+      {item.operation && (
+        <Tooltip content={t("做完或放弃以后才能清理")}>
+          <span className="warning">{worktreeOperationLabel(item.operation)}</span>
+        </Tooltip>
+      )}
+      <span>{item.dirty || item.untracked ? t("有未提交文件") : t("工作区干净")}</span>
+      {item.ignored && <span className="warning">{t("留有没提交的本地文件")}</span>}
+    </>
+  );
+}
+
+/** 会随目录一起删掉的文件。像密钥、本地配置的单独放在最前面，勾过才能删 */
+export function LeftoverReview({
+  leftovers,
+  confirmed,
+  onConfirm,
+}: {
+  leftovers: WorktreeLeftovers;
+  confirmed: boolean;
+  onConfirm: (confirmed: boolean) => void;
+}) {
+  return (
+    <div className="worktree-leftovers">
+      {leftovers.sensitive.length > 0 && (
+        <div className="worktree-sensitive">
+          <strong>{t("里面有本地配置、密钥或数据库，删了找不回来：")}</strong>
+          <ul>
+            {leftovers.sensitive.map((file) => (
+              <li key={file}>
+                <code>{file}</code>
+              </li>
+            ))}
+          </ul>
+          {leftovers.sensitiveOmitted > 0 && (
+            <small>{t("还有 {0} 个没列出。", { 0: leftovers.sensitiveOmitted })}</small>
+          )}
+          <label>
+            <Checkbox checked={confirmed} onChange={(event) => onConfirm(event.target.checked)} />
+            {t("这些文件我确认不要了")}
+          </label>
+        </div>
+      )}
+      <span>
+        {t("会一起删掉 {0} 个没提交的文件，共 {1}：", {
+          0: leftovers.files,
+          1: formatBytes(leftovers.bytes),
+        })}
+      </span>
+      <ul>
+        {leftovers.items.map((item) => (
+          <li key={item.path}>
+            <code>{item.path}</code>{" "}
+            <small>
+              {item.path.endsWith("/")
+                ? t("{0} 个文件，{1}", { 0: item.files, 1: formatBytes(item.bytes) })
+                : formatBytes(item.bytes)}
+            </small>
+          </li>
+        ))}
+      </ul>
+      {leftovers.omitted > 0 && <small>{t("还有 {0} 项没列出。", { 0: leftovers.omitted })}</small>}
+    </div>
+  );
+}
+
+function UnmatchedNote({ unmatched }: { unmatched: WorktreeUnmatched | undefined }) {
+  if (!unmatched) return <p>{t("改动太多，没能逐行核对，请自己确认内容已经在主分支上。")}</p>;
+  if (!unmatched.total)
+    return (
+      <p className="worktree-matched">
+        {t(
+          "逐行核对过：这条分支改过的内容在 {0} 上都能找到，多半是合入时解过冲突，提交对不上了。",
+          {
+            0: unmatched.target,
+          },
+        )}
+      </p>
+    );
+  return (
+    <div className="worktree-unmatched">
+      <strong>
+        {t("逐行核对：有 {0} 处改动在 {1} 上找不到。", { 0: unmatched.total, 1: unmatched.target })}
+      </strong>
+      <ul>
+        {unmatched.files.map((file) => (
+          <li key={file.path}>
+            <code>{file.path}</code> <small>{t("{0} 处", { 0: file.lines })}</small>
+          </li>
+        ))}
+      </ul>
+      {unmatched.omitted > 0 && (
+        <small>{t("还有 {0} 个文件没列出。", { 0: unmatched.omitted })}</small>
+      )}
+    </div>
+  );
+}
+
+/** 没合入的分支删掉会丢什么：主分支上没有的提交，和逐行核对的结果 */
+export function DiscardReview({
+  preview,
+}: {
+  preview: Pick<WorktreeDiscardPreview, "commits" | "total" | "equivalent" | "unmatched">;
+}) {
+  const equivalent = preview.equivalent ?? 0;
+  const omitted = preview.total - equivalent - preview.commits.length;
+  return (
+    <>
+      <UnmatchedNote unmatched={preview.unmatched} />
+      <ul className="worktree-discard-commits">
+        {preview.commits.map((commit) => (
+          <li key={commit.hash}>
+            <code>{commit.hash.slice(0, 7)}</code> {commit.subject}
+          </li>
+        ))}
+      </ul>
+      {omitted > 0 && <small>{t("还有 {0} 个提交没列出。", { 0: omitted })}</small>}
+      {equivalent > 0 && (
+        <small>
+          {t("另有 {0} 个提交没列：它们的改动在主分支上有一模一样的。", { 0: equivalent })}
+        </small>
+      )}
+    </>
+  );
+}

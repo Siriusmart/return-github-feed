@@ -61,11 +61,15 @@
   overflow-wrap: anywhere;
 }
 
+/* 分隔线画在整条下面：按钮和确认框都归在自己那条里，「丢弃并删除」不会看着像下一条的 */
+.worktree-entry {
+  border-bottom: 1px solid var(--border);
+}
+
 .worktree-row {
   display: flex;
   gap: 12px;
   padding: 16px 12px;
-  border-bottom: 1px solid var(--border);
   align-items: flex-start;
 }
 
@@ -83,15 +87,10 @@
   background: var(--chat-question);
 }
 
-.worktree-entry:has(.worktree-switched) .worktree-row {
-  border-bottom: none;
-}
-
 .worktree-switched {
   display: grid;
   gap: 8px;
   padding: 0 12px 16px 40px;
-  border-bottom: 1px solid var(--border);
 }
 
 .worktree-switched strong {
@@ -190,7 +189,7 @@
 
 /* 尚未合入但能丢弃：按钮和确认框缩进到复选框右侧，和目录信息对齐 */
 .worktree-discard {
-  padding: 10px 12px 0 40px;
+  padding: 0 12px 16px 40px;
 }
 
 .worktree-discard small {
@@ -199,7 +198,7 @@
 }
 
 .worktree-discard-confirm {
-  margin: 10px 0 0 40px;
+  margin: 0 12px 16px 40px;
 }
 
 .worktree-discard-commits {
@@ -210,6 +209,71 @@
   font-size: 12px;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+/* 会跟着删掉的文件、主分支上找不到的改动：长清单单独滚动，不把确认按钮顶出屏幕 */
+.worktree-leftovers,
+.worktree-unmatched,
+.worktree-manual-preview {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.worktree-leftovers ul,
+.worktree-unmatched ul {
+  max-height: 220px;
+  margin: 0;
+  padding-left: 18px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.worktree-leftovers small,
+.worktree-unmatched small {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.worktree-sensitive {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--warning);
+  border-radius: 8px;
+}
+
+.worktree-sensitive strong,
+.worktree-unmatched strong {
+  color: var(--warning);
+}
+
+.worktree-panel .worktree-matched {
+  color: var(--accent);
+}
+
+.worktree-manual-preview {
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+
+.worktree-manual-preview > code {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.worktree-manual {
+  display: grid;
+  gap: 10px;
+  padding-top: 6px;
+}
+
+.worktree-manual h3 {
+  margin: 0;
+  font-size: 13px;
 }
 
 .worktree-result {

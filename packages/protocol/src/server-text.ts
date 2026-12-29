@@ -268,6 +268,42 @@ export const serverTexts = {
     zh: "没有清理：目录里有初始化过的子模块，Git 不允许直接移除。子模块里可能有还没推送的提交，Hive 不会强制删除，请先自己核对。{path}",
     en: "Not removed: this directory contains initialized submodules, and Git refuses to remove it. They may hold commits that were never pushed, so Hive does not force the removal. Please check them yourself first. {path}",
   },
+  "error.worktree.leftoversChanged": {
+    zh: "没有删除：你看过清单之后，目录里的残留文件有变化。请刷新后重新核对清单再确认。",
+    en: "Nothing was removed: the leftover files changed after you reviewed the list. Refresh, review the list again and confirm.",
+  },
+  "error.worktree.leftoverRepository": {
+    zh: "不能一起删：{path} 是另一个 Git 仓库，里面可能有还没推送的提交。请先自己核对、移走它。",
+    en: "Can't remove this together: {path} is another Git repository and may hold commits that were never pushed. Please check it and move it away first.",
+  },
+  "error.worktree.leftoverTooMany": {
+    zh: "不能一起删：{path} 里的文件太多，没法逐个核对。请先自己清掉它。",
+    en: "Can't remove this together: {path} contains too many files to check one by one. Please clear it yourself first.",
+  },
+  "error.worktree.manualGone": {
+    zh: "找不到这个工作树，可能已经删掉了，或者已经由 Hive 登记。请刷新列表。{path}",
+    en: "This worktree wasn't found. It may have been removed, or Hive may have registered it. Refresh the list. {path}",
+  },
+  "error.worktree.manualUnsafe": {
+    zh: "没有删除：里面有没提交的改动或文件、被 git 锁住，或者是某个房间、Agent 的工作目录。{path}",
+    en: "Not removed: it has uncommitted changes or files, is locked by git, or is the working directory of a room or an agent. {path}",
+  },
+  "error.worktree.manualChanged": {
+    zh: "没有删除：你看过清单之后，这个目录、分支或主分支有变化。请刷新后重新核对再确认。{path}",
+    en: "Nothing was removed: the directory, its branch or the main branch changed after you reviewed it. Refresh, review it again and confirm. {path}",
+  },
+  "worktree.manualRemoved": {
+    zh: "{by} 删除了不是 Hive 建的工作树 {path}（分支 {branch}，最后提交 {commit}）",
+    en: "{by} removed the worktree {path}, which Hive didn't create (branch {branch}, last commit {commit})",
+  },
+  "worktree.removed": {
+    zh: "已清理任务目录 {path}，分支 {branch} 一起删了（最后提交 {commit}），残留文件 {files} 个",
+    en: "Cleaned up task workspace {path} together with branch {branch} (last commit {commit}); leftover files: {files}",
+  },
+  "worktree.removedKeptBranch": {
+    zh: "已清理任务目录 {path}，分支 {branch} 保留（最后提交 {commit}），残留文件 {files} 个",
+    en: "Cleaned up task workspace {path} and kept branch {branch} (last commit {commit}); leftover files: {files}",
+  },
   "error.worktree.targetBusy": {
     zh: "没有清理：主分支 {branch} 正被别的 Git 操作占用，或刚刚有变化，目录和分支都没动。通常稍后就好；如果一直这样，多半是主仓库里留下了没清掉的 Git 锁文件。{path}",
     en: "Not removed: the main branch {branch} is in use by another Git operation or has just changed. The directory and branch are untouched. This usually clears up on its own; if it keeps happening, the main repository probably has a leftover Git lock file. {path}",
@@ -1083,8 +1119,8 @@ export const serverTexts = {
     en: "This agent has not enabled safe workspace handoff. Upgrade and restart the local agent before creating a worktree; the existing session's write permissions are not expanded.",
   },
   "error.worktree.branchRetained": {
-    zh: "目录已清理，但 Git 安全删除未通过，分支 {branch} 已保留；没有强制删除。",
-    en: "The checkout was removed, but Git's safe branch deletion did not pass. Branch {branch} was retained; no force deletion was attempted.",
+    zh: "目录已清理，但分支 {branch} 没删掉，已保留：它刚有新提交、正被别的目录使用，或者 Git 正忙。",
+    en: "The checkout was removed, but branch {branch} was kept: it just got new commits, is checked out elsewhere, or Git is busy.",
   },
 
   /* ---------- 操作名（嵌进错误提示里） ---------- */

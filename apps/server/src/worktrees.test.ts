@@ -2681,7 +2681,7 @@ describe("managed worktrees", () => {
     expect(await git(repo, "rev-parse", worktree.branch)).toBeTruthy();
   });
 
-  it("recognizes a multi-commit squash and retains the non-ancestor branch without force", async () => {
+  it("recognizes a multi-commit squash and deletes its branch along with the directory", async () => {
     const { worktree } = await create();
     await change(worktree);
     await change(worktree, "second.txt", "also changed\n");
@@ -2694,11 +2694,10 @@ describe("managed worktrees", () => {
     });
     expect(await manager.remove(repo, { path: worktree.path })).toMatchObject({
       removed: true,
-      branchDeleted: false,
-      branchError: expect.stringContaining("已保留"),
+      branchDeleted: true,
     });
     expect(existsSync(worktree.path)).toBe(false);
-    expect(await git(repo, "rev-parse", worktree.branch)).toBeTruthy();
+    await expect(git(repo, "rev-parse", "--verify", worktree.branch)).rejects.toThrow();
   });
 
   it("recognizes cherry-picked patches, but not a partially integrated branch", async () => {
