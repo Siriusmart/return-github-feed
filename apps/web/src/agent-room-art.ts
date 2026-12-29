@@ -113,6 +113,7 @@ export function drawSeat(
     mirror: boolean;
     nearSide: boolean;
   },
+  elapsed = 0,
 ) {
   if (!atlas) return;
   const look = appearance ?? deskSeed(name) % LOOK_COUNT;
@@ -156,11 +157,15 @@ export function drawSeat(
       ground(c, mode);
       frame(0);
     }
-    if (mode === "desk") {
+    // 初始中性姿态已由整格给出，无需再逐层贴回同一张图。
+    if (lastKey === -1 && key === 0) {
+      if (mode === "desk")
+        terminal(c, tick, attention ? "?" : error ? "!" : working ? "" : "…", mirror);
+    } else if (mode === "desk") {
       if (distant) {
         layer(distantBody, from, to, blend);
       } else {
-        if (lastTick !== tick) layer(monitor, 0, 0, 0);
+        if (lastTick !== -1 && lastTick !== tick) layer(monitor, 0, 0, 0);
         layer(body, from, to, blend);
         layer(helmet, from, to, blend);
         layer(hand, from, to, blend);
@@ -174,7 +179,7 @@ export function drawSeat(
     lastTick = tick;
     lastKey = key;
   };
-  draw(0);
+  draw(elapsed);
   return draw;
 }
 

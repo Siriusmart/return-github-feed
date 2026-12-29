@@ -703,6 +703,7 @@ describe("3D 房间操作与绘制", () => {
           resize = update;
         }
         observe() {}
+        unobserve() {}
         disconnect() {}
       },
     );
@@ -1317,9 +1318,24 @@ describe("3D 房间操作与绘制", () => {
     vi.stubGlobal(
       "IntersectionObserver",
       class {
-        constructor(public notify: (entries: { isIntersecting: boolean }[]) => void) {}
+        constructor(
+          public notify: (
+            entries: { target: Element; isIntersecting: boolean; boundingClientRect: DOMRect }[],
+          ) => void,
+        ) {}
         observe(target: Element) {
-          listeners.set(target, (visible) => this.notify([{ isIntersecting: visible }]));
+          listeners.set(target, (visible) =>
+            this.notify([
+              {
+                target,
+                isIntersecting: visible,
+                boundingClientRect: target.getBoundingClientRect(),
+              },
+            ]),
+          );
+        }
+        unobserve(target: Element) {
+          listeners.delete(target);
         }
         disconnect() {}
       },
@@ -1368,6 +1384,144 @@ describe("3D 房间操作与绘制", () => {
       expect(draw).toHaveBeenCalledTimes(6);
     } finally {
       delete document.documentElement.dataset.reduceMotion;
+      vi.mocked(drawSeat).mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it("全局搜索等房间外的遮罩打开时停画，关闭后继续，进入前已有遮罩则先不动画", async () => {
+    const listeners = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(
+          public notify: (
+            entries: { target: Element; isIntersecting: boolean; boundingClientRect: DOMRect }[],
+          ) => void,
+        ) {}
+        observe(target: Element) {
+          listeners.set(target, (visible) =>
+            this.notify([
+              {
+                target,
+                isIntersecting: visible,
+                boundingClientRect: target.getBoundingClientRect(),
+              },
+            ]),
+          );
+        }
+        unobserve(target: Element) {
+          listeners.delete(target);
+        }
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const draws: number[] = [];
+    vi.mocked(drawSeat).mockImplementation(() => (time) => draws.push(time));
+    vi.useFakeTimers();
+    const cover = document.createElement("div");
+    cover.setAttribute("aria-modal", "true");
+    document.body.append(cover);
+    try {
+      const view = renderRoom(data([job("Bot")]));
+      const show = (visible: boolean) => listeners.forEach((notify) => notify(visible));
+      // 返回这一段里新增的绘制次数。
+      const step = () => {
+        const before = draws.length;
+        vi.advanceTimersByTime(120);
+        return draws.length - before;
+      };
+      // 遮罩先于房间存在：进入视口也不订阅时钟。
+      show(true);
+      expect(step()).toBe(0);
+      // 关掉搜索：从原位继续。
+      await act(async () => cover.remove());
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      // 再开遮罩：立即停画，不再有时钟回调。
+      await act(async () => document.body.append(cover));
+      expect(step()).toBe(0);
+      await act(async () => cover.remove());
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      // 侧栏遮罩和最大化的终端同样算遮挡。
+      cover.removeAttribute("aria-modal");
+      cover.className = "panel-scrim";
+      await act(async () => document.body.append(cover));
+      expect(step()).toBe(0);
+      await act(async () => cover.remove());
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      // 房间自己的输出弹窗仍由组件状态停画，和外部遮罩互不影响。
+      fireEvent.click(screen.getByRole("button", { name: /查看 Bot 的输出/ }));
+      show(true);
+      await act(async () => document.body.append(cover));
+      await act(async () => cover.remove());
+      show(true);
+      expect(step()).toBe(0);
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      show(true);
+      expect(step()).toBeGreaterThan(0);
+      view.unmount();
+    } finally {
+      cover.remove();
+      vi.mocked(drawSeat).mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it("工位位图按显示像素分档，放大跨档才重建并沿用当前姿态", () => {
+    const resized = new Map<Element, (width: number) => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(public callback: ResizeObserverCallback) {}
+        observe(target: Element) {
+          resized.set(target, (width) =>
+            this.callback(
+              [{ target, contentRect: { width } } as ResizeObserverEntry],
+              this as unknown as ResizeObserver,
+            ),
+          );
+        }
+        unobserve(target: Element) {
+          resized.delete(target);
+        }
+        disconnect() {
+          resized.clear();
+        }
+      },
+    );
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 56, 56),
+    );
+    const poses: number[] = [];
+    vi.mocked(drawSeat).mockImplementation(() => (time) => poses.push(time));
+    vi.useFakeTimers();
+    try {
+      const images = captureImages();
+      const view = renderRoom(data([job("Bot")]));
+      fireEvent.load(images[0]!);
+      Object.defineProperty(images[1]!, "naturalWidth", { value: 3024 });
+      fireEvent.load(images[1]!);
+      const art = view.container.querySelector<HTMLCanvasElement>("canvas.desk")!;
+      // 单人房间在 1 倍屏上约 56 像素宽：334 → 167。
+      expect(art.width).toBe(167);
+      vi.advanceTimersByTime(120);
+      expect(poses.length).toBeGreaterThan(0);
+      // 同档内的尺寸变化不重建。
+      vi.mocked(drawSeat).mockClear();
+      act(() => resized.get(art)!(60));
+      expect(art.width).toBe(167);
+      expect(drawSeat).not.toHaveBeenCalled();
+      // 放大到超过 180 像素：补回原始清晰度，并从当前姿态继续。
+      act(() => resized.get(art)!(200));
+      expect(art.width).toBe(334);
+      expect(drawSeat).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(drawSeat).mock.calls[0]!.at(-1)).toBe(poses.at(-1));
+    } finally {
       vi.mocked(drawSeat).mockReset();
       vi.useRealTimers();
     }
