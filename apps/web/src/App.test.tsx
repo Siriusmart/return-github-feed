@@ -2722,6 +2722,55 @@ describe("App mention autocomplete", () => {
     },
   );
 
+  it.each(["归档白板并清空", "只清空聊天", "删除"])(
+    "旧弹窗的%s带上房间创建时间，服务端说原房间变了就停用弹窗，不动列表里的新房间",
+    async (action) => {
+      const { user } = await renderWorktreeSettings();
+      await user.click(screen.getByRole("button", { name: "管理房间 frontend" }));
+      const dialog = screen.getByRole("dialog", { name: "房间设置 · # frontend" });
+      const original = globalThis.fetch;
+      const sent: unknown[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/local/rooms/frontend/delete-preview"))
+          return jsonResponse({
+            counts: { messages: 1 },
+            active: 0,
+            worktrees: { moved: 0, released: 0 },
+            imConnections: { count: 0 },
+          });
+        if (/\/api\/local\/rooms\/frontend\/(clear|delete)$/.test(url)) {
+          sent.push(JSON.parse(String(init!.body)));
+          return jsonResponse({ code: "ROOM_CHANGED" }, 409);
+        }
+        return original(input, init);
+      });
+      const trigger = action === "删除" ? "删除房间" : "清空房间";
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: trigger })).toHaveProperty(
+          "disabled",
+          false,
+        ),
+      );
+      await user.click(within(dialog).getByRole("button", { name: trigger }));
+      if (action === "只清空聊天")
+        await user.click(within(dialog).getByRole("checkbox", { name: /同时归档当前白板/ }));
+      if (action === "删除")
+        await user.type(within(dialog).getByLabelText("输入房间名「frontend」确认"), "frontend");
+      const confirm = within(dialog).getByRole("button", {
+        name: action === "删除" ? "彻底删除" : "确认清空",
+      });
+      await waitFor(() => expect(confirm).toHaveProperty("disabled", false));
+      await user.click(confirm);
+      await waitFor(() => expect(dialog.querySelector("form")!.hasAttribute("inert")).toBe(true));
+      expect(dialog.querySelector("header")?.textContent).toContain("原房间已删除或重建");
+      expect(sent).toMatchObject([
+        { username: "Alice", expectedCreatedAt: roomSummary("frontend").createdAt },
+      ]);
+      expect(within(screen.getByLabelText("房间列表")).getByText("# frontend")).toBeTruthy();
+    },
+  );
+
   it.each([true, false])(
     "保存自动清理为 %s 后顶栏回读失败，重试开关时一起更新提醒",
     async (enable) => {
@@ -8467,7 +8516,12 @@ describe("App mention autocomplete", () => {
     await waitFor(() =>
       expect(
         localApi.requests.find((request) => request.url.endsWith("/rooms/general/clear"))?.body,
-      ).toEqual({ username: "Alice", whiteboard: "archive", entries: [] }),
+      ).toEqual({
+        username: "Alice",
+        expectedCreatedAt: roomSummary("general").createdAt,
+        whiteboard: "archive",
+        entries: [],
+      }),
     );
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "房间设置 · # general" })).toBeNull(),
@@ -8485,7 +8539,11 @@ describe("App mention autocomplete", () => {
     await waitFor(() =>
       expect(
         localApi.requests.find((request) => request.url.endsWith("/rooms/frontend/clear"))?.body,
-      ).toEqual({ username: "Alice", whiteboard: "keep" }),
+      ).toEqual({
+        username: "Alice",
+        expectedCreatedAt: roomSummary("frontend").createdAt,
+        whiteboard: "keep",
+      }),
     );
   });
 

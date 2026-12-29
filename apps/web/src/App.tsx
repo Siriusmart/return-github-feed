@@ -4043,11 +4043,15 @@ export function App({
         }
         const payload = (await response.json()) as { entries: WhiteboardEntry[] };
         await local.clearRoom(room.id, username, {
+          expectedCreatedAt: room.createdAt,
           whiteboard: "archive",
           entries: payload.entries.map(({ id, updatedAt }) => ({ id, updatedAt })),
         });
       } else {
-        await local.clearRoom(room.id, username, { whiteboard: "keep" });
+        await local.clearRoom(room.id, username, {
+          expectedCreatedAt: room.createdAt,
+          whiteboard: "keep",
+        });
       }
     });
   }
@@ -4056,7 +4060,7 @@ export function App({
   async function deleteRoom(room: RoomSummary, confirmName: string) {
     await submitRoomDialog(
       async () => {
-        await local.deleteRoom(room.id, username, confirmName);
+        await local.deleteRoom(room.id, username, confirmName, room.createdAt);
         removeRoom(room.id, room.createdAt);
       },
       () => {

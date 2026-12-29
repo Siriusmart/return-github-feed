@@ -1142,6 +1142,8 @@ export const whiteboardArchiveRequestSchema = z.object({
 export const roomClearRequestSchema = z
   .object({
     username: z.string().trim().min(1),
+    /** 打开确认框时看到的房间创建时间。防止旧弹窗清空同 ID 重建的房间，旧客户端可省略。 */
+    expectedCreatedAt: z.string().datetime().optional(),
     whiteboard: z.enum(["archive", "keep"]).default("archive"),
     entries: z
       .array(z.object({ id: z.string().uuid(), updatedAt: z.string().datetime() }))
@@ -1820,6 +1822,8 @@ export const roomSummarySchema = z.object({
 export const roomDeleteRequestSchema = z.object({
   username: z.string().trim().min(1).max(64),
   confirmName: z.string().trim().min(1).max(64),
+  /** 打开确认框时看到的房间创建时间。防止旧弹窗删掉同 ID 重建的房间，旧客户端可省略。 */
+  expectedCreatedAt: roomSummarySchema.shape.createdAt.optional(),
 });
 
 /** 删除一个房间会删掉多少条：删除前的预览和删除后的删除日志用同一份 */

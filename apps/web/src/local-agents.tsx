@@ -265,15 +265,16 @@ export type LocalAgentsState = {
   logs(id: string): Promise<string[]>;
   /** 列目录；drives 是 Windows 的「此电脑」（列出所有盘，盘符根目录往上一级） */
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
-  /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用 */
+  /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用。expectedCreatedAt 对不上就不清空（ROOM_CHANGED） */
   clearRoom(roomId: string, username: string, options?: RoomClearOptions): Promise<void>;
   /** 彻底删除前看一眼会删多少、什么会转走；只有房主（本机或房主设备）可用，不用先归档，默认房间不能删 */
   roomDeletePreview(roomId: string): Promise<RoomDeletePreview>;
-  /** 彻底删除已归档的房间，confirmName 是人输入的房间名；不可恢复 */
+  /** 彻底删除房间，confirmName 是人输入的房间名；不可恢复。expectedCreatedAt 对不上就不删（ROOM_CHANGED） */
   deleteRoom(
     roomId: string,
     username: string,
     confirmName: string,
+    expectedCreatedAt: string,
   ): Promise<RoomDeleteResponse["deleted"]>;
   /** 房间占多大、按什么保留（房间设置里的「消息保留」）；只有房主可用 */
   roomStorage(roomId: string): Promise<RoomStorage>;
@@ -1092,10 +1093,10 @@ export function useLocalAgents(
   );
 
   const deleteRoom = useCallback(
-    async (roomId: string, username: string, confirmName: string) => {
+    async (roomId: string, username: string, confirmName: string, expectedCreatedAt: string) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/delete`, {
         method: "POST",
-        body: JSON.stringify({ username, confirmName }),
+        body: JSON.stringify({ username, confirmName, expectedCreatedAt }),
       });
       return ((await response.json()) as RoomDeleteResponse).deleted;
     },
