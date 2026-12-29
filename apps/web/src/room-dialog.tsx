@@ -330,8 +330,11 @@ export function RoomDialog({
           )}
           {isOwner && roomDialog.mode === "manage" && local.ownerAccess && (
             <RoomStorageSection
+              key={JSON.stringify(["storage", roomDialog.room.id, roomDialog.room.createdAt])}
               local={local}
               roomId={roomDialog.room.id}
+              roomCreatedAt={roomDialog.room.createdAt}
+              onRoomChanged={onRoomChanged}
               username={username ?? ""}
             />
           )}
@@ -409,6 +412,7 @@ export function RoomDialog({
                 room={roomDialog.room}
                 busy={roomDialogBusy}
                 loadPreview={local.roomDeletePreview}
+                onRoomChanged={onRoomChanged}
                 onCancel={closeDeleteConfirm}
                 onDelete={(confirmName) => void deleteRoom(roomDialog.room, confirmName)}
               />

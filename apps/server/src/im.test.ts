@@ -2557,11 +2557,18 @@ describe("IM 推送档位", () => {
     return mentioned.message;
   }
 
+  /** 正文怎么交付：现版 Bridge 和提问成对发出；其余几种由任务结束时补发提问 */
   async function deliverResearch(
     { helper, rd, port }: Awaited<ReturnType<typeof setup>>,
     trigger: ChatMessage,
+    via: "成对" | "旧 Bridge" | "工具发后静默" | "结果未知后送到" = "成对",
   ) {
-    helper.send({ type: "invocation.report", messageId: trigger.id, status: "running" });
+    helper.send({
+      type: "invocation.report",
+      messageId: trigger.id,
+      status: "running",
+      runtime: { provider: "claude" },
+    });
     await rd.next(
       (event) =>
         event.type === "invocation.updated" &&
@@ -2570,19 +2577,37 @@ describe("IM 推送档位", () => {
     );
     const tools = await agentTools(port);
     try {
+      const sent =
+        via === "工具发后静默"
+          ? await tools.call("hive_message_send", { content: analysis })
+          : undefined;
       const result = await tools.call("hive_ask_human", {
         question: decision,
         options: ["合并", "暂不做"],
         afterReply: true,
       });
       expect(result.structuredContent).toMatchObject({ deferred: true, asked: false });
-      helper.send({
-        type: "message.send",
-        clientMessageId: "research-reply",
-        content: analysis,
-        parentMessageId: trigger.id,
-        requireActiveParent: true,
-      });
+      if (via === "结果未知后送到") {
+        helper.send({ type: "invocation.report", messageId: trigger.id, status: "uncertain" });
+        await rd.next(
+          (event) => event.type === "invocation.updated" && event.invocation.status === "timed_out",
+        );
+      }
+      if (sent)
+        helper.send({
+          type: "invocation.report",
+          messageId: trigger.id,
+          status: "completed",
+          replyMessageId: (sent.structuredContent as { message: { id: string } }).message.id,
+        });
+      else
+        helper.send({
+          type: "message.send",
+          clientMessageId: "research-reply",
+          content: analysis,
+          parentMessageId: trigger.id,
+          ...(via === "旧 Bridge" ? {} : { requireActiveParent: true }),
+        });
     } finally {
       await tools.close();
     }
@@ -2623,6 +2648,34 @@ describe("IM 推送档位", () => {
       });
     }
   });
+
+  it.each([
+    ["mine", "网页", "旧 Bridge"],
+    ["agents", "网页", "旧 Bridge"],
+    ["all", "网页", "旧 Bridge"],
+    ["mine", "私聊", "旧 Bridge"],
+    ["im", "私聊", "旧 Bridge"],
+    ["all", "群", "旧 Bridge"],
+    ["mine", "网页", "工具发后静默"],
+    ["all", "网页", "工具发后静默"],
+    ["mine", "网页", "结果未知后送到"],
+    ["all", "网页", "结果未知后送到"],
+  ] as const)(
+    "%s 档从%s派活、任务结束时才补发提问（%s）：正文照样立即送到，只送一次，排在提问前",
+    async (level, source, via) => {
+      const env = await setup({ richCards: true });
+      const { fake, setLevel } = env;
+      await setLevel(level);
+      await deliverResearch(env, await researchTrigger(env, source), via);
+      await until(() => fake.sent.find((item) => item.rich?.body === decision));
+      const pair = fake.sent.filter(
+        (item) => item.rich?.body === analysis || item.rich?.body === decision,
+      );
+      expect(pair.map((item) => item.rich?.body)).toEqual([analysis, decision]);
+      const target = { 网页: "user:owner-open-id", 私聊: "chat-1", 群: "oc_g" }[source];
+      expect(pair.every((item) => item.chatId === target)).toBe(true);
+    },
+  );
 
   it("调研正文第一次发送失败，提问等正文重试成功再发", async () => {
     const env = await setup({ richCards: true });

@@ -1180,15 +1180,20 @@ export const RETENTION_KEEP_RECENT = 100;
 /** 手动删除「N 天前的消息」能填的范围 */
 export const ROOM_PRUNE_MAX_DAYS = 3650;
 
+/** 打开房间设置时看到的房间创建时间：同 ID 的房间重建过，就不看也不改新房间。旧客户端可省略。 */
+export const expectedRoomSchema = z.object({
+  expectedCreatedAt: z.string().datetime().optional(),
+});
+
 /** PUT /api/local/rooms/:roomId/retention：改保留设置；days、scope 都不给（reset）就回到默认 */
 export const updateRoomRetentionRequestSchema = z.union([
-  roomRetentionSchema.strict(),
-  z.object({ reset: z.literal(true) }).strict(),
+  roomRetentionSchema.merge(expectedRoomSchema).strict(),
+  expectedRoomSchema.extend({ reset: z.literal(true) }).strict(),
 ]);
 
 /** 单房间附件上限，按整 MB 设置；null 恢复服务器默认值。 */
-export const roomAttachmentQuotaRequestSchema = z
-  .object({
+export const roomAttachmentQuotaRequestSchema = expectedRoomSchema
+  .extend({
     quotaBytes: z
       .number()
       .int()
@@ -1199,8 +1204,12 @@ export const roomAttachmentQuotaRequestSchema = z
   })
   .strict();
 
-export const roomAttachmentRollingRequestSchema = z.object({ enabled: z.boolean() }).strict();
-export const roomAttachmentDismissRequestSchema = z.object({ id: z.string().uuid() }).strict();
+export const roomAttachmentRollingRequestSchema = expectedRoomSchema
+  .extend({ enabled: z.boolean() })
+  .strict();
+export const roomAttachmentDismissRequestSchema = expectedRoomSchema
+  .extend({ id: z.string().uuid() })
+  .strict();
 
 /** 只发给房主页面。提醒按房间去重，从预警升级为存不下时换一个 id。 */
 export const roomAttachmentSpaceSchema = z.object({
@@ -1214,8 +1223,8 @@ export const roomAttachmentSpaceSchema = z.object({
 export type RoomAttachmentSpace = z.infer<typeof roomAttachmentSpaceSchema>;
 
 /** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
-export const roomAttachmentPreviewRequestSchema = z
-  .object({
+export const roomAttachmentPreviewRequestSchema = expectedRoomSchema
+  .extend({
     days: z.union([z.literal(7), z.literal(30), z.literal(90)]),
   })
   .strict();
@@ -1224,16 +1233,18 @@ export const roomAttachmentPruneRequestSchema = roomAttachmentPreviewRequestSche
   revision: z.string().regex(/^[a-f0-9]{64}$/),
 });
 export type RoomAttachmentPruneRequest = z.infer<typeof roomAttachmentPruneRequestSchema>;
-export const roomAttachmentPreviewSchema = roomAttachmentPruneRequestSchema.extend({
-  attachments: z.number().int().nonnegative(),
-  attachmentBytes: z.number().int().nonnegative(),
-  skipped: z.number().int().nonnegative(),
-});
+export const roomAttachmentPreviewSchema = roomAttachmentPruneRequestSchema
+  .omit({ expectedCreatedAt: true })
+  .extend({
+    attachments: z.number().int().nonnegative(),
+    attachmentBytes: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+  });
 export type RoomAttachmentPreview = z.infer<typeof roomAttachmentPreviewSchema>;
 
 /** 手动删除前的预览和删除：删 days 天前的、范围同保留设置 */
-export const roomPruneRequestSchema = z
-  .object({
+export const roomPruneRequestSchema = expectedRoomSchema
+  .extend({
     /** 操作的人：要是这个房间里的人类成员（同清空房间），写进房间提示 */
     username: z.string().trim().min(1).max(32),
     days: z.number().int().min(1).max(ROOM_PRUNE_MAX_DAYS),

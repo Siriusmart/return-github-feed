@@ -94,6 +94,7 @@ export function Composer({
   fingerTyping = false,
   richComposer,
   currentRoomId,
+  roomCreatedAt,
   storageOwner,
   onOpenSendSettings,
   status,
@@ -109,6 +110,8 @@ export function Composer({
   fingerTyping?: boolean;
   richComposer: boolean;
   currentRoomId: string;
+  /** 「管理空间」用它核对还是不是这个房间 */
+  roomCreatedAt?: string | undefined;
   storageOwner?: LocalAgentsState;
   /** 点输入框下的「发送 · 换行」提示：打开设置里的「发送消息」 */
   onOpenSendSettings?: () => void;
@@ -430,6 +433,7 @@ export function Composer({
           <AttachmentQuotaNotice
             key={currentRoomId}
             roomId={currentRoomId}
+            roomCreatedAt={roomCreatedAt}
             focusComposer={() => textareaRef.current?.focus({ preventScroll: true })}
             local={storageOwner}
             items={attachmentQueue.items}

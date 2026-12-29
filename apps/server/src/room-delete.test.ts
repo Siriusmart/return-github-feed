@@ -189,6 +189,24 @@ describe("彻底删除房间", () => {
     expect((await api("PATCH", url, { name: "旧客户端" })).status).toBe(200);
   });
 
+  /** 让下一次仓库识别停住，好在这期间删掉、重建房间 */
+  function holdHandoff() {
+    let release!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const original = WorktreeManager.prototype.roomHandoff;
+    const spy = vi
+      .spyOn(WorktreeManager.prototype, "roomHandoff")
+      .mockImplementationOnce(async function (this: WorktreeManager, ...args) {
+        entered();
+        await gate;
+        return original.apply(this, args);
+      });
+    onTestFinished(() => spy.mockRestore());
+    return { waiting, release };
+  }
+
   it("旧弹窗的清空、删除不能作用到同 ID 重建的房间", async () => {
     const { createRoom, remove, api, join, local } = await start();
     const clear = (body: object) => api("POST", "/api/local/rooms/dev/clear", body, local);
@@ -224,24 +242,81 @@ describe("彻底删除房间", () => {
     expect((await remove("dev", { ...fresh, confirmName: "dev" })).status).toBe(200);
   });
 
+  it("旧弹窗的删除统计、消息保留、附件清理不看也不改同 ID 重建的房间", async () => {
+    const { createRoom, remove, api, local, preview } = await start();
+    const first = (await createRoom("dev")).body.room as RoomSummary;
+    const url = (path: string) => `/api/local/rooms/dev/${path}`;
+    const prune = { days: 7, before: new Date(0).toISOString(), revision: "a".repeat(64) };
+    const read = (path: string) => (expected: object) =>
+      api("GET", `${url(path)}?${new URLSearchParams({ ...expected })}`, undefined, local);
+    const write = (method: string, path: string, body: object) => (expected: object) =>
+      api(method, url(path), { ...body, ...expected }, local);
+    const actions = {
+      统计: read("delete-preview"),
+      占用: read("storage"),
+      保留: write("PUT", "retention", { days: 7, scope: "all" }),
+      恢复默认保留: write("PUT", "retention", { reset: true }),
+      删消息预览: write("POST", "prune-preview", { days: 7, scope: "all" }),
+      删消息: write("POST", "prune", { username: "rd", days: 7, scope: "all" }),
+      附件上限: write("PUT", "attachment-quota", { quotaBytes: 1024 * 1024 }),
+      附件滚动: write("PUT", "attachment-rolling", { enabled: true }),
+      附件提醒暂缓: write("POST", "attachment-notice/dismiss", { id: randomUUID() }),
+      附件预览: write("POST", "attachments-preview", { days: 7 }),
+      清附件: write("POST", "attachments-prune", prune),
+    };
+    const statuses = async (expected: object) => {
+      const results: Record<string, unknown> = {};
+      for (const [name, act] of Object.entries(actions)) {
+        const { status, body } = await act(expected);
+        results[name] = body.code === "ROOM_CHANGED" ? body.code : status;
+      }
+      return results;
+    };
+    const every = (value: unknown) =>
+      Object.fromEntries(Object.keys(actions).map((name) => [name, value]));
+    const stale = { expectedCreatedAt: first.createdAt };
+    const body = { username: "rd", confirmName: "dev" };
+    expect((await remove("dev", body)).status).toBe(200);
+    // 还没重建：原房间已经没了，同样按「原房间变了」处理
+    expect(await statuses(stale)).toEqual(every("ROOM_CHANGED"));
+
+    const next = (await createRoom("dev")).body.room as RoomSummary;
+    const before = (await actions.占用({})).body;
+    expect(await statuses(stale)).toEqual(every("ROOM_CHANGED"));
+    expect(await statuses({ expectedCreatedAt: "not-a-date" })).toEqual(every(400));
+    expect((await actions.占用({})).body).toEqual(before);
+
+    // 当前房间的弹窗、不带创建时间的旧客户端照旧。没有可清的附件或提醒（409）、没有这个成员（403）是各自原有的检查
+    const usual = { ...every(200), 删消息: 403, 清附件: 409, 附件提醒暂缓: 409 };
+    expect(await statuses({ expectedCreatedAt: next.createdAt })).toEqual(usual);
+    expect(await statuses({})).toEqual(usual);
+    const changed = (await actions.保留({ expectedCreatedAt: next.createdAt })).body;
+    expect(changed.retention).toEqual({ days: 7, scope: "all" });
+    expect((await preview("dev")).body).not.toHaveProperty("expectedCreatedAt");
+  });
+
+  it.each([true, false])(
+    "统计时等仓库识别，期间房间被删掉重建，不拿新房间的数当原来的（带创建时间 %s）",
+    async (withCreatedAt) => {
+      const { createRoom, remove, api, local } = await start();
+      const first = (await createRoom("dev")).body.room as RoomSummary;
+      const gate = holdHandoff();
+      const query = withCreatedAt ? `?expectedCreatedAt=${first.createdAt}` : "";
+      const slow = api("GET", `/api/local/rooms/dev/delete-preview${query}`, undefined, local);
+      await gate.waiting;
+      expect((await remove("dev", { username: "rd", confirmName: "dev" })).status).toBe(200);
+      await createRoom("dev");
+      gate.release();
+      expect(await slow).toMatchObject({ status: 409, body: { code: "ROOM_CHANGED" } });
+    },
+  );
+
   it.each([true, false])(
     "删除时等仓库识别，期间房间被删掉重建，不能接着删新房间（带创建时间 %s）",
     async (withCreatedAt) => {
       const { createRoom, remove, api } = await start();
       const first = (await createRoom("dev")).body.room as RoomSummary;
-      let release!: () => void;
-      let entered!: () => void;
-      const waiting = new Promise<void>((resolve) => (entered = resolve));
-      const gate = new Promise<void>((resolve) => (release = resolve));
-      const original = WorktreeManager.prototype.roomHandoff;
-      const spy = vi
-        .spyOn(WorktreeManager.prototype, "roomHandoff")
-        .mockImplementationOnce(async function (this: WorktreeManager, ...args) {
-          entered();
-          await gate;
-          return original.apply(this, args);
-        });
-      onTestFinished(() => spy.mockRestore());
+      const { waiting, release } = holdHandoff();
       const body = { username: "rd", confirmName: "dev" };
       const slow = remove("dev", {
         ...body,

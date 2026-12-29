@@ -32,6 +32,8 @@ const storage: RoomStorage = {
   oldestAt: new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString(),
 };
 
+const createdAt = "2026-11-01T00:00:00.000Z";
+
 const preview = (messages: number): RoomPrunePreview => ({
   before: "2026-11-05T00:00:00.000Z",
   messages,
@@ -111,6 +113,7 @@ describe("房主的附件空间提醒", () => {
     const view = (id: string, ownerAccess = true) => (
       <AttachmentQuotaNotice
         roomId={id}
+        roomCreatedAt={createdAt}
         local={{ ...local, ownerAccess }}
         items={[]}
         updateQuota={vi.fn()}
@@ -128,7 +131,7 @@ describe("房主的附件空间提醒", () => {
     await user.click(close);
     expect(await screen.findByText("暂缓失败")).toBeTruthy();
     await user.click(close);
-    expect(dismiss).toHaveBeenLastCalledWith("zai", "notice2");
+    expect(dismiss).toHaveBeenLastCalledWith("zai", "notice2", createdAt);
     act(() => publishSpace({ ...warning, notice: undefined }));
     expect(screen.queryByRole("button", { name: "扩容或清理" })).toBeNull();
   });
@@ -143,6 +146,7 @@ describe("房主的附件空间提醒", () => {
     render(
       <AttachmentQuotaNotice
         roomId="zai"
+        roomCreatedAt={createdAt}
         local={local}
         items={[]}
         updateQuota={updateQuota}
@@ -185,9 +189,15 @@ describe("房主的附件空间提醒", () => {
       local.roomStorageUpdates.publishSpace(warning);
       render(
         notice ? (
-          <AttachmentQuotaNotice roomId="zai" local={local} items={[]} updateQuota={vi.fn()} />
+          <AttachmentQuotaNotice
+            roomId="zai"
+            roomCreatedAt={createdAt}
+            local={local}
+            items={[]}
+            updateQuota={vi.fn()}
+          />
         ) : (
-          <AttachmentStorageButton roomId="zai" local={local} />
+          <AttachmentStorageButton roomId="zai" roomCreatedAt={createdAt} local={local} />
         ),
       );
       await user.click(screen.getByRole("button", { name: label }));
@@ -223,7 +233,7 @@ describe("房主的附件空间提醒", () => {
   it("另一窗口修改上限时保留输入焦点，保存变灰或恢复按钮消失时焦点留在弹窗", async () => {
     const user = userEvent.setup();
     const local = fakeLocal({ previewAttachments: vi.fn(async () => attachmentPreview(30, 3)) });
-    render(<AttachmentStorageButton roomId="zai" local={local} />);
+    render(<AttachmentStorageButton roomId="zai" roomCreatedAt={createdAt} local={local} />);
     await user.click(screen.getByRole("button", { name: "管理空间" }));
     const dialog = screen.getByRole("dialog");
     const input = await within(dialog).findByRole("spinbutton");
@@ -267,7 +277,7 @@ describe("房主的附件空间提醒", () => {
       pruneAttachments: vi.fn(),
       setAttachmentQuota: vi.fn(),
     });
-    render(<AttachmentStorageButton roomId="zai" local={local} />);
+    render(<AttachmentStorageButton roomId="zai" roomCreatedAt={createdAt} local={local} />);
     const trigger = screen.getByRole("button", { name: "管理空间" });
     await user.click(trigger);
     await screen.findByRole("spinbutton");
@@ -308,8 +318,8 @@ describe("房主的附件空间提醒", () => {
     expect(screen.queryByText("已关闭滚动清理")).toBeNull();
     expect(input.value).toBe("2048");
     expect(toggle.mock.calls).toEqual([
-      ["zai", true],
-      ["zai", false],
+      ["zai", true, createdAt],
+      ["zai", false, createdAt],
     ]);
     expect(local.setAttachmentQuota).not.toHaveBeenCalled();
     expect(local.pruneAttachments).not.toHaveBeenCalled();
@@ -318,7 +328,14 @@ describe("房主的附件空间提醒", () => {
 
 describe("房间设置里的「消息保留」", () => {
   it("显示占用；附件快满了提醒；绑了群的永久保留不显示范围", async () => {
-    render(<RoomStorageSection local={fakeLocal()} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection
+        local={fakeLocal()}
+        roomId="zai"
+        roomCreatedAt={createdAt}
+        username="rd"
+      />,
+    );
     await waitFor(() =>
       expect(screen.getByText(/863 条消息（约 2\.0 MB），附件 900\.0 MB \/ 1\.0 GB/)).toBeTruthy(),
     );
@@ -336,7 +353,9 @@ describe("房间设置里的「消息保留」", () => {
       })),
       previewAttachments: vi.fn(async () => attachmentPreview(30, 0)),
     });
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     const trigger = await screen.findByRole("button", { name: "管理空间" });
     await user.click(trigger);
     const input = await screen.findByRole("spinbutton", { name: "本房间上限" });
@@ -351,10 +370,10 @@ describe("房间设置里的「消息保留」", () => {
     await user.clear(input);
     await user.type(input, "2048");
     await user.click(save);
-    expect(local.setAttachmentQuota).toHaveBeenCalledWith("zai", 2 * 1024 ** 3);
+    expect(local.setAttachmentQuota).toHaveBeenCalledWith("zai", 2 * 1024 ** 3, createdAt);
     expect(await screen.findByText(/附件 900.0 MB \/ 2.0 GB/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /恢复默认上限/ }));
-    expect(local.setAttachmentQuota).toHaveBeenLastCalledWith("zai", null);
+    expect(local.setAttachmentQuota).toHaveBeenLastCalledWith("zai", null, createdAt);
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(trigger);
@@ -368,7 +387,7 @@ describe("房间设置里的「消息保留」", () => {
     if (failure === "用量") roomStorage.mockRejectedValueOnce(new Error("503"));
     else previewAttachments.mockRejectedValueOnce(new Error("503"));
     const local = fakeLocal({ roomStorage, previewAttachments });
-    render(<AttachmentStorageButton local={local} roomId="zai" />);
+    render(<AttachmentStorageButton local={local} roomId="zai" roomCreatedAt={createdAt} />);
     const trigger = screen.getByRole("button", { name: "管理空间" });
     await user.click(trigger);
     const retry = await screen.findByRole("button", { name: "重试" });
@@ -401,9 +420,21 @@ describe("房间设置里的「消息保留」", () => {
     const other = vi.fn();
     render(
       <>
-        <RoomStorageSection local={local} roomId="zai" username="rd" />
-        <AttachmentQuotaNotice local={local} roomId="zai" items={[]} updateQuota={update} />
-        <AttachmentQuotaNotice local={local} roomId="other" items={[]} updateQuota={other} />
+        <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />
+        <AttachmentQuotaNotice
+          local={local}
+          roomId="zai"
+          roomCreatedAt={createdAt}
+          items={[]}
+          updateQuota={update}
+        />
+        <AttachmentQuotaNotice
+          local={local}
+          roomId="other"
+          roomCreatedAt={createdAt}
+          items={[]}
+          updateQuota={other}
+        />
       </>,
     );
     const trigger = await screen.findByRole("button", { name: "管理空间" });
@@ -447,7 +478,7 @@ describe("房间设置里的「消息保留」", () => {
       previewAttachments: vi.fn(async () => attachmentPreview(30, 0)),
       setAttachmentQuota: vi.fn().mockReturnValueOnce(late).mockResolvedValueOnce(latest),
     });
-    render(<AttachmentStorageButton local={local} roomId="zai" />);
+    render(<AttachmentStorageButton local={local} roomId="zai" roomCreatedAt={createdAt} />);
     const trigger = screen.getByRole("button", { name: "管理空间" });
     for (const value of ["2048", "3072"]) {
       await user.click(trigger);
@@ -479,7 +510,9 @@ describe("房间设置里的「消息保留」", () => {
         .mockRejectedValueOnce(new Error("可清理的附件已变化，请重新预览。"))
         .mockResolvedValueOnce({ ...storage, attachmentBytes: 0 }),
     });
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     const trigger = await screen.findByRole("button", { name: "管理空间" });
     await user.click(trigger);
     const select = await screen.findByRole("combobox", { name: "清理范围" });
@@ -518,7 +551,12 @@ describe("房间设置里的「消息保留」", () => {
       }
     }
     const { days, before, revision } = attachmentPreview(7, 3);
-    expect(local.pruneAttachments).toHaveBeenLastCalledWith("zai", { days, before, revision });
+    expect(local.pruneAttachments).toHaveBeenLastCalledWith("zai", {
+      days,
+      before,
+      revision,
+      expectedCreatedAt: createdAt,
+    });
     expect(await screen.findByText(/已清理 3 个附件/)).toBeTruthy();
     expect(local.pruneRoom).not.toHaveBeenCalled();
     expect(local.setRoomRetention).not.toHaveBeenCalled();
@@ -529,7 +567,9 @@ describe("房间设置里的「消息保留」", () => {
   it("改短了先说会删多少，确认后才保存；取消就不改", async () => {
     const user = userEvent.setup();
     const local = fakeLocal();
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     const select = await screen.findByRole("combobox", { name: "消息保留" });
     await user.click(select);
     await user.click(await screen.findByRole("option", { name: /保留 30 天/ }));
@@ -537,7 +577,11 @@ describe("房间设置里的「消息保留」", () => {
     expect(dialog.textContent).toContain("改成保留 30 天？");
     expect(dialog.textContent).toContain("现在就会删掉 120 条消息、3 个附件（约 5.0 MB）");
     expect(dialog.textContent).toContain("附件跟着删，产物里也就没有了。");
-    expect(local.roomPrunePreview).toHaveBeenCalledWith("zai", { days: 30, scope: "all" });
+    expect(local.roomPrunePreview).toHaveBeenCalledWith("zai", {
+      days: 30,
+      scope: "all",
+      expectedCreatedAt: createdAt,
+    });
     await user.click(within(dialog).getByRole("button", { name: "取消" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(local.setRoomRetention).not.toHaveBeenCalled();
@@ -548,7 +592,11 @@ describe("房间设置里的「消息保留」", () => {
       within(await screen.findByRole("alertdialog")).getByRole("button", { name: "删除并保存" }),
     );
     await waitFor(() =>
-      expect(local.setRoomRetention).toHaveBeenCalledWith("zai", { days: 30, scope: "all" }),
+      expect(local.setRoomRetention).toHaveBeenCalledWith(
+        "zai",
+        { days: 30, scope: "all" },
+        createdAt,
+      ),
     );
     // 改成有期限以后显示「删哪些」
     expect(await screen.findByRole("combobox", { name: "删哪些消息" })).toBeTruthy();
@@ -559,11 +607,17 @@ describe("房间设置里的「消息保留」", () => {
     const local = fakeLocal({
       roomPrunePreview: vi.fn(async () => preview(0)),
     } as Partial<LocalAgentsState>);
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     await user.click(await screen.findByRole("combobox", { name: "消息保留" }));
     await user.click(await screen.findByRole("option", { name: /保留 180 天/ }));
     await waitFor(() =>
-      expect(local.setRoomRetention).toHaveBeenCalledWith("zai", { days: 180, scope: "all" }),
+      expect(local.setRoomRetention).toHaveBeenCalledWith(
+        "zai",
+        { days: 180, scope: "all" },
+        createdAt,
+      ),
     );
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
@@ -571,7 +625,9 @@ describe("房间设置里的「消息保留」", () => {
   it("手动删：预览会删多少，删完说腾出多少、焦点回到按钮；Esc 收起", async () => {
     const user = userEvent.setup();
     const local = fakeLocal();
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     const trigger = await screen.findByRole("button", { name: "删除旧消息…" });
     await user.click(trigger);
     const panel = screen.getByRole("group", { name: "删除多久以前的消息" });
@@ -581,7 +637,11 @@ describe("房间设置里的「消息保留」", () => {
       ),
     );
     expect(panel.textContent).toContain("另有 2 条还用得着，先留着。");
-    expect(local.roomPrunePreview).toHaveBeenLastCalledWith("zai", { days: 30, scope: "all" });
+    expect(local.roomPrunePreview).toHaveBeenLastCalledWith("zai", {
+      days: 30,
+      scope: "all",
+      expectedCreatedAt: createdAt,
+    });
 
     // 填错了：不预览、不能删
     const days = within(panel).getByRole("spinbutton");
@@ -594,7 +654,11 @@ describe("房间设置里的「消息保留」", () => {
     await user.clear(days);
     await user.type(days, "7");
     await waitFor(() =>
-      expect(local.roomPrunePreview).toHaveBeenLastCalledWith("zai", { days: 7, scope: "all" }),
+      expect(local.roomPrunePreview).toHaveBeenLastCalledWith("zai", {
+        days: 7,
+        scope: "all",
+        expectedCreatedAt: createdAt,
+      }),
     );
 
     await user.click(await within(panel).findByRole("button", { name: "删除 120 条" }));
@@ -604,6 +668,7 @@ describe("房间设置里的「消息保留」", () => {
         days: 7,
         scope: "all",
         before: "2026-11-05T00:00:00.000Z",
+        expectedCreatedAt: createdAt,
       }),
     );
     expect(await screen.findByText("删掉了 120 条消息，腾出 6.0 MB。")).toBeTruthy();
@@ -619,6 +684,106 @@ describe("房间设置里的「消息保留」", () => {
     expect(screen.queryByRole("group", { name: "删除多久以前的消息" })).toBeNull();
   });
 
+  const roomChanged = () => Object.assign(new Error("房间不存在"), { code: "ROOM_CHANGED" });
+  const rejectChanged = () => vi.fn().mockRejectedValue(roomChanged());
+
+  it.each(["读占用", "改保留", "改保留的预览", "删消息的预览", "删消息"] as const)(
+    "原房间已删除或重建：%s被拒时停用房间设置，不写成可重试的报错",
+    async (step) => {
+      const user = userEvent.setup();
+      const onRoomChanged = vi.fn();
+      const local = fakeLocal(
+        step === "读占用"
+          ? { roomStorage: rejectChanged() }
+          : step === "改保留"
+            ? { setRoomRetention: rejectChanged() }
+            : step === "删消息"
+              ? { pruneRoom: rejectChanged() }
+              : { roomPrunePreview: rejectChanged() },
+      );
+      render(
+        <RoomStorageSection
+          local={local}
+          roomId="zai"
+          roomCreatedAt={createdAt}
+          onRoomChanged={onRoomChanged}
+          username="rd"
+        />,
+      );
+      if (step.startsWith("改保留")) {
+        await user.click(await screen.findByRole("combobox", { name: "消息保留" }));
+        await user.click(await screen.findByRole("option", { name: /保留 7 天/ }));
+        if (step === "改保留")
+          await user.click(await screen.findByRole("button", { name: "删除并保存" }));
+      } else if (step.startsWith("删消息")) {
+        await user.click(await screen.findByRole("button", { name: "删除旧消息…" }));
+        if (step === "删消息")
+          await user.click(await screen.findByRole("button", { name: "删除 120 条" }));
+      }
+      await waitFor(() => expect(onRoomChanged).toHaveBeenCalled());
+      expect(local.roomStorage).toHaveBeenCalledWith("zai", createdAt);
+      expect(screen.queryByText("房间不存在")).toBeNull();
+    },
+  );
+
+  it.each(["读占用", "保存上限", "清理预览", "清理附件", "滚动清理"] as const)(
+    "原房间已删除或重建：附件空间的%s被拒时只留说明，不再给操作",
+    async (step) => {
+      const user = userEvent.setup();
+      const onRoomChanged = vi.fn();
+      const local = fakeLocal({
+        previewAttachments:
+          step === "清理预览" ? rejectChanged() : vi.fn(async () => attachmentPreview(30, 3)),
+        setAttachmentQuota: rejectChanged(),
+        setAttachmentRolling: rejectChanged(),
+        pruneAttachments: rejectChanged(),
+        roomStorage:
+          step === "读占用"
+            ? rejectChanged()
+            : vi.fn(async () => ({ ...storage, attachmentRolling: false })),
+      });
+      render(
+        <AttachmentStorageButton
+          local={local}
+          roomId="zai"
+          roomCreatedAt={createdAt}
+          onRoomChanged={onRoomChanged}
+        />,
+      );
+      await user.click(screen.getByRole("button", { name: "管理空间" }));
+      const dialog = await screen.findByRole("dialog");
+      if (step === "保存上限") {
+        const input = await screen.findByRole("spinbutton", { name: "本房间上限" });
+        await user.clear(input);
+        await user.type(input, "2048");
+        await user.click(screen.getByRole("button", { name: "保存上限" }));
+      }
+      if (step === "清理附件") {
+        await screen.findByText(/3 个附件，可释放/);
+        await user.click(screen.getByRole("button", { name: "清理附件…" }));
+        await user.pointer({
+          target: await screen.findByRole("button", { name: "永久清理附件" }),
+          coords: { clientX: 160, clientY: 180 },
+          keys: "[MouseLeft]",
+        });
+      }
+      if (step === "滚动清理") {
+        const box = await screen.findByRole("checkbox", { name: "空间不足时滚动清理" });
+        await user.click(box);
+        await user.pointer({
+          target: await screen.findByRole("button", { name: "开启滚动清理" }),
+          coords: { clientX: 160, clientY: 180 },
+          keys: "[MouseLeft]",
+        });
+      }
+      await waitFor(() =>
+        expect(within(dialog).getByRole("alert").textContent).toContain("原房间已删除或重建"),
+      );
+      expect(onRoomChanged).toHaveBeenCalled();
+      expect(within(dialog).queryByRole("button", { name: /保存|清理|重试/ })).toBeNull();
+    },
+  );
+
   it("默认只留 30 天；升级前就有的房间写着哪天开始清理", async () => {
     const user = userEvent.setup();
     const startsAt = new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString();
@@ -630,7 +795,9 @@ describe("房间设置里的「消息保留」", () => {
         startsAt,
       })),
     } as Partial<LocalAgentsState>);
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     expect(await screen.findByText(/^(\d+年)?\d+月\d+日开始清理，之前一条不删。$/)).toBeTruthy();
     // 绑了群的房间默认也是全部消息，可以改成只删群里同步来的
     expect(screen.getByRole("combobox", { name: "删哪些消息" }).textContent).toContain("全部消息");
@@ -646,6 +813,7 @@ describe("房间设置里的「消息保留」", () => {
       <RoomStorageSection
         local={fakeLocal({ canManage: false, ownerAccess: false })}
         roomId="zai"
+        roomCreatedAt={createdAt}
         username="rd"
       />,
     );
@@ -660,17 +828,33 @@ describe("自动删暂停、本机 Agent 关着", () => {
       fakeLocal({
         roomStorage: vi.fn(async () => ({ ...storage, hold })),
       } as Partial<LocalAgentsState>);
-    render(<RoomStorageSection local={held("unrecognized")} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection
+        local={held("unrecognized")}
+        roomId="zai"
+        roomCreatedAt={createdAt}
+        username="rd"
+      />,
+    );
     expect(await screen.findByText(/存的设置无法识别（可能是新版本改的），暂不清理/)).toBeTruthy();
     cleanup();
-    render(<RoomStorageSection local={held("notice")} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection
+        local={held("notice")}
+        roomId="zai"
+        roomCreatedAt={createdAt}
+        username="rd"
+      />,
+    );
     expect(await screen.findByText("房间里还没发出清理提示，暂不清理。")).toBeTruthy();
   });
 
   it("本机 Agent 关着（--no-local-agents）但确认过是房主：消息保留和数据占用照样能用", async () => {
     const user = userEvent.setup();
     const local = fakeLocal({ enabled: false, canManage: false, ownerAccess: true });
-    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    render(
+      <RoomStorageSection local={local} roomId="zai" roomCreatedAt={createdAt} username="rd" />,
+    );
     const select = await screen.findByRole("combobox", { name: "消息保留" });
     expect((select as HTMLButtonElement).disabled).toBe(false);
     await user.click(select);
@@ -679,7 +863,11 @@ describe("自动删暂停、本机 Agent 关着", () => {
       within(await screen.findByRole("alertdialog")).getByRole("button", { name: "删除并保存" }),
     );
     await waitFor(() =>
-      expect(local.setRoomRetention).toHaveBeenCalledWith("zai", { days: 180, scope: "all" }),
+      expect(local.setRoomRetention).toHaveBeenCalledWith(
+        "zai",
+        { days: 180, scope: "all" },
+        createdAt,
+      ),
     );
     cleanup();
     render(<DataUsageSettingsGroup local={local} />);

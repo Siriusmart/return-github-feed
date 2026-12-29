@@ -59,6 +59,7 @@ import {
   roomAttachmentPruneRequestSchema,
   type RoomAttachmentPreview,
   type RoomAttachmentPruneRequest,
+  expectedRoomSchema,
   roomPruneRequestSchema,
   updateRoomRetentionRequestSchema,
   type DataUsage,
@@ -262,9 +263,11 @@ export type LocalRoomActions = {
     roomId: string,
     input: RoomDeleteRequest & { via: string },
   ) => Promise<RoomDeleteResponse["deleted"]>;
-  roomDeletePreview?: (roomId: string) => Promise<RoomDeletePreview>;
+  roomDeletePreview?: (roomId: string, expectedCreatedAt?: string) => Promise<RoomDeletePreview>;
   /** 消息保留、手动删除旧消息、占用多大（见 room-retention.ts） */
   storage?: {
+    /** 房间设置打开以后，同 ID 的房间被删掉重建：不看也不改新房间（ROOM_CHANGED）。不带创建时间的旧客户端不查 */
+    checkRoom(roomId: string, expectedCreatedAt?: string): void;
     room(roomId: string): RoomStorage;
     setAttachmentQuota(roomId: string, quotaBytes: number | null): RoomStorage;
     setAttachmentRolling(roomId: string, enabled: boolean): RoomStorage;
@@ -2294,8 +2297,11 @@ export function registerLocalAgentRoutes(
     async (request, reply) => {
       if (!authorize(request, reply)) return reply;
       if (!rooms.roomDeletePreview) return reply.code(404).send({ error: "Unavailable" });
+      const query = expectedRoomSchema.safeParse(request.query);
+      if (!query.success)
+        return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
       try {
-        return await rooms.roomDeletePreview(request.params.roomId);
+        return await rooms.roomDeletePreview(request.params.roomId, query.data.expectedCreatedAt);
       } catch (error) {
         return fail(reply, error);
       }
@@ -2336,7 +2342,11 @@ export function registerLocalAgentRoutes(
     async (request, reply) => {
       if (!authorize(request, reply, "owner", true)) return reply;
       if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
+      const query = expectedRoomSchema.safeParse(request.query);
+      if (!query.success)
+        return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
       try {
+        rooms.storage.checkRoom(request.params.roomId, query.data.expectedCreatedAt);
         return rooms.storage.room(request.params.roomId);
       } catch (error) {
         return fail(reply, error);
@@ -2355,6 +2365,7 @@ export function registerLocalAgentRoutes(
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
         const room = request.params.roomId;
+        rooms.storage.checkRoom(room, body.data.expectedCreatedAt);
         const storage = rooms.storage.setAttachmentQuota(room, body.data.quotaBytes);
         audit(
           request,
@@ -2383,7 +2394,8 @@ export function registerLocalAgentRoutes(
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
         const room = request.params.roomId;
-        const { enabled } = body.data;
+        const { enabled, expectedCreatedAt } = body.data;
+        rooms.storage.checkRoom(room, expectedCreatedAt);
         const storage = rooms.storage.setAttachmentRolling(room, enabled);
         audit(
           request,
@@ -2410,6 +2422,7 @@ export function registerLocalAgentRoutes(
       if (!body.success)
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
+        rooms.storage.checkRoom(request.params.roomId, body.data.expectedCreatedAt);
         return rooms.storage.dismissAttachmentNotice(request.params.roomId, body.data.id);
       } catch (error) {
         return fail(reply, error);
@@ -2426,6 +2439,7 @@ export function registerLocalAgentRoutes(
       if (!body.success)
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
+        rooms.storage.checkRoom(request.params.roomId, body.data.expectedCreatedAt);
         return rooms.storage.previewAttachments(request.params.roomId, body.data.days);
       } catch (error) {
         return fail(reply, error);
@@ -2444,6 +2458,7 @@ export function registerLocalAgentRoutes(
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
         const room = request.params.roomId;
+        rooms.storage.checkRoom(room, body.data.expectedCreatedAt);
         const { storage, count } = rooms.storage.pruneAttachments(room, body.data);
         audit(
           request,
@@ -2476,7 +2491,9 @@ export function registerLocalAgentRoutes(
       if (!body.success)
         return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
       try {
-        const retention = "reset" in body.data ? null : body.data;
+        const { expectedCreatedAt, ...input } = body.data;
+        rooms.storage.checkRoom(request.params.roomId, expectedCreatedAt);
+        const retention = "reset" in input ? null : input;
         const storage = rooms.storage.setRetention(request.params.roomId, retention);
         audit(
           request,
@@ -2519,6 +2536,7 @@ export function registerLocalAgentRoutes(
       if (!body.success)
         return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
       try {
+        rooms.storage.checkRoom(request.params.roomId, body.data.expectedCreatedAt);
         return await rooms.storage.prunePreview(request.params.roomId, body.data);
       } catch (error) {
         return fail(reply, error);
@@ -2537,6 +2555,7 @@ export function registerLocalAgentRoutes(
       if (!body.success)
         return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
       try {
+        rooms.storage.checkRoom(request.params.roomId, body.data.expectedCreatedAt);
         const result = await rooms.storage.prune(request.params.roomId, body.data);
         audit(
           request,

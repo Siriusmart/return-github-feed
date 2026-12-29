@@ -268,8 +268,14 @@ export type LocalAgentsState = {
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
   /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用。expectedCreatedAt 对不上就不清空（ROOM_CHANGED） */
   clearRoom(roomId: string, username: string, options?: RoomClearOptions): Promise<void>;
-  /** 彻底删除前看一眼会删多少、什么会转走；只有房主（本机或房主设备）可用，不用先归档，默认房间不能删 */
-  roomDeletePreview(roomId: string): Promise<RoomDeletePreview>;
+  /**
+   * 彻底删除前看一眼会删多少、什么会转走；只有房主（本机或房主设备）可用，不用先归档，默认房间不能删。
+   * 这个和下面几个都带上打开设置时的房间创建时间（expectedCreatedAt），对不上就不看也不改（ROOM_CHANGED）
+   */
+  roomDeletePreview(
+    roomId: string,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomDeletePreview>;
   /** 彻底删除房间，confirmName 是人输入的房间名；不可恢复。expectedCreatedAt 对不上就不删（ROOM_CHANGED） */
   deleteRoom(
     roomId: string,
@@ -278,27 +284,50 @@ export type LocalAgentsState = {
     expectedCreatedAt: string,
   ): Promise<RoomDeleteResponse["deleted"]>;
   /** 房间占多大、按什么保留（房间设置里的「消息保留」）；只有房主可用 */
-  roomStorage(roomId: string): Promise<RoomStorage>;
+  roomStorage(roomId: string, expectedCreatedAt: string | undefined): Promise<RoomStorage>;
   roomStorageUpdates: ReturnType<typeof createRoomStorageUpdates>;
-  setAttachmentQuota(roomId: string, quotaBytes: number | null): Promise<RoomStorage>;
-  setAttachmentRolling(roomId: string, enabled: boolean): Promise<RoomStorage>;
-  dismissAttachmentNotice(roomId: string, id: string): Promise<void>;
+  setAttachmentQuota(
+    roomId: string,
+    quotaBytes: number | null,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomStorage>;
+  setAttachmentRolling(
+    roomId: string,
+    enabled: boolean,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomStorage>;
+  dismissAttachmentNotice(
+    roomId: string,
+    id: string,
+    expectedCreatedAt: string | undefined,
+  ): Promise<void>;
   previewAttachments(
     roomId: string,
     days: RoomAttachmentPreview["days"],
+    expectedCreatedAt: string | undefined,
   ): Promise<RoomAttachmentPreview>;
   pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest): Promise<RoomStorage>;
   /** 改消息保留；null 回到默认。改短了 Server 会马上按新设置删一次 */
-  setRoomRetention(roomId: string, retention: RoomRetention | null): Promise<RoomStorage>;
+  setRoomRetention(
+    roomId: string,
+    retention: RoomRetention | null,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomStorage>;
   /** 删除 days 天前的消息之前：会删多少 */
   roomPrunePreview(
     roomId: string,
-    input: { days: number; scope: RoomRetentionScope },
+    input: { days: number; scope: RoomRetentionScope; expectedCreatedAt: string | undefined },
   ): Promise<RoomPrunePreview>;
   /** 删除 days 天前的消息；before 是预览时算的截止时间（之后过了一会儿也只删预览里说的） */
   pruneRoom(
     roomId: string,
-    input: { username: string; days: number; scope: RoomRetentionScope; before?: string },
+    input: {
+      username: string;
+      days: number;
+      scope: RoomRetentionScope;
+      before?: string;
+      expectedCreatedAt: string | undefined;
+    },
   ): Promise<RoomPruneResult>;
   /** 数据目录里数据库、附件、日志各多大 */
   dataUsage(): Promise<DataUsage>;
@@ -661,6 +690,9 @@ async function readError(response: Response): Promise<LocalApiError> {
 }
 
 /** 同一个登录会话中，房间设置和待发队列共享变更。写入完成时，发起操作的窗口可能已经关闭。 */
+const roomQuery = (expectedCreatedAt: string | undefined) =>
+  expectedCreatedAt ? `?expectedCreatedAt=${encodeURIComponent(expectedCreatedAt)}` : "";
+
 export function createRoomStorageUpdates() {
   const listeners = new Set<(storage: RoomStorage) => void>();
   const spaceListeners = new Set<() => void>();
@@ -1104,9 +1136,9 @@ export function useLocalAgents(
   );
 
   const roomDeletePreview = useCallback(
-    async (roomId: string) => {
+    async (roomId: string, expectedCreatedAt: string | undefined) => {
       const response = await request(
-        `/api/local/rooms/${encodeURIComponent(roomId)}/delete-preview`,
+        `/api/local/rooms/${encodeURIComponent(roomId)}/delete-preview${roomQuery(expectedCreatedAt)}`,
       );
       return localizeServerPayload((await response.json()) as RoomDeletePreview);
     },
@@ -1126,20 +1158,22 @@ export function useLocalAgents(
 
   const roomStorageUpdates = useMemo(createRoomStorageUpdates, [base, authToken]);
   const roomStorage = useCallback(
-    async (roomId: string) => {
-      const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/storage`);
+    async (roomId: string, expectedCreatedAt: string | undefined) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/storage${roomQuery(expectedCreatedAt)}`,
+      );
       return (await response.json()) as RoomStorage;
     },
     [request],
   );
 
   const setAttachmentQuota = useCallback(
-    async (roomId: string, quotaBytes: number | null) => {
+    async (roomId: string, quotaBytes: number | null, expectedCreatedAt: string | undefined) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-quota`,
         {
           method: "PUT",
-          body: JSON.stringify({ quotaBytes }),
+          body: JSON.stringify({ quotaBytes, expectedCreatedAt }),
         },
       );
       return (await response.json()) as RoomStorage;
@@ -1148,20 +1182,20 @@ export function useLocalAgents(
   );
 
   const setAttachmentRolling = useCallback(
-    async (roomId: string, enabled: boolean) => {
+    async (roomId: string, enabled: boolean, expectedCreatedAt: string | undefined) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-rolling`,
-        { method: "PUT", body: JSON.stringify({ enabled }) },
+        { method: "PUT", body: JSON.stringify({ enabled, expectedCreatedAt }) },
       );
       return (await response.json()) as RoomStorage;
     },
     [request],
   );
   const dismissAttachmentNotice = useCallback(
-    async (roomId: string, id: string) => {
+    async (roomId: string, id: string, expectedCreatedAt: string | undefined) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-notice/dismiss`,
-        { method: "POST", body: JSON.stringify({ id }) },
+        { method: "POST", body: JSON.stringify({ id, expectedCreatedAt }) },
       );
       const next = (await response.json()) as RoomAttachmentSpace;
       const current = roomStorageUpdates.space();
@@ -1171,12 +1205,16 @@ export function useLocalAgents(
     [request, roomStorageUpdates],
   );
   const previewAttachments = useCallback(
-    async (roomId: string, days: RoomAttachmentPreview["days"]) => {
+    async (
+      roomId: string,
+      days: RoomAttachmentPreview["days"],
+      expectedCreatedAt: string | undefined,
+    ) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/attachments-preview`,
         {
           method: "POST",
-          body: JSON.stringify({ days }),
+          body: JSON.stringify({ days, expectedCreatedAt }),
         },
       );
       return (await response.json()) as RoomAttachmentPreview;
@@ -1199,10 +1237,14 @@ export function useLocalAgents(
   );
 
   const setRoomRetention = useCallback(
-    async (roomId: string, retention: RoomRetention | null) => {
+    async (
+      roomId: string,
+      retention: RoomRetention | null,
+      expectedCreatedAt: string | undefined,
+    ) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/retention`, {
         method: "PUT",
-        body: JSON.stringify(retention ?? { reset: true }),
+        body: JSON.stringify({ ...(retention ?? { reset: true }), expectedCreatedAt }),
       });
       return (await response.json()) as RoomStorage;
     },
@@ -1210,7 +1252,10 @@ export function useLocalAgents(
   );
 
   const roomPrunePreview = useCallback(
-    async (roomId: string, input: { days: number; scope: RoomRetentionScope }) => {
+    async (
+      roomId: string,
+      input: { days: number; scope: RoomRetentionScope; expectedCreatedAt: string | undefined },
+    ) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/prune-preview`,
         { method: "POST", body: JSON.stringify(input) },
@@ -1223,7 +1268,13 @@ export function useLocalAgents(
   const pruneRoom = useCallback(
     async (
       roomId: string,
-      input: { username: string; days: number; scope: RoomRetentionScope; before?: string },
+      input: {
+        username: string;
+        days: number;
+        scope: RoomRetentionScope;
+        before?: string;
+        expectedCreatedAt: string | undefined;
+      },
     ) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/prune`, {
         method: "POST",
