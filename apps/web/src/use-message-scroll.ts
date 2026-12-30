@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage } from "@superhive/protocol";
 import { createFrameClock, easeInOutCubic, easeOutQuint } from "./easing";
 import type { TimelineEntry } from "./timeline";
@@ -166,6 +166,33 @@ export function useMessageScroll({
     if (list && typeof list.scrollTo === "function")
       list.scrollTo({ top: Math.max(0, list.scrollHeight - distance), behavior: "instant" });
   }, [timeline]);
+
+  // 正在看的那行上面或下面有几条被清理掉：停在眼前还在的第一行上，不跟着挪。
+  // 渲染时页面还是旧的，先量好这一行的位置，换上新的以后按它恢复（Safari 不会自己做滚动锚定）。
+  const mountedRef = useRef(timeline);
+  const heldRow = useMemo(() => {
+    const list = messageListRef.current;
+    const content = messageScrollContentRef.current;
+    if (!list || !content || nearBottomRef.current) return;
+    const ids = new Set(timeline.map(({ message }) => message.id));
+    if (mountedRef.current.every(({ message }) => ids.has(message.id))) return;
+    const { top } = list.getBoundingClientRect();
+    for (const row of content.children) {
+      if (!ids.has(row.getAttribute("data-message-id") ?? "")) continue;
+      const box = row.getBoundingClientRect();
+      if (box.bottom > top) return { row, offset: box.top - top };
+    }
+    return;
+  }, [timeline]);
+  useLayoutEffect(() => {
+    mountedRef.current = timeline;
+    const list = messageListRef.current;
+    if (!heldRow?.row.isConnected || !list || typeof list.scrollTo !== "function") return;
+    if (nearBottomRef.current || roomScrollRestoreRef.current) return;
+    const { top } = list.getBoundingClientRect();
+    const delta = heldRow.row.getBoundingClientRect().top - top - heldRow.offset;
+    if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
+  }, [timeline, heldRow]);
 
   // 从跳转去的旧消息回到最新，列表换成了另一段内容。等它挂上后、绘制前直接落底，不从旧位置滚过去。
   const settleAtBottomRef = useRef(false);

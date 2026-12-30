@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@superhive/protocol";
-import { addHistoryPage, loadedRun, NO_GAPS, type LoadedHistory } from "./history-gap";
+import { addHistoryPages, loadedRun, NO_GAPS, type LoadedHistory } from "./history-gap";
 import { MessageChanges } from "./message-changes";
 import { useEarlierMessages } from "./use-earlier-messages";
 
@@ -62,7 +62,7 @@ function setup(
           order.push("merge");
           setMessagesState(
             (current) =>
-              pages.reduce(addHistoryPage, { messages: current, gaps: NO_GAPS }).messages,
+              addHistoryPages({ messages: current, gaps: NO_GAPS, unchecked: [] }, pages).messages,
           );
           return true;
         },
@@ -209,6 +209,7 @@ describe("useEarlierMessages", () => {
           const [history, setHistory] = useState<LoadedHistory>({
             messages: [...range(201, 300), ...range(901, 1000)],
             gaps: new Map([["main", [300]]]),
+            unchecked: [],
           });
           const [reading, read] = useState<number | undefined>(250);
           const [changes] = useState(() => new MessageChanges());
@@ -227,7 +228,9 @@ describe("useEarlierMessages", () => {
                 ...page,
                 messages: changes.apply(page.messages, since),
               }));
-              setHistory((current) => fresh.reduce(addHistoryPage, current));
+              setHistory((current) =>
+                addHistoryPages(current, fresh, changes.recordedSince(since)),
+              );
               return true;
             },
             detachedAt: run.end,

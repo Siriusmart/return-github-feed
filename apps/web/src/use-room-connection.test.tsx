@@ -838,6 +838,170 @@ describe("single connection room navigation", () => {
     });
   });
 
+  describe("重连后核对断线前载入的消息", () => {
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => message("general", from + index));
+    /** 跳去看过 201–250、401–450 两段，最近的是 501–600；之后断线。server 是断线期间服务器上的样子 */
+    const offline = () => {
+      const view = start(["room.switch"], range(501, 600));
+      const room = () => view.result.current.room;
+      const since = room().changes.mark();
+      const page = (from: number, to: number) => ({
+        sessionId: undefined,
+        messages: range(from, to),
+        from,
+        to,
+      });
+      act(() => void room().addHistory([page(201, 250), page(401, 450)], since));
+      let server = range(1, 600);
+      const queries: string[] = [];
+      const failing = new Set<string>();
+      vi.mocked(fetch).mockImplementation(async (input) => {
+        const query = new URL(String(input), "http://hive.test").searchParams;
+        const after = Number(query.get("afterSeq"));
+        queries.push(`${after}/${query.get("limit")}`);
+        if (failing.has(String(after))) return new Response("{}", { status: 503 });
+        const messages = server
+          .filter((item) => item.seq > after)
+          .slice(0, Number(query.get("limit")));
+        return new Response(JSON.stringify({ messages, latestSeq: server.at(-1)!.seq }));
+      });
+      /** 收到快照，还没等到补拉和核对的响应 */
+      const receive = () =>
+        act(() =>
+          view.socket.receive({
+            ...(snapshot("general", server.slice(-100)) as Record<string, unknown>),
+            firstSeq: server[0]!.seq,
+          }),
+        );
+      const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
+      const reconnect = () => {
+        receive();
+        return settle();
+      };
+      return {
+        ...view,
+        room,
+        queries,
+        failing,
+        receive,
+        settle,
+        reconnect,
+        change: (next: (rows: ChatMessage[]) => ChatMessage[]) => {
+          server = next(server);
+        },
+        seqs: () => room().messages.map((item) => item.seq),
+        find: (seq: number) => room().messages.find((item) => item.seq === seq),
+      };
+    };
+
+    it("断线期间清理掉的核对后去掉，受保护留下的和那行提示照常显示；等的时候收到的新消息不丢", async () => {
+      const { room, seqs, find, receive, settle, change, socket } = offline();
+      const notice = { ...message("general", 240), id: "notice", kind: "notice" as const };
+      change((rows) => [
+        rows[219]!,
+        notice,
+        ...rows.filter((item) => item.seq > 240 && item.seq !== 445),
+      ]);
+      receive();
+      // 还没核对完：清理掉的可能还在，都标着没核对过
+      expect(room().unchecked).toEqual([
+        { key: "main", from: 220, to: 250 },
+        { key: "main", from: 401, to: 450 },
+      ]);
+      act(() => socket.receive({ type: "message.created", message: message("general", 601) }));
+      await settle();
+      expect(seqs().filter((seq) => seq < 401)).toEqual([
+        220,
+        240,
+        ...range(241, 250).map((item) => item.seq),
+      ]);
+      expect(find(240)?.id).toBe("notice");
+      expect(find(445)).toBeUndefined();
+      expect(find(601)).toBeTruthy();
+      expect(room().unchecked).toEqual([]);
+      expect(room().gaps.get("main")).toEqual([250, 450]);
+    });
+
+    it("有一段没核对成功：别的段照常核对，这一段隔一会自动再试，成功后收起提示", async () => {
+      const { result, room, find, reconnect, change, failing, queries } = offline();
+      const recalled = (seq: number) => ({
+        ...message("general", seq),
+        content: "",
+        deletedAt: "now",
+      });
+      change((rows) =>
+        rows.map((item) => ([205, 405].includes(item.seq) ? recalled(item.seq) : item)),
+      );
+      failing.add("200");
+      await reconnect();
+      expect(find(405)?.deletedAt).toBeTruthy();
+      expect(find(205)?.deletedAt).toBeUndefined();
+      expect(room().unchecked).toEqual([{ key: "main", from: 201, to: 250 }]);
+      expect(result.current.error).toContain("503");
+      queries.length = 0;
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(queries).toEqual(["200/51"]);
+      expect(result.current.error).toContain("503");
+      failing.clear();
+      await act(() => vi.advanceTimersByTimeAsync(4000));
+      expect(queries).toEqual(["200/51", "200/51"]);
+      expect(find(205)?.deletedAt).toBeTruthy();
+      expect(room().unchecked).toEqual([]);
+      expect(result.current.error).toBeUndefined();
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(queries).toHaveLength(2);
+    });
+
+    it("断线期间漏掉的没取到：留着断档，不和后面的连在一起，自动再试时补上；又重连一次也还记得", async () => {
+      const { room, seqs, reconnect, change, failing, queries } = offline();
+      change((rows) => [...rows, ...range(601, 770)]);
+      failing.add("600");
+      await reconnect();
+      expect(seqs().slice(-101)).toEqual([600, ...range(671, 770).map((item) => item.seq)]);
+      expect(room().gaps.get("main")).toEqual([250, 450, 600]);
+      await reconnect();
+      expect(room().gaps.get("main")).toEqual([250, 450, 600]);
+      failing.clear();
+      change((rows) => [...rows, ...range(771, 900)]);
+      await reconnect();
+      // 这次漏的是 771–800，上次没补上的照旧留着断档，翻到那里时再取
+      expect(room().gaps.get("main")).toEqual([250, 450, 600]);
+      expect(seqs().slice(-230)).toEqual(range(671, 900).map((item) => item.seq));
+      queries.length = 0;
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(queries).toEqual([]);
+    });
+
+    it("只核对还在用的旧段，其余的去掉；旧段攒得太多时也只留还在用的", async () => {
+      const { room, seqs, reconnect, queries } = offline();
+      room().viewRef.current = { inUse: () => [{ seq: 420 }], holdPlace: noOp };
+      await reconnect();
+      expect(seqs()[0]).toBe(401);
+      expect(room().gaps.get("main")).toEqual([450]);
+      expect(queries).toEqual(["600/500", "400/51"]);
+    });
+
+    it("跳过的地方太多时，只留还在用的、刚取到的和最近的", () => {
+      const { result } = start(["room.switch"], [message("general", 90_000)]);
+      const room = () => result.current.room;
+      room().viewRef.current = { inUse: () => [{ seq: 5010 }], holdPlace: noOp };
+      const jumpTo = (from: number) =>
+        act(() => {
+          const to = from + 99;
+          const page = { sessionId: undefined, messages: range(from, to), from, to };
+          room().addHistory([page], room().changes.mark());
+        });
+      const starts = Array.from({ length: 30 }, (_, index) => (index + 1) * 1000);
+      starts.forEach(jumpTo);
+      expect(room().messages).toHaveLength(3001);
+      jumpTo(40_000);
+      expect(room().gaps.get("main")).toEqual([5099, 40_099]);
+      expect(room().messages).toHaveLength(201);
+      expect(room().messages.at(-1)?.seq).toBe(90_000);
+    });
+  });
+
   it("几个会话的消息隔得很远时重连：各会话只核对自己载入的，不把中间整段读回来", async () => {
     const inSession = (seq: number, sessionId?: string) => ({
       ...message("general", seq),
@@ -895,10 +1059,10 @@ describe("single connection room navigation", () => {
     );
     expect(queries).toEqual([
       "6485/500/all",
-      "930/151/main",
-      "6385/2/main",
       "300/101/a",
       "740/101/b",
+      "930/151/main",
+      "6385/2/main",
     ]);
     expect(rows).toBeLessThan(loaded + 5);
     expect(result.current.room.messages.find((item) => item.seq === 982)?.deletedAt).toBeTruthy();

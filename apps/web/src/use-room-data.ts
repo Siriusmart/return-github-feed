@@ -13,20 +13,27 @@ import { t } from "./i18n";
 import type { LoadingPhase } from "./loading-status";
 import { RoomCache, type RoomScrollPosition } from "./room-cache";
 import {
-  addHistoryPage,
+  addHistoryPages,
+  addSnapshot,
+  dropUnusedRuns,
   gapKey,
   isLoadedAt,
   NO_GAPS,
-  type HistoryGaps,
+  oldMessageCount,
+  withMessages,
+  type HistoryCheck,
   type HistoryPage,
+  type LoadedHistory,
+  type Place,
 } from "./history-gap";
 import { MessageChanges } from "./message-changes";
 import { mergeMessages } from "./timeline";
 
-type CachedRoom = {
+/** 跳转取回的旧段一共留多少条。再多就去掉用不着的，再看时重新取 */
+const OLD_MESSAGES_LIMIT = 3000;
+
+type CachedRoom = LoadedHistory & {
   participants: Participant[];
-  messages: ChatMessage[];
-  gaps: HistoryGaps;
   invocations: ReadonlyMap<string, Invocation>;
   whiteboard: ReadonlyMap<string, WhiteboardEntry>;
   todos: ReadonlyMap<string, Todo>;
@@ -44,9 +51,17 @@ function cacheKey(sourceId: string, roomId: string) {
   return `${sourceId}\n${roomId}`;
 }
 
-type RoomMessages = {
-  messages: ChatMessage[];
-  gaps: HistoryGaps;
+/** 对话界面告诉数据层：哪些旧消息还在用，以及怎么停在正在看的地方 */
+export type RoomView = {
+  /** 屏幕上、选中要分享的、打开着详情的这些消息所在的位置 */
+  inUse: () => Place[];
+  /** 后面要多出一处断档：不在最新那头的话，先停在正在看的这一段 */
+  holdPlace: () => void;
+};
+
+type RoomMessages = LoadedHistory & {
+  /** 这次重连后要向服务器取的几段（见 useHistoryCheck）。换回有缓存的房间、快照还没到时是 undefined */
+  checks?: readonly HistoryCheck[] | undefined;
   /** 各会话里跳转、翻页取回来的消息最新到哪条：它们不是新来的消息，不算「N 条新消息」 */
   historyThrough: ReadonlyMap<string, number>;
   clearedAttachments?: ReadonlySet<number>;
@@ -93,18 +108,24 @@ export function useRoomData({
   // 子话题 ID 不复用。删除前发起的补拉、跳转或切房缓存都不能把旧消息写回来。
   const removedSessions = useRef(new Set<string>());
   // 清理事件和消息写入共用一个更新队列。换房、换身份或清空时旧请求已作废，序号也一起丢掉。
-  const [{ messages, gaps, historyThrough }, setHistory] = useState<RoomMessages>({
-    messages: [],
-    gaps: NO_GAPS,
-    historyThrough: new Map(),
-  });
+  const [{ messages, gaps, unchecked, checks, historyThrough }, setHistory] =
+    useState<RoomMessages>({
+      messages: [],
+      gaps: NO_GAPS,
+      unchecked: [],
+      checks: [],
+      historyThrough: new Map(),
+    });
   const [changes] = useState(() => new MessageChanges());
+  const viewRef = useRef<RoomView | undefined>(undefined);
   const resetMessages = useCallback(
-    (rows: ChatMessage[], nextGaps: HistoryGaps = NO_GAPS) => {
+    (rows: ChatMessage[], cached?: LoadedHistory) => {
       changes.reset();
       setHistory({
         messages: filterRemovedSessions(rows, removedSessions.current),
-        gaps: nextGaps,
+        gaps: cached?.gaps ?? NO_GAPS,
+        unchecked: cached?.unchecked ?? [],
+        checks: cached ? undefined : [],
         historyThrough: new Map(),
       });
     },
@@ -121,28 +142,32 @@ export function useRoomData({
     });
   }, []);
   /**
-   * 跳转、翻页取回的几页：消息和断档位置一起更新（见 history-gap.ts）。since 是发请求的时刻，
-   * 等的时候撤回、更新、清理过的按最新的放。房间已经换了或清空了就不放，返回 false
+   * 跳转、翻页和重连后取回的几页：消息和断档位置一起更新（见 history-gap.ts）。since 是发请求的时刻，
+   * 等的时候撤回、更新、清理过的按最新的放。房间已经换了或清空了就不放，返回 false。
+   * fresh：取的是断线期间漏掉的新消息，照常算新消息
    */
   const addHistory = useCallback(
-    (pages: readonly HistoryPage[], since: number) => {
+    (pages: readonly HistoryPage[], since: number, { fresh = false } = {}) => {
       if (changes.expired(since)) return false;
+      const live = changes.recordedSince(since);
       const current = pages.map((page) => ({
         ...page,
         messages: changes.apply(page.messages, since),
       }));
+      const inUse = [...(viewRef.current?.inUse() ?? []), ...current.flatMap((p) => p.messages)];
       setHistory((history) => {
-        const next = current.reduce(addHistoryPage, history);
-        if (next === history) return history;
+        let next = addHistoryPages(history, current, live);
+        if (viewRef.current && oldMessageCount(next) > OLD_MESSAGES_LIMIT)
+          next = dropUnusedRuns(next, inUse);
         const through = new Map(history.historyThrough);
-        for (const { sessionId, messages } of current) {
+        for (const { sessionId, messages } of fresh ? [] : current) {
           const key = gapKey(sessionId);
           through.set(key, Math.max(through.get(key) ?? 0, messages.at(-1)?.seq ?? 0));
         }
         const kept = filterRemovedSessions(next.messages, removedSessions.current);
         return {
           ...history,
-          gaps: next.gaps,
+          ...next,
           historyThrough: through,
           messages: applyAttachmentRemovals(kept, history.clearedAttachments),
         };
@@ -151,15 +176,26 @@ export function useRoomData({
     },
     [changes],
   );
-  /** 断线期间的新消息，或对已载入那几段的核对：不改断档 */
-  const mergeFetched = useCallback(
-    (rows: ChatMessage[], since: number) => {
-      if (changes.expired(since)) return false;
-      const current = changes.apply(rows, since);
-      setMessages((loaded) => mergeMessages(loaded, current));
-      return true;
+  /** 收到房间快照：断线前载入的还要逐段核对，用不着的旧段去掉（见 addSnapshot）。through 是断线前收到了哪条 */
+  const applySnapshot = useCallback(
+    (
+      snapshot: { messages: ChatMessage[]; firstSeq?: number | undefined },
+      through: number | undefined,
+    ) => {
+      changes.synced();
+      const inUse = viewRef.current?.inUse();
+      setHistory((history) => {
+        const { history: next, checks } = addSnapshot(history, snapshot, through, inUse);
+        const kept = filterRemovedSessions(next.messages, removedSessions.current);
+        return {
+          ...history,
+          ...next,
+          checks,
+          messages: applyAttachmentRemovals(kept, history.clearedAttachments),
+        };
+      });
     },
-    [changes, setMessages],
+    [changes],
   );
   /** 按保留设置或房主手动删了一批旧消息。删掉的地方留的那行提示只在那一段已经载入时放进来，其余翻到那里时自然拿到 */
   const removePruned = useCallback(
@@ -168,9 +204,10 @@ export function useRoomData({
       const removed = new Set(seqs);
       setHistory((current) => {
         const kept = current.messages.filter((message) => !removed.has(message.seq));
+        const placed = notice && isLoadedAt(current, notice);
         return {
           ...current,
-          messages: notice && isLoadedAt(current, notice) ? mergeMessages(kept, [notice]) : kept,
+          ...withMessages(current, placed ? mergeMessages(kept, [notice]) : kept),
         };
       });
     },
@@ -308,6 +345,7 @@ export function useRoomData({
         participants,
         messages,
         gaps,
+        unchecked,
         invocations,
         whiteboard,
         todos,
@@ -339,7 +377,7 @@ export function useRoomData({
       roomEpochRef.current += 1;
       socketRef.current = undefined;
       setParticipants(cached?.participants ?? []);
-      resetMessages(cached?.messages ?? [], cached?.gaps);
+      resetMessages(cached?.messages ?? [], cached);
       setFirstSeq(cached?.firstSeq);
       setPrunedThrough(cached?.prunedThrough);
       setMessagesLoaded(Boolean(cached));
@@ -440,11 +478,14 @@ export function useRoomData({
     setParticipants,
     messages,
     gaps,
+    unchecked,
+    checks,
     historyThrough,
     changes,
+    viewRef,
     setMessages,
     addHistory,
-    mergeFetched,
+    applySnapshot,
     dropSessions,
     sessionRemoved: (id: string) => removedSessions.current.has(id),
     resetMessages,

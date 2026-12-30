@@ -149,17 +149,9 @@ export function useEarlierMessages({
       if (page.length) {
         // 插到上方：记下视口到底部的距离，渲染后按它恢复，正在读的那条不动
         if (shown && messages.length) captureScrollAnchor();
-        addHistory(
-          [
-            {
-              sessionId,
-              messages: page,
-              from: newEarliest,
-              to: messages.length ? earliest : Infinity,
-            },
-          ],
-          since,
-        );
+        const from = page.length < EARLIER_PAGE_SIZE ? 0 : newEarliest;
+        const to = messages.length ? earliest - 1 : Infinity;
+        addHistory([{ sessionId, messages: page, from, to }], since);
         // 取回来的都放进渲染窗口：点一次就看得到这一页，不用再点「加载更早」展开
         if (shown && !view.hiddenCount) setVisibleLimit((current) => current + page.length);
       }
@@ -173,17 +165,8 @@ export function useEarlierMessages({
     if (detachedAt === undefined || !authToken) return;
     await request(newerKey, `afterSeq=${detachedAt}`, ({ messages: page }, since) => {
       const full = page.length >= EARLIER_PAGE_SIZE;
-      addHistory(
-        [
-          {
-            sessionId,
-            messages: page,
-            from: detachedAt,
-            to: full ? page.at(-1)!.seq : Infinity,
-          },
-        ],
-        since,
-      );
+      const to = full ? page.at(-1)!.seq : Infinity;
+      addHistory([{ sessionId, messages: page, from: detachedAt + 1, to }], since);
       if (viewRef.current.newerKey === newerKey) viewRef.current.extendWindow?.();
     });
   }

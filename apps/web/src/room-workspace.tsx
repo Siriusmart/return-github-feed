@@ -43,7 +43,7 @@ import { type JumpDialog, useMessageJump, useMessageWindow } from "./use-message
 import { buildProgress, type ProgressPage } from "./progress";
 import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
-import { gapKey, recentMessages } from "./history-gap";
+import { gapKey, isLoadedAt, recentMessages } from "./history-gap";
 import {
   PluginSidePanel,
   pluginLayout,
@@ -509,6 +509,7 @@ export function useRoomWorkspace({
     currentRoomId,
     currentRoomName,
     captureShareScroll: scroll.captureShareScroll,
+    unchecked: room.unchecked,
     studioScope: roomViewOpen ? sessionReadKey(sourceRoomKey, sessionId) : undefined,
     onStudioEnter: () => closeStudioMessageRef.current?.(),
   });
@@ -532,7 +533,8 @@ export function useRoomWorkspace({
     captureScrollAnchor: scroll.captureScrollAnchor,
   });
   loadNewerRef.current = () => {
-    if (earlierMessages.newer?.status === "idle") earlierMessages.newer.load();
+    // 换回有缓存的房间，快照到了再接着取：在那之前取的还得重取一遍
+    if (room.checks && earlierMessages.newer?.status === "idle") earlierMessages.newer.load();
   };
 
   // 插件：当前房间能用的面板和 / 命令；批准、撤销后 Server 推 plugins.changed，重新取并卸掉失效的面板
@@ -681,9 +683,14 @@ export function useRoomWorkspace({
     },
     [setComposerDraft, composerTextareaRef],
   );
-  const positions = useRef(new RoomCache<RoomScrollPosition>(32));
+  const enteredCached = useRef(false);
+  const positions = useRef(
+    new RoomCache<RoomScrollPosition & { roomKey: string; sessionId: string | undefined }>(32),
+  );
   const rememberScroll = () =>
     positions.current.set(sessionReadKey(sourceRoomKey, sessionId), {
+      roomKey: sourceRoomKey,
+      sessionId,
       scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
       nearBottom: nearBottomRef.current,
       visibleLimit,
@@ -696,7 +703,15 @@ export function useRoomWorkspace({
   function selectSession(id?: string, nextRoom = currentRoomId) {
     if (!sessionNav || (id === sessionId && nextRoom === currentRoomId)) return;
     if (nextRoom === currentRoomId) rememberScroll();
-    const saved = positions.current.get(sessionReadKey(nextRoom, id));
+    const position = positions.current.get(sessionReadKey(nextRoom, id));
+    // 当时在看的旧消息已经不在了（刚换到别的房间时，看它的缓存还在不在），从最新的看起
+    const saved =
+      position?.reading &&
+      !(nextRoom === currentRoomId
+        ? isLoadedAt(room, { seq: position.reading.seq, sessionId: id })
+        : enteredCached.current)
+        ? undefined
+        : position;
     scroll.restoreRoomScroll(saved);
     messageWindow.restoreReading(saved?.reading);
     setVisibleLimit(saved?.visibleLimit ?? 25);
@@ -722,7 +737,6 @@ export function useRoomWorkspace({
     gaps: room.gaps,
     messagesLoaded: room.messagesLoaded,
     changes: room.changes,
-    mergeFetched: room.mergeFetched,
     addHistory: room.addHistory,
     firstSeq: room.firstSeq,
     meta,
@@ -753,6 +767,23 @@ export function useRoomWorkspace({
     locateLatestBySender,
   } = jump;
   closeStudioMessageRef.current = jump.closeStudioMessage;
+  room.viewRef.current = {
+    inUse: () => {
+      const ids = new Set<string | undefined>(share.selectedMessageIds)
+        .add(jump.studioMessage?.id)
+        .add(jump.pendingLocateId)
+        .add(jump.pendingJumpId)
+        .add(composer.answering?.id)
+        .add(timeline[0]?.message.id);
+      const saved = [...positions.current.values()].flatMap(({ roomKey, sessionId, reading }) =>
+        roomKey === sourceRoomKey && reading ? [{ seq: reading.seq, sessionId }] : [],
+      );
+      return [...room.messages.filter((message) => ids.has(message.id)), ...saved];
+    },
+    holdPlace: () => {
+      if (!nearBottomRef.current) messageWindow.holdWindow(true);
+    },
+  };
   const locateMessageRef = useRef(locateMessage);
   locateMessageRef.current = locateMessage;
   const locateMessageFromMarkdown = useCallback(
@@ -1041,6 +1072,7 @@ export function useRoomWorkspace({
         },
         nextSourceId,
       );
+      enteredCached.current = Boolean(cachedScroll);
       const savedScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
       // 房间的缓存已经腾掉时，当时在看的旧消息也不在了，从最新的看起
       const mainScroll = savedScroll?.reading && !cachedScroll ? undefined : savedScroll;

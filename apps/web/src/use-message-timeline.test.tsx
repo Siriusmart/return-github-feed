@@ -14,14 +14,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Invocation, MetaResponse } from "@superhive/protocol";
 import { useMessageJump, useMessageWindow } from "./use-message-timeline";
 import {
-  addHistoryPage,
+  addHistoryPages,
   gapKey,
   NO_GAPS,
   type HistoryGaps,
   type LoadedHistory,
 } from "./history-gap";
 import { MessageChanges } from "./message-changes";
-import { mergeMessages } from "./timeline";
 import type { MessageScroll } from "./use-message-scroll";
 
 const at = "2026-11-26T00:00:00.000Z";
@@ -82,6 +81,7 @@ function Harness({
   const [{ messages, gaps }, setHistory] = useState<LoadedHistory>({
     messages: snapshot,
     gaps: NO_GAPS,
+    unchecked: [],
   });
   const setMessages = (next: SetStateAction<ChatMessage[]>) =>
     setHistory((current) => ({
@@ -117,17 +117,13 @@ function Harness({
     gaps,
     messagesLoaded: ready,
     changes,
-    mergeFetched: (rows, since) => {
-      setMessages((current) => mergeMessages(current, changes.apply(rows, since)));
-      return !changes.expired(since);
-    },
     addHistory: (pages, since) => {
       if (changes.expired(since)) return false;
       const fresh = pages.map((page) => ({
         ...page,
         messages: changes.apply(page.messages, since),
       }));
-      setHistory((current) => fresh.reduce(addHistoryPage, current));
+      setHistory((current) => addHistoryPages(current, fresh, changes.recordedSince(since)));
       return true;
     },
     firstSeq,
@@ -545,7 +541,9 @@ describe("attention message navigation", () => {
 
   it("loads an unloaded recorded question from its own sequence instead of paging from the trigger", async () => {
     const loaded = message(200);
-    vi.mocked(fetch).mockResolvedValueOnce(respond([question, message(21), loaded], 300));
+    vi.mocked(fetch).mockResolvedValueOnce(
+      respond([question, message(21), loaded, message(300)], 300),
+    );
     render(<Harness snapshot={[loaded, message(300)]} />);
     act(() =>
       jump.locateAttention({ ...invocation, questionMessageId: question.id, questionSeq: 20 }),

@@ -321,7 +321,6 @@ describe("跳到折起来的消息", () => {
       messages,
       messagesLoaded: true,
       changes: new MessageChanges(),
-      mergeFetched: vi.fn(),
       meta: {} as MetaResponse,
       authToken: "test",
       base: "",

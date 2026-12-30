@@ -30,6 +30,11 @@ export class MessageChanges {
     this.pruned.push({ at: ++this.clock, seqs: new Set(seqs), notice });
   }
 
+  /** 这之后实时收到过的：响应里没有它，不等于已经删了 */
+  recordedSince(since: number): Set<string> {
+    return new Set([...this.changed].filter(([, { at }]) => at > since).map(([id]) => id));
+  }
+
   /** 收到房间快照：断线期间的变化没有记录，在这之前发出的请求要重新取 */
   synced(): void {
     this.syncedAt = ++this.clock;

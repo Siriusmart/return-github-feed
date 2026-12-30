@@ -11,6 +11,7 @@ import { copyTextToClipboard } from "./clipboard";
 import { AvatarGlyph, avatarHueStyle } from "./avatar";
 import { MessageMarkdown } from "./message-markdown-lazy";
 import { t } from "./i18n";
+import { isUnchecked, type UncheckedRange } from "./history-gap";
 import { Button } from "./button";
 import { Icon } from "./app-icons";
 import { MailNoticeCard, mailCountOf, mailNoticeOf, mailPlainText, mailboxOf } from "./mail-notice";
@@ -34,7 +35,10 @@ export function useShareSelection({
   captureShareScroll,
   studioScope,
   onStudioEnter,
+  unchecked = [],
 }: {
+  /** 重连后还没和服务器核对过的几段：里面可能有断线期间撤回、清理掉的，核对完才能导出 */
+  unchecked?: readonly UncheckedRange[] | undefined;
   studioScope?: string | undefined;
   /** 工作室进入分享时取消未完成的旧定位并关闭消息详情，避免详情晚到后叠在分享上。 */
   onStudioEnter?: (() => void) | undefined;
@@ -54,6 +58,10 @@ export function useShareSelection({
   const selectedMessages = useMemo(
     () => messages.filter((message) => selectedMessageIds.has(message.id) && !message.deletedAt),
     [messages, selectedMessageIds],
+  );
+  const checking = useMemo(
+    () => selectedMessages.some((message) => isUnchecked(unchecked, message)),
+    [selectedMessages, unchecked],
   );
 
   function setShareMode(next: boolean) {
@@ -156,6 +164,7 @@ export function useShareSelection({
     shareFeedback,
     shareCardRef,
     selectedMessages,
+    checking,
     toggleMessageSelected,
     toggleSelectAllMessages,
     exitShareMode,
@@ -189,12 +198,15 @@ export function ShareBar({
     shareFeedback,
     shareCardRef,
     selectedMessages,
+    checking,
     toggleSelectAllMessages,
     exitShareMode,
     copyShareMarkdown,
     downloadShareMarkdown,
     exportShareImage,
   } = share;
+  const disabled = selectedMessages.length === 0 || shareBusy || checking;
+  const status = checking ? t("正在核对，核对完才能导出") : shareFeedback;
   return (
     <>
       {shareMode && (
@@ -210,27 +222,18 @@ export function ShareBar({
               ? t("清空")
               : t("全选")}
           </Button>
-          <Button
-            disabled={selectedMessages.length === 0 || shareBusy}
-            onClick={() => void copyShareMarkdown()}
-          >
+          <Button disabled={disabled} onClick={() => void copyShareMarkdown()}>
             {t("复制 Markdown")}
           </Button>
-          <Button
-            disabled={selectedMessages.length === 0 || shareBusy}
-            onClick={downloadShareMarkdown}
-          >
+          <Button disabled={disabled} onClick={downloadShareMarkdown}>
             {t("下载 .md")}
           </Button>
-          <Button
-            disabled={selectedMessages.length === 0 || shareBusy}
-            onClick={() => void exportShareImage()}
-          >
+          <Button disabled={disabled} onClick={() => void exportShareImage()}>
             {shareBusy ? t("导出中…") : t("导出图片")}
           </Button>
-          {shareFeedback && (
+          {status && (
             <span className="share-feedback" role="status">
-              {shareFeedback}
+              {status}
             </span>
           )}
           <Button variant="ghost" className="share-exit" onClick={exitShareMode}>
@@ -356,7 +359,7 @@ function StudioSharePicker(props: Parameters<typeof ShareBar>[0]) {
     const active = document.activeElement;
     if (active === document.body || (active?.matches(":disabled") && panel?.contains(active)))
       panel?.focus({ preventScroll: true });
-  }, [rows, query, share.shareBusy, share.selectedMessages]);
+  }, [rows, query, share.shareBusy, share.checking, share.selectedMessages]);
   return createPortal(
     <AppDialog
       size="md"

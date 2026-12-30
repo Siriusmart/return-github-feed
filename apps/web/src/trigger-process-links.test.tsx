@@ -592,7 +592,6 @@ describe("jumpToProcess", () => {
         messages: [],
         messagesLoaded: true,
         changes: new MessageChanges(),
-        mergeFetched: vi.fn(),
         meta: undefined,
         authToken: undefined,
         base: "",

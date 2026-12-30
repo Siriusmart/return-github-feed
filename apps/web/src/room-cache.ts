@@ -1,6 +1,7 @@
 /** 固定住的阅读窗口：从哪条开始、往下挂多少条，不随新消息移动（见 useMessageWindow） */
 export type ReadingWindow = {
-  id: string;
+  /** 首条的 seq。那条被清理掉了，就从它后面还在的第一条开始 */
+  seq: number;
   limit: number;
   size: number;
   /** 跳到远处的消息时才有：离开时把渲染条数还原成这个数。在看的那段不受话题折叠限制 */
@@ -18,6 +19,10 @@ export class RoomCache<Value> {
   private readonly entries = new Map<string, Value>();
 
   constructor(private readonly limit = 5) {}
+
+  values(): Iterable<Value> {
+    return this.entries.values();
+  }
 
   get(roomId: string): Value | undefined {
     const value = this.entries.get(roomId);

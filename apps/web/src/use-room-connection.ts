@@ -10,7 +10,6 @@ import { sortParticipantsByLastSeen } from "@superhive/protocol";
 import type {
   ChatMessage,
   Invocation,
-  MessagesResponse,
   MetaResponse,
   ReadState,
   RoomAttachmentSpace,
@@ -36,9 +35,10 @@ import { announceOpenRoom } from "./desktop-rooms-report";
 import { pageLooking, showMessageNotice } from "./system-notify";
 import { agentProviderLabel } from "./agent-setup";
 import { mergeMessages } from "./timeline";
-import { gapKey } from "./history-gap";
+import { missesBetween } from "./history-gap";
 import { countsAsNewMessage } from "./read-state";
 import type { RoomData } from "./use-room-data";
+import { useHistoryCheck } from "./use-history-check";
 import type { WhiteboardChange } from "./use-whiteboard-overview";
 
 /** 跨房间的全局事件交给 App 处理：Agent 任务、提及 */
@@ -169,7 +169,8 @@ export function useRoomConnection({
     setParticipants,
     changes,
     setMessages,
-    mergeFetched,
+    applySnapshot,
+    viewRef,
     resetMessages,
     clearAttachments,
     removePruned,
@@ -233,10 +234,6 @@ export function useRoomConnection({
   };
   const messagesLoadedRef = useRef(room.messagesLoaded);
   messagesLoadedRef.current = room.messagesLoaded;
-  const messagesRef = useRef(room.messages);
-  messagesRef.current = room.messages;
-  const gapsRef = useRef(room.gaps);
-  gapsRef.current = room.gaps;
   /**
    * 撤回和更新只改已经载入的那条。没载入的塞进来会让列表中间看起来是连着的，翻页也从错的地方接；
    * 记下来，正在取的旧页到了按它改，之后翻到那里拿到的就是新的
@@ -253,82 +250,8 @@ export function useRoomConnection({
     [changes, setMessages],
   );
 
-  const catchUp = useCallback(
-    async (
-      roomId: string,
-      afterSeq: number,
-      epoch: number,
-      cachedMessages: ChatMessage[],
-      snapshotMessages: ChatMessage[],
-      allSessions: boolean,
-    ) => {
-      if (!meta || !authToken) return;
-      const connected = changes.mark();
-      const gaps = gapsRef.current;
-      // 换了房间、清空了，或又重连了一次（由后一次接着补）：这一次到此为止
-      const active = () =>
-        activeRoomIdRef.current === roomId &&
-        roomEpochRef.current === epoch &&
-        !changes.outdated(connected);
-      const fetchPage = async (after: number, limit: number, session: string) => {
-        const since = changes.mark();
-        const response = await fetch(
-          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${after}&limit=${limit}${allSessions ? "&sessionId=" + session : ""}`,
-          { headers: { Authorization: `Bearer ${authToken}` } },
-        );
-        if (!response.ok) throw new Error(t("增量消息拉取失败 ({0})", { 0: response.status }));
-        const payload = localizeServerPayload((await response.json()) as MessagesResponse);
-        return { ...payload, since };
-      };
-      let cursor = afterSeq;
-      while (active()) {
-        const payload = await fetchPage(cursor, 500, "all");
-        if (!active()) return;
-        mergeFetched(payload.messages, payload.since);
-        const next = payload.messages.at(-1)?.seq ?? cursor;
-        latestSeqRef.current = Math.max(latestSeqRef.current, next);
-        if (next <= cursor || next >= payload.latestSeq) break;
-        cursor = next;
-      }
-      // 断线前已载入、快照里没带的，核对有没有被撤回或改过。按会话、按连续的段分开取，
-      // 只取各段自己那一截：各会话最近的消息可能隔着几千条，不能从最早的一路读到最新。
-      const runs = new Map<string, { key: string; from: number; to: number; count: number }>();
-      const covered = new Map<string, number>();
-      for (const { seq, sessionId } of snapshotMessages)
-        if (!covered.has(gapKey(sessionId))) covered.set(gapKey(sessionId), seq);
-      for (const { seq, sessionId } of cachedMessages) {
-        const key = gapKey(sessionId);
-        const end = gaps.get(key)?.find((gap) => gap >= seq);
-        const run = runs.get(`${key}/${end}`);
-        // 最近那段核对到快照带来的第一条之前，断线后才有的上面已经补过
-        const to = end ?? Math.min(afterSeq, (covered.get(key) ?? Infinity) - 1);
-        if (run) run.count += 1;
-        else runs.set(`${key}/${end}`, { key, from: seq, to, count: 1 });
-      }
-      // 眼前的会话先核对
-      const shown = gapKey(callbacksRef.current.currentSessionId);
-      const ordered = [...runs.values()].sort(
-        (a, b) => Number(b.key === shown) - Number(a.key === shown),
-      );
-      for (const { key, from, to, count } of ordered) {
-        cursor = from - 1;
-        let left = count;
-        while (cursor < to && active()) {
-          // 多要一条，正好取完时知道后面没有漏的
-          const limit = left > 0 ? Math.min(500, left + 1) : 500;
-          const { messages: rows, since } = await fetchPage(cursor, limit, key);
-          if (!active()) return;
-          // 越过这一段末尾的还在断档里，不能放进列表
-          const own = rows.filter((message) => message.seq <= to);
-          mergeFetched(own, since);
-          left -= own.length;
-          if (rows.length < limit) break;
-          cursor = rows.at(-1)!.seq;
-        }
-      }
-    },
-    [authToken, base, meta, changes, mergeFetched],
-  );
+  const sessionsRef = useRef(false);
+  useHistoryCheck({ room, roomId: currentRoomId, base, authToken, sessionsRef, setError });
 
   useEffect(() => {
     if (!meta || !username || !authToken) return;
@@ -408,7 +331,6 @@ export function useRoomConnection({
             return;
           }
           clearTimeout(snapshotTimer);
-          changes.synced();
           callbacksRef.current.onAttachmentSpace?.(event.attachmentSpace);
           socketRef.current = socket;
           pluginChannel(socketRef).attach(event.self.roomId);
@@ -421,10 +343,6 @@ export function useRoomConnection({
           );
           const beforeReconnect = latestSeqRef.current;
           const hadMessages = messagesLoadedRef.current;
-          const incoming = new Set(event.messages.map((message) => message.id));
-          const cachedMessages = messagesRef.current.filter(
-            (message) => message.seq >= (event.firstSeq ?? 0) && !incoming.has(message.id),
-          );
           participantStatusRef.current = new Map(
             event.participants.map((participant) => [participant.id, participant.status]),
           );
@@ -432,17 +350,9 @@ export function useRoomConnection({
             event.participants.map((participant) => [participant.id, participant.username]),
           );
           setParticipants(sortParticipantsByLastSeen(event.participants));
-          setMessages((current) =>
-            mergeMessages(
-              withoutRemoved(
-                event.firstSeq === undefined
-                  ? current
-                  : current.filter((message) => message.seq >= event.firstSeq!),
-                event.messages,
-              ),
-              event.messages,
-            ),
-          );
+          sessionsRef.current = event.features?.includes("room-sessions") === true;
+          if (missesBetween(beforeReconnect, event.messages)) viewRef.current?.holdPlace();
+          applySnapshot(event, hadMessages || beforeReconnect > 0 ? beforeReconnect : undefined);
           setFirstSeq(event.firstSeq);
           setPrunedThrough(event.prunedThrough);
           setMessagesLoaded(true);
@@ -485,17 +395,6 @@ export function useRoomConnection({
             void callbacksRef.current.refreshRooms().catch(() => undefined);
             globalEventsRef.current.onSnapshot();
           }
-          if (hadMessages || beforeReconnect > 0)
-            void catchUp(
-              currentRoomId,
-              beforeReconnect,
-              roomEpochRef.current,
-              cachedMessages,
-              event.messages,
-              event.features?.includes("room-sessions") === true,
-            ).catch((reason: unknown) => {
-              if (activeRoomIdRef.current === currentRoomId) setError(String(reason));
-            });
         } else if (event.type === "room.cleared") {
           if (event.message.roomId !== currentRoomId) return;
           roomEpochRef.current += 1;
@@ -977,7 +876,7 @@ export function useRoomConnection({
       socketRef.current = undefined;
       switchSocketRef.current = undefined;
     };
-  }, [authToken, base, catchUp, meta, scope, username]);
+  }, [authToken, base, meta, scope, username]);
 
   useEffect(() => {
     switchSocketRef.current?.();
@@ -1002,23 +901,5 @@ function isGlobalOnlyEvent(event: ServerEvent): boolean {
     event.type === "mail.flags.changed" ||
     event.type === "read-state.changed" ||
     event.type === "room.activity"
-  );
-}
-
-/**
- * 快照是房间最近的一段，中间不缺：缓存里落在这一段里、快照里却没有的，是离开期间被删了的
- * （按保留设置删的旧消息、清空），不留着
- */
-export function withoutRemoved(cached: ChatMessage[], snapshot: ChatMessage[]): ChatMessage[] {
-  if (!snapshot.length) return cached;
-  const present = new Set(snapshot.map((message) => message.id));
-  let low = Infinity;
-  let high = -Infinity;
-  for (const message of snapshot) {
-    low = Math.min(low, message.seq);
-    high = Math.max(high, message.seq);
-  }
-  return cached.filter(
-    (message) => message.seq < low || message.seq > high || present.has(message.id),
   );
 }

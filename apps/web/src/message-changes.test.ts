@@ -44,6 +44,15 @@ describe("message changes", () => {
     expect(contents(changes.apply(rows, since))).toEqual(["已删除 6 条"]);
   });
 
+  it("请求发出后实时收到的才算：响应里没有它，不等于删了", () => {
+    const changes = new MessageChanges();
+    changes.record(message(1));
+    const since = changes.mark();
+    changes.record(message(2));
+    expect(changes.recordedSince(since)).toEqual(new Set(["2"]));
+    expect(changes.recordedSince(changes.mark())).toEqual(new Set());
+  });
+
   it("等的时候重连过就重新取；换了房间不再取，交给调用方作废", async () => {
     const changes = new MessageChanges();
     let calls = 0;
