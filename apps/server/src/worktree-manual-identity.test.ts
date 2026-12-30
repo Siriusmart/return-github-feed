@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HiveDatabase } from "./database.js";
-import { userFsPromises } from "./user-fs.js";
+import { userFs, userFsPromises } from "./user-fs.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -30,6 +30,7 @@ describe("the identity of a reviewed manual worktree", () => {
   let head: string;
   let database: HiveDatabase;
   let manager: WorktreeManager;
+  let agentDirectories: string[];
 
   async function git(cwd: string, ...args: string[]) {
     const result = await worktreeGit(cwd, args);
@@ -51,7 +52,12 @@ describe("the identity of a reviewed manual worktree", () => {
     await git(repo, "worktree", "add", "-qb", branch, directory);
     head = await git(repo, "rev-parse", branch);
     database = new HiveDatabase(":memory:");
-    manager = new WorktreeManager({ database, activeInvocations: () => [] });
+    agentDirectories = [];
+    manager = new WorktreeManager({
+      database,
+      activeInvocations: () => [],
+      agentDirectories: () => agentDirectories,
+    });
   });
 
   afterEach(async () => {
@@ -261,6 +267,65 @@ describe("the identity of a reviewed manual worktree", () => {
         });
     }
 
+    // 固定最后一次读到的清单。只在测试替身交回这份快照时切换一次状态，不靠延时。
+    function afterListing(folder: string, change: () => void) {
+      const list = userFs.readdirSync;
+      const snapshot = list(folder, { withFileTypes: true });
+      const changed = vi.fn(change);
+      vi.spyOn(userFs, "readdirSync").mockImplementation(((...args: Parameters<typeof list>) => {
+        if (args[0] === folder && !changed.mock.calls.length) {
+          changed();
+          return snapshot;
+        }
+        return list(...args);
+      }) as typeof list);
+      return changed;
+    }
+
+    it.each([".env", "src/deep/.env", "dist/new/.env"])(
+      "checks previously listed folders at the end of the final walk (%s)",
+      async (relative) => {
+        const deep = path.join(directory, "src/deep");
+        mkdirSync(deep, { recursive: true });
+        writeFileSync(path.join(deep, "tracked"), "saved");
+        await git(directory, "add", "src");
+        await git(directory, "commit", "-qm", "tracked folder");
+        const before = await tip();
+        const apply = await reviewFrom(repo);
+        const file = path.join(directory, relative);
+        const changed = afterListing(deep, () => {
+          mkdirSync(path.dirname(file), { recursive: true });
+          writeFileSync(file, "local");
+        });
+        await expect(apply()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(changed).toHaveBeenCalledOnce();
+        expect(readFileSync(file, "utf8")).toBe("local");
+        expect(await tip()).toBe(before);
+      },
+    );
+
+    it.each(["room", "agent", "archived", "original room"])(
+      "refreshes workspace and occupancy after the final walk (%s)",
+      async (kind) => {
+        const workspace = path.join(directory, "missing");
+        const apply = await reviewFrom(repo);
+        const changed = afterListing(directory, () => {
+          if (kind === "agent") agentDirectories = [workspace];
+          else if (kind === "original room") {
+            database.updateRoom("dev", { workspace: root });
+            database.updateRoom("dev", { workspace: repo });
+          } else {
+            database.createRoom({ id: "other", workspace });
+            if (kind === "archived") database.updateRoom("other", { archived: true });
+          }
+        });
+        await expect(apply()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(changed).toHaveBeenCalledOnce();
+        expect(existsSync(directory)).toBe(true);
+        expect(await tip()).toBe(head);
+      },
+    );
+
     it.each([1, 2])("stops if the workspace gains a closer repository at check %i", async (at) => {
       const project = path.join(repo, "project");
       const workspace = path.join(project, "src");
@@ -341,22 +406,26 @@ describe("the identity of a reviewed manual worktree", () => {
       expect(await tip()).toBe(head);
     });
 
-    it("notices a broken workspace link retargeted during the final check", async () => {
-      const alias = path.join(root, "alias");
-      symlinkSync(path.join(root, "missing"), alias, "junction");
-      database.createRoom({ id: "old", workspace: alias });
-      database.updateRoom("old", { archived: true });
-      const { confirmation } = await preview();
-      const change = vi.fn(() => {
-        unlinkSync(alias);
-        symlinkSync(path.join(directory, "missing"), alias, "junction");
-      });
-      atCheck(2, change);
-      await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
-      expect(change).toHaveBeenCalledOnce();
-      expect(existsSync(directory)).toBe(true);
-      expect(await tip()).toBe(head);
-    });
+    it.each(["before", "during"])(
+      "notices a broken workspace link retargeted %s the final walk",
+      async (when) => {
+        const alias = path.join(root, "alias");
+        symlinkSync(path.join(root, "missing"), alias, "junction");
+        database.createRoom({ id: "old", workspace: alias });
+        database.updateRoom("old", { archived: true });
+        const { confirmation } = await preview();
+        const change = vi.fn(() => {
+          unlinkSync(alias);
+          symlinkSync(path.join(directory, "missing"), alias, "junction");
+        });
+        if (when === "before") atCheck(2, change);
+        else afterListing(directory, change);
+        await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(change).toHaveBeenCalledOnce();
+        expect(existsSync(directory)).toBe(true);
+        expect(await tip()).toBe(head);
+      },
+    );
   });
 
   describe("reference storage and the final check", () => {

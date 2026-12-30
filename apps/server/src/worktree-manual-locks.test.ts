@@ -21,6 +21,7 @@ import { HiveDatabase } from "./database.js";
 import { userFsPromises } from "./user-fs.js";
 import { manualRefStore } from "./worktree-manual-refs.js";
 import { manualTransaction } from "./worktree-manual-transaction.js";
+import * as refs from "./worktree-refs.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -290,9 +291,12 @@ describe("locks held while removing a reviewed manual worktree", () => {
       });
       const result = await remove(confirmation);
       expect(changed).toBe(true);
-      expect
-        .soft(result)
-        .toMatchObject({ removed: true, branchDeleted: false, branchError: expect.any(String) });
+      expect.soft(result).toMatchObject({
+        removed: true,
+        branch,
+        branchDeleted: false,
+        branchError: expect.stringMatching(/\S/),
+      });
       expect(existsSync(directory)).toBe(false);
       expect(await git(repo, "rev-parse", "--verify", ref)).toBe(next);
       expectUnlocked();
@@ -307,7 +311,13 @@ describe("locks held while removing a reviewed manual worktree", () => {
       unlinkSync(lock);
       writeFileSync(lock, "another transaction", { flag: "wx" });
     });
-    expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: false });
+    expect(await remove(confirmation)).toMatchObject({
+      removed: true,
+      branch,
+      branchDeleted: false,
+      branchError: expect.stringMatching(/\S/),
+    });
+    expect(existsSync(directory)).toBe(false);
     expect(readFileSync(lock, "utf8")).toBe("another transaction");
     expect(await git(repo, "rev-parse", ref)).toBe(head);
     unlinkSync(lock);
@@ -331,9 +341,34 @@ describe("locks held while removing a reviewed manual worktree", () => {
       }
       return entries;
     }) as typeof readdir);
-    expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: false });
+    expect(await remove(confirmation)).toMatchObject({
+      removed: true,
+      branch,
+      branchDeleted: false,
+      branchError: expect.stringMatching(/\S/),
+    });
+    expect(existsSync(directory)).toBe(false);
     expect(restored).toBe(true);
     expect(await git(repo, "rev-parse", ref)).toBe(next);
     expect(await git(repo, "config", key)).toBe("keep");
   });
+
+  it.each(["retained", "unknown"] as const)(
+    "reports directory removal separately when the final branch state is %s",
+    async (state) => {
+      const { confirmation } = await manager.manualPreview(repo, directory);
+      // 只模拟收尾后的查询结果。目录已清理，不能用之前的事务结果代替现在的分支状态。
+      const check = vi.spyOn(refs, "removalBranchState").mockResolvedValue(state);
+      const result = await remove(confirmation);
+      expect(existsSync(directory)).toBe(false);
+      expect(result).toMatchObject({
+        removed: true,
+        branch,
+        branchDeleted: false,
+        branchError: expect.stringContaining(branch),
+      });
+      expect(check).toHaveBeenCalledOnce();
+      if (state === "unknown") expect(result.branchError).not.toContain("已保留");
+    },
+  );
 });

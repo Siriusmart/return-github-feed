@@ -1188,6 +1188,27 @@ function manualOccupied(configured: string[], directory: string, real: string) {
   }
 }
 
+/** Git 不会保护新来的忽略文件。核对完最深一层时，先读过的目录也必须仍是读清单时的版本。 */
+function checkManualContents(directory: string, contents: ReadonlyMap<string, Dirent[]>) {
+  const version = (relative: string) => {
+    const info = userFs.lstatSync(path.join(directory, relative), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (!info?.isDirectory() || !info.ino) throw new UnexpectedFile(relative);
+    return [info.dev, info.ino, info.birthtimeNs, info.ctimeNs, info.mtimeNs, info.size].join("/");
+  };
+  // 按快照从根向下走。先记版本再读，父目录的条目有变就不再进入它的子目录。
+  const versions = new Map<string, string>();
+  for (const [relative, before] of contents) {
+    versions.set(relative, version(relative));
+    const now = userFs.readdirSync(path.join(directory, relative), { withFileTypes: true });
+    if (!isDeepStrictEqual(before, now)) throw new UnexpectedFile(relative);
+  }
+  for (const [relative, before] of versions)
+    if (version(relative) !== before) throw new UnexpectedFile(relative);
+}
+
 function identifyCheckout(directory: string): PinnedCheckout {
   try {
     return identify(directory);
@@ -3471,16 +3492,15 @@ export class WorktreeManager {
       settled,
       removeIgnored: (reviewed: ReviewedFiles) =>
         removeIgnored(directory, root, directories, ignored, reviewed, plain ?? new Map(), main),
-      /** 还是核对过的那个目录。同步的，放在动手前最后一步 */
-      assertInPlace: () => {
+      /** 手工工作树还要遍历目录。遍历前后都核对工作区、占用和锁，最后直接交给 Git。 */
+      confirmRemoval: (confirm: () => void) => {
+        if (contents) {
+          confirm();
+          assertInPlace(root);
+          checkManualContents(directory, contents);
+        }
+        confirm();
         assertInPlace(root);
-        // status 可能在等待最后一次身份核对时就已返回。Git 会连刚冒出来的忽略文件一起删。
-        // 从根向下再比一次，遇到新增条目或目录变软链就停，不进被换过的子目录。
-        if (contents)
-          for (const [relative, before] of contents) {
-            const now = userFs.readdirSync(path.join(directory, relative), { withFileTypes: true });
-            if (!isDeepStrictEqual(before, now)) throw new UnexpectedFile(relative);
-          }
       },
       /**
        * 忽略文件删完以后再看一遍：应该一个都不剩，别的和核对时一样。不一样就抛 UnexpectedFile。
@@ -3521,8 +3541,7 @@ export class WorktreeManager {
     try {
       await changes.removeIgnored(reviewed);
       const confirm = await changes.cleared(ready);
-      confirm();
-      changes.assertInPlace();
+      changes.confirmRemoval(confirm);
     } catch (error) {
       if (error instanceof HiveError || error instanceof CleanupDeferred) throw error;
       throw error instanceof UnexpectedFile
@@ -5161,6 +5180,23 @@ export class WorktreeManager {
             storage,
           )
         : { branchDeleted: false };
+      // 清配置等收尾工作也要等 Git。返回前只读核实当前分支状态，不再尝试删除同名分支。
+      if (branch && result.branchDeleted) {
+        let state = await removalBranchState(repository.repo, branch, null, worktreeGit);
+        try {
+          if (!isDeepStrictEqual(manualRepository(repository), scope.instance.repository))
+            state = "unknown";
+        } catch {
+          state = "unknown";
+        }
+        if (state !== "absent") {
+          result.branchDeleted = false;
+          result.branchError ||=
+            state === "retained"
+              ? zhText(serverText("error.worktree.branchRetained", { branch }))
+              : `${branch} ${zhText(serverText("invocation.outcomeUnknown"))}`;
+        }
+      }
       this.options.audit?.(
         zhText(
           serverText("worktree.manualRemoved", {
