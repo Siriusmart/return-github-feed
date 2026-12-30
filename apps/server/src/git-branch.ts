@@ -28,9 +28,11 @@ function headOf(dotGit: string, root: string): string | undefined {
   try {
     let gitDir = dotGit;
     if (statSync(dotGit).isFile()) {
-      const pointer = readFileSync(dotGit, "utf8")
-        .match(/^gitdir:\s*(.+)$/m)?.[1]
-        ?.trim();
+      // Git 只把冒号后的第一个空格当作分隔符，路径首尾的空格属于目录名。
+      const prefix = "gitdir: ";
+      const text = readFileSync(dotGit, "utf8");
+      if (!text.startsWith(prefix)) return undefined;
+      const pointer = text.slice(prefix.length).replace(/[\r\n]+$/, "");
       if (!pointer) return undefined;
       gitDir = realGitPath(root, pointer);
     }

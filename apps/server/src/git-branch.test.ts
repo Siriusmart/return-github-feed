@@ -54,6 +54,45 @@ describe("gitBranch", () => {
     },
   );
 
+  it.each(["another repository", "missing"])(
+    "preserves a leading space in the gitfile path when the trimmed path is %s",
+    (kind) => {
+      const room = temp();
+      function link(name: string, branch: string) {
+        const meta = path.join(temp(), "meta");
+        mkdirSync(path.join(meta, ".git"), { recursive: true });
+        writeFileSync(path.join(meta, ".git", "HEAD"), `ref: refs/heads/${branch}\n`);
+        symlinkSync(meta, path.join(room, name), "junction");
+      }
+      link(" via", "main");
+      if (kind === "another repository") link("via", "other-branch");
+      writeFileSync(path.join(room, ".git"), "gitdir:  via/../meta/.git\r\n");
+      expect(gitBranch(room)).toBe("main");
+    },
+  );
+
+  it.each(["\u3000meta", "meta\u00a0"])(
+    "preserves path whitespace without a final newline (%j)",
+    (name) => {
+      const room = temp();
+      mkdirSync(path.join(room, name));
+      writeFileSync(path.join(room, name, "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(path.join(room, ".git"), `gitdir: ${name}`);
+      expect(gitBranch(room)).toBe("main");
+    },
+  );
+
+  it.each(["gitdir:meta", "gitdir:\tmeta", "invalid\ngitdir: meta"])(
+    "ignores a gitfile without the exact prefix (%j)",
+    (text) => {
+      const room = temp();
+      mkdirSync(path.join(room, "meta"));
+      writeFileSync(path.join(room, "meta", "HEAD"), "ref: refs/heads/wrong\n");
+      writeFileSync(path.join(room, ".git"), text);
+      expect(gitBranch(room)).toBeUndefined();
+    },
+  );
+
   it("returns nothing outside a repository", () => {
     expect(gitBranch(temp())).toBeUndefined();
   });
