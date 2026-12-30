@@ -194,7 +194,7 @@ const settled = (ctime: bigint) => BigInt(Date.now()) * 1_000_000n - ctime > SET
 const versionOf = (info: BigIntStats) =>
   ["", info.size, info.mtimeNs, info.ctimeNs, info.ino].join("/");
 /** 一个文件现在的样子 */
-const stampOf = (info: BigIntStats) => `${info.mode}/${info.dev}${versionOf(info)}`;
+export const stampOf = (info: BigIntStats) => `${info.mode}/${info.dev}${versionOf(info)}`;
 /** 打开的就是当时看到的那一个。不比 mode 和 dev：Windows 上按路径看和打开以后看，给的不一定一样 */
 const isSame = (stamp: string, opened: BigIntStats) => stamp.endsWith(versionOf(opened));
 
@@ -506,16 +506,17 @@ async function linkedGitDir(directory: string): Promise<string | undefined> {
   }
 }
 
-/** 最后遍历剩下的目录时，连同根目录一起记下。时间精度可能不足时还要核对目录项。 */
-export type DirectoryVersions = Map<string, { stamp: string; names?: Set<string> }>;
+/** 最后遍历剩下的目录及 Git 不会核对的跟踪文件时，连同根目录一起记下。
+ * 目录时间精度可能不足时还要核对目录项。 */
+export type RemainingVersions = Map<string, { stamp: string; names?: Set<string> }>;
 
-export function assertDirectories(checkout: string, versions: DirectoryVersions): void {
+export function assertRemaining(checkout: string, versions: RemainingVersions): void {
   for (const [relative, { stamp, names }] of versions) {
-    const directory = path.join(checkout, relative);
-    const info = lstatSync(directory);
+    const entry = path.join(checkout, relative);
+    const info = lstatSync(entry);
     if (!info || stampOf(info) !== stamp) throw new UnexpectedFile(relative);
     if (names) {
-      const current = userFs.readdirSync(directory);
+      const current = userFs.readdirSync(entry);
       if (current.length !== names.size || current.some((name) => !names.has(name)))
         throw new UnexpectedFile(relative);
     }
@@ -530,7 +531,7 @@ export function assertDirectories(checkout: string, versions: DirectoryVersions)
 export async function nestedRepositories(
   checkout: string,
   ignored: string[],
-  versions?: DirectoryVersions,
+  versions?: RemainingVersions,
 ): Promise<string[]> {
   const bare = (entry: string) => entry.replace(/\/$/, "");
   const skipped = new Set(ignored.filter((entry) => entry.endsWith("/")).map(bare));

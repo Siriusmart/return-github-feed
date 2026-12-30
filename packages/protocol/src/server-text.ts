@@ -268,6 +268,10 @@ export const serverTexts = {
     zh: "已保留 {path}。Git 读取浅克隆历史需要经过这个工作树或它的登记目录，或者无法核实这条路径。请先检查仓库的 shallow 文件，再刷新列表。",
     en: "Kept {path}. Git needs this worktree or its registration directory to read the shallow history, or the path could not be verified. Check the repository’s shallow file and refresh the list.",
   },
+  "error.worktree.branchShallowBoundary": {
+    zh: "目录已清理，分支 {branch} 已保留。删除分支可能导致 Git 无法读取浅克隆历史。",
+    en: "The checkout was removed. Branch {branch} was kept because deleting it could prevent Git from reading the shallow history.",
+  },
   "error.worktree.submodules": {
     zh: "没有清理：目录里有初始化过的子模块，Git 不允许直接移除。子模块里可能有还没推送的提交，Hive 不会强制删除，请先自己核对。{path}",
     en: "Not removed: this directory contains initialized submodules, and Git refuses to remove it. They may hold commits that were never pushed, so Hive does not force the removal. Please check them yourself first. {path}",

@@ -2,7 +2,7 @@ import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WorktreeStatus } from "@superhive/protocol";
-import { readableName, unquoteName } from "./git-names.js";
+import { foldName, readableName, unquoteName } from "./git-names.js";
 import { userFs, userFsPromises } from "./user-fs.js";
 
 type TryGit = typeof import("./worktrees.js").worktreeGit;
@@ -364,7 +364,7 @@ const boundaryStamp = (info: BigIntStats) =>
 
 /** 浅克隆的边界可能是软链。只看最终文件会漏掉经过工作树、再从里面跳出去的入口。
  * 逐段展开，保留每个目录的身份和每条链接的版本。目录本身正常增删文件不让确认过期。 */
-function boundaryPath(commonDir: string, directories?: Set<string>): string | undefined {
+function boundaryPath(commonDir: string, visit?: (info: BigIntStats) => void): string | undefined {
   const file = path.join(commonDir, "shallow");
   const options = { bigint: true } as const;
   try {
@@ -385,6 +385,7 @@ function boundaryPath(commonDir: string, directories?: Set<string>): string | un
       }
       const current = path.join(parent, part);
       const info = userFs.lstatSync(current, options);
+      visit?.(info);
       if (info.isSymbolicLink()) {
         if (++links > 40) return "unknown";
         const raw = userFs.readlinkSync(current);
@@ -399,7 +400,6 @@ function boundaryPath(commonDir: string, directories?: Set<string>): string | un
         pending.push(...link.slice(root.length).split(path.sep).reverse());
       } else if (info.isDirectory()) {
         const id = identity(info);
-        directories?.add(id);
         steps.push(id);
         parent = current;
       } else {
@@ -413,6 +413,40 @@ function boundaryPath(commonDir: string, directories?: Set<string>): string | un
     // 断链、循环、读取失败时不能确定删了会不会破坏历史。仍可列出目录。
   }
   return "unknown";
+}
+
+/** update-ref 删除松散引用和日志后还会逐层清空目录。shallow 可以直接借用引用文件，
+ * 也可能经其中一个目录再用 .. 折返。只要同级还有别的文件，Git 就不能移除该目录和上层。
+ * prepare 产生的临时锁马上会消失，不能算。打包过的引用可能只剩日志，两边分开核实。 */
+export function shallowUsesBranch(commonDir: string, ref: string): boolean {
+  const visited = new Set<string>();
+  const boundary = boundaryPath(commonDir, (entry) => visited.add(identity(entry)));
+  if (boundary === "unknown") return true;
+  if (!visited.size) return false;
+  const options = { bigint: true, throwIfNoEntry: false } as const;
+  try {
+    for (const relative of [ref, `logs/${ref}`]) {
+      let child = path.join(commonDir, relative);
+      const file = userFs.lstatSync(child, options);
+      if (file && visited.has(identity(file))) return true;
+      while (true) {
+        const parent = path.dirname(child);
+        if (parent === commonDir) break;
+        if (parent === child) return true;
+        const dir = userFs.statSync(parent, options);
+        if (dir) {
+          const name = foldName(path.basename(child));
+          const siblings = userFs.readdirSync(parent);
+          if (siblings.some((entry) => !entry.endsWith(".lock") && foldName(entry) !== name)) break;
+          if (visited.has(identity(dir))) return true;
+        }
+        child = parent;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -447,7 +481,9 @@ export class MergeHistory {
   snapshot(repository: Repository) {
     const info = userFs.statSync(repository.commonDir, { bigint: true });
     const directories = new Set<string>();
-    const boundary = boundaryPath(repository.commonDir, directories);
+    const boundary = boundaryPath(repository.commonDir, (entry) => {
+      if (entry.isDirectory()) directories.add(identity(entry));
+    });
     // 最后一个关联工作树被移除时，Git 会顺手删空的 worktrees 目录。
     // 若浅边界经 worktrees/.. 折返，其他登记的增减也要让列表缓存失效。
     const registry = path.join(repository.commonDir, "worktrees");

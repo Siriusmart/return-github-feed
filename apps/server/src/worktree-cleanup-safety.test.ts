@@ -90,6 +90,23 @@ describe("what cleaning up worktrees must never delete", () => {
   };
   const removeManual = (directory: string, confirmation: string) =>
     manager.removeManual(repo, { path: directory, confirmation, roomId: "general", by: "Alice" });
+  async function removeBy(kind: string, directory: string, tip: string) {
+    if (kind === "manual")
+      return removeManual(directory, (await manager.manualPreview(repo, directory)).confirmation);
+    if (kind === "automatic") {
+      manager.setAutoCleanup("general", true);
+      await manager.scan();
+      return;
+    }
+    if (kind === "discard")
+      return manager.discard(repo, {
+        path: directory,
+        expectedCommit: tip,
+        by: "Alice",
+        confirmation: (await manager.discardPreview(repo, directory)).confirmation,
+      });
+    return manager.remove(repo, { path: directory, expectedCommit: tip });
+  }
   /** 一个多行文件，只改其中几行。隔得远的几处，Git 能自动合到一起 */
   const text = (edits: Record<number, string> = {}) =>
     Array.from({ length: 40 }, (_, index) => `${edits[index] ?? `line ${index}`}\n`).join("");
@@ -2606,6 +2623,100 @@ describe("what cleaning up worktrees must never delete", () => {
             branchDeleted: true,
           });
           expect(await git(repo, "rev-list", "--count", "HEAD")).toBe("2");
+        },
+      );
+
+      it
+        .skipIf(process.platform === "win32")
+        .each(
+          ["agent", "manual", "automatic", "discard"].flatMap((kind) =>
+            [
+              ...(kind === "discard" ? [] : ["ref"]),
+              "refs",
+              "logs",
+              "refs sibling",
+              "logs sibling",
+              "direct",
+              ...(kind === "manual" ? ["refs upper", "logs upper", "logs packed"] : []),
+            ].map((via) => [kind, via] as const),
+          ),
+        )("keeps shallow history after %s branch removal via %s (#5660)", async (kind, via) => {
+        await moveMain();
+        const record = await shallow("main", 1);
+        const branch = kind === "manual" ? "fix/nested/other" : record.branch;
+        const directory =
+          kind === "manual" ? await manualWorktree("other", "-b", branch) : record.path;
+        const gitDir = await git(directory, "rev-parse", "--absolute-git-dir");
+        const tip = await commitFile(directory, "done", "done\n");
+        if (kind !== "discard") await git(repo, "merge", "--ff-only", branch);
+        if (via === "logs packed") await git(repo, "pack-refs", "--all");
+        const sibling = path.posix.dirname(branch) + "/second";
+        if (via.endsWith("sibling")) await git(repo, "branch", sibling);
+        const shallowFile = path.join(repo, ".git/shallow");
+        renameSync(shallowFile, path.join(repo, ".git/edge"));
+        const parent =
+          (via.startsWith("logs") ? "logs/" : "") +
+          "refs/heads/" +
+          (via.endsWith("upper") ? "fix" : path.posix.dirname(branch));
+        const route =
+          via === "ref"
+            ? "refs/heads/" + branch
+            : via === "direct"
+              ? "edge"
+              : parent + "/..".repeat(parent.split("/").length) + "/edge";
+        symlinkSync(route, shallowFile);
+        const before = await git(repo, "rev-list", "--count", "HEAD");
+        const edge = readFileSync(shallowFile, "utf8");
+        const result = await removeBy(kind, directory, tip);
+        expect(existsSync(directory)).toBe(false);
+        expect(existsSync(gitDir)).toBe(false);
+        expect(await git(repo, "rev-list", "--count", "HEAD")).toBe(before);
+        expect(readFileSync(shallowFile, "utf8")).toBe(edge);
+        const keep = via !== "direct" && !via.endsWith("sibling");
+        expect(await branchExists(branch)).toBe(keep);
+        if (keep) expect(await git(repo, "rev-parse", branch)).toBe(tip);
+        if (via.endsWith("sibling")) expect(await branchExists(sibling)).toBe(true);
+        if (kind !== "automatic")
+          expect(result).toMatchObject({
+            removed: true,
+            branchDeleted: !keep,
+            ...(keep ? { branchError: expect.stringContaining("浅克隆") } : {}),
+          });
+      });
+
+      it.skipIf(process.platform === "win32").each(["refs", "logs"])(
+        "rechecks %s when the last sibling disappears after prepare (#5660)",
+        async (where) => {
+          await moveMain();
+          const record = await shallow("main", 1);
+          const tip = await commitFile(record.path, "done", "done\n");
+          await git(repo, "merge", "--ff-only", record.branch);
+          await git(repo, "branch", "feat/second");
+          const common = path.join(repo, ".git");
+          const shallowFile = path.join(common, "shallow");
+          renameSync(shallowFile, path.join(common, "edge"));
+          const parent = (where === "logs" ? "logs/" : "") + "refs/heads/feat";
+          symlinkSync(parent + "/..".repeat(parent.split("/").length) + "/edge", shallowFile);
+          const lock = path.join(common, "refs/heads", record.branch + ".lock");
+          let moved = false;
+          const read = userFsPromises.readdir;
+          vi.spyOn(userFsPromises, "readdir").mockImplementation((async (dir, options) => {
+            if (!moved && !existsSync(record.path) && existsSync(lock)) {
+              renameSync(path.join(common, parent, "second"), path.join(root, "second"));
+              moved = true;
+            }
+            return Reflect.apply(read, userFsPromises, [dir, options]);
+          }) as typeof read);
+          const result = await removeBy("agent", record.path, tip);
+          expect(moved).toBe(true);
+          expect(existsSync(lock)).toBe(false);
+          expect(await git(repo, "rev-list", "--count", "HEAD")).toBe("2");
+          expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+          expect(result).toMatchObject({
+            removed: true,
+            branchDeleted: false,
+            branchError: expect.stringContaining("浅克隆"),
+          });
         },
       );
 
@@ -7084,6 +7195,168 @@ esac`,
   });
 
   describe("edits Git was told not to show", () => {
+    it.each(["--skip-worktree", "--assume-unchanged"])(
+      "allows a stable %s file when the private index is unchanged (#5660)",
+      async (flag) => {
+        const record = await create();
+        const tip = await commitFile(record.path, "done", "done\n");
+        await git(repo, "merge", "--ff-only", record.branch);
+        await git(record.path, "update-index", flag, "done");
+        expect(await removeBy("agent", record.path, tip)).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+        expect(existsSync(record.path)).toBe(false);
+        expect(await branchExists(record.branch)).toBe(false);
+      },
+    );
+
+    it
+      .skipIf(process.platform === "win32")
+      .each(
+        ["agent", "automatic", "manual", "discard"].flatMap((kind) =>
+          ["--skip-worktree", "--assume-unchanged"].flatMap((flag) =>
+            ["wal", "database"].flatMap((part) =>
+              (kind === "manual" ? ["ready"] : ["ready", "started"]).map(
+                (when) => [kind, flag, part, when] as const,
+              ),
+            ),
+          ),
+        ),
+      )("keeps %s %s tracked %s written in place at %s (#5660)", async (kind, flag, part, when) => {
+      const record = kind === "manual" ? undefined : await create();
+      const directory = record?.path ?? (await manualWorktree("other", "-b", "other"));
+      const branch = record?.branch ?? "other";
+      const gitDir = await git(directory, "rev-parse", "--absolute-git-dir");
+      const wal = part === "wal";
+      const file = path.join(directory, "dist/Cache");
+      const source = path.join(root, "source");
+      mkdirSync(path.dirname(file));
+      const live = new Database(source);
+      let log: Buffer | undefined;
+      try {
+        if (wal) live.pragma("journal_mode = WAL");
+        live.exec("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('one')");
+        if (wal) live.pragma("wal_checkpoint(TRUNCATE)");
+        copyFileSync(source, file);
+        if (wal) {
+          writeFileSync(file + "-wal", "");
+          live.exec("INSERT INTO notes VALUES ('two')");
+          log = readFileSync(source + "-wal");
+        }
+      } finally {
+        live.close();
+      }
+      await git(directory, "add", "dist");
+      await git(directory, "commit", "-m", "first row");
+      const tip = await git(directory, "rev-parse", "HEAD");
+      if (kind !== "discard") await git(repo, "merge", "--ff-only", branch);
+      const name = wal ? "dist/Cache-wal" : "dist/Cache";
+      await git(directory, "update-index", flag, name);
+      const originalFile = statSync(path.join(directory, name), { bigint: true });
+      const put = () => {
+        if (log) writeFileSync(file + "-wal", log);
+        else {
+          const db = new Database(file, { fileMustExist: true });
+          try {
+            // 只改主库，不创建临时日志，父目录的时间也不变。
+            db.pragma("journal_mode = MEMORY");
+            db.exec("INSERT INTO notes VALUES ('two')");
+          } finally {
+            db.close();
+          }
+        }
+        const changed = statSync(path.join(directory, name), { bigint: true });
+        expect(changed.ino).toBe(originalFile.ino);
+        if (!wal) expect(changed.size).toBe(originalFile.size);
+      };
+      const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+      const original = target.removeCheckout.bind(manager);
+      vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
+        if (when === "started") {
+          const started = args[5] as () => void;
+          args[5] = () => {
+            started();
+            put();
+          };
+          return original(...args);
+        }
+        // 等 Git 确实读完标记文件的内容，但另一项异步核对还没返回。
+        const marker = path.join(root, "hashed");
+        const restore = wrapGit(
+          (real) => `
+case "$*" in *" hash-object -- "*)
+  '${real}' "$@" || exit $?
+  touch '${marker}'
+  exit 0
+esac`,
+        );
+        const ready = args[4] as () => Promise<() => void>;
+        args[4] = async () => {
+          const check = await ready();
+          await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 5000 });
+          put();
+          return check;
+        };
+        try {
+          return await original(...args);
+        } finally {
+          restore();
+        }
+      });
+      if (kind === "automatic") await removeBy(kind, directory, tip);
+      else
+        await expect(removeBy(kind, directory, tip)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+      expect(existsSync(path.join(directory, ".git"))).toBe(true);
+      expect(existsSync(path.join(gitDir, "HEAD"))).toBe(true);
+      expect(await git(repo, "rev-parse", branch)).toBe(tip);
+      expect(await git(directory, "status", "--porcelain")).toBe("");
+      expect(record ? await status(record) : (await manager.manual(repo))[0]).toMatchObject({
+        hidden: true,
+        removable: false,
+      });
+      const copy = path.join(root, "restored");
+      copyFileSync(file, copy);
+      if (wal) copyFileSync(file + "-wal", copy + "-wal");
+      const restored = new Database(copy);
+      try {
+        expect(restored.pragma("integrity_check", { simple: true })).toBe("ok");
+        expect(restored.prepare("SELECT body FROM notes ORDER BY rowid").pluck().all()).toEqual([
+          "one",
+          "two",
+        ]);
+      } finally {
+        restored.close();
+      }
+    });
+
+    it.each(["--assume-unchanged", "--skip-worktree"])(
+      "rechecks the private index even if %s was set after listing files (#5660)",
+      async (flag) => {
+        const record = await create();
+        const tip = await commitFile(record.path, "tracked.txt", "one\n");
+        await git(repo, "merge", "--ff-only", record.branch);
+        const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+        const original = target.removeCheckout.bind(manager);
+        vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
+          const started = args[5] as () => void;
+          args[5] = () => {
+            started();
+            execFileSync("git", ["update-index", flag, "tracked.txt"], { cwd: record.path });
+            writeFileSync(path.join(record.path, "tracked.txt"), "two\n");
+          };
+          return original(...args);
+        });
+        await expect(removeBy("agent", record.path, tip)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        expect(readFileSync(path.join(record.path, "tracked.txt"), "utf8")).toBe("two\n");
+        expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+      },
+    );
+
     it.each(["--skip-worktree", "--assume-unchanged"])("notices them with %s", async (flag) => {
       const directory = await manualWorktree("by-hand", "-b", "fix/by-hand");
       const record = await create();

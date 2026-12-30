@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import path from "node:path";
 import { readableName } from "./git-names.js";
-import { userFsPromises } from "./user-fs.js";
+import { userFs, userFsPromises } from "./user-fs.js";
+import { type RemainingVersions, stampOf, UnexpectedFile } from "./worktree-leftovers.js";
 
 type RunGit = (
   cwd: string,
@@ -9,17 +11,33 @@ type RunGit = (
   input?: string,
   encoding?: "utf8" | "latin1",
 ) => Promise<string>;
-type Info = Awaited<ReturnType<typeof userFsPromises.lstat>>;
 
 const STAT_CONCURRENCY = 16;
 /** 一条命令最多带多长的文件名：Windows 的命令行上限是 32K */
 const ARGUMENT_LIMIT = 8_000;
 
+/** ls-files 列完后也有人可能刚给普通文件打上标记。只核对这个工作树自己的索引。 */
+export function watchIndex(gitDir: string): () => void {
+  const index = path.join(gitDir, "index");
+  const version = () => {
+    const info = userFs.statSync(index, { bigint: true, throwIfNoEntry: false });
+    return info && stampOf(info);
+  };
+  const before = version();
+  return () => {
+    if (version() !== before) throw new UnexpectedFile("");
+  };
+}
+
 /**
  * 有没有被 Git 藏起来的本地修改。标了 assume-unchanged 或 skip-worktree 的文件改了以后，`git status` 说干净，
  * `git worktree remove` 也不拦，会直接丢掉。所以自己拿文件内容和暂存区比一遍；没有这种标记时只多跑一条很快的命令。
  */
-export async function hiddenChanges(directory: string, git: RunGit): Promise<boolean> {
+export async function hiddenChanges(
+  directory: string,
+  git: RunGit,
+  versions?: RemainingVersions,
+): Promise<boolean> {
   // 小写的标记是 assume-unchanged，S 是 skip-worktree
   const flagged = (await git(directory, ["ls-files", "-v", "-z"], undefined, "latin1"))
     .split("\0")
@@ -27,7 +45,7 @@ export async function hiddenChanges(directory: string, git: RunGit): Promise<boo
     .map((entry) => ({ raw: entry.slice(2), sparse: entry[0]!.toUpperCase() === "S" }));
   if (!flagged.length) return false;
 
-  const present: Array<{ raw: string; file: string; info: Info }> = [];
+  const present: Array<{ raw: string; file: string; info: BigIntStats }> = [];
   for (let start = 0; start < flagged.length; start += STAT_CONCURRENCY) {
     const found = await Promise.all(
       flagged.slice(start, start + STAT_CONCURRENCY).map(async ({ raw, sparse }) => {
@@ -35,7 +53,7 @@ export async function hiddenChanges(directory: string, git: RunGit): Promise<boo
         const info =
           file !== undefined &&
           (await userFsPromises
-            .lstat(path.join(directory, file))
+            .lstat(path.join(directory, file), { bigint: true })
             .catch((error: NodeJS.ErrnoException) => {
               if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
               return undefined;
@@ -46,7 +64,11 @@ export async function hiddenChanges(directory: string, git: RunGit): Promise<boo
     for (const { raw, file, sparse, info } of found) {
       // 名字解不出来就没法核对，当成改过
       if (file === undefined || info === false) return true;
-      if (info) present.push({ raw, file, info });
+      if (info) {
+        // hash-object 和 readlink 之前的身份及版本。原位改写不会改变父目录。
+        versions?.set(file, { stamp: stampOf(info) });
+        present.push({ raw, file, info });
+      }
       // 稀疏检出的文件本来就不在磁盘上；别的不见了就是删过
       else if (!sparse) return true;
     }

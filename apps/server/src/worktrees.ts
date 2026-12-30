@@ -28,11 +28,11 @@ import { HiveDatabase, HiveError } from "./database.js";
 import { branchName, foldName } from "./git-names.js";
 import { gitOperationName, slowOps } from "./slow-ops.js";
 import { unmatchedOnTarget } from "./worktree-content.js";
-import { hiddenChanges } from "./worktree-hidden.js";
+import { hiddenChanges, watchIndex } from "./worktree-hidden.js";
 import {
   append,
-  assertDirectories,
   assertInPlace,
+  assertRemaining,
   identify,
   ignoredBlockers,
   NOTHING_REVIEWED,
@@ -45,10 +45,10 @@ import {
   UnexpectedFile,
   type Checkout as PinnedCheckout,
   type Directories,
-  type DirectoryVersions,
+  type RemainingVersions,
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
-import { MergeHistory, type MergeCheck } from "./worktree-merge.js";
+import { MergeHistory, shallowUsesBranch, type MergeCheck } from "./worktree-merge.js";
 import { aliased, removalBranchState } from "./worktree-refs.js";
 import {
   dependencyPlan,
@@ -773,6 +773,12 @@ async function deleteVerifiedBranch(
   const { repo, branch } = record;
   const busy = zhText(serverText("error.worktree.branchRetained", { branch }));
   const retained = (text = busy) => ({ branchDeleted: false, branchError: text });
+  const ref = `refs/heads/${branch}`;
+  // 锁前和 prepare 后都要看，期间同级最后一个引用或日志也可能被移走。
+  const neededForHistory = (commonDir: string) =>
+    shallowUsesBranch(commonDir, ref)
+      ? retained(zhText(serverText("error.worktree.branchShallowBoundary", { branch })))
+      : undefined;
   /** 有没有理由留着它。git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个 */
   const kept = async (commonDir: string) => {
     if (isProtected(await protectedBranches(repo, record.target), branch))
@@ -783,18 +789,17 @@ async function deleteVerifiedBranch(
       ? retained()
       : undefined;
   };
-  const ref = `refs/heads/${branch}`;
   let deleted = false;
   try {
     const commonDir = await commonDirOf(repo);
-    let reason = await kept(commonDir);
+    let reason = (await kept(commonDir)) ?? neededForHistory(commonDir);
     if (reason) return reason;
     deleted = await withVerifiedTarget(
       record,
       targets ?? [],
       async (_, commit) => {
         // 目录一删，这条分支就空出来了，刚才看的时候可能正有人切过来。锁住以后再认一遍
-        reason = await kept(commonDir);
+        reason = (await kept(commonDir)) ?? neededForHistory(commonDir);
         return !reason && sameDepth() && (await commit());
       },
       { ref, commit: tip },
@@ -3225,8 +3230,10 @@ export class WorktreeManager {
     const root = pinned ?? identifyCheckout(directory);
     // 暂存删除（D.）仍然挡住清理。
     const missing = (entry: string) => entry.startsWith("1 .D N... ");
-    const listed = async () => {
+    const listed = async (final = false) => {
       const status = await git(directory, [
+        // 末次检查要确认索引没有被改写，别让 status 自己刷新它。
+        ...(final ? ["--no-optional-locks"] : []),
         "status",
         "--porcelain=v2",
         "-z",
@@ -3243,8 +3250,11 @@ export class WorktreeManager {
       // git status 一回来就看，不等别的检查：文件夹这时还没动过，刚才列的就还作数
       return { entries, lost, key: lost.length ? missingKey(directory, lost) : undefined };
     };
-    const look = async () => {
-      const [now, hidden] = await Promise.all([listed(), hiddenChanges(directory, git)]);
+    const look = async (versions?: RemainingVersions) => {
+      const [now, hidden] = await Promise.all([
+        listed(!!versions),
+        hiddenChanges(directory, git, versions),
+      ]);
       return { ...now, hidden };
     };
     const isIgnored = (entry: string) => entry.startsWith("! ");
@@ -3312,14 +3322,21 @@ export class WorktreeManager {
        * 忽略文件删完以后再看一遍：应该一个都不剩，别的和核对时一样。不一样就抛 UnexpectedFile。
        * 要走遍整个目录的先做，离动手最近的只留 ready 和这一次 git status
        */
-      cleared: async (ready: () => Promise<() => void>) => {
-        const versions: DirectoryVersions = new Map();
+      cleared: async (gitDir: string, ready: () => Promise<() => void>) => {
+        const versions: RemainingVersions = new Map();
         const [nested] = await nestedRepositories(directory, [], versions);
         if (nested) throw new UnexpectedFile(nested);
-        const [confirm, left] = await Promise.all([ready(), look()]);
+        const checkIndex = watchIndex(gitDir);
+        const [confirm, left] = await Promise.all([ready(), look(versions)]);
         const kept = entries.filter((entry) => !isIgnored(entry));
         if (isDeepStrictEqual(left, { ...snapshot, entries: kept }))
-          return { confirm, checkDirectories: () => assertDirectories(directory, versions) };
+          return {
+            confirm,
+            checkFiles: () => {
+              assertRemaining(directory, versions);
+              checkIndex();
+            },
+          };
         // 新来的那一条是哪个文件；提交变了、文件没了这类说不出是哪个，就说这个目录
         const late = left.entries.find((entry) => /^[?!] /.test(entry) && !kept.includes(entry));
         throw new UnexpectedFile(late?.slice(2) ?? "");
@@ -3339,7 +3356,7 @@ export class WorktreeManager {
    * 也抛 RemovalInterrupted，少了抛 RemovalHalfway
    */
   private async removeCheckout(
-    repo: string,
+    { repo, gitDir }: { repo: string; gitDir: string },
     directory: string,
     changes: Awaited<ReturnType<WorktreeManager["changes"]>>,
     reviewed = NOTHING_REVIEWED,
@@ -3350,15 +3367,15 @@ export class WorktreeManager {
     try {
       if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
       await changes.removeIgnored(reviewed, sameDepth);
-      const { confirm, checkDirectories } = await changes.cleared(ready);
+      const { confirm, checkFiles } = await changes.cleared(gitDir, ready);
       confirm();
       changes.assertInPlace();
       if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
       // 登记清理进度可能在等待数据库写锁。登记后、启动 Git 前最后核对一次。
       started();
-      // git status 读完到登记完成之间新建的忽略文件（如跟踪库的 WAL），Git 会直接删掉。
+      // git status 读完到登记完成之间新建的忽略文件、原位改过的隐藏文件，Git 都会直接删掉。
       changes.assertInPlace();
-      checkDirectories();
+      checkFiles();
       if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
     } catch (error) {
       if (error instanceof HiveError || error instanceof CleanupDeferred) throw error;
@@ -3920,7 +3937,7 @@ export class WorktreeManager {
             },
           );
           await this.removeCheckout(
-            record.repo,
+            { repo: record.repo, gitDir },
             record.path,
             changes,
             kept?.reviewed,
@@ -4463,7 +4480,7 @@ export class WorktreeManager {
             record.discardRevision = randomUUID();
             const removal = this.beginRemoval(record);
             await this.removeCheckout(
-              record.repo,
+              { repo: record.repo, gitDir },
               record.path,
               changes,
               kept?.reviewed,
@@ -4832,6 +4849,7 @@ export class WorktreeManager {
       item,
       head,
       instance,
+      gitDir,
       history,
       targets,
       holder,
@@ -4942,7 +4960,7 @@ export class WorktreeManager {
         if (!settled || !unchanged() || !held() || !scope.history.sameDepth()) throw changed();
         const { changes, reviewed } = scope;
         await this.removeCheckout(
-          repository.repo,
+          { repo: repository.repo, gitDir: scope.gitDir },
           input.path,
           changes,
           reviewed,
