@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1510,6 +1518,67 @@ describe("worktree MCP permissions and bindings", () => {
       db.close();
     }
   });
+
+  it.each(["archived relative", "archived absolute", "active absolute", "direct", "unrelated"])(
+    "resolves broken workspace links for the manual list, preview and removal (%s)",
+    async (kind) => {
+      const { app, repo, filename, git } = await start();
+      const root = path.dirname(repo);
+      const directory = path.join(root, "manual");
+      const branch = "fix/by-hand";
+      await git(repo, ["worktree", "add", "-qb", branch, directory]);
+      const headers = await ownerSession(app);
+      const post = (suffix: string, payload: object) =>
+        app.inject({
+          method: "POST",
+          url: "/api/local/worktrees/general/manual" + suffix,
+          headers,
+          payload,
+        });
+      const db = new HiveDatabase(filename);
+      try {
+        const list = { roomCreatedAt: db.getRoom("general")!.createdAt, workspace: repo };
+        const { context } = (await post("", list)).json();
+        const preview = () => post("/preview", { path: directory, context });
+        const before = await preview();
+        expect(before.statusCode).toBe(200);
+
+        const base = kind === "unrelated" ? root : directory;
+        const via = path.join(root, "via");
+        const alias = path.join(root, "alias");
+        const missing = path.join(base, "missing");
+        const workspace = path.join(alias, "folder");
+        mkdirSync(path.join(base, "inner"));
+        mkdirSync(path.join(missing, "folder"), { recursive: true });
+        symlinkSync(path.join(base, "inner"), via, "junction");
+        const link = kind.endsWith("relative") ? "via" : via;
+        // 保留软链后的 ..，不能在创建测试路径时就消掉。
+        symlinkSync(kind === "direct" ? missing : link + "/../missing", alias, "dir");
+        expect(realpathSync.native(workspace)).toBe(path.join(missing, "folder"));
+        db.createRoom({ id: "other", workspace });
+        if (kind !== "active absolute") db.updateRoom("other", { archived: true });
+        rmSync(missing, { recursive: true });
+
+        const current = (await post("", { ...context, fresh: true })).json();
+        const checked = await preview();
+        const removal = await post("/remove", before.json());
+        const occupied = kind !== "unrelated";
+        expect(current.worktrees).toMatchObject([{ path: directory, removable: !occupied }]);
+        expect(current.worktrees[0].blocked).toBe(occupied ? "workspace" : undefined);
+        expect(checked.statusCode).toBe(occupied ? 409 : 200);
+        expect(removal.statusCode).toBe(occupied ? 409 : 200);
+        if (occupied) {
+          expect(checked.json().code).toBe("WORKTREE_UNSAFE");
+          expect(removal.json().code).toBe("WORKTREE_UNSAFE");
+        } else expect(removal.json()).toMatchObject({ removed: true, branchDeleted: true });
+        expect(existsSync(directory)).toBe(occupied);
+        const tip = await worktreeGit(repo, ["branch", "--list", "--format=%(objectname)", branch]);
+        expect(tip.stdout.trim()).toBe(occupied ? before.json().headCommit : "");
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   it("rechecks on a manual refresh and ignores older list/cache results still in flight", async () => {
     const server = await start();

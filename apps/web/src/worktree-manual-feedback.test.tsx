@@ -42,7 +42,7 @@ async function review(
   refreshError?: unknown,
 ) {
   const list = {
-    context,
+    context: items[0]!.context,
     worktrees: items.map(({ path, branch }) => ({
       path,
       branch,
@@ -55,7 +55,7 @@ async function review(
   };
   const manualWorktrees = vi.fn<LocalAgentsState["manualWorktrees"]>().mockResolvedValueOnce(list);
   if (refreshError) manualWorktrees.mockRejectedValue(refreshError);
-  else manualWorktrees.mockResolvedValue({ context, worktrees: [] });
+  else manualWorktrees.mockResolvedValue({ context: list.context, worktrees: [] });
   const removeManualWorktree = vi.fn<LocalAgentsState["removeManualWorktree"]>();
   for (const result of results) {
     if (result instanceof Error) removeManualWorktree.mockRejectedValueOnce(result);
@@ -85,6 +85,38 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
   const one = en ? "Deleted 1 directory; kept 0." : "已删除 1 个目录，保留 0 个。";
   const two = en ? "Deleted 2 directories; kept 1." : "已删除 2 个目录，保留 1 个。";
   beforeEach(() => setLocalePreference(locale));
+
+  it("distinguishes whitespace in detached paths and the repository while keeping the originals", async () => {
+    const repo = "/my  repo ";
+    const paths = ["/job", "/job ", "/a b", "/a  b", "/a\u00a0b", "/a\tb"];
+    const remove = await review(
+      paths.map((path) => ({ ...preview(path), context: { ...context, repo } })),
+      paths.map(() => ({ branchDeleted: false })),
+    );
+    const check = (selector: string, expected: string[], markers: string[]) => {
+      const nodes = [...document.querySelectorAll(selector)];
+      expect(nodes.map((node) => node.textContent)).toEqual(expected);
+      expect(
+        nodes.map((node) =>
+          [...node.querySelectorAll("[data-blank]")]
+            .map((blank) => blank.getAttribute("data-blank"))
+            .join(""),
+        ),
+      ).toEqual(markers);
+    };
+    const markers = ["", "␣", "␣", "␣␣", "U+00A0", "U+0009"];
+    check(".worktree-row .worktree-path", paths, markers);
+    check(".worktree-confirmation .worktree-path", [repo, ...paths], ["␣␣␣", ...markers]);
+    for (const selector of [".worktree-entry input", ".worktree-entry button"]) {
+      const names = [...document.querySelectorAll(selector)].map((node) =>
+        node.getAttribute("aria-label")!.trim().replace(/\s+/g, " "),
+      );
+      expect(new Set(names).size).toBe(paths.length);
+      expect(names[1]).toContain(en ? "space" : "空格");
+    }
+    await confirm();
+    expect(remove.mock.calls.map(([, item]) => item.path)).toEqual(paths);
+  });
 
   it.each([
     [

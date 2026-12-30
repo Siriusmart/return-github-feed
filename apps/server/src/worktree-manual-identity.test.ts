@@ -410,6 +410,31 @@ describe("the identity of a reviewed manual worktree", () => {
       expect(await tip()).toBe(head);
     });
 
+    it.each(["nested", "missing parent", "cycle", "unrelated"])(
+      "checks manual agent directory links in the list and on confirmation (%s)",
+      async (kind) => {
+        const { confirmation } = await preview();
+        const base = kind === "unrelated" ? root : directory;
+        const via = path.join(root, "via");
+        const alias = path.join(root, "alias");
+        mkdirSync(path.join(base, "inner"));
+        symlinkSync(path.join(base, "inner"), via, "junction");
+        const tail = kind === "missing parent" ? "/gone/../../missing" : "/../missing";
+        symlinkSync(kind === "cycle" ? alias : "via" + tail, path.join(root, "next"), "dir");
+        symlinkSync("next", alias, "dir");
+        agentDirectories = [path.join(alias, "folder")];
+        const occupied = kind !== "unrelated";
+        const [row] = await manager.manual(repo);
+        expect(row?.blocked).toBe(occupied ? "workspace" : undefined);
+        if (occupied) {
+          await expect(preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          expect(await tip()).toBe(head);
+        } else expect(await remove(confirmation)).toMatchObject({ branchDeleted: true });
+        expect(existsSync(directory)).toBe(occupied);
+      },
+    );
+
     it.each(["before", "during"])(
       "notices a broken workspace link retargeted %s the final walk",
       async (when) => {

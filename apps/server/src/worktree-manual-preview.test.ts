@@ -281,6 +281,34 @@ describe("manual worktree panel identity", () => {
       },
     );
 
+    it.each(["absolute", "relative"])(
+      "resolves a reverse gitdir link through a symlink before .. (%s)",
+      async (kind) => {
+        const own = await git(directory, "rev-parse", "--absolute-git-dir");
+        const inner = path.join(root, "inner");
+        const alias = path.join(root, "aliases", "via");
+        const decoy = path.join(root, "aliases", "work");
+        mkdirSync(inner);
+        mkdirSync(decoy, { recursive: true });
+        writeFileSync(path.join(decoy, "keep"), "untouched");
+        symlinkSync(inner, alias, "junction");
+        const value = (kind === "absolute" ? alias : path.relative(own, alias)) + "/../work/.git";
+        writeFileSync(path.join(own, "gitdir"), value + "\n");
+        const { worktrees, context } = await manager.manualList(room(), room());
+        expect(worktrees).toMatchObject([{ path: directory, branch, removable: true }]);
+        const preview = await manager.manualRoomPreview(room(), directory, context);
+        expect(preview.path).toBe(directory);
+        expect(await confirm(preview.confirmation)).toEqual({
+          removed: true,
+          branchDeleted: true,
+          branch,
+        });
+        expect(existsSync(directory)).toBe(false);
+        expect(existsSync(path.join(decoy, "keep"))).toBe(true);
+        expect(await tip()).toBe("");
+      },
+    );
+
     it.each(["protected", "detached", "in use"])(
       "reports the reviewed and actual branch outcome separately (%s)",
       async (kind) => {

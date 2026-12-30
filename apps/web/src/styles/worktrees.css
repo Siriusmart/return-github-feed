@@ -263,10 +263,22 @@
   border-top: 1px solid var(--border);
 }
 
-.worktree-manual-preview > code {
+.worktree-manual .worktree-path {
+  white-space: break-spaces;
+}
+
+.worktree-path [data-blank] {
+  font-size: 0;
+  tab-size: 0;
+}
+
+.worktree-path [data-blank]::before {
+  content: attr(data-blank);
+  padding: 0 2px;
+  background: var(--accent-soft);
+  color: var(--chat-blue);
   font-size: 11px;
-  overflow-wrap: anywhere;
-  user-select: text;
+  white-space: nowrap;
 }
 
 .worktree-manual {

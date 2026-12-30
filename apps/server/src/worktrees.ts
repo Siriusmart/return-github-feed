@@ -622,6 +622,19 @@ function gitOutput(result: GitResult): string {
   return result.stdout;
 }
 
+const pathSeparator = path.sep === "/" ? "/" : /[\\/]/;
+
+/** Git 有时会原样返回反向 gitdir 里的绝对路径。先解析软链，再走 ..，不能猜成另一个同名目录。 */
+function checkoutPath(listed: string) {
+  if (!listed.split(pathSeparator).includes("..")) return path.normalize(listed);
+  try {
+    return userFs.realpathSync.native(listed);
+  } catch {
+    // 不在磁盘上的工作树仍要保留分支和锁的信息。
+    return listed;
+  }
+}
+
 async function checkouts(repo: string): Promise<Checkout[]> {
   const output = await git(repo, ["worktree", "list", "--porcelain", "-z"]);
   return output
@@ -630,7 +643,7 @@ async function checkouts(repo: string): Promise<Checkout[]> {
     .map((block) => {
       const fields = block.split("\0");
       return {
-        path: path.normalize(fields.find((field) => field.startsWith("worktree "))!.slice(9)),
+        path: checkoutPath(fields.find((field) => field.startsWith("worktree "))!.slice(9)),
         branch: branchName(fields.find((field) => field.startsWith("branch "))?.slice(7)),
         head: fields.find((field) => field.startsWith("HEAD "))?.slice(5),
         locked: fields.some((field) => field === "locked" || field.startsWith("locked ")),
@@ -1194,18 +1207,63 @@ function leftoverNames(leftovers: WorktreeLeftovers): string {
   );
 }
 
-/** 旧工作区路径可能保留了输入的大小写。按文件系统解析，末尾目录已不存在时核对其现存祖先。 */
-async function workspacePath(workspace: string): Promise<string | undefined> {
-  let current = workspace;
-  for (;;) {
-    try {
-      return path.resolve(await realpath(current), path.relative(current, workspace));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const parent = path.dirname(current);
-      if (parent === current || (code !== "ENOENT" && code !== "ENOTDIR")) return undefined;
-      current = parent;
+/** 目录缺失时仍须展开断链的指向。逐段走，避免先把 link/.. 抵消成软链所在的目录。 */
+function missingWorkspacePath(workspace: string) {
+  let current = path.parse(workspace).root || process.cwd();
+  const pending: string[] = [];
+  const expand = (value: string) => {
+    const root = path.parse(value).root;
+    if (root) current = path.resolve(root);
+    const parts = value.slice(root.length).split(pathSeparator);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i]!;
+      if (part && part !== ".") pending.push(part);
     }
+  };
+  expand(workspace);
+  let links = 0;
+  let missing = 0;
+  while (pending.length) {
+    const part = pending.pop()!;
+    if (part === "..") {
+      current = path.dirname(current);
+      if (missing) missing--;
+      continue;
+    }
+    const next = path.join(current, part);
+    const stat = missing ? undefined : userFs.lstatSync(next, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      if (++links > 40) throw new Error("Too many workspace links");
+      expand(userFs.readlinkSync(next));
+      continue;
+    }
+    // 走出缺失的部分后，还要继续核对已有路径的大小写和软链。
+    if (!stat?.isDirectory()) missing++;
+    current = stat ? userFs.realpathSync.native(next) : next;
+  }
+  return current;
+}
+
+function workspaceFallback(workspace: string, error: unknown) {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+  try {
+    return missingWorkspacePath(workspace);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 扫描时异步核对工作区，删除前还要同步按同一规则重查。无法核实的路径必须保留。 */
+async function workspacePath(workspace: string): Promise<string | undefined> {
+  return realpath(workspace).catch((error: unknown) => workspaceFallback(workspace, error));
+}
+
+function workspacePathNow(workspace: string) {
+  try {
+    return userFs.realpathSync.native(workspace);
+  } catch (error) {
+    return workspaceFallback(workspace, error);
   }
 }
 
@@ -1242,44 +1300,16 @@ function manualWorkspace(workspace: string) {
   }
 }
 
-/** 配置没改，路径中的软链也可能改指待删目录。紧贴删除再解析，尚未创建的子目录看最近的现存祖先。 */
-function workspacePathNow(workspace: string): string {
-  let current = workspace;
-  let links = 0;
-  for (;;) {
-    try {
-      return path.resolve(userFs.realpathSync.native(current), path.relative(current, workspace));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const parent = path.dirname(current);
-      if (parent === current || (code !== "ENOENT" && code !== "ENOTDIR")) throw error;
-      if (
-        code === "ENOENT" &&
-        userFs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()
-      ) {
-        // 断链也要看实际指向。归档房间指向别处已经消失的目录，不应拦住这里的清理。
-        if (++links > 40) throw error;
-        workspace = path.resolve(
-          userFs.realpathSync.native(parent),
-          userFs.readlinkSync(current),
-          path.relative(current, workspace),
-        );
-        current = workspace;
-        continue;
-      }
-      current = parent;
-    }
-  }
-}
-
-function manualOccupied(configured: string[], directory: string, real: string) {
-  const inside = (entry: string) =>
-    containsWorkspace(directory, entry) || containsWorkspace(real, entry);
-  try {
-    return configured.some((entry) => inside(entry) || inside(workspacePathNow(entry)));
-  } catch {
-    return true;
-  }
+/** 列表、预览和删除都核对原路径和实际指向。配置没改，软链也可能改指待删目录，动手前重新解析。 */
+function manualOccupancy(configured: string[], resolved = configured.map(workspacePathNow)) {
+  const paths = [...configured, ...resolved];
+  return (directory: string, real = directory) =>
+    paths.some(
+      (entry) =>
+        !entry ||
+        containsWorkspace(directory, entry) ||
+        (real !== directory && containsWorkspace(real, entry)),
+    );
 }
 
 /** Git 不会保护新来的忽略文件。核对完最深一层时，先读过的目录也必须仍是读清单时的版本。 */
@@ -4807,12 +4837,14 @@ export class WorktreeManager {
     fresh?: boolean,
     context?: ManualWorktreeContext,
   ) {
-    const [items, targets, occupied] = await Promise.all([
+    const configured = this.configuredDirectories();
+    if (context) configured.push(context.repo);
+    const [items, targets, resolved] = await Promise.all([
       this.manualCheckouts(repository),
       mergeTargets(repository.repo, repository.target),
-      this.occupiedDirectories(),
+      Promise.all(configured.map(workspacePath)),
     ]);
-    if (context) occupied.push(context.repo);
+    const occupied = manualOccupancy(configured, resolved);
     const statuses: ManualWorktree[] = [];
     let next = 0;
     const worker = async () => {
@@ -4820,8 +4852,9 @@ export class WorktreeManager {
         const index = next++;
         const item = items[index]!;
         const status = await this.manualStatus(repository, item, targets, fresh, context);
-        const inUse = occupied.some((directory) => containsWorkspace(item.path, directory));
-        statuses[index] = inUse ? { ...status, blocked: "workspace", removable: false } : status;
+        statuses[index] = occupied(item.path)
+          ? { ...status, blocked: "workspace", removable: false }
+          : status;
       }
     };
     await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, items.length) }, worker));
@@ -4879,12 +4912,11 @@ export class WorktreeManager {
     // 第一个永远是主工作区。登记的都是真实路径，手工建的可能带着软链，两种写法都比
     const [, ...linked] = await checkouts(repository.repo);
     const present = await Promise.all(
-      linked.map(async (item) => ({
-        item,
-        real: await realpath(item.path).catch(() => undefined),
+      linked.map(async (item) => {
+        const real = await realpath(item.path).catch(() => undefined);
         // 任务目录被 git worktree move 挪走后路径对不上，建目录时写的标记还在
-        id: await this.manualMarker(item.path),
-      })),
+        return { item, real, id: real && (await this.manualMarker(real)) };
+      }),
     );
     const records = this.records(repository.repo);
     const paths = new Set(records.map((record) => record.path));
@@ -4897,7 +4929,7 @@ export class WorktreeManager {
       !(id && ids.has(id)) &&
       !(item.branch && branches.has(foldName(item.branch)))
         ? // 有 Hive 的标记却不在这里的登记里：可能是另一个 Hive 建的，占用情况这边看不到
-          [{ ...item, ...(id ? { otherHive: true as const } : {}) }]
+          [{ ...item, path: real, ...(id ? { otherHive: true as const } : {}) }]
         : [],
     );
   }
@@ -4908,14 +4940,6 @@ export class WorktreeManager {
       ...this.options.database.listRoomWorkspaces(true).map((room) => room.workspace),
       ...(this.options.agentDirectories?.() ?? []),
     ];
-  }
-
-  /** 原样和解析过软链的都算 */
-  private async occupiedDirectories(configured = this.configuredDirectories()): Promise<string[]> {
-    const resolved = await Promise.all(configured.map((directory) => workspacePath(directory)));
-    return [...configured, ...resolved].filter((directory): directory is string =>
-      Boolean(directory),
-    );
   }
 
   /** 既要是 Git 当前认的工作树，也要和主工作区、私有 gitdir 的记录互相指回去。 */
@@ -5061,12 +5085,13 @@ export class WorktreeManager {
       !changes.matches(item.branch ?? "(detached)", head)
     )
       throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
+    const occupied = manualOccupancy(this.configuredDirectories());
     if (
       item.locked ||
       changes.dirty ||
       changes.untracked ||
       (room && containsWorkspace(instance.root.real, room.context.repo)) ||
-      manualOccupied(this.configuredDirectories(), directory, instance.root.real)
+      occupied(directory, instance.root.real)
     )
       throw new HiveError(
         "WORKTREE_UNSAFE",
@@ -5207,10 +5232,11 @@ export class WorktreeManager {
     return () => {
       try {
         storage.checkCheckout();
+        const occupied = manualOccupancy(configured);
         return (
           same &&
           isDeepStrictEqual(this.configuredDirectories(), configured) &&
-          !manualOccupied(configured, item.path, instance.root.real) &&
+          !occupied(item.path, instance.root.real) &&
           this.sameManualRoom(room) &&
           storage.locked() &&
           isDeepStrictEqual(manualInstance(repository, item.path, instance.own.real), instance)

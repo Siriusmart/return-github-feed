@@ -33,6 +33,31 @@ const errorText = (reason: unknown) => (reason instanceof Error ? reason.message
 const label = (item: Pick<ManualWorktree, "branch" | "headCommit">) =>
   item.branch ?? t("不在分支上（{0}）", { 0: item.headCommit?.slice(0, 7) ?? "?" });
 
+const blankName = (blank: string) =>
+  blank === " "
+    ? t("空格")
+    : `U+${blank.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
+
+// 浏览器会合并控件名称里的空白，读屏时也要能区分尾空格和连续空格。
+const pathLabel = (path: string) => path.replace(/\s/g, (blank) => `[${blankName(blank)}]`);
+
+/** 标记由 CSS 画出，选中复制时仍是原路径。 */
+function ManualPath({ path }: { path: string }) {
+  return (
+    <code className="worktree-path" dir="ltr" aria-label={pathLabel(path)}>
+      {path.split(/(\s)/).map((part, i) =>
+        i % 2 ? (
+          <Tooltip key={i} content={blankName(part)}>
+            <span data-blank={part === " " ? "␣" : blankName(part)}>{part}</span>
+          </Tooltip>
+        ) : (
+          part
+        ),
+      )}
+    </code>
+  );
+}
+
 // 渲染器会把无法翻译的嵌套文案替换为空串。任一层不认识，都应保留完整原文。
 function canTranslateBranchNotice(text: WireServerText): boolean {
   return (
@@ -346,7 +371,7 @@ export function ManualWorktrees({
           <div className="worktree-entry" key={item.path}>
             <label className={`worktree-row ${item.removable ? "eligible" : ""}`}>
               <Checkbox
-                aria-label={`${t("选择目录")} ${item.path}`}
+                aria-label={`${t("选择目录")} ${pathLabel(item.path)}`}
                 checked={selected.includes(item.path)}
                 disabled={!batchable(item) || blocked || Boolean(previews)}
                 onChange={(event) =>
@@ -361,7 +386,7 @@ export function ManualWorktrees({
                 <strong>
                   <code>{label(item)}</code>
                 </strong>
-                <code className="worktree-path">{item.path}</code>
+                <ManualPath path={item.path} />
                 <div className="worktree-statuses">
                   {!item.error && <CheckoutStatus item={item} />}
                   {item.blocked && (
@@ -393,7 +418,7 @@ export function ManualWorktrees({
                   size="sm"
                   tone="danger"
                   disabled={blocked || Boolean(previews)}
-                  aria-label={`${t("查看并删除")} ${item.path}`}
+                  aria-label={`${t("查看并删除")} ${pathLabel(item.path)}`}
                   onClick={() => void review([item.path], false)}
                 >
                   {t("查看并删除")}
@@ -426,12 +451,12 @@ export function ManualWorktrees({
           <strong>{t("确认删除这 {0} 个目录？", { 0: previews.length })}</strong>
           <div>
             <strong>{t("仓库主目录")}</strong>
-            <code className="worktree-path">{previews[0].context.repo}</code>
+            <ManualPath path={previews[0].context.repo} />
           </div>
           <p>{t("Hive 会逐个核对并删除目录。如果某个目录的情况与预览不一致，就跳过该目录。")}</p>
           {previews.map((preview) => (
             <div className="worktree-manual-preview" key={preview.path}>
-              <code>{preview.path}</code>
+              <ManualPath path={preview.path} />
               <p>
                 {!preview.branch
                   ? t("只删目录，它不在任何分支上。")
