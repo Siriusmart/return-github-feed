@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -37,6 +38,8 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
   const status = (cwd: string) => git(cwd, "status", "--porcelain");
   const set = (cwd: string, entry: string) =>
     git(cwd, "config", "--worktree", "core.worktree", entry);
+  const padded = (value: string, bytes: number) =>
+    value + "\n".repeat(bytes - Buffer.byteLength(value));
 
   beforeEach(async () => {
     root = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-entry-")));
@@ -256,6 +259,193 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
     expect(await git(repo, "branch", "--list", task.branch)).toBe("");
     await check();
   }
+
+  it.each([
+    ["manual", "moved", false, "active"],
+    ["manual", "moved", true, "agent"],
+    ["auto", "moved", false, "archived"],
+    ["auto", "moved", true, "active"],
+    ["remove", "moved", false, "active"],
+    ["remove", "moved", true, "archived"],
+    ["discard", "moved", false, "agent"],
+    ["discard", "moved", true, "active"],
+    ["manual", "empty registration", false, "active"],
+    ["manual", "empty registration", true, "archived"],
+    ["auto", "empty registration", true, "agent"],
+    ["remove", "empty registration", false, "active"],
+    ["discard", "empty registration", true, "active"],
+    ["manual", "invalid registration HEAD", true, "active"],
+    ["manual", "symbolic HEAD", false, "active"],
+    ["manual", "looping backlink", false, "archived"],
+    ["remove", "looping backlink", true, "agent"],
+    ["manual", "large", false, "agent"],
+    ["manual", "large", true, "archived"],
+    ["remove", "large", true, "active"],
+    ["discard", "large", false, "agent"],
+    ["auto", "large", false, "archived"],
+  ] as const)(
+    "#5706 verifies the effective sibling registration on %s (%s, private %s, %s)",
+    async (action, variant, privateDir, owner) => {
+      await git(repo, "worktree", "add", "-q", "--detach", peer);
+      const own = await git(peer, "rev-parse", "--absolute-git-dir");
+      const common = path.join(repo, ".git");
+      const sub = path.join(peer, "sub");
+      const back = path.join(own, "gitdir");
+      const original = readFileSync(back);
+      mkdirSync(sub);
+      writeFileSync(path.join(common, "info/exclude"), "/sub/\n");
+      const task = await candidate(action, peer, privateDir);
+      if (variant === "moved") {
+        const store = path.join(common, "store");
+        mkdirSync(store);
+        const moved = path.join(store, path.basename(own));
+        renameSync(own, moved);
+        symlinkSync(moved, own, "junction");
+      } else if (variant === "symbolic HEAD") {
+        // 旧式 HEAD 指向共享引用，私有目录里没有相应的 refs 文件。
+        await git(repo, "branch", "local");
+        rmSync(path.join(own, "HEAD"));
+        symlinkSync("refs/heads/local", path.join(own, "HEAD"), "file");
+      } else if (variant === "large") {
+        const file = path.join(peer, ".git");
+        writeFileSync(file, padded(readFileSync(file, "utf8"), 65537));
+      } else if (variant === "empty registration" || variant === "invalid registration HEAD") {
+        const spare = path.join(common, "worktrees/spare");
+        mkdirSync(spare);
+        if (variant === "invalid registration HEAD") {
+          writeFileSync(path.join(spare, "HEAD"), "notes\n");
+          writeFileSync(path.join(spare, "commondir"), "../..\n");
+          writeFileSync(path.join(spare, "gitdir"), path.join(sub, ".git") + "\n");
+        }
+        symlinkSync(spare, path.join(sub, ".git"), "junction");
+      }
+      if (owner === "agent") agentDirectories = [sub];
+      else {
+        db.createRoom({ id: "other", workspace: sub });
+        if (owner === "archived") db.updateRoom("other", { archived: true });
+      }
+      await set(peer, peer);
+      await rejectionAndRecovery(
+        action,
+        task,
+        async () => {
+          expect(await git(sub, "rev-parse", "--absolute-git-dir")).toBe(realpathSync.native(own));
+          expect(await status(sub)).toBe("");
+        },
+        async () => {
+          await set(
+            peer,
+            variant === "moved" && privateDir
+              ? path.relative(realpathSync.native(own), task.via)
+              : task.via,
+          );
+          if (variant === "looping backlink") {
+            rmSync(back);
+            symlinkSync("gitdir", back, "file");
+          }
+        },
+        async () => {
+          if (variant === "looping backlink") {
+            rmSync(back);
+            writeFileSync(back, original);
+          }
+          await set(peer, peer);
+        },
+      );
+    },
+  );
+
+  it.each([
+    ["manual", 1024 * 1024],
+    ["manual", 1024 * 1024 + 1],
+    ["remove", 1024 * 1024 + 1],
+  ] as const)("#5706 protects a large commondir on %s (%s bytes)", async (action, size) => {
+    await git(repo, "worktree", "add", "-q", "--detach", peer);
+    db.createRoom({ id: "other", workspace: peer });
+    const own = await git(peer, "rev-parse", "--absolute-git-dir");
+    const common = path.join(repo, ".git");
+    const file = path.join(own, "commondir");
+    const before = readFileSync(file);
+    const task = await candidate(action, common);
+    await rejectionAndRecovery(
+      action,
+      task,
+      async () => {
+        expect(await git(peer, "rev-parse", "--absolute-git-dir")).toBe(own);
+        expect(await status(peer)).toBe("");
+      },
+      async () => writeFileSync(file, padded(task.via, size)),
+      async () => writeFileSync(file, before),
+    );
+  });
+
+  it.each(["manual", "auto", "remove", "discard"] as const)(
+    "#5706 follows a large main gitfile on %s",
+    async (action) => {
+      const common = path.join(repo, ".git");
+      const task = await candidate(action, common, true);
+      mkdirSync(peer);
+      const write = (entry: string) =>
+        writeFileSync(path.join(peer, ".git"), padded("gitdir: " + entry, 65537));
+      write(common);
+      writeFileSync(path.join(peer, "seed"), readFileSync(path.join(repo, "seed")));
+      await set(repo, peer);
+      await rejectionAndRecovery(
+        action,
+        task,
+        async () => {
+          expect(await git(peer, "rev-parse", "--absolute-git-dir")).toBe(common);
+          expect(await status(peer)).toBe("");
+        },
+        async () => write(task.via),
+        async () => write(common),
+      );
+    },
+  );
+
+  it.each(["separate", "sibling", "same entry"] as const)(
+    "#5706 distinguishes a reflog from its hard links (%s)",
+    async (kind) => {
+      const task = await candidate("manual");
+      const common = path.join(repo, ".git");
+      const log = path.join(common, "logs/refs/heads", task.branch);
+      const copy = path.join(kind === "sibling" ? path.dirname(log) : root, "copy");
+      // 空日志可同时作合法配置，Git 删除日志不会破坏另一条硬链接。
+      writeFileSync(log, "");
+      linkSync(log, copy);
+      const entry = kind === "same entry" ? log : copy;
+      const config = path.join(common, "config.worktree");
+      symlinkSync(entry, config, "file");
+      expect(await status(repo)).toBe("");
+      const result = await task.apply(await task.preview());
+      expect(existsSync(task.work)).toBe(false);
+      expect(existsSync(task.own)).toBe(false);
+      expect(existsSync(config)).toBe(true);
+      expect(await status(repo)).toBe("");
+      const keep = kind === "same entry";
+      expect(result).toMatchObject({ removed: true, branchDeleted: !keep });
+      expect(await git(repo, "branch", "--list", "--format=%(objectname)", task.branch)).toBe(
+        keep ? task.head : "",
+      );
+    },
+  );
+
+  it("#5706 skips missing levels of packed refs when a sibling keeps the parent", async () => {
+    const task = await candidate("manual", undefined, false, "fix/deep/topic");
+    const parent = path.join(repo, ".git/refs/heads/fix");
+    await git(repo, "pack-refs", "--all");
+    await git(repo, "branch", "fix/other");
+    expect(existsSync(path.join(parent, "deep"))).toBe(false);
+    await set(repo, parent + "/" + path.relative(parent, repo));
+    expect(await status(repo)).toBe("");
+    const result = await task.apply(await task.preview());
+    expect(await status(repo)).toBe("");
+    expect(existsSync(task.work)).toBe(false);
+    expect(existsSync(task.own)).toBe(false);
+    expect(result).toMatchObject({ removed: true, branchDeleted: true });
+    expect(await git(repo, "branch", "--list", task.branch)).toBe("");
+    expect(await git(repo, "rev-parse", "fix/other")).toBe(await git(repo, "rev-parse", "main"));
+  });
 
   it.each(["worktree", "bare"])("stops at a real nested repository (%s)", async (kind) => {
     await git(repo, "worktree", "add", "-q", "--detach", peer);

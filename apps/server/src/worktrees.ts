@@ -50,7 +50,7 @@ import {
   type Directories,
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
-import { checkoutConfig } from "./worktree-manual-config.js";
+import { checkoutConfig, readGitPointer } from "./worktree-manual-config.js";
 import { MergeHistory, type MergeCheck } from "./worktree-merge.js";
 import { manualRefStore, type ManualRefStore } from "./worktree-manual-refs.js";
 import { aliased, removalBranchState } from "./worktree-refs.js";
@@ -205,9 +205,8 @@ function manualFolder(directory: string) {
 
 function readManualLink(file: string, prefix = "") {
   const stat = userFs.lstatSync(file, { bigint: true });
-  if (!stat.isFile() || !stat.ino || stat.size > 64n * 1024n)
-    throw new Error("Invalid worktree link");
-  const text = userFs.readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
+  if (!stat.isFile() || !stat.ino) throw new Error("Invalid worktree link");
+  const text = readGitPointer(file, stat.size);
   const target = text.slice(prefix.length);
   if (!text.startsWith(prefix) || !target) throw new Error("Invalid worktree link");
   return {
@@ -333,11 +332,37 @@ function checkoutUsesBranch(commonDir: string, branch: string, routes: Workspace
       if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
     }
   };
-  const used = new Set<string>();
+  const used = new Map<string, string[]>();
   for (const entry of new Set(routes.flatMap((route) => route ?? []))) {
     const id = identity(entry);
-    if (id) used.add(id);
+    if (id) {
+      const names = used.get(id);
+      if (names) names.push(entry);
+      else used.set(id, [entry]);
+    }
   }
+  const inUse = (file: string) => {
+    const entries = used.get(identity(file) ?? "");
+    if (!entries) return false;
+    const info = userFs.lstatSync(file);
+    if (info.isDirectory() || info.nlink === 1) return true;
+    // 同一文件的另一条硬链接可以独立保留。大小写不同但只列出一个名字的仍按同一项保护。
+    const parent = path.dirname(file);
+    const parentId = (dir: string) => {
+      const stat = userFs.statSync(dir, { bigint: true });
+      return `${stat.dev}/${stat.ino}`;
+    };
+    const name = (entry: string) =>
+      path.basename(info.isFile() ? userFs.realpathSync.native(entry) : entry);
+    return entries.some((entry) => {
+      if (parentId(parent) !== parentId(path.dirname(entry))) return false;
+      const a = name(file);
+      const b = name(entry);
+      if (a === b) return true;
+      const names = userFs.readdirSync(parent);
+      return !names.includes(a) || !names.includes(b);
+    });
+  };
   return ["refs/heads", "logs/refs/heads"].some((prefix) => {
     let file = path.join(commonDir, prefix);
     const parents = [file];
@@ -347,10 +372,12 @@ function checkoutUsesBranch(commonDir: string, branch: string, routes: Workspace
     }
     // 只检查入口实际经过的最深一层。路径上另有登记时，删掉这条分支也不会让它消失。
     let end = parents.length - 1;
-    while (end >= 0 && !used.has(identity(parents[end]!) ?? "")) end--;
+    while (end >= 0 && !inUse(parents[end]!)) end--;
     if (end < 0) return false;
     for (let index = parents.length - 1; index > end; index--) {
       const parent = parents[index - 1]!;
+      // 打包后松散引用的目录可能已不存在，仍须核对剩下的上层目录和日志。
+      if (!userFs.statSync(parent, { throwIfNoEntry: false })) continue;
       const child = identity(parents[index]!);
       // 引用事务结束时锁文件会消失，不能用它证明父目录还会存在。
       const files = userFs.readdirSync(parent).filter((name) => !name.endsWith(".lock"));
@@ -379,6 +406,8 @@ async function readCheckoutAccess(
     const entries = config.entries();
     const origin = entries.origin.map(workspacePathNow);
     const peers = entries.peers.map(workspacePathNow);
+    // 和无法解析的工作区路径一样，不能确认哪些目录会切断入口，就不能清理。
+    if (entries.uncertain) peers.push(undefined);
     const viaParent = [...paths, ...origin, ...peers].some((route) => route?.includes(parent));
     return { origin, peers, viaParent };
   };
