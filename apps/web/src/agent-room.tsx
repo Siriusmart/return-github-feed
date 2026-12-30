@@ -927,14 +927,14 @@ function fitOverview(area: HTMLElement) {
       : 0;
 }
 
-function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
+function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
   const control = area.ownerDocument.activeElement;
-  if (!(control instanceof HTMLElement) || !area.contains(control)) return;
-  const keyboard = control.matches("button:focus-visible");
-  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原工位是否还点得到。
+  if (!(control instanceof HTMLButtonElement) || !area.contains(control)) return;
+  const keyboard = control.matches(":focus-visible");
+  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原入口是否还点得到。
   if (!keyboard && reason === "focus") return;
+  // 电视、便签、白板等也在浮层下，和工位一样要把键盘焦点移到可见范围内。
   const station = control.closest(".office-station");
-  if (!station) return;
   const frame = roomFrame(area);
   const view = frame.getBoundingClientRect();
   // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。
@@ -943,16 +943,16 @@ function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAge
       ? control.querySelector(".office-art")?.getBoundingClientRect()
       : undefined;
   const rect = art?.height ? art : control.getBoundingClientRect();
-  // 浮层之间露出的工位可以直接点开。返回时如果原位仍能点到，就不必把它移回取景框。
+  // 浮层之间露出的入口可以直接点开。返回时如果原位仍能点到，就不必把它移回取景框。
   if (!keyboard && frame !== area) {
     const hit = area.ownerDocument.elementFromPoint(
       rect.left + rect.width / 2,
       rect.top + rect.height / 2,
     );
-    if (hit && station.contains(hit)) return;
+    if (hit && (station ?? control).contains(hit)) return;
   }
   // 原生 Tab 允许只露出一个角。键盘操作时还需保留底部短线和能放下的名牌。
-  const tag = keyboard ? station.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
+  const tag = keyboard ? station?.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
   const top =
     tag?.height && rect.bottom - tag.top <= frame.clientHeight - 8
       ? Math.min(tag.top, rect.top)
@@ -1028,7 +1028,7 @@ function useCamera(
       if (autoFit) fitOverview(area);
       // 缩放切换名单时会重新订阅，初次回调不能用先前的焦点覆盖手势落点。
       if (autoFit || width !== frame.clientWidth || height !== frame.clientHeight) {
-        revealStation(area, "restore", canvasAgent.current);
+        revealFloorControl(area, "restore", canvasAgent.current);
         width = frame.clientWidth;
         height = frame.clientHeight;
       }
@@ -1229,8 +1229,10 @@ export default function AgentRoom(props: RoomProps) {
   }, [id, selected, resultId, result, appearance, editing, menu, member]);
   // AppDialog 可能已经自行还焦点。等两种回焦路径都结束后，按实际焦点检查位置。
   useEffect(() => {
-    if (!id && floor.current) revealStation(floor.current, "restore", canvasAgent.current);
-  }, [floor, canvasAgent, id]);
+    if (!id && !activityOpen && floor.current) {
+      revealFloorControl(floor.current, "restore", canvasAgent.current);
+    }
+  }, [floor, canvasAgent, id, activityOpen]);
 
   // 结果行只能向上借用场地高度，不能越过工具栏。筛选、提醒和终端都会改变可用空间。
   const hasReplay = Boolean(recent || restoring || restoreFailed);
@@ -1523,7 +1525,7 @@ export default function AgentRoom(props: RoomProps) {
         onPointerCancelCapture={() => {
           hold.current = null;
         }}
-        onFocus={(event) => revealStation(event.currentTarget, "focus")}
+        onFocus={(event) => revealFloorControl(event.currentTarget, "focus")}
         onPointerDown={(event) => {
           if (
             !zoom ||
