@@ -124,6 +124,40 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
     },
   );
 
+  it("distinguishes a retained branch, an unknown final state and a rejected directory", async () => {
+    const unknown = serverText("error.worktree.branchStateUnknown", { branch: "next" });
+    const stale = serverString(serverText("error.worktree.manualChanged", { path: "/three" }));
+    await review(
+      [topic, preview("/two", "next"), preview("/three", "last")],
+      [
+        {
+          branch: "topic",
+          branchDeleted: false,
+          branchError: zhText(retained),
+          branchErrorText: retained,
+        },
+        {
+          branch: "next",
+          branchDeleted: false,
+          branchError: "next 结果未知",
+          branchErrorText: unknown,
+        },
+        new Error(stale),
+      ],
+    );
+    const lines = (await confirm()).split("\n");
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toBe(two);
+    expect(lines[1]).toContain("/one");
+    expect(lines[1]).toContain(serverString(retained));
+    expect(lines[2]).toMatch(
+      en ? /\/two.*couldn't confirm.*branch next/ : /\/two.*无法确认分支 next/,
+    );
+    expect(lines[2]).not.toMatch(/was kept|已保留|结果未知/);
+    expect(lines[3]).toBe(stale);
+    if (en) expect(lines.join("")).not.toMatch(/[一-鿿]/);
+  });
+
   it.each(["ok", "offline", "changed"])(
     "ties a rejection and a warning to their directories after refresh (%s)",
     async (state) => {

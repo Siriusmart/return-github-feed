@@ -47,7 +47,8 @@ export async function removalBranchState(
       "--git-common-dir",
     ]);
     if (location.code !== 0 || location.stderr) return "unknown";
-    const [format, commonDir, extra] = location.stdout.trimEnd().split(/\r?\n/);
+    // 只去掉 Git 的行结束符。目录名末尾的空白也属于已核对的实际路径。
+    const [format, commonDir, extra] = location.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
     if (format === "reftable") return "absent";
     if (
       (format !== "files" && format !== "--show-ref-format") ||

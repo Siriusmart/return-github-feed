@@ -113,6 +113,202 @@ describe("manual worktree panel identity", () => {
         });
   }
 
+  describe("confirming a removal from the room panel", () => {
+    const confirm = (confirmation: string) =>
+      manager.removeManual(room(), { roomId, by: "Alice", path: directory, confirmation });
+    const tip = () => git(repo, "branch", "--list", "--format=%(objectname)", branch);
+    async function review() {
+      const { context } = await manager.manualList(room(), room());
+      return manager.manualRoomPreview(room(), directory, context);
+    }
+
+    it("invalidates the panel and confirmation after A → B → A, then accepts a fresh review", async () => {
+      const before = await review();
+      const other = path.join(repo, "subdir");
+      mkdirSync(other);
+      db.updateRoom(roomId, { workspace: other });
+      await expect(confirm(before.confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(before.headCommit);
+      db.updateRoom(roomId, { workspace: repo });
+      for (const op of operations)
+        await expect(request(op, before.context)).rejects.toMatchObject(changed);
+      await expect(confirm(before.confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(before.headCommit);
+
+      const after = await review();
+      expect(after.context.repositoryId).not.toBe(before.context.repositoryId);
+      expect(after.confirmation).not.toBe(before.confirmation);
+      db.updateRoom(roomId, { workspace: repo, name: "Renamed" });
+      expect(await confirm(after.confirmation)).toEqual({
+        removed: true,
+        branchDeleted: true,
+        branch,
+      });
+      expect(existsSync(directory)).toBe(false);
+      expect(await tip()).toBe("");
+    });
+
+    it("does not rebind a first list when an initially unset workspace revision changes", async () => {
+      vi.spyOn(db, "manualWorkspaceRevision").mockReturnValueOnce(undefined).mockReturnValue("new");
+      await expect(manager.manualList(room(), room())).rejects.toMatchObject(changed);
+      expect(existsSync(directory)).toBe(true);
+    });
+
+    it("checks the final branch in the actual separate Git directory, including trailing whitespace", async () => {
+      const trimmed = path.join(root, "store");
+      await separateGitDir(trimmed + "\u00a0");
+      mkdirSync(path.join(trimmed, "refs/heads/fix"), { recursive: true });
+      const other = path.join(trimmed, "refs/heads", branch);
+      writeFileSync(other, "unrelated");
+      const preview = await review();
+      expect(preview.context.repo).toBe(repo);
+      expect(await confirm(preview.confirmation)).toEqual({
+        removed: true,
+        branchDeleted: true,
+        branch,
+      });
+      expect(existsSync(directory)).toBe(false);
+      expect(existsSync(other)).toBe(true);
+      expect(await tip()).toBe("");
+    });
+
+    it("checks dependency copies only against the primary directory shown for confirmation", async () => {
+      const primary = path.join(root, "primary");
+      mkdirSync(primary);
+      writeFileSync(path.join(repo, ".git/info/exclude"), "node_modules/\n");
+      await git(repo, "config", "core.worktree", primary);
+      const relative = "node_modules/pkg/.env";
+      for (const base of [directory, repo]) {
+        mkdirSync(path.join(base, "node_modules/pkg"), { recursive: true });
+        writeFileSync(path.join(base, relative), "test");
+      }
+      const { context, worktrees } = await manager.manualList(room(), room());
+      expect(context.repo).toBe(primary);
+      expect(worktrees).toMatchObject([{ path: directory, ignored: true }]);
+      const preview = await manager.manualRoomPreview(room(), directory, context);
+      expect(preview.leftovers?.sensitive).toContain(relative);
+      expect(existsSync(path.join(directory, relative))).toBe(true);
+    });
+
+    it("blocks removal of a directory containing the actual primary checkout", async () => {
+      const primary = path.join(directory, "primary");
+      mkdirSync(primary);
+      await git(repo, "config", "core.worktree", primary);
+      const { context, worktrees } = await manager.manualList(room(), room());
+      expect(context.repo).toBe(primary);
+      expect(worktrees).toMatchObject([
+        { path: directory, blocked: "workspace", removable: false },
+      ]);
+      await expect(manager.manualRoomPreview(room(), directory, context)).rejects.toMatchObject({
+        code: "WORKTREE_UNSAFE",
+      });
+      expect(existsSync(primary)).toBe(true);
+    });
+
+    it.each(["redirect", "replace", "unset"])(
+      "checks the explicit primary checkout again at confirmation (%s)",
+      async (change) => {
+        await linkedRoom();
+        await git(repo, "config", "extensions.worktreeConfig", "true");
+        const primary = path.join(root, "primary");
+        mkdirSync(primary);
+        await git(repo, "config", "--worktree", "core.worktree", primary);
+        const before = await review();
+        expect(before.context.repo).toBe(primary);
+        if (change === "replace") replace(primary);
+        else if (change === "unset")
+          await git(repo, "config", "--worktree", "--unset", "core.worktree");
+        else await git(repo, "config", "--worktree", "core.worktree", repo);
+        await expect(confirm(before.confirmation)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        expect(existsSync(directory)).toBe(true);
+        expect(await tip()).toBe(before.headCommit);
+        if (change === "unset") {
+          await expect(manager.manualList(room(), room())).rejects.toMatchObject(changed);
+          db.updateRoom(roomId, { workspace: repo });
+        }
+        const after = await review();
+        expect(after.context.repo).toBe(change === "replace" ? primary : repo);
+        expect(after.confirmation).not.toBe(before.confirmation);
+        expect(await confirm(after.confirmation)).toEqual({
+          removed: true,
+          branchDeleted: true,
+          branch,
+        });
+        expect(existsSync(directory)).toBe(false);
+        expect(await tip()).toBe("");
+      },
+    );
+
+    it.each(["relative", "absolute"])(
+      "uses Git's link order and whitespace for the room, target and Hive marker (%s)",
+      async (kind) => {
+        await linkedRoom();
+        await git(repo, "config", "core.worktree", repo);
+        const home = path.dirname(room().workspace);
+        const sibling = await git(home, "rev-parse", "--absolute-git-dir");
+        symlinkSync(sibling, path.join(home, " via"), "junction");
+        writeFileSync(
+          path.join(home, ".git"),
+          "gitdir:  via/../" + path.basename(sibling) + "\r\n",
+        );
+        const own = await git(directory, "rev-parse", "--absolute-git-dir");
+        const link = path.join(root, "via");
+        symlinkSync(own, link, "junction");
+        const value = (kind === "relative" ? "../via" : link) + "/../" + path.basename(own);
+        writeFileSync(path.join(directory, ".git"), "gitdir: " + value + "\n");
+        writeFileSync(path.join(own, "superhive-id"), "another-hive");
+        const { context, worktrees } = await manager.manualList(room(), room());
+        expect(context.repo).toBe(repo);
+        expect(worktrees?.find((item) => item.path === directory)).toMatchObject({
+          branch,
+          otherHive: true,
+          removable: true,
+        });
+        const before = await manager.manualRoomPreview(room(), directory, context);
+        expect(before).toMatchObject({ context, otherHive: true, branch });
+        expect(await confirm(before.confirmation)).toEqual({
+          removed: true,
+          branchDeleted: true,
+          branch,
+        });
+        expect(await tip()).toBe("");
+        expect(existsSync(directory)).toBe(false);
+        expect(existsSync(home)).toBe(true);
+      },
+    );
+
+    it.each(["protected", "detached", "in use"])(
+      "reports the reviewed and actual branch outcome separately (%s)",
+      async (kind) => {
+        if (kind === "protected")
+          await git(repo, "symbolic-ref", "refs/tags/pin", "refs/heads/" + branch);
+        if (kind === "detached") await git(directory, "switch", "-q", "--detach");
+        const other = path.join(root, "other");
+        if (kind === "in use") await git(repo, "worktree", "add", "-q", "--force", other, branch);
+        const preview = await review();
+        expect(preview.branch).toBe(kind === "detached" ? undefined : branch);
+        expect(preview.branchKept).toBe(kind === "protected" ? true : undefined);
+        const result = await confirm(preview.confirmation);
+        expect(existsSync(directory)).toBe(false);
+        expect(await tip()).toBe(preview.headCommit);
+        if (kind === "in use") {
+          expect(await git(other, "branch", "--show-current")).toBe(branch);
+          expect(result).toEqual({
+            removed: true,
+            branch,
+            branchDeleted: false,
+            branchError: expect.stringContaining(branch),
+            branchErrorText: { key: "error.worktree.branchRetained", params: { branch } },
+          });
+        } else expect(result).toEqual({ removed: true, branchDeleted: false });
+      },
+    );
+  });
+
   /** 在最后一次核对房间时，等指定入口的位置已读出，再模拟一次配置变化。 */
   function afterLocation(operation: Operation, cwd: string, change: () => void) {
     const last = operation === "poll" ? 1 : 2;

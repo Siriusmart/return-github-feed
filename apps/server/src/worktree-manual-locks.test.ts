@@ -366,9 +366,16 @@ describe("locks held while removing a reviewed manual worktree", () => {
         branch,
         branchDeleted: false,
         branchError: expect.stringContaining(branch),
+        branchErrorText: {
+          key:
+            state === "retained"
+              ? "error.worktree.branchRetained"
+              : "error.worktree.branchStateUnknown",
+          params: { branch },
+        },
       });
       expect(check).toHaveBeenCalledOnce();
-      if (state === "unknown") expect(result.branchError).not.toContain("已保留");
+      if (state === "unknown") expect(result.branchError).toBe(branch + " 结果未知");
     },
   );
 });
