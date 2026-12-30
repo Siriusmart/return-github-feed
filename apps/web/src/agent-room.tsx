@@ -17,7 +17,7 @@ import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
-import { coveredHeight, roomFrame, useRoomZoom, visibleFrame } from "./agent-room-gestures";
+import { roomFrame, screenOf, useRoomZoom, visibleFrame } from "./agent-room-gestures";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { automaticLook, deskLogo, LOOK_COUNT } from "./agent-room-looks";
 import { ProviderLogo } from "./provider-logos";
@@ -1008,21 +1008,33 @@ function useCamera(
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  // 选着工位时输入栏又长高（说话的提示、出错的原因）：刚被盖住的工位往上让，人自己滚走的不拉回来。
+  // 选着工位时输入栏又长高（说话的提示、出错的原因）、窗口又变小：刚被盖住、刚到屏幕外的让出来，
+  // 人自己滚走的不拉回来。
   useLayoutEffect(() => {
     const area = floor.current;
     const clearance = area?.querySelector<HTMLElement>(".office-clearance");
     if (!area || !clearance || typeof ResizeObserver === "undefined") return;
-    let covered = coveredHeight(area);
+    let screen = screenOf(area);
     const observer = new ResizeObserver(() => {
-      const before = visibleFrame(area, undefined, covered).y.end;
-      const bottom = visibleFrame(area).y.end;
-      covered = coveredHeight(area);
-      const rect = area.ownerDocument.activeElement?.getBoundingClientRect();
-      if (rect && bottom < before && rect.top < before && rect.bottom > bottom)
+      const before = visibleFrame(area, undefined, screen);
+      screen = screenOf(area);
+      const now = visibleFrame(area, undefined, screen);
+      const control = area.ownerDocument.activeElement;
+      if (!control || !area.contains(control)) return;
+      const rect = control.getBoundingClientRect();
+      // 键盘选中的要看得见底部短线，点选的看得见中心就行
+      const keyboard = control.matches(":focus-visible");
+      const lost = (axis: "x" | "y", start: number, end: number) => {
+        const edge = keyboard ? end : (start + end) / 2;
+        return edge <= before[axis].end + 1 && edge > now[axis].end;
+      };
+      if (lost("x", rect.left, rect.right) || lost("y", rect.top, rect.bottom))
         revealFloorControl(area, "restore", canvasAgent.current);
     });
     observer.observe(clearance);
+    // 矮到最小高度以下时，取景框不再跟着变，只有外层变小
+    const outer = area.closest("#root");
+    if (outer) observer.observe(outer);
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {

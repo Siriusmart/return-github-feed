@@ -105,12 +105,17 @@ export class VoiceInput {
     return phase === "starting" || phase === "listening" || phase === "finishing";
   }
 
+  /** 这时点麦克风会开始录（或者开始下载）；不然点它就是停下、取消 */
+  get startable(): boolean {
+    const { phase } = this.#state;
+    return phase === "idle" || phase === "notice";
+  }
+
   /** 麦克风按钮 */
   toggle(): void {
-    const { phase } = this.#state;
-    if (phase === "listening") this.finish();
-    else if (phase === "idle" || phase === "notice") void this.#start();
-    else if (phase !== "finishing") this.cancel();
+    if (this.startable) void this.#start();
+    else if (this.#state.phase === "listening") this.finish();
+    else if (this.#state.phase !== "finishing") this.cancel();
   }
 
   /** 说完了：关掉麦克风，把剩下的识别完放进草稿 */

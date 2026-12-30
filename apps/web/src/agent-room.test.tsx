@@ -360,12 +360,12 @@ type RoomInput = RoomSceneData & {
   messageOpen?: boolean;
   activityHistory?: ActivityHistory;
 };
-function renderRoom(input: RoomInput) {
+function renderRoom(input: RoomInput, container?: HTMLElement) {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     scale: vi.fn(),
   } as unknown as CanvasRenderingContext2D);
   const callbacks = { onMessage: vi.fn(), onTask: vi.fn(), onLocateMessage: vi.fn() };
-  const view = render(<AgentRoom {...input} {...callbacks} />);
+  const view = render(<AgentRoom {...input} {...callbacks} />, container && { container });
   return {
     ...view,
     ...callbacks,
@@ -810,6 +810,65 @@ describe("3D 房间操作与绘制", () => {
     seat.focus();
     expect(seat.getBoundingClientRect().bottom).toBe(230);
   });
+
+  it.each(["键盘", "触屏"])(
+    "用%s选着工位时窗口变小、取景框没变：刚到屏幕外的补回来，人自己滚走的不拉回来",
+    (input) => {
+      const observers: { targets: Element[]; update: () => void }[] = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          private entry: (typeof observers)[number];
+          constructor(update: () => void) {
+            observers.push((this.entry = { targets: [], update }));
+          }
+          observe(target: Element) {
+            this.entry.targets.push(target);
+          }
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+      const root = document.createElement("div");
+      root.id = "root";
+      let height = 400;
+      Object.defineProperties(root, {
+        clientHeight: { get: () => height },
+        clientWidth: { value: 320 },
+      });
+      document.body.append(root);
+      const view = renderRoom(data([job("Bot")]), root);
+      const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+      const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+      Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+      vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 300));
+      vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(10, 440 - area.scrollTop, 140, 44),
+      );
+      const shrink = (to: number) => {
+        height = to;
+        act(() => {
+          for (const observer of observers) if (observer.targets.includes(root)) observer.update();
+        });
+      };
+      if (input === "触屏") mockPointerFocus(seat);
+      seat.focus();
+      area.scrollTop = 200;
+      shrink(270);
+      // 键盘要看得见底部短线；点选的中心还在屏幕里，不动
+      expect(seat.getBoundingClientRect().bottom).toBe(input === "键盘" ? 266 : 284);
+      shrink(200);
+      expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(200);
+      shrink(400);
+      for (const top of [0, 700]) {
+        area.scrollTop = top;
+        shrink(200);
+        expect(area.scrollTop).toBe(top);
+        shrink(400);
+      }
+      root.remove();
+    },
+  );
 
   it.each([
     ["场景能滚，在露出来的一截里放好", 1_000, 0, 440, 60, [264, 0]],

@@ -14,6 +14,9 @@ const voice = vi.hoisted(() => {
   let state: { phase: string } = { phase: "idle" };
   return {
     active: false,
+    get startable() {
+      return state.phase === "idle" || state.phase === "notice";
+    },
     finish: vi.fn(),
     toggle: vi.fn(),
     cancel: vi.fn(),
@@ -302,8 +305,44 @@ describe("语音输入接到输入框", () => {
       tap(mic("语音输入"), (now += 340));
     }
     expect(voice.toggle).toHaveBeenCalledTimes(2);
-    tap(mic("语音输入"), now + 700);
+    tap(mic("语音输入"), (now += 700));
     expect(voice.toggle).toHaveBeenCalledTimes(3);
+    // 刚打开，马上按 Esc 停了，又想说：那一下是要开，不拦
+    become({ phase: "listening", partial: "", silent: false });
+    become({ phase: "idle" });
+    tap(mic("语音输入"), now + 300);
+    expect(voice.toggle).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(["鼠标", "空格"])("用%s按住麦克风要停下，松手前自己停了：松手不会又录上", (way) => {
+    render(<Room />);
+    const mic = () => document.querySelector(".composer-mic")!;
+    const hold = () =>
+      way === "鼠标" ? fireEvent.pointerDown(mic()) : fireEvent.keyDown(mic(), { key: " " });
+    const release = () => fireEvent.click(mic(), { detail: way === "鼠标" ? 1 : 0 });
+    // 按下是要开始录，松手前没变，照常
+    hold();
+    release();
+    expect(voice.toggle).toHaveBeenCalledOnce();
+    become({ phase: "listening", partial: "", silent: false });
+    hold();
+    become({ phase: "idle" });
+    release();
+    // 按下时还在写最后一句
+    become({ phase: "finishing", partial: "", slow: false });
+    hold();
+    become({ phase: "idle" });
+    release();
+    expect(voice.toggle).toHaveBeenCalledOnce();
+  });
+
+  it("读屏直接触发麦克风（没有按下）照常；按在灰掉的按钮上没有按下的事件，松手时好了也不算", () => {
+    render(<Room />);
+    const mic = document.querySelector(".composer-mic")!;
+    fireEvent.click(mic, { detail: 1 });
+    expect(voice.toggle).not.toHaveBeenCalled();
+    fireEvent.click(mic, { detail: 0 });
+    expect(voice.toggle).toHaveBeenCalledOnce();
   });
 
   it("连点「重试」：第二下不会点到换上来的「完成」", () => {

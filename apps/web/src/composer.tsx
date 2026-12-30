@@ -305,15 +305,12 @@ export function Composer({
       }}
       // 点这几处输入栏会换布局：在原处连点，后面几下不能落到挪过来的「发送」上
       onPointerDownCapture={(event) => {
-        const control = (event.target as Element).closest(
-          ".voice-strip button, .composer-mic, .composer[data-floor-focus] .composer-input",
-        );
-        if (!control) return;
-        // 麦克风是同一个按钮管开和关：点它停下时连点了几下，不能又录上
-        const starts = voicePhase === "idle" || voicePhase === "notice";
-        startPressSeries(control, event, {
-          once: control.matches(".composer-mic") && !starts,
-        });
+        const target = event.target as Element;
+        const mic = target.closest(".composer-mic");
+        if (!mic && !target.closest(".voice-strip, .composer[data-floor-focus]")) return;
+        // 麦克风是同一个按钮管开和关：点它停下以后，接着点不能又录上
+        const stops = mic && !voice.startable;
+        startPressSeries(event.nativeEvent, stops ? () => !voice.startable : undefined);
       }}
     >
       {showJumpToBottom && !mentionContext && (
