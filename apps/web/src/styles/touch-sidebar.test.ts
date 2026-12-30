@@ -52,6 +52,25 @@ describe("工作区最小尺寸", () => {
   const room = readFileSync(path.join(stylesDir, "agent-room.css"), "utf8");
   const drawer = ".app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open";
 
+  it("放大时场景铺到控件下方，仅隐藏场景滚动条，工具和输入栏之间可操作场景", () => {
+    const css = lines(room);
+    const floor = rule(css, ".office-floor");
+    expect(floor).toContain("inset: 0 0 calc(0px - var(--studio-composer-space, 0px));");
+    expect(floor).toContain("overflow: auto;");
+    expect(rule(css, '.agent-room[data-directory="false"] .office-floor')).toContain(
+      "scrollbar-width: none;",
+    );
+    const zoom = rule(css, ".agent-room[data-zoomed] .office-floor");
+    expect(zoom).toContain("margin: 0;");
+    expect(zoom).toContain("padding: var(--frame-insets);");
+    expect(zoom).toContain("scroll-padding: var(--frame-insets);");
+    for (const selector of [".office-tools", ".composer[data-studio]"]) {
+      expect(rule(css, selector)).toContain("pointer-events: none;");
+    }
+    const chat = lines(readFileSync(path.join(stylesDir, "agent-room-chat.css"), "utf8"));
+    expect(rule(chat, ".studio-chat-list")).toContain("overflow-y: auto;");
+  });
+
   it("3D 输入栏始终悬浮，只为可编辑房间预留一行，不随草稿高度改变取景", () => {
     const css = lines(room);
     const composer = rule(css, ".composer[data-studio]");
@@ -59,9 +78,9 @@ describe("工作区最小尺寸", () => {
     expect(composer).toContain("inset: auto 0 0;");
     expect(composer).toContain("max-height: min(80%, 80dvh);");
     expect(composer).toContain("padding-bottom: var(--studio-bottom);");
-    expect(rule(css, ".chat-views.in-room:has(~ .composer[data-studio])")).toContain(
-      "padding-bottom: calc(60px + var(--studio-bottom));",
-    );
+    const views = rule(css, ".chat-views.in-room:has(~ .composer[data-studio])");
+    expect(views).toContain("--studio-composer-space: calc(60px + var(--studio-bottom));");
+    expect(views).toContain("padding-bottom: var(--studio-composer-space);");
   });
 
   it("工作室保留结果行原位，向上避开长稿，并给右侧房间对话留出整列", () => {

@@ -1,4 +1,4 @@
-/* 给浮动对话留出可用宽度，取景、缩放和命中区域始终共用剩余的场地。 */
+/* 全景和键盘定位避开对话栏，场景本身可以从它下方经过。 */
 .chat-panel[data-studio] {
   --chat-space: clamp(282px, 23%, 366px);
   --chat-inset: clamp(12px, 1.5%, 30px);
@@ -10,7 +10,7 @@
   right: var(--studio-chat-space);
   width: min(100% - var(--studio-rail-space, 0px) - var(--studio-chat-space) - 20px, 720px);
 }
-.chat-panel[data-studio] .agent-room:has(> .studio-chat) > .office-floor {
+.chat-panel[data-studio] .agent-room:has(> .studio-chat) > .office-viewfinder {
   margin-right: var(--studio-chat-space);
 }
 .agent-room:has(> .studio-chat) :is(.office-empty, .office-replay) {
@@ -46,12 +46,16 @@
 }
 .studio-chat {
   position: absolute;
+  z-index: 1;
   right: var(--chat-inset);
   top: calc(50% + 16px);
   transform: translateY(-50%);
   width: var(--chat-space);
   max-height: min(calc(100% - 78px), 720px);
   overflow: hidden;
+}
+:where(.agent-room[data-zoomed]) .studio-chat {
+  background: color-mix(in srgb, var(--studio-panel) 95%, transparent);
 }
 .studio-chat > header {
   display: flex;

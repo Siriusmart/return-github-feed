@@ -151,9 +151,11 @@
     border: 1px solid var(--studio-line);
     border-radius: 24px;
     box-shadow: var(--studio-elevation);
+    pointer-events: none;
   }
-  .studio-rail .btn {
+  .studio-rail > * {
     position: relative;
+    pointer-events: auto;
   }
   .studio-dot {
     position: absolute;
@@ -167,7 +169,7 @@
   .studio-rail ~ .chat-panel[data-studio] {
     --studio-rail-space: 76px;
   }
-  .studio-rail ~ .chat-panel[data-studio] .office-floor {
+  .studio-rail ~ .chat-panel[data-studio] .office-viewfinder {
     margin-inline: var(--studio-rail-space);
   }
 }
