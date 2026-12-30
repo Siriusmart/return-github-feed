@@ -69,7 +69,7 @@ Hive checks the latest locally available remote-tracking branch for the recorded
 
 Choose **Refresh** in the panel to fetch the latest default branch from `origin`. Hive tries to update just the existing remote-tracking ref. If the fetch fails, the panel reports it and Hive uses the last available copy. A missing or symbolic remote-tracking ref is skipped, leaving only the local branch to check. The local default branch must remain readable. Background scans and agent cleanup use the refs already on this computer.
 
-If the task tip is an ancestor of the target commit, the task counts as merged. For a cherry-pick, rebase, squash or other rewritten history, Hive can use the changes and the resulting file contents to verify the merge. Conflict resolutions, later edits or limits on Git checks can leave a merge unverified. In that case ordinary cleanup is unavailable. The line comparison in the discard preview is for the owner's review only.
+If the task tip is an ancestor of the target commit, the task counts as merged even if the target later changed the same files. After a squash, rebase or cherry-pick, the original commits may be absent from the target history. Later edits to the same files, conflict resolutions or limits on Git checks can then prevent Hive from verifying the merge. **Not merged** can therefore also mean that Hive lacks enough evidence for ordinary cleanup. The owner should review the differences before deciding whether to discard the task. The line comparison in the discard preview is for review only.
 
 ### Which checkouts qualify
 
@@ -82,6 +82,8 @@ Bound running, queued, cancelling, waiting-human and unresolved timed-out invoca
 ### Reviewing ignored files
 
 Hive normally removes ignored dependencies (`node_modules` at any depth) and build output (`dist/`, `coverage/`, `.astro/` and `*.tsbuildinfo`) with the checkout. For a linked dependency, Hive removes only the link. Ordinary screenshots and recordings in the root `output/` are also disposable. Reports, scripts, symlinks and sensitive paths there can block cleanup. Hive scans dependencies and build output for local files. Keep valuable data outside these directories, since file detection can miss it.
+
+Treat a local database and its associated logs as a unit. Pending writes may exist only in a write-ahead log. A matching database file in the primary checkout alone is insufficient grounds for automatic cleanup.
 
 When `ignored: true`, `ignoredFiles` shows up to 20 blocking paths. If these are the only obstacle on a merged checkout (`clearable`), the owner can choose **Review files and clean up**, or select individual entries and choose **Clean up selected**. **Select eligible** skips entries that need file review.
 
