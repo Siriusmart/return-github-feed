@@ -457,4 +457,12 @@ describe("tooltipPosition", () => {
       tooltipPosition({ left: 100, right: 140, top: 270, bottom: 296 }, size, viewport),
     ).toEqual({ left: 60, top: 236, side: "top" });
   });
+
+  it("sits to the left of a vertical toolbar, and falls back when there is no room", () => {
+    const beside = (left: number, top: number) =>
+      tooltipPosition({ left, right: left + 32, top, bottom: top + 32 }, size, viewport, true);
+    expect(beside(360, 100)).toEqual({ left: 234, top: 102, side: "left" });
+    expect(beside(360, 290).top).toBe(264);
+    expect(beside(20, 100).side).toBe("bottom");
+  });
 });

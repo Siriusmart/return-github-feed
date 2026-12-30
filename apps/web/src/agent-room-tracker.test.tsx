@@ -1,0 +1,72 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChatMessage, Invocation } from "@superhive/protocol";
+import type { CompletedSeat } from "./agent-room-activity";
+import type { Seat } from "./agent-room-state";
+import { StudioTracker } from "./agent-room-tracker";
+
+const message = (id: string, content: string, createdAt = "2026-12-30T10:05:00Z") =>
+  ({ id, content, createdAt, senderName: "rd" }) as ChatMessage;
+const seat = (id: string, extra: Partial<Seat> = {}) =>
+  ({
+    agent: { id, username: id },
+    label: "工作中",
+    task: { id: "task-" + id, messageId: "ask", startedAt: "2026-12-30T10:00:00Z" } as Invocation,
+    ...extra,
+  }) as Seat;
+const messages = new Map([["ask", message("ask", "@bot 【安装包签名】把流程再过一遍。")]]);
+
+function setup(props: Partial<Parameters<typeof StudioTracker>[0]>) {
+  const calls = { locate: vi.fn(), read: vi.fn(), inspect: vi.fn() };
+  render(
+    <StudioTracker
+      waiting={[]}
+      completed={[]}
+      seats={[]}
+      messages={messages}
+      lookFor={() => 0}
+      {...calls}
+      {...props}
+    />,
+  );
+  return calls;
+}
+const rows = () => screen.queryAllByRole("button").map((row) => row.textContent);
+afterEach(cleanup);
+
+describe("左上角的进展列表", () => {
+  it("要人处理的在前，等人的成员不重复列成工作中，每行打开各自的内容", () => {
+    const asking = seat("Grok", { label: "待回答", request: message("q", "用哪个证书？") });
+    const done = seat("codex2", { output: message("r", "**都通过了**") }) as CompletedSeat;
+    const busy = seat("codex3");
+    const calls = setup({ waiting: [asking], completed: [done], seats: [busy, asking] });
+    expect(rows()).toEqual([
+      "Grok待回答用哪个证书？",
+      "codex2待查看都通过了",
+      "codex3工作中安装包签名",
+    ]);
+    for (const row of screen.getAllByRole("button")) fireEvent.click(row);
+    expect(calls.locate).toHaveBeenCalledExactlyOnceWith(asking);
+    expect(calls.read).toHaveBeenCalledExactlyOnceWith(done);
+    expect(calls.inspect).toHaveBeenCalledExactlyOnceWith(busy);
+  });
+
+  it("只把这次任务里说过的话当进展，任务被撤回时不再显示原文", () => {
+    setup({
+      seats: [
+        seat("old", { output: message("o", "上一个任务的结论", "2026-12-30T09:00:00Z") }),
+        seat("new", { output: message("n", "证书已核对") }),
+        seat("recalled", {
+          task: { id: "t", messageId: "ask", messageRecalled: true } as Invocation,
+        }),
+      ],
+    });
+    expect(rows()).toEqual(["old工作中安装包签名", "new工作中证书已核对", "recalled工作中"]);
+  });
+
+  it("没有动静时不占位置", () => {
+    setup({});
+    expect(screen.queryByRole("region")).toBeNull();
+  });
+});

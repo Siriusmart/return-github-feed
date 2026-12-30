@@ -1229,6 +1229,39 @@ describe("3D 房间操作与绘制", () => {
     view.update(data([job("Bee1")], [], { participants }));
     expect(room.querySelector(".office-tag b")?.textContent).toBe("Bee1");
   });
+  it("房间够大时左上角列进展，提醒不重复，收起对话后提醒改到右上角，按钮合成一条", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    const jobs = [job("Bee1"), job("Bee2", { status: "waiting_human" })];
+    const view = renderRoom(
+      data(jobs, [msg(1, "Alice", { content: "@Bee1 核对证书。" }), msg(2, "Bee1")], {
+        participants: [bot("Bee1"), bot("Bee2")],
+      }),
+    );
+    const room = view.container.querySelector<HTMLElement>(".agent-room")!;
+    const tracker = () => room.querySelector<HTMLElement>(".office-tracker");
+    expect(room.dataset.dock).toBe("open");
+    expect(room.querySelectorAll(".office-bar .office-camera button")).toHaveLength(3);
+    expect(room.querySelector(".studio-chat-toggle")).toBeNull();
+    expect(screen.queryByText("1 个待处理")).toBeNull();
+    const rows = tracker()!.querySelectorAll<HTMLButtonElement>("button");
+    expect([...rows].map((row) => row.querySelector("bdi")?.textContent)).toEqual(["Bee2", "Bee1"]);
+    act(() => rows[1]!.focus());
+    fireEvent.click(rows[1]!);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(document.activeElement).toBe(rows[1]);
+    fireEvent.click(rows[0]!);
+    expect(view.onTask).toHaveBeenCalledWith(expect.objectContaining({ id: "job-Bee2" }));
+    fireEvent.click(screen.getByRole("button", { name: "收起房间对话" }));
+    expect(room.dataset.dock).toBe("folded");
+    expect(tracker()).toBeNull();
+    fireEvent.click(screen.getByText("1 个待处理"));
+    expect(screen.getByRole("dialog", { name: "待处理" })).toBeTruthy();
+    // 待处理的弹层开着时重新展开，弹层随按钮一起收起，不留空弹层。
+    fireEvent.click(screen.getByRole("button", { name: "展开房间对话" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(tracker()).toBeTruthy();
+  });
   it("大厅密集时也默认显示姓名，手动隐藏才隐藏，待处理列表无角色", () => {
     const view = renderRoom(workingRoom(48));
     const room = view.container.querySelector<HTMLElement>(".agent-room")!;

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@superhive/protocol";
 import { chatWindow, StudioChat, useStudioChat } from "./agent-room-chat";
@@ -24,22 +25,27 @@ function msg(seq: number, extra: Partial<ChatMessage> = {}): ChatMessage {
 }
 type Locate = (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => void;
 function Room({ messages, onLocate = vi.fn() }: { messages: ChatMessage[]; onLocate?: Locate }) {
-  const chat = useStudioChat("room");
+  const room = useRef<HTMLElement>(null);
+  const chat = useStudioChat("room", room);
   return (
-    <section className="agent-room">
-      {chat.trigger}
-      {chat.open && (
-        <StudioChat
-          roomId="room"
-          username="Alice"
-          participants={[]}
-          choices={new Map()}
-          onLocate={onLocate}
-          messages={messages}
-          chat={chat}
-        />
-      )}
-    </section>
+    <div className="chat-main">
+      <section className="agent-room" ref={room}>
+        {chat.trigger}
+        {(chat.wide || chat.open) && (
+          <div className={chat.wide ? "office-dock" : undefined}>
+            <StudioChat
+              roomId="room"
+              username="Alice"
+              participants={[]}
+              choices={new Map()}
+              onLocate={onLocate}
+              messages={messages}
+              chat={chat}
+            />
+          </div>
+        )}
+      </section>
+    </div>
   );
 }
 function size(width = 1280, height = 560) {
@@ -105,6 +111,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   sessionStorage.clear();
+  localStorage.clear();
 });
 describe("工作室房间对话", () => {
   it("不跨房间、子话题和话题分隔线，不泄露已撤回或权限请求正文", () => {
@@ -208,27 +215,77 @@ describe("工作室房间对话", () => {
     expect(bodies[2]?.textContent).toMatch(/地点 码头.*状态 晴.*地点 灯塔.*状态 阴/s);
   });
   it("按场地尺寸切换，不会自动弹窗或丢失焦点，手动收起后重进仍收起", () => {
-    const resize = size(960, 350);
+    const resize = size(960, 400);
     const view = render(<Room messages={[msg(2)]} />);
-    const toggle = view.container.querySelector<HTMLButtonElement>(".studio-chat-toggle")!;
-    expect(screen.getByRole("complementary")).toBeTruthy();
+    const toggle = () => view.container.querySelector<HTMLButtonElement>(".studio-chat-toggle")!;
+    const fold = () => document.querySelector<HTMLButtonElement>(".studio-chat-collapse")!;
+    const dock = screen.getByRole("complementary");
+    // 停靠时只有标题上的一个收起按钮，不再另放一个入口。
+    expect(toggle()).toBeNull();
     act(() => screen.getByText("消息 2").closest("button")!.focus());
-    resize(959, 350);
-    expect(document.activeElement).toBe(toggle);
+    resize(959, 400);
+    expect(document.activeElement).toBe(toggle());
     expect(screen.queryByRole("dialog")).toBeNull();
-    fireEvent.click(toggle);
+    fireEvent.click(toggle());
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    expect(document.activeElement).toBe(toggle);
-    resize(1250, 349);
+    expect(document.activeElement).toBe(toggle());
+    resize(1250, 399);
     expect(screen.queryByRole("complementary")).toBeNull();
-    resize(1250, 350);
-    fireEvent.keyDown(screen.getByRole("complementary"), { key: "Escape" });
-    expect(document.activeElement).toBe(toggle);
+    resize(1250, 400);
+    act(() => screen.getByText("消息 2").closest("button")!.focus());
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(fold());
+    expect(fold().getAttribute("aria-expanded")).toBe("false");
+    expect(dock.isConnected).toBe(false);
     view.unmount();
     render(<Room messages={[msg(3)]} />);
-    expect(screen.queryByRole("complementary")).toBeNull();
-    fireEvent.click(screen.getByRole("button"));
-    expect(screen.getByText("消息 3")).toBeTruthy();
+    // 收起后仍留一行最新发言，正文列表不渲染。点这一行或标题按钮都能展开。
+    expect(document.querySelector(".studio-chat-list")).toBeNull();
+    expect(document.querySelector(".studio-chat-peek")?.textContent).toBe("Bot消息 3");
+    fireEvent.click(document.querySelector(".studio-chat-peek")!);
+    expect(document.querySelector(".studio-chat-list")?.textContent).toContain("消息 3");
+    fireEvent.click(fold());
+    fireEvent.click(fold());
+    expect(document.querySelector(".studio-chat-list")).toBeTruthy();
+  });
+  it("拖动或用方向键调整窗口大小，不超出房间，重进保留，双击恢复默认", () => {
+    size(1200, 700);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(14, 300, 500, 380),
+    );
+    HTMLElement.prototype.setPointerCapture = vi.fn();
+    const view = render(<Room messages={[msg(1)]} />);
+    const main = view.container.querySelector<HTMLElement>(".chat-main")!;
+    const now = () => ["width", "height"].map((k) => main.style.getPropertyValue("--dock-" + k));
+    const [top, right] = screen.getAllByRole("separator");
+    expect(now()).toEqual(["", ""]);
+    fireEvent.keyDown(right!, { key: "ArrowRight" });
+    fireEvent.keyDown(top!, { key: "ArrowDown" });
+    expect(now()).toEqual(["524px", "356px"]);
+    const corner = view.container.querySelector('[data-edge="corner"]')!;
+    // jsdom 的指针事件不带坐标，用鼠标事件补上。
+    const pointer = (type: string, clientX: number, clientY: number) => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+      fireEvent(corner, Object.assign(event, { pointerId: 1 }));
+    };
+    pointer("pointerdown", 500, 300);
+    pointer("pointermove", 560, 260);
+    expect(now()).toEqual(["560px", "420px"]);
+    pointer("pointermove", 5000, -5000);
+    expect(now()).toEqual(["740px", "672px"]);
+    pointer("pointermove", -5000, 5000);
+    expect(now()).toEqual(["360px", "220px"]);
+    pointer("pointerup", 0, 0);
+    pointer("pointermove", 560, 260);
+    expect(now()).toEqual(["360px", "220px"]);
+    expect(document.body.classList.contains("resizing-dock")).toBe(false);
+    view.unmount();
+    const again = render(<Room messages={[msg(1)]} />);
+    const restored = again.container.querySelector<HTMLElement>(".chat-main")!;
+    expect(restored.style.getPropertyValue("--dock-width")).toBe("360px");
+    fireEvent.doubleClick(screen.getAllByRole("separator")[0]!);
+    expect(restored.style.getPropertyValue("--dock-width")).toBe("");
+    expect(localStorage.getItem("superhive.studio.chat.size")).toBe("{}");
   });
   it("窄屏正反 Tab 只停选中行，方向键和首尾键浏览，撤回最后一条移回关闭键", () => {
     size(390, 780);

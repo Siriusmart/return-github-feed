@@ -26,6 +26,9 @@
 .tooltip[data-side="top"] {
   animation-name: tooltip-in-top;
 }
+.tooltip[data-side="left"] {
+  animation-name: tooltip-in-left;
+}
 
 /* 有的说明分了段（进展条目的详情），按原文换行 */
 .tooltip-text {
@@ -88,6 +91,13 @@
   from {
     opacity: 0;
     transform: translateY(3px) scale(0.97);
+  }
+}
+
+@keyframes tooltip-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(3px) scale(0.97);
   }
 }
 

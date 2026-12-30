@@ -1264,6 +1264,7 @@ export type RoomWorkspaceProps = {
   // 菜单和提醒
   openSenderMenu: MessageListProps["openSenderMenu"];
   studioActions?: (participant: Participant) => ContextMenuItem[];
+  studioNavigation?: ReactNode;
   openMemberMenu: (
     event: ReactMouseEvent<HTMLElement>,
     participant: Participant,
@@ -1327,6 +1328,7 @@ export function RoomWorkspace({
   openSenderMenu,
   openMemberMenu,
   studioActions,
+  studioNavigation,
   setContextMenu,
   attention,
 }: RoomWorkspaceProps) {
@@ -1687,6 +1689,7 @@ export function RoomWorkspace({
                       ready: room.messagesLoaded,
                       epoch: artifactsEpoch,
                     }}
+                    navigation={studioNavigation}
                     memberActions={studioActions}
                     onDesks={studioRosterOpen ? setStudioDesks : undefined}
                     openDeskRef={openDeskRef}

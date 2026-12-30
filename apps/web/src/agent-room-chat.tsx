@@ -6,10 +6,13 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import type { ChatMessage, Participant } from "@superhive/protocol";
+import { plainPreview } from "./activity";
 import { ChatBody } from "./agent-room-chat-body";
+import { DockGrips, restoreDockSize } from "./agent-room-dock";
 import { automaticLook } from "./agent-room-looks";
 import { DeskPortrait } from "./agent-room-members";
 import { AppDialog } from "./app-dialog";
@@ -33,29 +36,36 @@ function defaultOpen() {
   }
 }
 
-// 用工作室实际可用尺寸。展开输入框或侧边预览时不挤掉工位，也不自动弹出对话框。
-export function useStudioChat(scope: string) {
+// 房间够大时，对话停靠在左下角，输入框是它的最后一行。放不下时改用按钮打开弹窗。
+export function useStudioChat(scope: string, roomRef: RefObject<HTMLElement | null>) {
   const toggle = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
   const [wide, setWide] = useState(false);
   const [shown, setShown] = useState(defaultOpen);
   const [popup, setPopup] = useState(false);
   const open = wide ? shown : popup;
   useLayoutEffect(() => {
-    const room = toggle.current?.closest(".agent-room");
+    const room = roomRef.current;
     if (!room) return;
+    // 停靠后不再单独给输入栏留一行。量外层，前后两种布局得到同一个高度。
+    const stage = room.closest(".chat-views") ?? room;
     const measure = () => {
-      const next = room.clientWidth >= 960 && room.clientHeight >= 350;
-      if (!next && room.querySelector(".studio-chat")?.contains(document.activeElement))
-        returnFocus(toggle.current);
+      const next = stage.clientWidth >= 960 && stage.clientHeight >= 400;
+      if (!next && room.querySelector(".office-dock")?.contains(document.activeElement))
+        refocus.current = true;
       setWide(next);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(room);
+    observer.observe(stage);
     return () => observer.disconnect();
-  }, []);
+  }, [roomRef]);
   useLayoutEffect(() => setPopup(false), [wide, scope]);
+  useLayoutEffect(() => {
+    if (!wide && refocus.current) returnFocus(toggle.current);
+    refocus.current = false;
+  }, [wide]);
   function show(next: boolean) {
     if (wide) {
       setShown(next);
@@ -64,21 +74,25 @@ export function useStudioChat(scope: string) {
       } catch {
         /* 私密模式仍可切换 */
       }
-    } else setPopup(next);
+      return;
+    }
+    setPopup(next);
     if (!next) returnFocus(toggle.current);
   }
   const title = t("房间对话");
   return {
     open,
     wide,
+    show,
     close: () => show(false),
-    trigger: (
+    // 停靠时窗口一直在左下角，收起和展开都在它的标题上。
+    trigger: !wide && (
       <IconButton
         ref={toggle}
         size="sm"
         className="studio-chat-toggle"
         aria-expanded={open}
-        aria-haspopup={wide ? undefined : "dialog"}
+        aria-haspopup="dialog"
         label={open ? t("收起房间对话") : t("展开房间对话")}
         onClick={() => show(!open)}
       >
@@ -425,6 +439,11 @@ function ChatFeed({
 }
 
 export function StudioChat({ chat, roomId, sessionId, messages, ...other }: Props) {
+  const fold = useRef<HTMLButtonElement>(null);
+  const dock = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (chat.wide && dock.current) restoreDockSize(dock.current);
+  }, [chat.wide]);
   const rows = useMemo(
     () => chatWindow({ messages, roomId, sessionId }),
     [roomId, sessionId, messages],
@@ -460,29 +479,45 @@ export function StudioChat({ chat, roomId, sessionId, messages, ...other }: Prop
       </AppDialog>,
       document.body,
     );
+  const last = rows.at(-1);
   return (
     <aside
+      ref={dock}
       className="studio-chat"
       aria-label={chat.title}
+      data-collapsed={chat.open ? undefined : ""}
       onKeyDown={(e) => {
-        if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+        if (chat.open && e.key === "Escape" && !e.nativeEvent.isComposing) {
           e.preventDefault();
           chat.close();
+          returnFocus(fold.current);
         }
       }}
     >
       <header>
-        {heading}
+        {chat.open || !last ? (
+          heading
+        ) : (
+          // 收起后留一行最新发言，不必展开也知道聊到哪了。键盘用右边的按钮展开。
+          <Pressable className="studio-chat-peek" tabIndex={-1} onClick={() => chat.show(true)}>
+            <Icon name="message" size={17} />
+            <bdi>{last.senderName}</bdi>
+            <span>{plainPreview(messageBodyContent(last)).slice(0, 160) || t("附件")}</span>
+          </Pressable>
+        )}
         <IconButton
+          ref={fold}
           size="sm"
-          label={t("收起房间对话")}
+          aria-expanded={chat.open}
+          label={chat.open ? t("收起房间对话") : t("展开房间对话")}
           className="studio-chat-collapse"
-          onClick={chat.close}
+          onClick={() => chat.show(!chat.open)}
         >
-          <Icon name="minus" size={16} />
+          <Icon name="chevron-right" size={16} />
         </IconButton>
       </header>
-      {feed}
+      {chat.open && feed}
+      {chat.open && <DockGrips />}
     </aside>
   );
 }

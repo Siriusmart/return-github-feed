@@ -6,6 +6,8 @@ type Anchor = { house: HTMLElement; x: number; y: number; to: Point };
 
 // 按钮缩放和键盘定位以未被浮层遮挡的区域为准。指针手势仍按整张场景的实际落点定位。
 export function roomFrame(area: HTMLElement) {
+  // 对话停靠在左下角时，全景比取景框大，工位本来就不会被压住，按整张画面定位。
+  if (area.closest(".agent-room[data-dock]:not([data-zoomed])")) return area;
   const frame = area.parentElement?.querySelector<HTMLElement>(".office-viewfinder");
   return frame?.clientWidth ? frame : area;
 }

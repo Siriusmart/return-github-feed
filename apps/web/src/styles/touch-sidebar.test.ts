@@ -78,24 +78,40 @@ describe("工作区最小尺寸", () => {
     expect(composer).toContain("inset: auto 0 0;");
     expect(composer).toContain("max-height: min(80%, 80dvh);");
     expect(composer).toContain("padding-bottom: var(--studio-bottom);");
-    const views = rule(css, ".chat-views.in-room:has(~ .composer[data-studio])");
+    const views = rule(
+      css,
+      ".chat-views.in-room:not(:has(> .agent-room[data-dock])):has(~ .composer[data-studio])",
+    );
     expect(views).toContain("--studio-composer-space: calc(60px + var(--studio-bottom));");
     expect(views).toContain("padding-bottom: var(--studio-composer-space);");
   });
 
-  it("工作室保留结果行原位，向上避开长稿，并给右侧房间对话留出整列", () => {
+  it("工作室保留结果行原位，向上避开长稿", () => {
     const css = lines(room);
     const result = rule(css, ".chat-panel[data-studio] .office-replay");
     expect(result).toContain("position: relative;");
     expect(result).toContain("bottom: max(0px, calc(var(--studio-composer-height");
     expect(css).toContain("var(--studio-floor-height");
-    const chat = lines(readFileSync(path.join(stylesDir, "agent-room-chat.css"), "utf8"));
+  });
+
+  it("停靠时输入框叠在对话窗口最后一行，长稿只撑高窗口，占位框和房间不动", () => {
+    const file = readFileSync(path.join(stylesDir, "agent-room-dock.css"), "utf8");
+    const css = "\n" + lines(file).trimStart();
+    // 调整后的宽高写在 .chat-main 上，换算也要放在这一层，写在外层会一直用默认值。
+    expect(rule(css, ".chat-panel[data-studio] .chat-main")).toMatch(/--dock-w: .*--dock-width/);
+    const place = rule(css, ".office-dock");
+    expect(place).toContain("height: var(--dock-h);");
+    expect(place).not.toContain("--studio-composer-height");
+    const dock = rule(css, ".office-dock > .studio-chat");
+    expect(dock).toContain("height: max(100%, var(--studio-composer-height, 0px) + 172px);");
+    expect(dock).toContain("max-height: calc(100cqh - 2 * var(--dock-gap));");
+    expect(dock).toContain("padding-bottom: var(--studio-composer-height, 0px);");
     const composer = rule(
-      chat,
-      ".chat-views.in-room:has(.agent-room > .studio-chat) ~ .composer[data-studio]",
+      css,
+      ".chat-views.in-room:has(> .agent-room[data-dock]) ~ .composer[data-studio]",
     );
-    expect(composer).toContain("right: var(--studio-chat-space);");
-    expect(composer).toContain("- var(--studio-chat-space) - 20px");
+    expect(composer).toContain("inset: auto auto var(--dock-gap) var(--dock-gap);");
+    expect(composer).toContain("width: var(--dock-w);");
   });
 
   it("悬浮输入栏的普通附件队列内部滚动，矮横屏只占一行", () => {
