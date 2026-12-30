@@ -172,6 +172,68 @@ describe("语音输入接到输入框", () => {
     },
   );
 
+  it("按住回车结束说话，中途按了 Esc、Shift：回车没松手，照样不会发出去", () => {
+    render(<Room />);
+    type("帮我看一下");
+    become({ phase: "listening", partial: "", silent: false });
+    press("Enter");
+    become({ phase: "idle" });
+    press("Escape");
+    fireEvent.keyUp(input(), { key: "Escape" });
+    for (let i = 0; i < 20; i += 1) press("Enter", { repeat: true });
+    press("Enter", { repeat: true, shiftKey: true });
+    press("Enter", { repeat: true, metaKey: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(input().value).toBe("帮我看一下");
+    press("Enter");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([{}, { metaKey: true }])(
+    "回车（%o）头一下给了输入法：按住不放的连发也不会发送",
+    (combo) => {
+      render(<Room />);
+      type("帮我看一下");
+      press("Enter", { ...combo, isComposing: true });
+      press("Enter", { ...combo, repeat: true });
+      expect(send).not.toHaveBeenCalled();
+      press("Enter", combo);
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("麦克风按钮不管因为什么藏起来了，都不接着录", () => {
+    vi.useFakeTimers();
+    const visible = vi.fn(() => true);
+    Object.defineProperty(Element.prototype, "checkVisibility", {
+      configurable: true,
+      value: visible,
+    });
+    try {
+      render(<Room />);
+      for (const state of [
+        { phase: "starting" },
+        { phase: "listening", partial: "", silent: false },
+      ] as const) {
+        voice.finish.mockClear();
+        visible.mockReturnValue(true);
+        become(state);
+        vi.advanceTimersByTime(3_000);
+        expect(voice.finish).not.toHaveBeenCalled();
+        visible.mockReturnValue(false);
+        vi.advanceTimersByTime(500);
+        expect(voice.finish).toHaveBeenCalledOnce();
+      }
+      voice.finish.mockClear();
+      become({ phase: "idle" });
+      vi.advanceTimersByTime(3_000);
+      expect(voice.finish).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      Reflect.deleteProperty(Element.prototype, "checkVisibility");
+    }
+  });
+
   it("在麦克风、重试按钮上按着回车：焦点回到输入框，连发不会结束说话或发送", () => {
     render(<Room />);
     type("帮我看一下");

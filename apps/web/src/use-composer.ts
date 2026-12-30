@@ -218,11 +218,11 @@ export function useComposer({
       return true;
     },
   });
-  /** 回车或 Esc 这一下已经用来结束说话，或是在麦克风按钮上按的：没松手前的连发都不算，不能接着把草稿发出去 */
-  const keyUsedByVoice = useRef(false);
+  /** 回车、Esc 里已经用来结束说话，或是在麦克风按钮上按的：没松手前的连发都不算。各记各的，按了 Esc 不影响还按着的回车 */
+  const keysUsedByVoice = useRef(new Set<string>());
   /** 点了麦克风或状态条上的按钮以后：光标回到输入框，回车、Esc 就能结束；手机上不主动弹键盘 */
   function focusAfterVoice() {
-    keyUsedByVoice.current = true;
+    keysUsedByVoice.current.add("Enter").add("Escape");
     if (!isFingerTyping()) textareaRef.current?.focus({ preventScroll: true });
   }
   const recentMentions = useMemo(
@@ -491,25 +491,29 @@ export function useComposer({
   function handleComposerKey(event: KeyboardEvent, caret: ComposerKeyInfo): boolean {
     if (event.isComposing || event.keyCode === 229) return false;
     if (event.key === "Enter" || event.key === "Escape") {
+      const used = keysUsedByVoice.current;
       const ends = voice.active && !event.shiftKey;
-      if (event.repeat && (keyUsedByVoice.current || ends)) return true;
+      if (event.repeat && (used.has(event.key) || ends)) return true;
       // @ 成员的候选开着时先归它
       const choosing =
         mentionContext &&
         (event.key === "Escape" ||
           (mentionSuggestions[activeMentionIndex] && !event.metaKey && !event.ctrlKey));
       // 说话时不管回车平时是发送还是换行，都是说完了；要换行用 Shift + 回车
-      keyUsedByVoice.current = ends && !choosing;
-      if (keyUsedByVoice.current) {
+      if (!event.repeat) used.delete(event.key);
+      if (ends && !choosing) {
+        used.add(event.key);
         if (event.key === "Escape") voice.escape();
         else voice.finish();
         return true;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) {
-      sendMessage();
+    // 按住回车时的连发从来不算发送：头一下可能是给输入法、候选或别的按钮的
+    const send = () => {
+      if (!event.repeat) sendMessage();
       return true;
-    }
+    };
+    if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) return send();
     if (mentionContext && event.key === "ArrowDown") {
       setActiveMentionIndex((index) =>
         mentionSuggestions.length ? (index + 1) % mentionSuggestions.length : 0,
@@ -537,10 +541,8 @@ export function useComposer({
       return true;
     }
     // 代码块里 Enter 是换行，要发送用组合键
-    if (sendShortcut === "enter" && event.key === "Enter" && !event.shiftKey && !caret.inCode) {
-      sendMessage();
-      return true;
-    }
+    if (sendShortcut === "enter" && event.key === "Enter" && !event.shiftKey && !caret.inCode)
+      return send();
     if (event.key === "Escape" && draft && draft === browsingHistoryRef.current) {
       showHistoryEntry("");
       return true;

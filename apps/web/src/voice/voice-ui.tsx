@@ -76,6 +76,15 @@ export function VoiceButton({
   const recording = phase === "starting" || phase === "listening";
   // 用不了时变灰；照样能点，点了在输入框里写明原因（手机上没有悬停提示）
   const blocked = voiceBlocked();
+  const button = useRef<HTMLButtonElement>(null);
+  // 兜底：不管哪处样式把按钮藏了，看不见就不能还在录；说过的话照样写完。弹窗盖在上面不算藏
+  useEffect(() => {
+    if (!recording) return;
+    const timer = setInterval(() => {
+      if (button.current?.checkVisibility?.({ visibilityProperty: true }) === false) voice.finish();
+    }, LOOK_MS);
+    return () => clearInterval(timer);
+  }, [recording, voice]);
   return (
     <Tooltip
       content={
@@ -87,6 +96,7 @@ export function VoiceButton({
       }
     >
       <Pressable
+        ref={button}
         className={`composer-attach composer-mic${blocked ? " unavailable" : ""}`}
         aria-label={recording ? t("结束语音输入") : t("语音输入")}
         aria-pressed={recording}
@@ -104,6 +114,9 @@ export function VoiceButton({
     </Tooltip>
   );
 }
+
+/** 多久看一次麦克风按钮还在不在 */
+const LOOK_MS = 500;
 
 const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(0);
 

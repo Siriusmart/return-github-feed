@@ -33,6 +33,7 @@ export function openMic(handlers: MicHandlers): Mic {
   let next: Mic | undefined;
   /** 换的时候原来那路断了：iOS 上同时只能开一路，这不算录音中断 */
   let ended = false;
+  let closed = false;
 
   const listen = (processed: boolean): Mic => {
     const mic: Mic = capture(processed, {
@@ -41,7 +42,8 @@ export function openMic(handlers: MicHandlers): Mic {
         heard ||= peak >= SILENCE;
         received += samples.length;
         handlers.onSamples(samples, peak);
-        if (!heard && !processed && !next && received >= DEAD_SAMPLES) reopen();
+        // 上面这一下可能正好说满时长、太久没人说话，已经关掉了：不能再开一路
+        if (!closed && !heard && !processed && !next && received >= DEAD_SAMPLES) reopen();
       },
       onEnded: () => {
         if (mic !== current) return;
@@ -75,6 +77,7 @@ export function openMic(handlers: MicHandlers): Mic {
   return {
     opened: current.opened,
     close: () => {
+      closed = true;
       const opening = next;
       next = undefined;
       current.close();
@@ -137,12 +140,18 @@ function capture(processed: boolean, handlers: MicHandlers): Mic {
       },
     });
     if (closed) return close();
-    for (const track of stream.getTracks()) track.onended = handlers.onEnded;
+    const tracks = stream.getTracks();
+    const lost = () => new DOMException("microphone ended", "NotReadableError");
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_resolve, reject) => {
+    const broken = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => reject(new Error("audio did not start")), OPEN_MS);
+      for (const track of tracks) track.onended = () => reject(lost());
     });
-    await Promise.race([connect(stream), late]).finally(() => clearTimeout(timer));
+    await Promise.race([connect(stream), broken]).finally(() => clearTimeout(timer));
+    if (closed) return;
+    // 还没开好就断了的算没打开；开好以后再断才是录音中断
+    if (tracks.some((track) => track.readyState === "ended")) throw lost();
+    for (const track of tracks) track.onended = handlers.onEnded;
   };
 
   const opened = open().catch((error: unknown) => {

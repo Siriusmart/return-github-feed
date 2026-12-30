@@ -105,6 +105,30 @@
   :is(.composer-answering, .composer-uploads, .composer-footer) {
   display: none;
 }
+/* 说话时麦克风按钮要一直看得见：只留它，和状态条并成一行，输入栏不变高。 */
+.composer[data-studio="editing"][data-floor-focus] .composer-box:has(> .voice-strip.speaking) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip.speaking)
+  > .composer-input {
+  grid-column: 1 / -1;
+}
+.composer[data-studio="editing"][data-floor-focus] .composer-box > .voice-strip.speaking {
+  order: 1;
+  margin-left: 0;
+}
+.composer[data-studio="editing"][data-floor-focus]
+  .composer-box
+  > .voice-strip.speaking
+  + .composer-footer {
+  display: flex;
+  padding: 0 6px 2px 12px;
+}
+.composer[data-studio="editing"][data-floor-focus] .composer-footer > :not(.composer-mic) {
+  display: none;
+}
 .composer[data-studio] .composer-answering {
   background: var(--studio-panel);
   box-shadow: var(--studio-elevation);
