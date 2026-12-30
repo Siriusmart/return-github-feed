@@ -3,6 +3,8 @@ import type { ImConfig } from "./im-store.js";
 import {
   CARD_ACTION_KEY,
   FEISHU_CARD_BODY_LIMIT,
+  SESSION_SUBMIT,
+  SESSION_TITLE_FIELD,
   renderFeishuCard,
   renderFeishuCardInfo,
   richHasImages,
@@ -256,6 +258,12 @@ export type FeishuNormalizeOptions = {
 
 /** 归一后的消息，连同还要调接口补全的标记（合并转发、新版卡片、群名片） */
 type Normalized = { inbound: ImInbound; content: FeishuContent };
+type ForwardWindow = {
+  senderId: string;
+  until: number;
+  comment?: ImInbound;
+  version: number | undefined;
+};
 
 /**
  * 发送人：收消息事件里人和机器人都给 open_id（机器人的是 ou_ 开头的 open_id），sender_type 是
@@ -509,7 +517,12 @@ export function normalizeCardAction(event: CardActionEvent): ImAction | undefine
       : undefined;
   // 表单里的提交按钮没有 value，靠表单字段识别
   if (!value[CARD_ACTION_KEY] && !form) return undefined;
-  if (form && !value.do) value.do = "answer_form";
+  if (form && !value.do) {
+    value.do =
+      event.action?.name === SESSION_SUBMIT || Object.hasOwn(form, SESSION_TITLE_FIELD)
+        ? "session_create"
+        : "answer_form";
+  }
   return { externalId, chatId, operatorId, value, ...(form ? { form } : {}) };
 }
 
@@ -562,10 +575,7 @@ class FeishuTransport implements ImTransport {
   /** 每个会话还在补全的消息：后到的排在它后面，按到达顺序交出 */
   private readonly chains = new Map<string, Promise<void>>();
   /** 私聊里刚转发的聊天记录：等一下紧跟着的留言 */
-  private readonly openForwards = new Map<
-    string,
-    { senderId: string; until: number; comment?: ImInbound }
-  >();
+  private readonly openForwards = new Map<string, ForwardWindow>();
   /**
    * 群里别的机器人的名字（open_id → 名字；null 是查过、没查到）：群成员接口不返回机器人，
    * 收消息事件也不带名字，补历史时、或拉一次这条消息时记下（每次启动每个机器人只拉一次）
@@ -619,11 +629,13 @@ class FeishuTransport implements ImTransport {
     const { content } = normalized;
     const { inbound, wanted: nameWanted } = this.botNameWanted(normalized.inbound);
     const chatId = inbound.chatId;
+    const version = inbound.chatType === "p2p" ? events.sessionVersion?.() : undefined;
     const open = this.openForwards.get(chatId);
     if (
       open &&
       !open.comment &&
       open.senderId === inbound.senderId &&
+      open.version === version &&
       Date.now() <= open.until &&
       inbound.text &&
       !inbound.text.startsWith("/") &&
@@ -647,9 +659,9 @@ class FeishuTransport implements ImTransport {
       events.onMessage(inbound);
       return;
     }
-    const forwardWindow: { senderId: string; until: number; comment?: ImInbound } | undefined =
+    const forwardWindow: ForwardWindow | undefined =
       content.mergeForward && inbound.chatType === "p2p"
-        ? { senderId: inbound.senderId, until: Date.now() + FORWARD_COMMENT_WINDOW_MS }
+        ? { senderId: inbound.senderId, until: Date.now() + FORWARD_COMMENT_WINDOW_MS, version }
         : undefined;
     if (forwardWindow) this.openForwards.set(chatId, forwardWindow);
     const next = (previous ?? Promise.resolve())
@@ -672,11 +684,11 @@ class FeishuTransport implements ImTransport {
             };
           } else if (comment) {
             // 记录没读出来：留言照常单独交出
-            events.onMessage(complete);
+            events.onMessage(complete, version);
             complete = comment;
           }
         }
-        events.onMessage(complete);
+        events.onMessage(complete, version);
       })
       .catch((error: unknown) => {
         console.warn(

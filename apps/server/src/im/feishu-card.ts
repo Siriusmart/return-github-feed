@@ -92,7 +92,9 @@ function cardBody(rich: ImRich, text: string): string {
 /** 卡片标题等纯文本字段：去掉换行、限制长度 */
 function plainText(text: string, max: number): string {
   const single = text.replace(/\s+/g, " ").trim();
-  return single.length > max ? `${single.slice(0, max - 1)}…` : single;
+  return single.length > max
+    ? `${single.slice(0, max - 1).replace(/[\ud800-\udbff]$/, "")}…`
+    : single;
 }
 
 /**
@@ -152,6 +154,8 @@ export const CARD_ACTION_KEY = "hive";
 /** 表单里「其它答案」输入框与选项勾选框的字段名 */
 export const OTHER_FIELD = "other";
 export const OPTION_FIELD_PREFIX = "opt_";
+export const SESSION_TITLE_FIELD = "session_title";
+export const SESSION_SUBMIT = "session_submit";
 
 const STEP_ICONS: Record<NonNullable<ImRich["steps"]>[number]["state"], string> = {
   queued: "⏳",
@@ -406,6 +410,28 @@ function optionBox(
   };
 }
 
+/** 表单自己的横排在飞书里不生效，输入框和提交按钮用分栏并排。 */
+function formRow(
+  field: { name: string; placeholder: string; maxLength: number },
+  submit: { name: string; label: string },
+): Element {
+  const input = {
+    tag: "input",
+    name: field.name,
+    placeholder: { tag: "plain_text", content: field.placeholder },
+    max_length: field.maxLength,
+    width: "fill",
+  };
+  const button = {
+    tag: "button",
+    text: { tag: "plain_text", content: submit.label },
+    type: "primary_filled",
+    form_action_type: "submit",
+    name: submit.name,
+  };
+  return columnSet([column([input], { weight: 1 }), column([button])]);
+}
+
 /** 提问的选项：单选每项一行可点的框，多选是勾选框加提交，都能另填「其它」；已答或不能交互时是只读的框 */
 function choiceElements(rich: ImRich): Array<Record<string, unknown>> {
   const locale = imLocaleOf(rich.locale);
@@ -420,22 +446,10 @@ function choiceElements(rich: ImRich): Array<Record<string, unknown>> {
   if (rich.choice.other === false && !rich.choice.multiple) {
     return options.map((option) => optionBox(option, {}));
   }
-  const other = {
-    tag: "input",
-    name: OTHER_FIELD,
-    placeholder: { tag: "plain_text", content: imText(locale, "im.card.otherAnswer") },
-    max_length: 1000,
-    width: "fill",
-  };
-  const submit = {
-    tag: "button",
-    text: { tag: "plain_text", content: imText(locale, "im.button.submit") },
-    type: "primary_filled",
-    form_action_type: "submit",
-    name: "answer_submit",
-  };
-  // 输入框和提交并排：表单自己的横排（direction: horizontal）在飞书里不生效，用分栏
-  const otherRow = columnSet([column([other], { weight: 1 }), column([submit])]);
+  const otherRow = formRow(
+    { name: OTHER_FIELD, placeholder: imText(locale, "im.card.otherAnswer"), maxLength: 1000 },
+    { name: "answer_submit", label: imText(locale, "im.button.submit") },
+  );
   if (rich.choice.multiple) {
     return [
       {
@@ -462,16 +476,32 @@ function choiceElements(rich: ImRich): Array<Record<string, unknown>> {
 
 const OTHER_ROOM = { template: "orange", tag: "orange" };
 
+/** 单独截短房间名，给子会话留出空间。只有房间时仍沿用原来的长度。 */
+function roomLabel(room: string): string {
+  const separator = " › ";
+  const index = room.indexOf(separator);
+  if (index < 0) return plainText(room, 24);
+  const name = plainText(room.slice(0, index), 40);
+  const title = plainText(
+    room.slice(index + separator.length),
+    80 - name.length - separator.length,
+  );
+  return name + separator + title;
+}
+
 /** 一句话说清是哪个房间的哪张卡片：「房间｜谁在做什么」（「还有 1 件等你处理：…」这类文字里用） */
 export function cardTitle(rich: Pick<ImRich, "title" | "room">): string {
   if (!rich.room) return plainText(rich.title, 80);
-  return `${plainText(rich.room, 24)}｜${plainText(rich.title, 56)}`;
+  return `${roomLabel(rich.room)}｜${plainText(rich.title, 56)}`;
 }
 
 /** 标题栏副标题：房间放最前（「build · #11088 · 19:12」），没有副标题时就是房间名 */
-function headerSubtitle(rich: Pick<ImRich, "room" | "subtitle">): string {
-  const room = rich.room ? plainText(rich.room, 24) : "";
-  const subtitle = rich.subtitle ? plainText(rich.subtitle, 80) : "";
+function headerSubtitle(rich: Pick<ImRich, "room" | "subtitle" | "sessionForm">): string {
+  const room = rich.room ? roomLabel(rich.room) : "";
+  const subtitle =
+    rich.sessionForm && rich.subtitle?.includes(" › ")
+      ? roomLabel(rich.subtitle)
+      : plainText(rich.subtitle ?? "", 80);
   if (!room || subtitle === room) return subtitle;
   return subtitle ? `${room} · ${subtitle}` : room;
 }
@@ -777,13 +807,17 @@ const otherRoomTags = (rich: ImRich) =>
 /** 房间消息的第一行：32px 圆形头像｜加粗名字 + 标签，下一行灰字「build · #11110 · 19:53」 */
 function senderRow(rich: ImRich, sender: NonNullable<ImRich["sender"]>): Element {
   const tags = [...(sender.tags ?? []), ...otherRoomTags(rich)];
+  const meta =
+    rich.source && sender.meta.includes(" › ")
+      ? roomLabel(sender.meta)
+      : plainText(sender.meta, 80);
   return columnSet(
     [
       ...(sender.avatarKey ? [column([avatarImage(sender.avatarKey, 32)])] : []),
       column(
         [
           markdown(`**${escapeCardMarkdown(plainText(sender.name, 40))}**${tagMarkdown(tags)}`),
-          notation(grey(escapeCardMarkdown(plainText(sender.meta, 80)))),
+          notation(grey(escapeCardMarkdown(meta))),
         ],
         { weight: 1, vertical_spacing: "0px" },
       ),
@@ -1085,6 +1119,22 @@ function build(rich: ImRich, options: BuildOptions): Record<string, unknown> {
         elements.push(...buttonLayout(buttons, menu.length ? overflow(menu) : undefined));
       }
       if (rich.more?.actions.length) elements.push(moreSelect(rich.more));
+      if (rich.sessionForm) {
+        elements.push({
+          tag: "form",
+          name: "session_form",
+          elements: [
+            formRow(
+              {
+                name: SESSION_TITLE_FIELD,
+                placeholder: imText(locale, "im.session.placeholder"),
+                maxLength: 80,
+              },
+              { name: SESSION_SUBMIT, label: imText(locale, "im.session.new") },
+            ),
+          ],
+        });
+      }
       // 最底下一行淡字：当前发给谁 · 网页链接
       if (foot.length) elements.push(notation(foot.join(grey(" · "))));
     }

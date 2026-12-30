@@ -136,6 +136,8 @@ export function redactRichForGroup(rich: ImRich): ImRich {
   if (next.sender) next.sender = { ...next.sender, meta: redactForGroup(next.sender.meta) };
   delete next.footer;
   delete next.footerOf;
+  delete next.sessionForm;
+  delete next.source;
   // 「还有 N 件等你处理」只给房主私聊：群里谁都看得到，按钮也只有房主能点
   delete next.pending;
   const safe = <T extends { value: Record<string, string> }>(items: T[] | undefined) =>

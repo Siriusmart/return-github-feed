@@ -375,6 +375,9 @@ export class ImStore {
       );
       CREATE INDEX IF NOT EXISTS im_external_rooms_age ON im_external_rooms(created_at);
     `);
+    const externalColumns = db.pragma("table_info(im_external_rooms)") as Array<{ name: string }>;
+    if (!externalColumns.some((column) => column.name === "session_id"))
+      db.exec("ALTER TABLE im_external_rooms ADD COLUMN session_id TEXT");
     const deliveryColumns = db.pragma("table_info(im_deliveries)") as Array<{ name: string }>;
     if (!deliveryColumns.some((column) => column.name === "rich_json")) {
       db.exec("ALTER TABLE im_deliveries ADD COLUMN rich_json TEXT");
@@ -661,24 +664,45 @@ export class ImStore {
    * 不经推送队列发出去的消息属于哪个房间（随卡片转发的图片和文件、「已发到 #房间」这类回话）：
    * 引用回复它们时进那个房间。只留 30 天
    */
-  noteExternalRoom(connectionId: string, externalId: string, roomId: string): void {
+  noteExternalRoom(
+    connectionId: string,
+    externalId: string,
+    roomId: string,
+    sessionId?: string,
+  ): void {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO im_external_rooms(connection_id, external_id, room_id, created_at) VALUES(?, ?, ?, ?)
-         ON CONFLICT(connection_id, external_id) DO UPDATE SET room_id = excluded.room_id, created_at = excluded.created_at`,
+        `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, created_at) VALUES(?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, external_id) DO UPDATE SET room_id = excluded.room_id, session_id = excluded.session_id, created_at = excluded.created_at`,
       )
-      .run(connectionId, externalId, roomId, new Date(now).toISOString());
+      .run(connectionId, externalId, roomId, sessionId ?? null, new Date(now).toISOString());
     this.db
       .prepare("DELETE FROM im_external_rooms WHERE created_at < ?")
       .run(new Date(now - 30 * 24 * 60 * 60_000).toISOString());
   }
 
   externalRoom(connectionId: string, externalId: string): string | undefined {
+    return this.externalRoute(connectionId, externalId)?.roomId;
+  }
+
+  externalRoute(connectionId: string, externalId: string) {
     const row = this.db
-      .prepare("SELECT room_id FROM im_external_rooms WHERE connection_id = ? AND external_id = ?")
-      .get(connectionId, externalId) as { room_id: string } | undefined;
-    return row?.room_id;
+      .prepare(
+        "SELECT room_id, session_id FROM im_external_rooms WHERE connection_id = ? AND external_id = ?",
+      )
+      .get(connectionId, externalId) as { room_id: string; session_id: string | null } | undefined;
+    return row && { roomId: row.room_id, sessionId: row.session_id ?? "main" };
+  }
+
+  /** 老版同一张合并卡可能横跨多条会话，不能任取一条作追问目标。 */
+  linkedMessageIds(connectionId: string, externalId: string): string[] {
+    return this.db
+      .prepare(
+        "SELECT message_id FROM im_links WHERE connection_id = ? AND external_id = ? AND direction != 'passive'",
+      )
+      .pluck()
+      .all(connectionId, externalId) as string[];
   }
 
   /** 最近发到这些会话的推送（新的在前）：智能分配看「接着哪条推送在说」 */
@@ -1175,6 +1199,18 @@ export class ImStore {
   forgetMessages(messageIds: string[]): void {
     if (!messageIds.length) return;
     const list = messageIds.map(() => "?").join(", ");
+    // 删除子会话会连同卡片和原消息一起删。给旧版已发卡片和入站消息保留与附件一样的
+    // 短期路由记录，不含标题或正文，避免引用时把原子会话当成当前主对话。
+    for (const table of ["im_links", "im_deliveries"]) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO im_external_rooms(connection_id, external_id, room_id, session_id, created_at)
+         SELECT d.connection_id, d.external_id, m.room_id, m.session_id, ?
+           FROM messages m JOIN ${table} d ON d.message_id = m.id
+          WHERE m.id IN (${list}) AND m.session_id IS NOT NULL AND d.external_id IS NOT NULL`,
+        )
+        .run(new Date().toISOString(), ...messageIds);
+    }
     this.db.prepare(`DELETE FROM im_links WHERE message_id IN (${list})`).run(...messageIds);
     this.db.prepare(`DELETE FROM im_outbox WHERE message_id IN (${list})`).run(...messageIds);
     // 每个连接序号最大的那条留着：还有比它序号大的才删（按 (connection_id, sent_seq) 索引查，不扫整张表）

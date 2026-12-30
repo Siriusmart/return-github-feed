@@ -9029,6 +9029,20 @@ async function configureApp(
     drivers: sandbox ? {} : (options.imDrivers ?? {}),
     getRoom: (roomId) => database.getRoom(roomId),
     listRoomNames: () => database.listRoomNames(),
+    listSessions: (roomId) => database.listSessionNames(roomId),
+    hasSession: (roomId, otherThan) => database.hasActiveSession(roomId, otherThan),
+    getSession: (roomId, id) => {
+      const session = database.session(roomId, id);
+      return session && { title: session.title, archived: !!session.archived };
+    },
+    createSession: (owner, title) => {
+      const room = database.getRoom(owner.roomId);
+      if (!room || room.archivedAt)
+        throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFoundOrArchived"));
+      const id = database.createSession(room.id, title);
+      broadcastAll({ type: "rooms.changed", room: withBranch(room) });
+      return id;
+    },
     findParticipant: (roomId, username) => database.findParticipant(roomId, username),
     // 有过访客会话（含已到期、被移除的）就是访客，不是房主本人
     isGuest: (participant) =>
@@ -9145,6 +9159,7 @@ async function configureApp(
         ...(failed.length ? { failed } : {}),
       };
     },
+    waitingQuestionIds: () => [...database.waitingQuestionIds(), ...approvalByQuestion.keys()],
     isWaiting: (questionId) =>
       Boolean(
         waitingForQuestion(database.getMessage(questionId)) || approvalByQuestion.has(questionId),

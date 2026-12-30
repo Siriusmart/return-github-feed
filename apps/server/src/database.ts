@@ -2283,8 +2283,32 @@ export class HiveDatabase {
 
   session(roomId: string, id: string) {
     return this.db
-      .prepare("SELECT archived,source_message_id FROM room_sessions WHERE room_id=? AND id=?")
-      .get(roomId, id) as { archived: number; source_message_id: string | null } | undefined;
+      .prepare(
+        "SELECT title, archived, source_message_id FROM room_sessions WHERE room_id=? AND id=?",
+      )
+      .get(roomId, id) as
+      { title: string; archived: number; source_message_id: string | null } | undefined;
+  }
+
+  /** 发送卡片只需知道是否还有子会话或同名会话，无需加载列表。 */
+  hasActiveSession(roomId: string, otherThan?: { id: string; title: string }): boolean {
+    return !!(otherThan
+      ? this.db
+          .prepare(
+            "SELECT 1 FROM room_sessions WHERE room_id=? AND archived=0 AND title=? AND id<>? LIMIT 1",
+          )
+          .get(roomId, otherThan.title, otherThan.id)
+      : this.db
+          .prepare("SELECT 1 FROM room_sessions WHERE room_id=? AND archived=0 LIMIT 1")
+          .get(roomId));
+  }
+
+  /** IM 会话选择只需子会话名称和归档状态，不必逐个统计消息序号。 */
+  listSessionNames(roomId: string): Array<Pick<RoomSession, "id" | "title" | "archived">> {
+    const rows = this.db
+      .prepare("SELECT id, title, archived FROM room_sessions WHERE room_id=? ORDER BY rowid DESC")
+      .all(roomId) as Array<{ id: string; title: string; archived: number }>;
+    return rows.map((row) => ({ ...row, archived: !!row.archived }));
   }
 
   private normalizeSessionTitle(title: string): string {
@@ -3481,6 +3505,17 @@ export class HiveDatabase {
       .prepare("SELECT * FROM invocations WHERE agent_id = ? AND status = 'cancelling'")
       .all(agentId) as InvocationRow[];
     return rows.map(mapInvocation);
+  }
+
+  /** 跨房间取正在等回答的题目，不受 IM 最近推送条数限制。是否能答仍按原提问校验。 */
+  waitingQuestionIds(): string[] {
+    return this.db
+      .prepare(
+        `SELECT question_message_id FROM invocations
+         WHERE status = 'waiting_human' AND question_message_id IS NOT NULL`,
+      )
+      .pluck()
+      .all() as string[];
   }
 
   /** Agent 手上没结束的调用（排队、执行中、停止中、提问后本轮未结束）：解释排队位置用 */

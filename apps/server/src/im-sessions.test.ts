@@ -1,0 +1,678 @@
+import type { AddressInfo } from "node:net";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { AGENT_FEATURES, type ChatMessage } from "@superhive/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildApp } from "./app.js";
+import type { HiveDatabase } from "./database.js";
+import { renderFeishuCard } from "./im/feishu-card.js";
+import { DIGEST_WINDOW_MS } from "./im/im-hub.js";
+import type { ImChannelDriver, ImInbound, ImRich, ImTransportEvents } from "./im/types.js";
+import { Peer } from "./test-peer.js";
+
+type Sent = {
+  chatId: string;
+  externalId: string;
+  replyTo?: string;
+  text: string;
+  rich?: ImRich;
+};
+
+const closers: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()!();
+});
+
+function action(card: Sent, op: string) {
+  const item = [...(card.rich?.actions ?? []), ...(card.rich?.menu ?? [])].find(
+    ({ value }) => value.do === op,
+  );
+  expect(item, op).toBeDefined();
+  return item!.value;
+}
+
+// 真正的消息入库、Agent 派发、提问和推送队列。只有飞书一端用内存记录代替网络。
+async function setup() {
+  const sent: Sent[] = [];
+  let events: ImTransportEvents | undefined;
+  let sequence = 0;
+  const clock = { offset: 0 };
+  const record = (chatId: string, text: string, replyTo?: string, rich?: ImRich) => {
+    const externalId = `out-${++sequence}`;
+    sent.push({ chatId, externalId, text, ...(replyTo && { replyTo }), ...(rich && { rich }) });
+    return externalId;
+  };
+  const uploadImage = vi.fn(async () => "mock-image");
+  const download = vi.fn(async () => ({ name: "report.txt", data: Buffer.from("report") }));
+  const feishu: ImChannelDriver = {
+    channel: "feishu",
+    maxTextLength: 400,
+    richTextLength: 2000,
+    login: async () => ({
+      ownerActorId: "owner",
+      label: "测试机器人",
+      config: { appId: "bot", cardCallbacks: "1" },
+      secret: "test",
+      identityKey: "appId",
+    }),
+    createTransport: () => ({
+      start: async (callbacks) => {
+        events = callbacks;
+      },
+      sendText: async (chatId, text, replyTo) => record(chatId, text, replyTo),
+      sendRich: async (chatId, rich, text, replyTo) => record(chatId, text, replyTo, rich),
+      updateRich: async () => {},
+      download,
+      uploadImage,
+      close: async () => {},
+    }),
+  };
+  const token = "test-token";
+  const headers = { Authorization: `Bearer ${token}` };
+  const app = await buildApp({
+    databasePath: ":memory:",
+    webUrl: "http://127.0.0.1:5188",
+    token,
+    staticDir: "/definitely-not-present",
+    now: () => Date.now() + clock.offset,
+    imDrivers: { feishu },
+    imRoomGuesser: false,
+  });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  closers.push(() => app.close());
+  const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+  const host = `127.0.0.1:${(app.server.address() as AddressInfo).port}`;
+  const join = async (username: string, roomId = "general") => {
+    const peer = await Peer.connect(`ws://${host}/ws`);
+    closers.push(() => peer.socket.close());
+    peer.send({
+      type: "participant.join",
+      username,
+      roomId,
+      token,
+      participantType: username === "rd" ? "human" : "agent",
+      features: [AGENT_FEATURES.roomSessions],
+    });
+    await peer.next((event) => event.type === "room.snapshot");
+    return peer;
+  };
+  const owner = await join("rd");
+  const helper = await join("helper");
+  const api = async (url: string, payload: object, method: "POST" | "DELETE" = "POST") => {
+    const response = await app.inject({ method, url, headers, payload });
+    expect(response.statusCode, response.body).toBeLessThan(300);
+  };
+  await api("/api/rooms/general/im/login", { channel: "feishu", ownerName: "rd" });
+  const transport = await vi.waitUntil(() => events);
+  const emit = (text: string, input: Partial<ImInbound> = {}) => {
+    const externalId = `in-${++sequence}`;
+    transport.onMessage({
+      externalId,
+      text,
+      chatId: "dm",
+      chatType: "p2p",
+      senderId: "owner",
+      ...input,
+    });
+    return externalId;
+  };
+  const click = ({ chatId, externalId }: Sent, value: Record<string, string>) =>
+    transport.onAction!({
+      externalId,
+      chatId,
+      operatorId: "owner",
+      value: { hive: "1", ...value },
+    });
+  const find = (match: (item: Sent) => boolean) =>
+    vi.waitUntil(() => sent.find(match), { timeout: 3000, interval: 10 });
+  const responseTo = (id: string) => find((item) => item.replyTo === id);
+  const posted = (suffix: string, roomId = "general") =>
+    vi.waitUntil(() =>
+      db
+        .getMessages(roomId)
+        .find((item) => item.senderName === "rd" && item.content.endsWith(suffix)),
+    );
+  const send = (peer: Peer, sessionId: string, content: string) =>
+    peer.send({ type: "message.send", clientMessageId: `web-${++sequence}`, sessionId, content });
+  const push = (sessionId: string) => {
+    send(helper, sessionId, "处理完了 @rd");
+    return find((item) => item.rich?.body?.includes("处理完了") === true);
+  };
+  const ask = async (agent: Peer, agentName: string, sessionId: string, question: string) => {
+    send(owner, sessionId, `@${agentName} 做准备`);
+    const mention = await agent.next((event) => event.type === "agent.mentioned");
+    if (mention.type !== "agent.mentioned") throw new Error("Expected agent.mentioned");
+    const messageId = mention.message.id;
+    agent.send({ type: "invocation.report", messageId, status: "running" });
+    await owner.next(
+      (event) =>
+        event.type === "invocation.updated" &&
+        event.invocation.messageId === messageId &&
+        event.invocation.status === "running",
+    );
+    const client = new Client({ name: "session-test", version: "1.0.0" });
+    closers.push(() => client.close());
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`http://${host}/mcp`), {
+        requestInit: {
+          headers: {
+            ...headers,
+            "X-Hive-Room": "general",
+            "X-Hive-Agent-Name": agentName,
+            "X-Hive-Session": sessionId,
+          },
+        },
+      }) as unknown as Transport,
+    );
+    const result = await client.callTool({
+      name: "hive_ask_human",
+      arguments: { question, options: ["测试", "生产"] },
+    });
+    expect(result.isError).not.toBe(true);
+    const card = await find(
+      (item) => item.rich?.tone === "question" && item.rich.body === question,
+    );
+    const message = db
+      .getMessages("general")
+      .find((item) => item.kind === "question" && item.parentMessageId === messageId)!;
+    expect(message.sessionId).toBe(sessionId);
+    return { card, message };
+  };
+  return {
+    db,
+    api,
+    sent,
+    transport,
+    helper,
+    join,
+    ask,
+    emit,
+    click,
+    find,
+    responseTo,
+    posted,
+    push,
+    send,
+    clock,
+    download,
+    uploadImage,
+  };
+}
+
+describe("飞书私聊里的房间子会话", () => {
+  it("点选同名子会话、新建和切房后按房间记忆，主对话可显式切回", async () => {
+    const { db, api, join, click, emit, posted, responseTo } = await setup();
+    const first = db.createSession("general", "发布");
+    const second = db.createSession("general", "发布");
+    await api("/api/rooms", { id: "side", name: "侧房" });
+    await join("rd", "side");
+    const picker = await responseTo(emit("/session"));
+    const choices = (picker.rich?.actions ?? []).filter(({ value }) =>
+      [first, second].includes(value.session!),
+    );
+    expect(choices).toHaveLength(2);
+    expect(choices[0]!.label).not.toEqual(choices[1]!.label);
+    click(picker, choices.find(({ value }) => value.session === first)!.value);
+    emit("第一次发送");
+    expect((await posted("第一次发送")).sessionId).toBe(first);
+    await responseTo(emit("/room side"));
+    await responseTo(emit("/session new 联调 准备"));
+    const created = db.sessions("side").find((item) => item.title === "联调 准备");
+    expect(created).toBeDefined();
+    emit("第二次发送");
+    expect((await posted("第二次发送", "side")).sessionId).toBe(created!.id);
+    await responseTo(emit("/room general"));
+    emit("返回后发送");
+    expect((await posted("返回后发送")).sessionId).toBe(first);
+    await responseTo(emit("/session main"));
+    emit("回到主对话");
+    expect((await posted("回到主对话")).sessionId).toBeUndefined();
+  });
+
+  it("引用和话题只影响这一条，切到此会话保留对象，继续问它同时切换会话和对象", async () => {
+    const { db, join, push, emit, click, responseTo, posted } = await setup();
+    const a = db.createSession("general", "编译");
+    const b = db.createSession("general", "文档");
+    await join("writer");
+    await responseTo(emit(`/session ${b}`));
+    await responseTo(emit("/to writer"));
+    const card = await push(a);
+    expect(card.rich?.sender?.meta).toContain("编译");
+    expect(new URL(card.rich!.link!.url).hash).toBe(`#general?session=${a}`);
+    expect(card.rich?.footer).toContain("文档");
+    for (const [suffix, input] of [
+      ["引用", { replyToExternalId: card.externalId }],
+      ["仅根话题", { rootExternalId: card.externalId, threadId: "thread" }],
+      [
+        "话题",
+        { replyToExternalId: "not-in-hive", rootExternalId: card.externalId, threadId: "thread" },
+      ],
+    ] as const) {
+      emit(suffix, input);
+      expect(await posted(suffix)).toMatchObject({
+        sessionId: a,
+        mentions: ["helper"],
+        quote: { senderName: "helper" },
+      });
+      emit(`${suffix}后直接发`);
+      expect(await posted(`${suffix}后直接发`)).toMatchObject({
+        sessionId: b,
+        mentions: ["writer"],
+      });
+    }
+    click(card, action(card, "goto"));
+    emit("仅切会话");
+    expect(await posted("仅切会话")).toMatchObject({ sessionId: a, mentions: ["writer"] });
+    await responseTo(emit("/session main"));
+    click(card, action(card, "follow"));
+    emit("继续跟进");
+    expect(await posted("继续跟进")).toMatchObject({ sessionId: a, mentions: ["helper"] });
+    emit("第二次跟进");
+    expect(await posted("第二次跟进")).toMatchObject({ sessionId: a, mentions: ["helper"] });
+  });
+
+  it("进度卡和自己发出的原消息都能定位原会话，直接消息仍进主对话", async () => {
+    const { db, emit, posted, responseTo } = await setup();
+    const id = db.createSession("general", "跑测试");
+    await responseTo(emit(`/session ${id}`));
+    const input = emit("@helper 检查");
+    const task = await responseTo(input);
+    expect(task.rich?.steps?.[0]?.label).toBe("helper");
+    expect(task.rich?.room).toContain("跑测试");
+    await responseTo(emit("/session main"));
+    emit("有结果吗", { replyToExternalId: task.externalId });
+    expect(await posted("有结果吗")).toMatchObject({ sessionId: id, mentions: ["helper"] });
+    emit("再查一下", { replyToExternalId: input });
+    expect((await posted("再查一下")).sessionId).toBe(id);
+    emit("新消息");
+    expect((await posted("新消息")).sessionId).toBeUndefined();
+  });
+
+  it("同名会话各自合并推送，引用和单节追问都能回到原会话", async () => {
+    const { db, clock, emit, send, helper, find, posted, click, responseTo } = await setup();
+    const a = db.createSession("general", "讨论");
+    const b = db.createSession("general", "讨论");
+    await responseTo(emit("/level agents"));
+    for (const n of ["1", "2"]) {
+      send(helper, a, `甲${n}`);
+      send(helper, b, `乙${n}`);
+    }
+    await vi.waitUntil(() => db.getMessages("general").some((item) => item.content === "乙2"));
+    clock.offset += DIGEST_WINDOW_MS + 1_000;
+    emit("/menu");
+    for (const [id, name] of [
+      [a, "甲"],
+      [b, "乙"],
+    ] as const) {
+      const card = await find(
+        (item) => item.rich?.sections?.some((section) => section.body === `${name}1`) === true,
+      );
+      const sections = card.rich!.sections!;
+      expect(sections.map((section) => section.body)).toEqual([`${name}1`, `${name}2`]);
+      expect(card.rich!.room).toContain("讨论");
+      expect(card.rich!.room).toContain(id.slice(0, 6));
+      expect(new URL(card.rich!.link!.url).hash).toBe(`#general?session=${id}`);
+      emit(`整卡${name}`, { replyToExternalId: card.externalId });
+      expect((await posted(`整卡${name}`)).sessionId).toBe(id);
+      click(card, sections[1]!.menu!.find(({ value }) => value.do === "follow")!.value);
+      emit(`单节${name}`);
+      expect(await posted(`单节${name}`)).toMatchObject({ sessionId: id, mentions: ["helper"] });
+    }
+  });
+
+  it("合并推送含不同 Agent 时不任选一位，点单节仍可继续", async () => {
+    const { db, clock, emit, send, helper, join, find, posted, click, responseTo } = await setup();
+    const id = db.createSession("general", "上线");
+    const other = await join("other");
+    await responseTo(emit("/level agents"));
+    send(helper, id, "前端检查");
+    send(other, id, "后端检查");
+    await vi.waitUntil(
+      () => db.getMessages("general").filter((item) => item.content.endsWith("检查")).length === 2,
+    );
+    clock.offset += DIGEST_WINDOW_MS + 1_000;
+    emit("/menu");
+    const card = await find((item) => item.rich?.sections?.length === 2);
+    const before = db.latestSeq("general");
+    const hint = await responseTo(emit("接着做", { replyToExternalId: card.externalId }));
+    expect(hint.text).toContain("继续问它");
+    expect(db.latestSeq("general")).toBe(before);
+    const section = card.rich!.sections!.find((item) => item.body === "后端检查")!;
+    click(card, section.menu!.find(({ value }) => value.do === "follow")!.value);
+    emit("只看后端");
+    expect(await posted("只看后端")).toMatchObject({ sessionId: id, mentions: ["other"] });
+  });
+
+  it("已无法定位原会话的机器人推送和已撤回消息不猜去处", async () => {
+    const { db, emit, responseTo } = await setup();
+    await responseTo(emit("/session new 另一个会话"));
+    const before = db.latestSeq("general");
+    const replyToExternalId = "out-expired";
+    for (const context of [
+      {
+        items: [
+          {
+            relation: "parent" as const,
+            fromSelf: true,
+            sender: "机器人",
+            externalId: replyToExternalId,
+            text: "此前的消息",
+          },
+        ],
+      },
+      { items: [], unavailable: "deleted" as const },
+    ]) {
+      expect((await responseTo(emit("迟到的追问", { replyToExternalId, context }))).text).toContain(
+        "无法确定",
+      );
+    }
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it("选定会话暂停自动分房，在菜单里恢复不会丢掉原选择", async () => {
+    const { db, api, join, emit, responseTo, posted, click } = await setup();
+    await api("/api/rooms", { id: "side", name: "side" });
+    await join("rd", "side");
+    const id = db.createSession("general", "固定");
+    await responseTo(emit(`/session ${id}`));
+    const menu = await responseTo(emit("菜单"));
+    expect(action(menu, "auto_route").on).toBe("1");
+    emit("#side 临时派给其他房间");
+    await posted("临时派给其他房间", "side");
+    emit("仍在这里");
+    expect((await posted("仍在这里")).sessionId).toBe(id);
+    expect(click(menu, action(menu, "auto_route"))?.toast?.text).toContain("已打开");
+    emit("#side 换个房间接着说");
+    await posted("换个房间接着说", "side");
+    emit("继续");
+    expect((await posted("继续", "side")).content).toBe("继续");
+    await responseTo(emit("/room general"));
+    emit("回到固定会话");
+    expect((await posted("回到固定会话")).sessionId).toBe(id);
+  });
+
+  it("两个会话都有待答时不猜，引用和卡片分别作答，在主对话直接发不替子会话作答", async () => {
+    const { db, helper, join, ask, emit, responseTo, click, posted } = await setup();
+    const a = db.createSession("general", "甲任务");
+    const b = db.createSession("general", "乙任务");
+    const first = await ask(helper, "helper", a, "甲发到哪里？");
+    const second = await ask(await join("other"), "other", b, "乙发到哪里？");
+    expect(first.card.rich?.room).toContain("甲任务");
+    expect(second.card.rich?.room).toContain("乙任务");
+    const before = db.latestSeq("general");
+    const hint = await responseTo(emit("A"));
+    expect(hint.text).toContain("引用");
+    expect(db.latestSeq("general")).toBe(before);
+    const answer = (question: ChatMessage) =>
+      db.getMessages("general").find((item) => item.replyToMessageId === question.id);
+    emit("B", { rootExternalId: first.card.externalId, threadId: "thread" });
+    expect(await vi.waitUntil(() => answer(first.message))).toMatchObject({
+      sessionId: a,
+      answer: { selected: ["B"] },
+    });
+    emit("另外一件事");
+    expect((await posted("另外一件事")).sessionId).toBeUndefined();
+    expect(answer(second.message)).toBeUndefined();
+    click(second.card, { do: "answer", key: "A" });
+    expect(answer(second.message)).toMatchObject({ sessionId: b, answer: { selected: ["A"] } });
+  });
+
+  it.each(["归档", "删除"])(
+    "%s后拦住直接发送、旧卡按钮和引用，明确重选后才恢复",
+    async (operation) => {
+      const { db, api, push, click, emit, responseTo, posted } = await setup();
+      const id = db.createSession("general", "即将失效");
+      const card = await push(id);
+      click(card, action(card, "follow"));
+      // forgetMessages 会保留最后一次推送。再发一张卡，确保删除会话时能清掉原投递。
+      await responseTo(emit("/menu"));
+      if (operation === "归档") await api("/api/rooms/general/sessions", { id, archived: true });
+      else
+        await api(
+          `/api/rooms/general/sessions/${id}`,
+          { confirm: true, latestSeq: db.latestSeq("general", id) },
+          "DELETE",
+        );
+      const before = db.latestSeq("general");
+      const notice = await responseTo(emit("不能发出去"));
+      expect(notice.text).toMatch(/会话|归档|删除/);
+      await responseTo(emit("仍不能发出去"));
+      await responseTo(emit("/session main"));
+      expect(click(card, action(card, "follow"))?.toast?.type).not.toBe("success");
+      await responseTo(emit("旧卡追问", { replyToExternalId: card.externalId }));
+      expect(db.latestSeq("general")).toBe(before);
+      emit("重新选择后");
+      expect((await posted("重新选择后")).sessionId).toBeUndefined();
+    },
+  );
+
+  it("附件下载中和消歧待选中切换会话，仍按原来的会话发", async () => {
+    const { db, download, join, click, emit, posted, responseTo } = await setup();
+    const id = db.createSession("general", "留在这里");
+    await join("helper2");
+    await responseTo(emit(`/session ${id}`));
+    const picker = await responseTo(emit("@hel 看一下"));
+    let release!: () => void;
+    download.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { name: "report.txt", data: Buffer.from("report") };
+    });
+    emit("附件内容", { files: [{ kind: "file", key: "report" }] });
+    await vi.waitFor(() => expect(download).toHaveBeenCalledOnce());
+    await responseTo(emit("/session main"));
+    release();
+    click(picker, action(picker, "pick"));
+    expect(await posted("附件内容")).toMatchObject({
+      sessionId: id,
+      attachments: [{ name: "report.txt" }],
+    });
+    expect((await posted("看一下")).sessionId).toBe(id);
+  });
+
+  it("控制面板打开选择卡，新建只执行一次，跨房旧卡和非房主不能新建", async () => {
+    const { api, db, emit, posted, join, transport, find, click, responseTo } = await setup();
+    const menu = await responseTo(emit("菜单"));
+    expect(click(menu, action(menu, "sessions"))?.toast?.type).toBe("info");
+    const picker = await find((item) => !!item.rich?.sessionForm);
+    const create = (card: Sent, name: string, operatorId = "owner") =>
+      transport.onAction!({
+        operatorId,
+        chatId: card.chatId,
+        externalId: card.externalId,
+        value: { do: "session_create" },
+        form: { session_title: name },
+      });
+    expect(create(picker, "", "owner")?.toast?.type).toBe("error");
+    expect(create(picker, "尝试", "visitor")?.toast?.type).toBe("error");
+    expect(create(picker, "  飞书   联调  ")?.toast?.type).toBe("success");
+    expect(create(picker, "  飞书   联调  ")?.toast?.type).toBe("error");
+    const sessions = db.listSessionNames("general");
+    expect(sessions).toMatchObject([{ title: "飞书 联调" }]);
+    emit("新建后");
+    expect((await posted("新建后")).sessionId).toBe(sessions[0]!.id);
+    const card = await responseTo(emit("切换会话"));
+    await api("/api/rooms", { id: "other", name: "另外" });
+    await join("rd", "other");
+    await responseTo(emit("/room other"));
+    expect(create(card, "不应该新建")?.toast?.type).toBe("error");
+    expect(click(card, action(card, "session"))?.toast?.type).toBe("error");
+    expect(db.listSessionNames("other")).toEqual([]);
+    expect(db.listSessionNames("general")).toHaveLength(1);
+  });
+
+  it("长名单分页后可选到最早的会话，英文卡片各页都在大小限制内", async () => {
+    const { db, emit, click, responseTo, posted } = await setup();
+    const ids = Array.from({ length: 93 }, () => db.createSession("general", "长".repeat(80)));
+    db.archiveSession("general", ids.pop()!, true);
+    await responseTo(emit("/lang en"));
+    const card = await responseTo(emit("/session"));
+    let rich = card.rich!;
+    const seen = new Set<string>();
+    for (let page = 0; page < 4; page++) {
+      expect(rich.title).toBe("Switch session");
+      expect(Buffer.byteLength(JSON.stringify(renderFeishuCard(rich)))).toBeLessThan(30000);
+      for (const item of [...rich.actions!, ...(rich.more?.actions ?? [])]) {
+        if (item.value.session && item.value.session !== "main") seen.add(item.value.session);
+      }
+      const next = rich.actions!.find((item) => item.value.page === String(page + 1));
+      if (page < 3) rich = click(card, next!.value)!.rich!;
+      else expect(next).toBeUndefined();
+    }
+    expect(seen).toEqual(new Set(ids));
+    const last = rich.actions!.find((item) => item.value.session === ids[0])!;
+    expect(click(card, last.value)?.toast?.type).toBe("success");
+    emit("oldest");
+    expect((await posted("oldest")).sessionId).toBe(ids[0]);
+  });
+
+  it("旧连接用编号切换，引用数字不抢选，回执文字能保留原会话", async () => {
+    const { db, emit, posted, responseTo } = await setup();
+    const id = db.createSession("general", "旧连接");
+    await responseTo(emit("/cards off"));
+    const main = await responseTo(emit("主对话记录"));
+    const list = await responseTo(emit("/session"));
+    expect(list.text).toContain("2. 旧连接");
+    emit("2", { replyToExternalId: main.externalId });
+    expect((await posted("2")).sessionId).toBeUndefined();
+    await responseTo(emit("2"));
+    const ack = await responseTo(emit("收到回执"));
+    expect(ack.text).toContain("旧连接");
+    await responseTo(emit("/session main"));
+    emit("引用回执", { replyToExternalId: ack.externalId });
+    expect((await posted("引用回执")).sessionId).toBe(id);
+    emit("直接发送");
+    expect((await posted("直接发送")).sessionId).toBeUndefined();
+  });
+
+  it("卡片切换早于飞书补全消息，旧消息不发给新会话", async () => {
+    const { db, emit, transport, responseTo } = await setup();
+    const version = transport.sessionVersion!();
+    await responseTo(emit("/session new 新选择"));
+    const before = db.latestSeq("general");
+    transport.onMessage(
+      { externalId: "late", text: "已过期", senderId: "owner", chatId: "dm", chatType: "p2p" },
+      version,
+    );
+    expect((await responseTo("late")).text).toContain("没发出");
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it("下载后完成不能让新房间的下一句回到之前的子会话", async () => {
+    const { db, api, join, emit, posted, responseTo, download } = await setup();
+    const original = db.createSession("general", "先前");
+    await api("/api/rooms", { id: "side", name: "侧房" });
+    await join("rd", "side");
+    await responseTo(emit(`/session ${original}`));
+    let finish!: () => void;
+    download.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { name: "file.txt", data: Buffer.from("ok") };
+    });
+    emit("原来的附件", { files: [{ kind: "file", key: "old" }] });
+    await vi.waitFor(() => expect(download).toHaveBeenCalledOnce());
+    await responseTo(emit("/room side"));
+    finish();
+    expect((await posted("原来的附件")).sessionId).toBe(original);
+    emit("好");
+    expect((await posted("好", "side")).sessionId).toBeUndefined();
+  });
+
+  it("引用跨房子会话只影响一条，房间前缀要点选时仍保留原引用会话", async () => {
+    const { db, api, join, emit, push, click, posted, responseTo } = await setup();
+    await api("/api/rooms", { id: "gen2", name: "gen2" });
+    await join("rd", "gen2");
+    const id = db.createSession("general", "被引用");
+    const card = await push(id);
+    await responseTo(emit("/room gen2"));
+    emit("先看这里", { replyToExternalId: card.externalId });
+    expect((await posted("先看这里")).sessionId).toBe(id);
+    emit("现在");
+    expect((await posted("现在", "gen2")).sessionId).toBeUndefined();
+    const choice = await responseTo(emit("#gen 临时回复", { replyToExternalId: card.externalId }));
+    const room = choice.rich!.actions!.find((item) => item.value.room === "general")!;
+    expect(room.label).toContain("被引用");
+    await responseTo(emit("/room general"));
+    await responseTo(emit("/session new 另一个"));
+    click(choice, room.value);
+    expect((await posted("临时回复")).sessionId).toBe(id);
+  });
+
+  it("选房期间原提问已被回答，点原房间不误报成功", async () => {
+    const { db, api, join, ask, helper, emit, responseTo, click } = await setup();
+    await api("/api/rooms", { id: "gen2", name: "gen2" });
+    await join("rd", "gen2");
+    const id = db.createSession("general", "联调");
+    const first = await ask(helper, "helper", id, "发到哪里？");
+    const pick = await responseTo(emit("#gen A", { replyToExternalId: first.card.externalId }));
+    const room = pick.rich!.actions!.find((item) => item.value.room === "general")!;
+    click(first.card, { do: "answer", key: "B" });
+    const before = db.latestSeq("general");
+    const result = click(pick, room.value);
+    expect(result?.toast?.type).toBe("warning");
+    expect(result?.toast?.text).toContain("没发出");
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it("头像上传期间删除子会话，完成上传也不再推送", async () => {
+    const { db, api, send, helper, uploadImage, emit, responseTo, sent } = await setup();
+    const id = db.createSession("general", "即将删除");
+    let finish!: (image: string) => void;
+    uploadImage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    send(helper, id, "这条要撤下 @rd");
+    await vi.waitUntil(() => !!finish);
+    try {
+      await api(
+        `/api/rooms/general/sessions/${id}`,
+        { confirm: true, latestSeq: db.latestSeq("general", id) },
+        "DELETE",
+      );
+    } finally {
+      finish("mock-image");
+    }
+    await responseTo(emit("菜单"));
+    expect(sent.some((item) => item.rich?.body?.includes("这条要撤下"))).toBe(false);
+  });
+
+  it("已删子会话的合并推送在发送前取消", async () => {
+    const { db, api, clock, send, helper, emit, responseTo, sent } = await setup();
+    const id = db.createSession("general", "稍后删除");
+    await responseTo(emit("/level agents"));
+    send(helper, id, "不再合并推送");
+    await vi.waitUntil(() => db.latestSeq("general", id) > 0);
+    await api(
+      `/api/rooms/general/sessions/${id}`,
+      { confirm: true, latestSeq: db.latestSeq("general", id) },
+      "DELETE",
+    );
+    clock.offset += DIGEST_WINDOW_MS + 1000;
+    await responseTo(emit("/menu"));
+    await responseTo(emit("/menu"));
+    expect(sent.some((item) => item.text.includes("不再合并推送"))).toBe(false);
+  });
+
+  it("群里发消息不继承私聊的子会话和对话对象，群消息也不改变私聊去向", async () => {
+    const { db, join, emit, responseTo, posted } = await setup();
+    const group = { chatType: "group", chatId: "group", mentionsBot: true } as const;
+    const id = db.createSession("general", "私聊选择");
+    await join("writer");
+    await responseTo(emit("/bind general", group));
+    await responseTo(emit(`/session ${id}`));
+    await responseTo(emit("/to writer"));
+    emit("群内派活", group);
+    const message = await posted("群内派活");
+    expect(message.sessionId).toBeUndefined();
+    expect(message.mentions).not.toContain("writer");
+    emit("私聊派活");
+    expect(await posted("私聊派活")).toMatchObject({ sessionId: id, mentions: ["writer"] });
+  });
+});

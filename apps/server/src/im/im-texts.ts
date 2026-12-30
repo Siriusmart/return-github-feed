@@ -151,6 +151,60 @@ export const imTexts = {
     en: "This option has expired. Reopen the menu and choose again.",
   },
   "im.button.switchAgent": { zh: "切换对象", en: "Switch agent" },
+  "im.session.title": { zh: "切换会话", en: "Switch session" },
+  "im.session.list": { zh: "本房间的会话", en: "Sessions in this room" },
+  "im.session.main": { zh: "主对话", en: "Main chat" },
+  "im.session.new": { zh: "新建子会话", en: "New session" },
+  "im.session.placeholder": { zh: "输入子会话名称", en: "Enter a session name" },
+  "im.session.current": { zh: "当前发到 {room}", en: "Sending to {room}" },
+  "im.session.goto": { zh: "切到此会话", en: "Switch to this session" },
+  "im.session.missing": {
+    zh: "会话已归档或删除，请在「切换会话」里重新选择。",
+    en: "This session was archived or deleted. Choose another in Switch session.",
+  },
+  "im.session.invalid": {
+    zh: "找不到唯一的会话，请在「切换会话」里选择。",
+    en: "No unique match. Choose a session in Switch session.",
+  },
+  "im.session.changed": {
+    zh: "发送前会话已切换，这条没发出。请确认会话后重发。",
+    en: "Your session changed before sending. Check the session and send again.",
+  },
+  "im.session.ambiguous": {
+    zh: "有其他会话的提问在等你回答。请点对应卡片的选项，或引用那条提问作答。",
+    en: "A question is waiting in another session. Tap an option on its card or reply to that question.",
+  },
+  "im.session.notSent": {
+    zh: "消息没发出，请查看私聊里的提示。",
+    en: "Message not sent. Check the notice in your direct chat.",
+  },
+  "im.session.uploading": {
+    zh: "正在处理发往「{room}」的附件",
+    en: "Processing attachments for {room}",
+  },
+  "im.session.digest": {
+    zh: "这张卡片有多位发言人。请在对应的回复旁点「继续问它」，或引用时写明要问的 Agent。",
+    en: "There are several senders on this card. Tap “Ask it more” beside a reply or mention the agent when replying.",
+  },
+  "im.session.quote": {
+    zh: "无法确定原会话，这条没发出。请选择会话后重发。",
+    en: "The original session is unclear. Select a session and resend.",
+  },
+  "im.session.note": {
+    zh: "选好后暂停自动分房。引用回复仅发到原会话。",
+    en: "Choosing a session pauses auto routing. Each reply goes to its original session.",
+  },
+  "im.session.help": {
+    zh: "- 发「切换会话」选择或新建子会话。每个房间记住上次选择，选定后暂停自动分房。",
+    en: "- Send /session to choose or create a session. Each room remembers its selection and pauses auto routing.",
+  },
+  "im.session.textHint": {
+    zh: "回编号切换，发 /session new 名称 新建子会话。",
+    en: "Reply with a number to switch or send /session new <name> to create a session.",
+  },
+  "im.session.next": { zh: "下一页", en: "Next page" },
+  "im.session.prev": { zh: "上一页", en: "Previous page" },
+  "im.session.more": { zh: "更多会话", en: "More sessions" },
   "im.button.switchRoom": { zh: "切换房间", en: "Switch room" },
   "im.button.pickAgent": { zh: "选对话对象", en: "Pick agent" },
   "im.button.who": { zh: "谁在忙", en: "Who's busy" },
@@ -661,8 +715,8 @@ export const imTexts = {
   "im.menu.tasks": { zh: "；进行中 {count} 个任务", en: "; running tasks: {count}" },
   "im.menu.waiting": { zh: "，{count} 个在等你回答", en: ", waiting for you: {count}" },
   "im.menu.commands": {
-    zh: "命令：/to 选对象、/room 换房间、/auto 自动分房间、/who 谁在忙、/level 推送档位、/scope 接收范围、/lang 语言、/help 说明",
-    en: "Commands: /to pick agent, /room switch room, /auto auto routing, /who who's busy, /level notifications, /scope rooms, /lang language, /help help",
+    zh: "命令：/to 选对象、/session 切换会话、/room 换房间、/auto 自动分房间、/who 谁在忙、/level 推送档位、/scope 接收范围、/lang 语言、/help 说明",
+    en: "Commands: /to pick agent, /session switch session, /room switch room, /auto auto routing, /who who's busy, /level notifications, /scope rooms, /lang language, /help help",
   },
   "im.menu.summary": { zh: "控制面板：{room}", en: "Control panel: {room}" },
   // 回复、进度卡片底部那行：写的是你接着直接打字会发给谁，不是这张卡片从哪来（来处在卡片顶上）
@@ -709,8 +763,8 @@ export const imTexts = {
     en: "- To reach someone else once, use a short name like `@codex take a look`; if it matches several, you'll be asked to pick",
   },
   "im.helpCard.send.reply": {
-    zh: "- **引用回复**某个 Agent 的卡片，就是接着跟它说",
-    en: "- **Reply** to an agent's card to keep talking to it",
+    zh: "- **引用回复**仅发到原会话。点「继续问它」会同时切换会话和 Agent",
+    en: "- **Reply** once in the original session. Tap “Ask it more” to switch both session and agent.",
   },
   "im.helpCard.answer.title": { zh: "🙋 回答 Agent 的提问", en: "🙋 Answering agents" },
   "im.helpCard.answer.buttons": {
@@ -726,6 +780,7 @@ export const imTexts = {
     zh: [
       "- 发「菜单」或 `/` 打开**控制面板**，常用操作都能点",
       "- `/to` 选对话对象，`/to codex` 直接指定，`/to off` 取消",
+      "- `/session` 选主对话或子会话，`/session new 名称` 新建并切换",
       "- `/room` 切换默认房间（直接发的消息进这里）",
       "- `/auto off` 关闭自动分房间，`/auto on` 打开",
       "- `/who` 谁在忙",
@@ -739,6 +794,7 @@ export const imTexts = {
     en: [
       "- Send `menu` or `/` to open the **control panel**, where the common actions are one tap away",
       "- `/to` picks an agent, `/to codex` picks one directly, `/to off` clears it",
+      "- `/session` chooses a session, `/session new <name>` creates and opens one",
       "- `/room` switches your default room (where messages you send go)",
       "- `/auto off` turns off auto room routing, `/auto on` turns it back on",
       "- `/who` shows who's busy",
@@ -756,8 +812,8 @@ export const imTexts = {
   },
   "im.helpCard.menu.title": { zh: "📌 菜单按钮", en: "📌 Menu buttons" },
   "im.helpCard.menu.body": {
-    zh: "单聊时点输入框左边的菜单按钮，展开「切换房间」或「选对话对象」。点名称直接切换，✓ 标出当前选择，成功后不发消息。选项多时点「查看全部房间」或「查看全部成员」打开列表。「更多」里有谁在忙、控制面板、待处理、打开网页和使用说明。旧连接点「更新授权」后出现（要飞书 7.22 以上）。也可以在飞书开发者后台 → 机器人 → 自定义菜单里选「推送事件」，事件 key 填 `menu`（控制面板）、`to`、`room`、`who`、`level`、`help` 或 `pending`（待处理）",
-    en: 'In a direct chat, tap the menu button to the left of the input box, then "Switch room" or "Pick agent". Tap a name to switch silently. A ✓ marks your selection. For longer lists, tap "View all rooms" or "View all agents". "More" shows who is busy, the control panel, pending items, the web app and help. For older connections, choose "Update permissions" (Feishu 7.22 or newer). You can also go to Feishu developer console → Bot → Custom menu, choose "Push event" and set the event key to `menu` (control panel), `to`, `room`, `who`, `level`, `help` or `pending`',
+    zh: "单聊时点输入框左边的菜单按钮，点「切换会话」里的「本房间的会话」或点已选房间。也可以从控制面板新建子会话。点房间名或「选对话对象」里的名字直接切换，✓ 标出当前选择。选项多时点「查看全部房间」或「查看全部成员」打开列表。「更多」里有谁在忙、控制面板、待处理、打开网页和使用说明。旧连接点「更新授权」后出现（要飞书 7.22 以上）。也可以在飞书开发者后台 → 机器人 → 自定义菜单里选「推送事件」，事件 key 填 `menu`（控制面板）、`to`、`room`、`who`、`level`、`help` 或 `pending`（待处理）",
+    en: 'In a direct chat, tap the menu button to the left of the input box, then "Switch session" and "Sessions in this room" or the checked room. You can also start a session from the control panel. Tap a room or agent name to switch. A ✓ marks your selection. For longer lists, tap "View all rooms" or "View all agents". "More" shows who is busy, the control panel, pending items, the web app and help. For older connections, choose "Update permissions" (Feishu 7.22 or newer). You can also go to Feishu developer console → Bot → Custom menu, choose "Push event" and set the event key to `menu` (control panel), `to`, `room`, `who`, `level`, `help` or `pending`',
   },
   "im.helpCard.note": {
     zh: "重新扫码连接飞书后，提问、提醒卡片上会出现可以点的按钮",

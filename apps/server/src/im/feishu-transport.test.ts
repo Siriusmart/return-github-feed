@@ -2,7 +2,7 @@ import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FeishuItem } from "./feishu-content.js";
 import { buildBotMenu } from "./im-bot-menu.js";
-import type { ImContextRequest, ImInbound, ImRich, ImTransport } from "./types.js";
+import type { ImInbound, ImRich, ImTransport, ImTransportEvents } from "./types.js";
 
 type RequestOptions = { method?: string; url: string; params?: Record<string, unknown> };
 
@@ -89,10 +89,12 @@ function event(
 }
 
 async function started(
-  events: {
-    contextWanted?: (message: ImInbound) => ImContextRequest | undefined;
-    nameOf?: (id: string) => string | undefined;
-  } = {},
+  events: Partial<
+    Pick<
+      ImTransportEvents,
+      "contextWanted" | "nameOf" | "onAction" | "onMessage" | "sessionVersion"
+    >
+  > = {},
   config: Record<string, string> = {},
 ) {
   const transport: ImTransport = feishuDriver.createTransport({
@@ -142,6 +144,25 @@ beforeEach(() => {
 });
 
 describe("飞书转发的聊天记录", () => {
+  it("私聊补全期间排队的消息保留各自到达时的会话选择版本", async () => {
+    let version = 1;
+    const onMessage = vi.fn<ImTransportEvents["onMessage"]>();
+    const { emit } = await started({
+      onMessage,
+      sessionVersion: () => version,
+      contextWanted: () => ({ parent: true }),
+    });
+    emit(event({ chat_type: "p2p", message_id: "om_first", parent_id: "om_parent" }));
+    emit(event({ chat_type: "p2p", message_id: "om_next" }));
+    version++;
+    emit(event({ chat_type: "p2p", message_id: "om_last" }));
+    await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(3));
+    expect(onMessage.mock.calls.map(([message, v]) => [message.externalId, v])).toEqual([
+      ["om_first", 1],
+      ["om_next", 1],
+      ["om_last", 2],
+    ]);
+  });
   it("拉出每一条：原发送人的名字、时间、内容；@ 不叫醒房间里的 Agent，图片照常收下", async () => {
     messages.set("om_fw", [
       {
@@ -374,6 +395,35 @@ describe("飞书转发的聊天记录", () => {
 });
 
 describe("飞书新版卡片、群名片", () => {
+  it("新建子会话表单只提交标题，按按钮名或字段与提问作答分开", async () => {
+    const onAction = vi.fn<NonNullable<ImTransportEvents["onAction"]>>();
+    await started({ onAction });
+    const submit = (form: Record<string, unknown>, name?: string) =>
+      handlers["card.action.trigger"]!({
+        context: { open_message_id: "om_card", open_chat_id: "oc_1" },
+        operator: { open_id: "ou_owner" },
+        action: { tag: "button", name, form_value: form },
+      });
+    const form = { session_title: "  语音输入  " };
+    submit(form, "session_submit");
+    submit(form);
+    submit({}, "session_submit");
+    submit({ other: "回答" }, "answer_submit");
+    expect(onAction.mock.calls.map(([action]) => action.value.do)).toEqual([
+      "session_create",
+      "session_create",
+      "session_create",
+      "answer_form",
+    ]);
+    expect(onAction.mock.calls[0]![0]).toEqual({
+      externalId: "om_card",
+      chatId: "oc_1",
+      operatorId: "ou_owner",
+      value: { do: "session_create" },
+      form,
+    });
+  });
+
   it("新版卡片简化内容只有「请升级」：按原始 JSON 再拉一次读出字", async () => {
     messages.set("om_card", [
       {

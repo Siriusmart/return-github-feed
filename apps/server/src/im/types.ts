@@ -182,7 +182,9 @@ export type ImBotMenuItem = {
 };
 
 export type ImTransportEvents = {
-  onMessage(message: ImInbound): void;
+  /** 私聊补全转发内容期间如果用户已切换会话，不能把旧输入送到新会话。 */
+  sessionVersion?(): number;
+  onMessage(message: ImInbound, sessionVersion?: number): void;
   /**
    * 这条消息（回复了别的消息、或在话题里）要读哪些上下文；返回 undefined 不读。
    * 渠道在交出消息前同步问一次，读完连同 context 一起交出（同一会话按到达顺序）
@@ -309,6 +311,10 @@ export type ImRich = {
   }>;
   /** actions 是一组选项：都是小按钮、自动换行，不收进「…」 */
   picker?: boolean;
+  /** 私聊的会话选择卡片末尾可以新建子会话。创建时从原卡片查房间，表单只带标题。 */
+  sessionForm?: { roomId: string };
+  /** 房间消息、任务卡和提醒的原始会话。仅在房主私聊出站时显示会话名。 */
+  source?: { roomId: string; sessionId: string };
   /** 次要操作：收进按钮行末尾的「…」（飞书 overflow），点一项等于点了那个按钮 */
   menu?: ImRichMenuItem[];
   /**
@@ -348,11 +354,11 @@ export type ImRich = {
    */
   footer?: string;
   /**
-   * 这张卡片自己的房间和 Agent，用来写底部那行：Agent 就是当前对话对象、又在同一个房间时写「直接打字就是接着问它」，
+   * 这张卡片自己的房间、会话和 Agent，用来写底部那行：Agent 就是当前对话对象、又在同一会话时写「直接打字就是接着问它」，
    * 「继续问它」收进「…」；别的情况写明发给谁，卡片不在默认房间时带上房间名。
    * 合并推送、派给几个 Agent 的任务卡片不写 agent（几个房间混在一起的合并推送 roomId 也不写）
    */
-  footerOf?: { roomId?: string; agent?: string };
+  footerOf?: { roomId?: string; sessionId?: string; agent?: string };
   /** 卡片正文最前面 @ 的人（群里推送 @ 发起人）；id 是平台上的用户 ID */
   atUsers?: Array<{ id: string; name: string }>;
   /**

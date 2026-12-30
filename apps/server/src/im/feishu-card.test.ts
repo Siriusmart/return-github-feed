@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cardTitle,
   countCardElements,
   escapeCardMarkdown,
   FEISHU_CARD_MAX_BYTES,
@@ -119,6 +120,26 @@ describe("飞书卡片", () => {
     expect(escapeCardMarkdown("> 引用\n`a<b>`\n```ts\nconst x: Array<T> = [];\n```")).toBe(
       "> 引用\n`a<b>`\n```ts\nconst x: Array<T> = [];\n```",
     );
+  });
+
+  it("长房名后仍能看见子会话名，未带子会话的标题仍按原长度显示", () => {
+    const name = "开发".repeat(32);
+    const room = `${name} › 语音输入`;
+    const card = renderFeishuCard({ ...question, room, subtitle: "#23" }) as any;
+    expect(card.header.subtitle.content).toContain("… › 语音输入 · #23");
+    expect(cardTitle({ ...question, room })).toContain("… › 语音输入｜helper 想问你");
+    expect(cardTitle({ ...question, room: name })).toBe(`${name.slice(0, 23)}…｜helper 想问你`);
+    const reply = renderFeishuCard({
+      title: "收到",
+      tone: "reply",
+      summary: "收到",
+      room,
+      source: { roomId: "test", sessionId: "test-session" },
+      sender: { name: "helper", meta: `${"开发".repeat(50)} › 语音输入 · #23` },
+    });
+    expect(JSON.stringify(reply)).toContain("… › 语音输入");
+    const emoji = cardTitle({ ...question, room: `${"🌏".repeat(32)} › 语音输入` });
+    expect(emoji).toBe(`${"🌏".repeat(19)}… › 语音输入｜helper 想问你`);
   });
 
   it("合并推送每条一节，没有正文时也不会发出空卡片", () => {
@@ -255,6 +276,50 @@ describe("飞书卡片", () => {
     const done = renderFeishuCard({ ...rich, resolved: { text: "已处理", ok: true } }) as any;
     expect(JSON.stringify(done)).not.toContain("等你处理");
     expect(redactRichForGroup(rich).pending).toBeUndefined();
+  });
+
+  it("私聊选择卡末尾并排放会话名和新建按钮，群聊和处理完的卡片没有表单", () => {
+    const rich: ImRich = {
+      title: "切换会话",
+      tone: "reply",
+      picker: true,
+      actions: [{ label: "主对话", value: { do: "session", session: "main" } }],
+      more: {
+        placeholder: "更多会话",
+        actions: [{ label: "语音输入", value: { do: "session", session: "voice" } }],
+      },
+      sessionForm: { roomId: "build" },
+      summary: "切换会话",
+    };
+    for (const locale of ["zh-CN", "en"] as const) {
+      const card = renderFeishuCard({ ...rich, locale }) as any;
+      expect(card.body.elements.at(-2).tag).toBe("select_static");
+      const form = card.body.elements.at(-1);
+      expect(form).toMatchObject({ tag: "form", name: "session_form" });
+      expect(form.elements[0].columns.map((column: any) => column.elements[0])).toMatchObject([
+        {
+          tag: "input",
+          name: "session_title",
+          max_length: 80,
+          placeholder: { content: locale === "zh-CN" ? "输入子会话名称" : "Enter a session name" },
+        },
+        {
+          tag: "button",
+          name: "session_submit",
+          form_action_type: "submit",
+          text: { content: locale === "zh-CN" ? "新建子会话" : "New session" },
+        },
+      ]);
+      expect(JSON.stringify(form)).not.toContain("build");
+      fits(card);
+    }
+    for (const inactive of [
+      redactRichForGroup(rich),
+      { ...rich, resolved: { text: "已切换", ok: true } },
+      { ...rich, moved: { text: "已移动" } },
+    ]) {
+      expect(JSON.stringify(renderFeishuCard(inactive))).not.toContain("session_form");
+    }
   });
 
   it("单选：每个选项一行可点的描边框，另有「其它」输入框和提交并排", () => {
