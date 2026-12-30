@@ -524,6 +524,7 @@ function makeListProps(
       invocationsByMessage: undefined,
       visibleLimit: 25,
       setVisibleLimit: vi.fn(),
+      heldWindow: vi.fn(),
       holdWindow: vi.fn(),
       releaseWindow: vi.fn(),
       loadNewer: undefined,

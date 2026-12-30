@@ -13,6 +13,10 @@ export type RoomScrollPosition = {
   nearBottom: boolean;
   visibleLimit: number;
   reading?: ReadingWindow | undefined;
+  /** 离开时挂着的是从哪条到哪条（seq） */
+  mounted?: { from: number; to: number } | undefined;
+  /** 从屏幕顶上露出来的第一条起，各离列表顶部多远：回来时停在其中还在的第一条上 */
+  rows?: readonly { id: string; offset: number }[];
 };
 
 export class RoomCache<Value> {

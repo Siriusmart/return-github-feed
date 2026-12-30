@@ -15,22 +15,21 @@ import { RoomCache, type RoomScrollPosition } from "./room-cache";
 import {
   addHistoryPages,
   addSnapshot,
-  dropUnusedRuns,
   gapKey,
   isLoadedAt,
   NO_GAPS,
-  oldMessageCount,
+  trimHistory,
   withMessages,
   type HistoryCheck,
   type HistoryPage,
   type LoadedHistory,
-  type Place,
+  type UsedRange,
 } from "./history-gap";
 import { MessageChanges } from "./message-changes";
 import { mergeMessages } from "./timeline";
 
-/** 跳转取回的旧段一共留多少条。再多就去掉用不着的，再看时重新取 */
-const OLD_MESSAGES_LIMIT = 3000;
+/** 一共载入多少条。再多就只留用得着的，再看时重新取 */
+const LOADED_LIMIT = 3000;
 
 type CachedRoom = LoadedHistory & {
   participants: Participant[];
@@ -53,14 +52,14 @@ function cacheKey(sourceId: string, roomId: string) {
 
 /** 对话界面告诉数据层：哪些旧消息还在用，以及怎么停在正在看的地方 */
 export type RoomView = {
-  /** 屏幕上、选中要分享的、打开着详情的这些消息所在的位置 */
-  inUse: () => Place[];
+  /** 屏幕上的、选中要分享的、打开着详情的、草稿要回答的、别的会话里看到一半的，要紧的在前 */
+  inUse: () => UsedRange[];
   /** 后面要多出一处断档：不在最新那头的话，先停在正在看的这一段 */
   holdPlace: () => void;
 };
 
 type RoomMessages = LoadedHistory & {
-  /** 这次重连后要向服务器取的几段（见 useHistoryCheck）。换回有缓存的房间、快照还没到时是 undefined */
+  /** 这次重连后要向服务器取的几段（见 useHistoryCheck）。断线了、换回有缓存的房间，快照还没到时是 undefined */
   checks?: readonly HistoryCheck[] | undefined;
   /** 各会话里跳转、翻页取回来的消息最新到哪条：它们不是新来的消息，不算「N 条新消息」 */
   historyThrough: ReadonlyMap<string, number>;
@@ -154,11 +153,15 @@ export function useRoomData({
         ...page,
         messages: changes.apply(page.messages, since),
       }));
-      const inUse = [...(viewRef.current?.inUse() ?? []), ...current.flatMap((p) => p.messages)];
+      const inUse = viewRef.current && [
+        ...viewRef.current.inUse(),
+        ...current.flatMap(({ messages: rows }) =>
+          rows.map(({ seq, sessionId }) => ({ sessionId, from: seq, to: seq })),
+        ),
+      ];
       setHistory((history) => {
         let next = addHistoryPages(history, current, live);
-        if (viewRef.current && oldMessageCount(next) > OLD_MESSAGES_LIMIT)
-          next = dropUnusedRuns(next, inUse);
+        if (inUse && next.messages.length > LOADED_LIMIT) next = trimHistory(next, inUse);
         const through = new Map(history.historyThrough);
         for (const { sessionId, messages } of fresh ? [] : current) {
           const key = gapKey(sessionId);
@@ -176,7 +179,15 @@ export function useRoomData({
     },
     [changes],
   );
-  /** 收到房间快照：断线前载入的还要逐段核对，用不着的旧段去掉（见 addSnapshot）。through 是断线前收到了哪条 */
+  /** 断线了：从这时起撤回、清理都收不到，已载入的要等连上、收到快照后再核对 */
+  const markDisconnected = useCallback(
+    () =>
+      setHistory((current) =>
+        current.checks === undefined ? current : { ...current, checks: undefined },
+      ),
+    [],
+  );
+  /** 收到房间快照：断线前载入的还要逐段核对，用不着的旧消息去掉（见 addSnapshot）。through 是断线前收到了哪条 */
   const applySnapshot = useCallback(
     (
       snapshot: { messages: ChatMessage[]; firstSeq?: number | undefined },
@@ -485,6 +496,7 @@ export function useRoomData({
     viewRef,
     setMessages,
     addHistory,
+    markDisconnected,
     applySnapshot,
     dropSessions,
     sessionRemoved: (id: string) => removedSessions.current.has(id),

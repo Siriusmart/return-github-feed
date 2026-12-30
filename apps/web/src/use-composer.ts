@@ -36,6 +36,14 @@ function answerTargetKey(username: string, room: string) {
   return `superhive.answer-target.${username.toLocaleLowerCase()}.${room}`;
 }
 
+/** 存着的草稿里，各是要回答哪条提问 */
+function storedAnswerTargets(username: string): (string | null)[] {
+  const prefix = answerTargetKey(username, "");
+  return Object.keys(localStorage)
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => localStorage.getItem(key));
+}
+
 /**
  * 输入框：草稿（按房间自动保存）、@ 成员补全、方向键翻历史、附件队列、回答提问，以及发送。
  * 界面在 Composer 组件里
@@ -409,6 +417,16 @@ export function useComposer({
     });
   }
 
+  /** 各会话没发出去的回答（草稿、发送失败的）是回哪几条提问：原消息要留着，切回去才能接着发 */
+  function answerTargets(): Set<string | null | undefined> {
+    return new Set([
+      answerId,
+      ...[...references.current.values()].map((saved) => saved.answerId),
+      ...storedAnswerTargets(username),
+      ...(pending?.visible.map((item) => item.answering?.id) ?? []),
+    ]);
+  }
+
   function answerQuestion(question: ChatMessage) {
     setAnswerId(question.id);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
@@ -580,6 +598,7 @@ export function useComposer({
     failedAnswer: pending?.visible.find(
       (item) => item.state === "failed" && item.answering && item.payload.sessionId === sessionId,
     ),
+    answerTargets,
     cancelAnswer: () => {
       setAnswerId(undefined);
       textareaRef.current?.focus({ preventScroll: true });

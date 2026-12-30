@@ -5,6 +5,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@superhive/protocol";
 import { useShareSelection } from "./share-bar";
+import type { RoomScrollPosition } from "./room-cache";
 import { useMessageScroll } from "./use-message-scroll";
 
 let resize: ResizeObserverCallback;
@@ -69,6 +70,85 @@ describe("正在看跳转去的旧消息", () => {
     expect(result.current.pendingNewMessages).toBe(0);
     show([...filled, message(104)], 103);
     expect(result.current.pendingNewMessages).toBe(1);
+  });
+
+  it("断线漏掉的分几批补上：后补的在前面也算新消息，去掉过的、补过的不重复算；看过就重新数", () => {
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => message(from + index));
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: { messages: range(501, 540), username: "rd", timeline: [] } as Props,
+    });
+    const show = (messages: ChatMessage[]) => {
+      rerender({ messages, username: "rd", timeline: [] });
+      return result.current.pendingNewMessages;
+    };
+    act(() => result.current.releaseBottomPin());
+    expect(show([...range(501, 540), ...range(611, 710)])).toBe(100);
+    expect(show(range(501, 710))).toBe(170);
+    // 又重连了一次，前面的没留着
+    expect(show(range(640, 711))).toBe(171);
+    expect(show(range(541, 711))).toBe(171);
+    act(() => result.current.setPendingNewMessages(0));
+    expect(show(range(541, 712))).toBe(1);
+  });
+
+  it("切回来时停在离开时屏幕上的那条；它被清理了就停在后面还在的第一条，都没了从最新的看起", () => {
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: { messages: [], username: "rd", timeline: [] } as Props,
+    });
+    const box = { scrollHeight: 4000, clientHeight: 400, scrollTop: 0 };
+    const list = document.createElement("div");
+    const content = document.createElement("div");
+    list.append(content);
+    document.body.append(list);
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => box.scrollHeight },
+      clientHeight: { get: () => box.clientHeight },
+      scrollTop: { get: () => box.scrollTop },
+    });
+    list.scrollTo = (({ top }: ScrollToOptions) => {
+      box.scrollTop = top!;
+    }) as typeof list.scrollTo;
+    /** 每条 100px 高，从 first 开始往下排 */
+    const mount = (first: number, last: number) =>
+      content.replaceChildren(
+        ...Array.from({ length: last - first + 1 }, (_, index) => {
+          const row = document.createElement("div");
+          row.setAttribute("data-message-id", String(first + index));
+          row.getBoundingClientRect = () => new DOMRect(0, index * 100 - box.scrollTop, 300, 100);
+          return row;
+        }),
+      );
+    Object.assign(result.current.messageListRef, { current: list });
+    Object.assign(result.current.messageScrollContentRef, { current: content });
+    act(() => result.current.setScrollContentElement(content));
+    const back = (first: number, last: number, position: RoomScrollPosition) => {
+      act(() => result.current.restoreRoomScroll(position));
+      mount(first, last);
+      const rows = Array.from({ length: last - first + 1 }, (_, index) => message(first + index));
+      rerender({ messages: rows, username: "rd", timeline: [] });
+      return result.current.rowsInView()[0];
+    };
+    mount(182, 251);
+    box.scrollTop = 1330;
+    const rows = result.current.rowsInView();
+    expect(rows[0]).toEqual({ id: "195", offset: -30 });
+    const position = {
+      scrollTop: 1330,
+      nearBottom: false,
+      visibleLimit: 25,
+      mounted: { from: 182, to: 251 },
+      rows,
+    };
+    expect(back(182, 251, position)).toEqual({ id: "195", offset: -30 });
+    expect(back(190, 251, position)).toEqual({ id: "195", offset: -30 });
+    // 195、196 清理掉了，197 还在它原来的地方
+    expect(back(197, 251, position)).toEqual({ id: "197", offset: 170 });
+    expect(result.current.nearBottomRef.current).toBe(false);
+    back(900, 940, position);
+    expect(box.scrollTop).toBe(4000);
+    expect(result.current.nearBottomRef.current).toBe(true);
+    list.remove();
   });
 
   it("停在这一段的末尾、没有滚动事件时也接着往下取，离末尾还远就不取", () => {

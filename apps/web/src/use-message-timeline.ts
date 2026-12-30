@@ -229,18 +229,22 @@ export function useMessageWindow({
     () => buildTimeline(topicMessages.slice(hiddenCount, end)),
     [topicMessages, hiddenCount, end],
   );
-  /** detached：这一段后面要多出一处断档，和跳转到旧消息时一样看待 */
-  function holdWindow(detached = false) {
+  /** 从现在的首行固定住。detached：这一段后面可能多出一处断档，和跳转到旧消息时一样看待 */
+  function heldWindow(detached = false): ReadingWindow | undefined {
     const first = timeline[0]?.message;
-    if (!first || first.seq === readingStart?.seq) return;
+    if (!first || first.seq === readingStart?.seq) return readingStart;
     // 跳转后往上翻过、又展开了过程：换成从现在的首行固定，仍记着是跳转来的
     const restore = readingStart?.restore ?? (detached ? visibleLimit : undefined);
-    setReadingStart({
+    return {
       seq: first.seq,
       limit: visibleLimit,
       size: timeline.length + EARLIER_PAGE_SIZE,
       ...(restore !== undefined && { restore }),
-    });
+    };
+  }
+  function holdWindow(detached = false) {
+    const held = heldWindow(detached);
+    if (held !== readingStart) setReadingStart(held);
   }
 
   /**
@@ -293,6 +297,7 @@ export function useMessageWindow({
     extendWindow,
     visibleLimit,
     setVisibleLimit,
+    heldWindow,
     holdWindow,
     releaseWindow,
     loadNewer: end < topicMessages.length ? extendWindow : undefined,

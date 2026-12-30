@@ -36,9 +36,12 @@ export function useShareSelection({
   studioScope,
   onStudioEnter,
   unchecked = [],
+  synced = true,
 }: {
   /** 重连后还没和服务器核对过的几段：里面可能有断线期间撤回、清理掉的，核对完才能导出 */
   unchecked?: readonly UncheckedRange[] | undefined;
+  /** 断线了，或刚换回这个房间、还没连上：撤回和清理都还不知道，也不能导出 */
+  synced?: boolean;
   studioScope?: string | undefined;
   /** 工作室进入分享时取消未完成的旧定位并关闭消息详情，避免详情晚到后叠在分享上。 */
   onStudioEnter?: (() => void) | undefined;
@@ -60,9 +63,10 @@ export function useShareSelection({
     [messages, selectedMessageIds],
   );
   const checking = useMemo(
-    () => selectedMessages.some((message) => isUnchecked(unchecked, message)),
-    [selectedMessages, unchecked],
+    () => synced && selectedMessages.some((message) => isUnchecked(unchecked, message)),
+    [selectedMessages, unchecked, synced],
   );
+  const offline = !synced && selectedMessages.length > 0;
 
   function setShareMode(next: boolean) {
     if (next === shareMode) return;
@@ -165,6 +169,7 @@ export function useShareSelection({
     shareCardRef,
     selectedMessages,
     checking,
+    offline,
     toggleMessageSelected,
     toggleSelectAllMessages,
     exitShareMode,
@@ -199,14 +204,19 @@ export function ShareBar({
     shareCardRef,
     selectedMessages,
     checking,
+    offline,
     toggleSelectAllMessages,
     exitShareMode,
     copyShareMarkdown,
     downloadShareMarkdown,
     exportShareImage,
   } = share;
-  const disabled = selectedMessages.length === 0 || shareBusy || checking;
-  const status = checking ? t("正在核对，核对完才能导出") : shareFeedback;
+  const disabled = selectedMessages.length === 0 || shareBusy || checking || offline;
+  const status = offline
+    ? t("连上并核对后才能导出")
+    : checking
+      ? t("正在核对，核对完才能导出")
+      : shareFeedback;
   return (
     <>
       {shareMode && (
@@ -359,7 +369,7 @@ function StudioSharePicker(props: Parameters<typeof ShareBar>[0]) {
     const active = document.activeElement;
     if (active === document.body || (active?.matches(":disabled") && panel?.contains(active)))
       panel?.focus({ preventScroll: true });
-  }, [rows, query, share.shareBusy, share.checking, share.selectedMessages]);
+  }, [rows, query, share.shareBusy, share.checking, share.offline, share.selectedMessages]);
   return createPortal(
     <AppDialog
       size="md"

@@ -43,7 +43,7 @@ import { type JumpDialog, useMessageJump, useMessageWindow } from "./use-message
 import { buildProgress, type ProgressPage } from "./progress";
 import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
-import { gapKey, isLoadedAt, recentMessages } from "./history-gap";
+import { gapKey, recentMessages, type UsedRange } from "./history-gap";
 import {
   PluginSidePanel,
   pluginLayout,
@@ -510,6 +510,7 @@ export function useRoomWorkspace({
     currentRoomName,
     captureShareScroll: scroll.captureShareScroll,
     unchecked: room.unchecked,
+    synced: room.checks !== undefined,
     studioScope: roomViewOpen ? sessionReadKey(sourceRoomKey, sessionId) : undefined,
     onStudioEnter: () => closeStudioMessageRef.current?.(),
   });
@@ -533,7 +534,7 @@ export function useRoomWorkspace({
     captureScrollAnchor: scroll.captureScrollAnchor,
   });
   loadNewerRef.current = () => {
-    // 换回有缓存的房间，快照到了再接着取：在那之前取的还得重取一遍
+    // 断线了、换回有缓存的房间，快照到了再接着取：在那之前取的还得重取一遍
     if (room.checks && earlierMessages.newer?.status === "idle") earlierMessages.newer.load();
   };
 
@@ -683,18 +684,29 @@ export function useRoomWorkspace({
     },
     [setComposerDraft, composerTextareaRef],
   );
-  const enteredCached = useRef(false);
   const positions = useRef(
     new RoomCache<RoomScrollPosition & { roomKey: string; sessionId: string | undefined }>(32),
   );
+  const mounted = timeline.length
+    ? { from: timeline[0]!.message.seq, to: timeline.at(-1)!.message.seq }
+    : undefined;
+  const currentPosition = (): RoomScrollPosition => {
+    const nearBottom = nearBottomRef.current;
+    return {
+      scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
+      nearBottom,
+      visibleLimit,
+      // 往上翻着时固定住眼前这一段：离开期间来了新消息、断线漏了一段，回来看到的还是它
+      reading: nearBottom ? messageWindow.reading : messageWindow.heldWindow(true),
+      mounted,
+      rows: scroll.rowsInView(),
+    };
+  };
   const rememberScroll = () =>
     positions.current.set(sessionReadKey(sourceRoomKey, sessionId), {
+      ...currentPosition(),
       roomKey: sourceRoomKey,
       sessionId,
-      scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
-      nearBottom: nearBottomRef.current,
-      visibleLimit,
-      reading: messageWindow.reading,
     });
   function switchSession(id?: string, nextRoom = currentRoomId) {
     beginNavigation(nextRoom);
@@ -703,15 +715,7 @@ export function useRoomWorkspace({
   function selectSession(id?: string, nextRoom = currentRoomId) {
     if (!sessionNav || (id === sessionId && nextRoom === currentRoomId)) return;
     if (nextRoom === currentRoomId) rememberScroll();
-    const position = positions.current.get(sessionReadKey(nextRoom, id));
-    // 当时在看的旧消息已经不在了（刚换到别的房间时，看它的缓存还在不在），从最新的看起
-    const saved =
-      position?.reading &&
-      !(nextRoom === currentRoomId
-        ? isLoadedAt(room, { seq: position.reading.seq, sessionId: id })
-        : enteredCached.current)
-        ? undefined
-        : position;
+    const saved = positions.current.get(sessionReadKey(nextRoom, id));
     scroll.restoreRoomScroll(saved);
     messageWindow.restoreReading(saved?.reading);
     setVisibleLimit(saved?.visibleLimit ?? 25);
@@ -769,16 +773,31 @@ export function useRoomWorkspace({
   closeStudioMessageRef.current = jump.closeStudioMessage;
   room.viewRef.current = {
     inUse: () => {
-      const ids = new Set<string | undefined>(share.selectedMessageIds)
-        .add(jump.studioMessage?.id)
-        .add(jump.pendingLocateId)
-        .add(jump.pendingJumpId)
-        .add(composer.answering?.id)
-        .add(timeline[0]?.message.id);
-      const saved = [...positions.current.values()].flatMap(({ roomKey, sessionId, reading }) =>
-        roomKey === sourceRoomKey && reading ? [{ seq: reading.seq, sessionId }] : [],
-      );
-      return [...room.messages.filter((message) => ids.has(message.id)), ...saved];
+      const placesOf = (ids: ReadonlySet<string | null | undefined>): UsedRange[] =>
+        room.messages
+          .filter((message) => ids.has(message.id))
+          .map(({ seq, sessionId }) => ({ sessionId, from: seq, to: seq }));
+      const height = scroll.messageListRef.current?.clientHeight ?? 0;
+      const onScreen = scroll.rowsInView().filter(({ offset }) => offset < height);
+      return [
+        ...placesOf(new Set(onScreen.map(({ id }) => id))),
+        ...placesOf(
+          new Set<string | undefined>(share.selectedMessageIds)
+            .add(jump.studioMessage?.id)
+            .add(jump.pendingLocateId)
+            .add(jump.pendingJumpId),
+        ),
+        ...(mounted ? [{ sessionId, ...mounted }] : []),
+        ...placesOf(composer.answerTargets()),
+        ...[...positions.current.values()].flatMap((position) =>
+          position.roomKey === sourceRoomKey &&
+          position.sessionId !== sessionId &&
+          !position.nearBottom &&
+          position.mounted
+            ? [{ sessionId: position.sessionId, ...position.mounted }]
+            : [],
+        ),
+      ];
     },
     holdPlace: () => {
       if (!nearBottomRef.current) messageWindow.holdWindow(true);
@@ -1062,20 +1081,8 @@ export function useRoomWorkspace({
         rememberScroll();
         sessionNav.select(undefined);
       }
-      const cachedScroll = room.activateRoom(
-        roomId,
-        {
-          scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
-          nearBottom: nearBottomRef.current,
-          visibleLimit,
-          reading: messageWindow.reading,
-        },
-        nextSourceId,
-      );
-      enteredCached.current = Boolean(cachedScroll);
-      const savedScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
-      // 房间的缓存已经腾掉时，当时在看的旧消息也不在了，从最新的看起
-      const mainScroll = savedScroll?.reading && !cachedScroll ? undefined : savedScroll;
+      const cachedScroll = room.activateRoom(roomId, currentPosition(), nextSourceId);
+      const mainScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
       scroll.restoreRoomScroll(mainScroll);
       messageWindow.restoreReading(mainScroll?.reading);
       setProgressPage("summary");
@@ -1090,6 +1097,7 @@ export function useRoomWorkspace({
       room.activateRoom,
       enteringRoom,
       scroll.restoreRoomScroll,
+      timeline,
       messageWindow.reading,
       messageWindow.restoreReading,
       visibleLimit,

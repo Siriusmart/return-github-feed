@@ -975,7 +975,7 @@ describe("single connection room navigation", () => {
 
     it("只核对还在用的旧段，其余的去掉；旧段攒得太多时也只留还在用的", async () => {
       const { room, seqs, reconnect, queries } = offline();
-      room().viewRef.current = { inUse: () => [{ seq: 420 }], holdPlace: noOp };
+      room().viewRef.current = { inUse: () => [{ from: 420, to: 420 }], holdPlace: noOp };
       await reconnect();
       expect(seqs()[0]).toBe(401);
       expect(room().gaps.get("main")).toEqual([450]);
@@ -985,20 +985,78 @@ describe("single connection room navigation", () => {
     it("跳过的地方太多时，只留还在用的、刚取到的和最近的", () => {
       const { result } = start(["room.switch"], [message("general", 90_000)]);
       const room = () => result.current.room;
-      room().viewRef.current = { inUse: () => [{ seq: 5010 }], holdPlace: noOp };
+      room().viewRef.current = { inUse: () => [{ from: 5010, to: 5010 }], holdPlace: noOp };
       const jumpTo = (from: number) =>
         act(() => {
           const to = from + 99;
           const page = { sessionId: undefined, messages: range(from, to), from, to };
           room().addHistory([page], room().changes.mark());
         });
-      const starts = Array.from({ length: 30 }, (_, index) => (index + 1) * 1000);
+      const starts = Array.from({ length: 29 }, (_, index) => (index + 1) * 1000);
       starts.forEach(jumpTo);
-      expect(room().messages).toHaveLength(3001);
+      expect(room().messages).toHaveLength(2901);
       jumpTo(40_000);
-      expect(room().gaps.get("main")).toEqual([5099, 40_099]);
-      expect(room().messages).toHaveLength(201);
+      // 在看的只留附近：上面到这一段的头，下面 50 条
+      expect(room().gaps.get("main")).toEqual([5060, 40_099]);
+      expect(room().messages).toHaveLength(162);
       expect(room().messages.at(-1)?.seq).toBe(90_000);
+    });
+
+    it("跳过的地方连成几千条的一段时，也只留还在用的，重连只核对这些", async () => {
+      const { result, socket } = start(["room.switch"], range(8901, 9000));
+      const room = () => result.current.room;
+      room().viewRef.current = { inUse: () => [{ from: 5900, to: 5969 }], holdPlace: noOp };
+      for (let from = 151; from <= 6001; from += 150) {
+        const to = from + 149;
+        const page = { sessionId: undefined, messages: range(from, to), from, to };
+        act(() => void room().addHistory([page], room().changes.mark()));
+      }
+      expect(room().messages.length).toBeLessThanOrEqual(3000);
+      const queries: string[] = [];
+      vi.mocked(fetch).mockImplementation(async (input) => {
+        const query = new URL(String(input), "http://hive.test").searchParams;
+        const [after, limit] = [Number(query.get("afterSeq")), Number(query.get("limit"))];
+        queries.push(`${after}/${limit}`);
+        const messages = range(after + 1, Math.min(after + limit, 9000));
+        return new Response(JSON.stringify({ messages, latestSeq: 9000 }));
+      });
+      await act(async () => socket.receive(snapshot("general", range(8901, 9000))));
+      expect(queries).toEqual(["9000/500", "5879/141"]);
+      expect(room().messages.map((item) => item.seq)).toEqual(
+        [...range(5880, 6019), ...range(8901, 9000)].map((item) => item.seq),
+      );
+      expect(room().gaps.get("main")).toEqual([6019]);
+    });
+
+    it("两段都没取到时，先恢复的那段不收起提示，都取到了才收起；人关掉的不再弹出来", async () => {
+      const { result, room, reconnect, failing, queries } = offline();
+      failing.add("200").add("400");
+      await reconnect();
+      expect(result.current.error).toContain("503");
+      failing.delete("400");
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(room().unchecked).toEqual([{ key: "main", from: 201, to: 250 }]);
+      expect(result.current.error).toContain("503");
+      failing.clear();
+      await act(() => vi.advanceTimersByTimeAsync(4000));
+      expect(room().unchecked).toEqual([]);
+      expect(result.current.error).toBeUndefined();
+      expect(queries.filter((query) => query === "200/51")).toHaveLength(3);
+    });
+
+    it("一断线就算没核对过，正在取的停下；连上、收到快照后才重新核对", async () => {
+      const { room, reconnect, queries, failing, socket } = offline();
+      failing.add("200");
+      await reconnect();
+      expect(room().checks).toBeDefined();
+      queries.length = 0;
+      act(() => socket.close());
+      expect(room().checks).toBeUndefined();
+      // 重连已经连上，还没收到快照
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(FakeSocket.instances).toHaveLength(2);
+      expect(room().checks).toBeUndefined();
+      expect(queries).toEqual([]);
     });
   });
 

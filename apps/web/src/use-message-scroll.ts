@@ -120,6 +120,8 @@ export function useMessageScroll({
   // 主动展开内容后，即使只上翻了几行，也要等实际回到底部再恢复自动跟随。
   const pinReleasedRef = useRef(false);
   const messageCountRef = useRef(0);
+  /** 不在底部时从哪条往后算新消息，已经数过哪些。断线期间漏掉的分几批补上，后补的在前面，也要数 */
+  const newSinceRef = useRef<{ seq: number; ids: Set<string> } | undefined>(undefined);
   /** 上次看到的最后一条：只有末尾来了新消息才贴底、计新消息；往上插入更早的不算 */
   const lastSeqRef = useRef<number | undefined>(undefined);
   const roomScrollRestoreRef = useRef<RoomScrollPosition | undefined>(undefined);
@@ -138,6 +140,7 @@ export function useMessageScroll({
       roomScrollRestoreRef.current = position;
       shareOriginRef.current = null;
       messageCountRef.current = 0;
+      newSinceRef.current = undefined;
       nearBottomRef.current = position?.nearBottom ?? true;
       pinReleasedRef.current = false;
       releaseWindow?.();
@@ -169,30 +172,45 @@ export function useMessageScroll({
 
   // 正在看的那行上面或下面有几条被清理掉：停在眼前还在的第一行上，不跟着挪。
   // 渲染时页面还是旧的，先量好这一行的位置，换上新的以后按它恢复（Safari 不会自己做滚动锚定）。
+  // 切去别的会话再回来也一样，只是那时按离开时记下的位置恢复。
   const mountedRef = useRef(timeline);
-  const heldRow = useMemo(() => {
+  const rowsInView = useCallback(() => {
     const list = messageListRef.current;
-    const content = messageScrollContentRef.current;
-    if (!list || !content || nearBottomRef.current) return;
+    const rows: { id: string; offset: number }[] = [];
+    if (!list) return rows;
+    const { top } = list.getBoundingClientRect();
+    for (const row of messageScrollContentRef.current?.children ?? []) {
+      const id = row.getAttribute("data-message-id");
+      const box = row.getBoundingClientRect();
+      if (id && box.bottom > top) rows.push({ id, offset: box.top - top });
+    }
+    return rows;
+  }, []);
+  const holdRow = useCallback((rows: RoomScrollPosition["rows"] = []) => {
+    const list = messageListRef.current;
+    if (!list || typeof list.scrollTo !== "function") return;
+    const mounted = new Map(
+      Array.from(messageScrollContentRef.current?.children ?? [], (row) => [
+        row.getAttribute("data-message-id"),
+        row,
+      ]),
+    );
+    const held = rows.find(({ id }) => mounted.has(id));
+    if (!held) return;
+    const { top } = list.getBoundingClientRect();
+    const delta = mounted.get(held.id)!.getBoundingClientRect().top - top - held.offset;
+    if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
+  }, []);
+  const heldRows = useMemo(() => {
+    if (nearBottomRef.current) return;
     const ids = new Set(timeline.map(({ message }) => message.id));
     if (mountedRef.current.every(({ message }) => ids.has(message.id))) return;
-    const { top } = list.getBoundingClientRect();
-    for (const row of content.children) {
-      if (!ids.has(row.getAttribute("data-message-id") ?? "")) continue;
-      const box = row.getBoundingClientRect();
-      if (box.bottom > top) return { row, offset: box.top - top };
-    }
-    return;
-  }, [timeline]);
+    return rowsInView();
+  }, [timeline, rowsInView]);
   useLayoutEffect(() => {
     mountedRef.current = timeline;
-    const list = messageListRef.current;
-    if (!heldRow?.row.isConnected || !list || typeof list.scrollTo !== "function") return;
-    if (nearBottomRef.current || roomScrollRestoreRef.current) return;
-    const { top } = list.getBoundingClientRect();
-    const delta = heldRow.row.getBoundingClientRect().top - top - heldRow.offset;
-    if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
-  }, [timeline, heldRow]);
+    if (heldRows && !nearBottomRef.current && !roomScrollRestoreRef.current) holdRow(heldRows);
+  }, [timeline, heldRows, holdRow]);
 
   // 从跳转去的旧消息回到最新，列表换成了另一段内容。等它挂上后、绘制前直接落底，不从旧位置滚过去。
   const settleAtBottomRef = useRef(false);
@@ -276,25 +294,35 @@ export function useMessageScroll({
     const restored = roomScrollRestoreRef.current;
     if (restored) {
       const list = messageListRef.current;
-      if (!list || !scrollContentElement?.isConnected) return;
+      if (!list || !scrollContentElement?.isConnected || !messages.length) return;
       roomScrollRestoreRef.current = undefined;
+      const { mounted } = restored;
+      if (mounted && !messages.some(({ seq }) => mounted.from <= seq && seq <= mounted.to)) {
+        // 当时看的那一段都不在了，从最新的看起
+        returnToLatest();
+        return;
+      }
       list.scrollTo({
         top: restored.nearBottom ? list.scrollHeight : restored.scrollTop,
         behavior: "instant",
       });
+      if (!restored.nearBottom) holdRow(restored.rows);
       setShowJumpToBottom(list.scrollHeight - list.scrollTop - list.clientHeight > 320);
       return;
     }
     const last = messages.at(-1);
     if (!last) return;
+    // 「N 条新消息」点掉了、或者看到了底：下次重新数
+    if (!pendingNewMessages && newSinceRef.current?.ids.size) newSinceRef.current = undefined;
     // 末尾没变（往上加载了更早的、跳转补拉了旧消息、某条被撤回）：不贴底、不算新消息。
     // 不然往上翻时最后一条是自己发的，加载一页就会被拉回底部，或冒出「↓ 100 条新消息」
     // 会话最近的一页可能晚于跳转去的旧消息才补上，补的也不是新来的
     const known =
       previousLastSeq === undefined ? undefined : Math.max(previousLastSeq, historyThrough);
-    if (previousCount !== 0 && known !== undefined && last.seq <= known) return;
+    const arrived = previousCount === 0 || known === undefined || last.seq > known;
     const own = last.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
-    if (nearBottomRef.current || own) {
+    if (arrived && (nearBottomRef.current || own)) {
+      newSinceRef.current = undefined;
       setPendingNewMessages(0);
       if (loadNewer) {
         returnToLatest();
@@ -305,15 +333,17 @@ export function useMessageScroll({
       // 不从顶部播动画——那段动画正好落在启动渲染高峰里，任何长任务都会让它冻住再跳。
       // 随后 Markdown 替换占位导致的高度变化由下方 ResizeObserver 继续贴底
       scrollToBottom(previousCount !== 0);
-    } else if (messages.length > previousCount) {
-      // 系统提示（改名、自动设主 Agent……）不算新消息，不出「↓ N 条新消息」；
-      // 按 seq 数末尾新来的，同一批里顺带插到前面的更早消息不算
-      const fresh = messages.filter(
-        (message) => (known === undefined || message.seq > known) && countsAsNewMessage(message),
-      ).length;
-      if (fresh > 0) setPendingNewMessages((current) => current + fresh);
+      return;
     }
-    return undefined;
+    // 系统提示（改名、自动设主 Agent……）不算新消息，不出「↓ N 条新消息」；
+    // 按 seq 数末尾新来的，同一批里顺带插到前面的更早消息不算
+    if (arrived) newSinceRef.current ??= { seq: known ?? 0, ids: new Set() };
+    const since = newSinceRef.current;
+    if (!since) return;
+    const seen = Math.max(since.seq, historyThrough);
+    for (const message of messages)
+      if (message.seq > seen && countsAsNewMessage(message)) since.ids.add(message.id);
+    setPendingNewMessages(since.ids.size);
   }, [messages, username, scrollToBottom, scrollContentElement, releaseWindow, returnToLatest]);
 
   const handleMessageListScroll = useCallback(() => {
@@ -498,6 +528,7 @@ export function useMessageScroll({
     nearBottomRef,
     messageCountRef,
     captureScrollAnchor,
+    rowsInView,
     captureShareScroll,
     scrollToBottom,
     handleMessageListScroll,

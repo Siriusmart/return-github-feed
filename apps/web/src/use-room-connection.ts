@@ -170,6 +170,7 @@ export function useRoomConnection({
     changes,
     setMessages,
     applySnapshot,
+    markDisconnected,
     viewRef,
     resetMessages,
     clearAttachments,
@@ -267,6 +268,7 @@ export function useRoomConnection({
 
     const connect = () => {
       if (cancelled) return;
+      markDisconnected();
       setConnectionState("connecting");
       setLoadingPhase("joining");
       const socket = new WebSocket(
@@ -836,7 +838,9 @@ export function useRoomConnection({
       });
       socket.addEventListener("close", (closeEvent) => {
         clearTimeout(snapshotTimer);
-        if (cancelled || !reconnectAllowed) return;
+        if (cancelled) return;
+        markDisconnected();
+        if (!reconnectAllowed) return;
         callbacksRef.current.onAttachmentSpace?.(undefined);
         pluginChannel(socketRef).disconnect();
         reconnectPlugins = true;

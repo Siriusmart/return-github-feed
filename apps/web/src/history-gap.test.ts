@@ -4,11 +4,11 @@ import {
   addHistoryPages,
   addSnapshot,
   ALL_SESSIONS,
-  dropUnusedRuns,
   isLoadedAt,
   isUnchecked,
   loadedRun,
   recentMessages,
+  trimHistory,
   type HistoryPage,
   type LoadedHistory,
 } from "./history-gap";
@@ -136,10 +136,61 @@ describe("history gap", () => {
   });
 
   it("用不着的旧段去掉，还在用的和最近的留着", () => {
-    const kept = dropUnusedRuns(twice, [{ seq: 55 }, { seq: 25, sessionId: "a" }]);
+    const kept = trimHistory(twice, [
+      { from: 55, to: 55 },
+      { from: 25, to: 25, sessionId: "a" },
+    ]);
     expect(seqs(kept.messages)).toEqual(seqs([...range(50, 60), ...range(91, 100)]));
     expect(mainGaps(kept)).toEqual([60]);
-    expect(dropUnusedRuns(recent, [])).toBe(recent);
+    expect(trimHistory(recent, [])).toBe(recent);
+  });
+
+  it("几千条连成一段时只留用着的那几处附近，从中间裁开的地方记断档；没裁开的照旧连着", () => {
+    const long = loaded(
+      [...range(101, 900), ...range(1001, 2300), ...range(2301, 2305, "a")],
+      [["main", [900]]],
+    );
+    const keep = (...used: [number, number][]) => {
+      const kept = trimHistory(
+        long,
+        used.map(([from, to]) => ({ from, to })),
+      );
+      const runs = [...(mainGaps(kept) ?? []), 2300].map((end) => {
+        const { messages } = loadedRun(
+          kept.messages.filter((item) => !item.sessionId),
+          mainGaps(kept),
+          end,
+        );
+        return [messages[0]!.seq, messages.at(-1)!.seq, messages.length];
+      });
+      expect(kept.messages.filter((item) => item.sessionId)).toHaveLength(5);
+      return [mainGaps(kept), runs];
+    };
+    expect(keep()).toEqual([undefined, [[2201, 2300, 100]]]);
+    expect(keep([300, 310], [600, 600], [880, 890])).toEqual([
+      [360, 650, 900],
+      [
+        [280, 360, 81],
+        [580, 650, 71],
+        [860, 900, 41],
+        [2201, 2300, 100],
+      ],
+    ]);
+    // 和最近的连在一起的长段也裁；离最近的不远就还连着
+    expect(keep([1500, 1569])).toEqual([
+      [1619],
+      [
+        [1480, 1619, 140],
+        [2201, 2300, 100],
+      ],
+    ]);
+    expect(keep([2140, 2150])).toEqual([undefined, [[2120, 2300, 181]]]);
+    const cut = trimHistory(long, [{ from: 1500, to: 1569 }]);
+    expect([1479, 1480, 1619, 1620, 2200, 2201].filter((seq) => isLoadedAt(cut, { seq }))).toEqual([
+      1480, 1619, 2201,
+    ]);
+    // 裁掉的再取回来，照样能接上
+    expect(addHistoryPages(cut, [page(1620, 2200)]).gaps.size).toBe(0);
   });
 });
 
@@ -150,7 +201,7 @@ describe("重连后的快照", () => {
   it("和断线前接得上：快照那一段以快照为准，更早的逐段核对，用不着的旧段不留", () => {
     const history = loaded([...twice.messages, message(94, "a")], [["main", [30, 60]]]);
     const rows = [...range(96, 97), ...range(99, 105)];
-    const result = addSnapshot(history, { messages: rows }, 100, [{ seq: 52 }]);
+    const result = addSnapshot(history, { messages: rows }, 100, [{ from: 52, to: 52 }]);
     expect(seqs(result.history.messages)).toEqual([
       ...seqs([...range(50, 60), ...range(91, 94)]),
       94,
@@ -196,6 +247,28 @@ describe("重连后的快照", () => {
     ]);
     expect(done.gaps.size).toBe(0);
     expect(seqs(done.messages)).toEqual([90, ...seqs(range(91, 220))]);
+  });
+
+  it("一次要不完的分成几块，正在看的那块先核对；不和前后重叠，也不漏", () => {
+    const history = loaded([...range(1, 1300), ...range(1301, 1302, "a")]);
+    const result = addSnapshot(history, { messages: range(1303, 1402) }, 1302, [
+      { from: 700, to: 710 },
+      { from: 1301, to: 1301, sessionId: "a" },
+      { from: 1, to: 1300 },
+    ]);
+    expect(checksOf(result)).toEqual([
+      [ALL_SESSIONS, 1303, Infinity, undefined],
+      ["main", 500, 998, 499],
+      ["a", 1301, 1302, 2],
+      ["main", 1, 499, 499],
+      ["main", 999, 1302, 302],
+    ]);
+    const checked = addHistoryPages(result.history, [page(500, 998), page(1, 499)]);
+    expect(checked.unchecked).toEqual([
+      { key: "main", from: 999, to: 1302 },
+      { key: "a", from: 1301, to: 1302 },
+    ]);
+    expect(checked.gaps.size).toBe(0);
   });
 
   it("头一次进房间没有要核对的；没说哪些还在用就都留着；早于房间第一条的去掉", () => {

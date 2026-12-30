@@ -6742,7 +6742,7 @@ describe("App mention autocomplete", () => {
     });
     const range = (from: number, to: number) =>
       Array.from({ length: to - from + 1 }, (_, index) => from + index);
-    artifactsApi.history = range(1, 600).map((seq) => message(seq));
+    artifactsApi.history = range(1, 500).map((seq) => message(seq));
     crossRoom.searchable = [artifactsApi.history[199]!];
     act(() =>
       socket.serverEvent({
@@ -6750,14 +6750,14 @@ describe("App mention autocomplete", () => {
         self,
         participants: [self, other],
         messages: artifactsApi.history.slice(-100),
-        latestSeq: 600,
+        latestSeq: 500,
         firstSeq: 1,
       }),
     );
     const container = document.querySelector(".message-list")! as HTMLElement;
     const shadow = container.shadowRoot!;
     const list = () => within(shadow as unknown as HTMLElement);
-    await waitFor(() => expect(list().getByText("第 600 条")).toBeTruthy());
+    await waitFor(() => expect(list().getByText("第 500 条")).toBeTruthy());
     const seqs = () =>
       [...shadow.querySelectorAll("[data-message-id]")].map((element) =>
         Number(element.getAttribute("data-message-id")!.slice(-12)),
@@ -6801,7 +6801,7 @@ describe("App mention autocomplete", () => {
       await waitFor(() => expect(list().getByText("第 200 条 旧方案")).toBeTruthy());
     };
 
-    // 目标离最新 400 条：只取它前后两小页，也只挂它附近几十条；直接定位，不一路滚过去
+    // 目标离最新 300 条：只取它前后两小页，也只挂它附近几十条；直接定位，不一路滚过去
     const scrolled = vi.mocked(Element.prototype.scrollIntoView);
     scrolled.mockClear();
     await jumpBack();
@@ -6811,7 +6811,7 @@ describe("App mention autocomplete", () => {
     expect(shadow.querySelector(".highlighted")?.textContent).toContain("第 200 条 旧方案");
 
     // 别人这时发了新消息：不把人拉走，也不插到这一段后面
-    const fresh = message(601, other);
+    const fresh = message(501, other);
     artifactsApi.history.push(fresh);
     scrollTo(800);
     act(() => socket.serverEvent({ type: "message.created", message: fresh }));
@@ -6852,11 +6852,9 @@ describe("App mention autocomplete", () => {
     fireEvent.click(retry);
     await waitFor(() => expect(seqs()).toEqual(range(50, 399)));
     expect(requests().slice(-2)).toEqual(["afterSeq=299&limit=100", "afterSeq=299&limit=100"]);
-    bottom();
-    await waitFor(() => expect(seqs().at(-1)).toBe(499));
     // 接上最近的消息：中间不缺、不重复，之后不再请求
     bottom();
-    await waitFor(() => expect(seqs()).toEqual(range(50, 601)));
+    await waitFor(() => expect(seqs()).toEqual(range(50, 501)));
     const connected = requests().length;
     bottom();
     expect(requests()).toHaveLength(connected);
@@ -6865,7 +6863,7 @@ describe("App mention autocomplete", () => {
     scrollTo(4000);
     await jumpBack();
     fireEvent.click(document.querySelector(".jump-to-bottom")!);
-    await waitFor(() => expect(seqs().at(-1)).toBe(601));
+    await waitFor(() => expect(seqs().at(-1)).toBe(501));
     expect(seqs()).toHaveLength(latest.length);
     expect(scrollTop).toBe(height());
   });

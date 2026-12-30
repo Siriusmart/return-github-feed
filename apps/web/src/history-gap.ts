@@ -18,6 +18,18 @@ export const ALL_SESSIONS = "all";
 /** 某个会话里的一个位置，消息本身也算 */
 export type Place = { seq: number; sessionId?: string | undefined };
 
+/** 界面上还在用的一段（含两端），只用到一条时两头相同 */
+export type UsedRange = { sessionId?: string | undefined; from: number; to: number };
+
+/** 用着的那段前后各多留几条，跳回来看得到上下文 */
+const KEEP_BEFORE = 20;
+const KEEP_AFTER = 50;
+/** 每个会话最近的留多少条，和房间快照一样多 */
+const KEEP_RECENT = 100;
+
+/** 核对时一次向服务器要多少条，也是它一次最多给的 */
+export const CHECK_PAGE_LIMIT = 500;
+
 /** 断线前载入、重连后还没和服务器核对过的一段（含两端）：里面可能有断线期间撤回、清理掉的 */
 export type UncheckedRange = { key: string; from: number; to: number };
 
@@ -107,18 +119,60 @@ export function withMessages(history: LoadedHistory, messages: ChatMessage[]): L
   return { ...history, messages, gaps };
 }
 
-/** 去掉用不着的旧段，再看时重新取。最近的一段和 inUse 所在的段留着 */
-export function dropUnusedRuns(history: LoadedHistory, inUse: readonly Place[]): LoadedHistory {
-  const { messages, gaps } = history;
-  if (!gaps.size) return history;
-  const used = new Set([undefined, ...inUse.map((place) => oldRun(gaps, place))]);
-  const kept = messages.filter((message) => used.has(oldRun(gaps, message)));
-  return kept.length === messages.length ? history : withMessages(history, kept);
+/** 第一条 seq 不小于 from 的下标 */
+function firstIndex(rows: readonly ChatMessage[], from: number): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rows[middle]!.seq < from) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
-/** 不在最近那段里的有多少条 */
-export function oldMessageCount({ messages, gaps }: LoadedHistory): number {
-  return messages.length - recentMessages(messages, gaps).length;
+/**
+ * 只留 inUse 附近的和各会话最近的，其余去掉，再看时重新取。连着跳几次取回的可能接成几千条的一大段，
+ * 所以按条裁，不按段；从一段中间裁掉的地方记一处新断档
+ */
+export function trimHistory(history: LoadedHistory, inUse: readonly UsedRange[]): LoadedHistory {
+  const sessions = new Map<string, ChatMessage[]>();
+  for (const message of history.messages) {
+    const key = gapKey(message.sessionId);
+    const rows = sessions.get(key);
+    if (rows) rows.push(message);
+    else sessions.set(key, [message]);
+  }
+  const kept = new Set<ChatMessage>();
+  const gaps = new Map<string, readonly number[]>();
+  for (const [key, rows] of sessions) {
+    const used = inUse.filter((range) => gapKey(range.sessionId) === key);
+    const next: number[] = [];
+    let start = 0;
+    for (const gap of [...(history.gaps.get(key) ?? []), undefined]) {
+      const end = gap === undefined ? rows.length : firstIndex(rows, gap + 1);
+      const keep = new Set<number>();
+      const mark = (from: number, to: number) => {
+        for (let index = Math.max(start, from); index < Math.min(end, to); index++) keep.add(index);
+      };
+      for (const range of used) {
+        const first = Math.max(start, firstIndex(rows, range.from));
+        const last = Math.min(end, firstIndex(rows, range.to + 1));
+        if (first < last) mark(first - KEEP_BEFORE, last + KEEP_AFTER);
+      }
+      if (end === rows.length) mark(end - KEEP_RECENT, end);
+      for (let index = start; index < end; index++) {
+        if (!keep.has(index)) continue;
+        kept.add(rows[index]!);
+        const cut = index + 1 === end ? gap : keep.has(index + 1) ? undefined : rows[index]!.seq;
+        if (cut !== undefined) next.push(cut);
+      }
+      start = end;
+    }
+    if (next.length) gaps.set(key, next);
+  }
+  if (kept.size === history.messages.length) return history;
+  return { ...history, messages: history.messages.filter((message) => kept.has(message)), gaps };
 }
 
 /**
@@ -192,24 +246,24 @@ function addAllSessions(
   );
 }
 
-/** 重连后要向服务器取的一段。count 是这一段里已载入多少条，断线期间漏掉的那段不知道有多少 */
+/** 重连后要向服务器取的一段，各取各的。count 是这一段里已载入多少条，断线期间漏掉的那段不知道有多少 */
 export type HistoryCheck = UncheckedRange & { count?: number };
 
 /**
  * 收到房间快照（最近一段，各会话的都在里面）：并进断线前载入的消息，并列出还要向服务器取的几段。
  * through 是断线前收到了哪条，它到快照之间可能漏了一段，先记成断档，补上之前不和后面的连在一起；
- * 头一次进房间时不给，没有要核对的。inUse 是界面上还在用的位置：这些段先核对，不在里面的旧段去掉，
+ * 头一次进房间时不给，没有要核对的。inUse 是界面上还在用的几段，要紧的在前：按这个先后核对，其余的旧消息去掉，
  * 免得每次重连都核对一遍；不给就都留着
  */
 export function addSnapshot(
   history: LoadedHistory,
   { messages: rows, firstSeq = 0 }: { messages: ChatMessage[]; firstSeq?: number | undefined },
   through: number | undefined,
-  inUse?: readonly Place[],
+  inUse?: readonly UsedRange[],
 ): { history: LoadedHistory; checks: HistoryCheck[] } {
   const low = rows[0]?.seq ?? Infinity;
   const high = rows.at(-1)?.seq ?? Infinity;
-  let next = inUse ? dropUnusedRuns(history, inUse) : history;
+  let next = inUse ? trimHistory(history, inUse) : history;
   next = withMessages(
     next,
     next.messages.filter((message) => message.seq >= firstSeq),
@@ -239,18 +293,36 @@ export function addSnapshot(
     );
   }
   if (through === undefined) return { history: next, checks: [] };
-  const first = (range: UncheckedRange) =>
-    Number(inUse?.some((place) => isUnchecked([range], place)) ?? false);
+  const urgency = ({ key, from, to }: UncheckedRange) => {
+    const index = (inUse ?? []).findIndex(
+      (used) => gapKey(used.sessionId) === key && used.from <= to && from <= used.to,
+    );
+    return index < 0 ? Infinity : index;
+  };
   const checks = next.unchecked
-    .map((range) => ({
-      ...range,
-      count: next.messages.filter((message) => isUnchecked([range], message)).length,
-    }))
-    .sort((a, b) => first(b) - first(a));
+    .flatMap((range) => splitCheck(range, next.messages))
+    .map((check) => ({ check, urgency: urgency(check) }))
+    .sort((a, b) => (a.urgency === b.urgency ? 0 : a.urgency - b.urgency))
+    .map(({ check }) => check);
   return {
     history: next,
     checks: [{ key: ALL_SESSIONS, from: through + 1, to: Infinity }, ...checks],
   };
+}
+
+/** 一段一次要不完时分成几块，不用等前面的取完才轮到后面 */
+function splitCheck(range: UncheckedRange, messages: readonly ChatMessage[]): HistoryCheck[] {
+  const rows = messages.filter((message) => isUnchecked([range], message));
+  const size = CHECK_PAGE_LIMIT - 1;
+  const checks: HistoryCheck[] = [];
+  let { from } = range;
+  for (let index = 0; index === 0 || index < rows.length; index += size) {
+    const part = rows.slice(index, index + size);
+    const to = index + size < rows.length ? part.at(-1)!.seq : range.to;
+    checks.push({ key: range.key, from, to, count: part.length });
+    from = to + 1;
+  }
+  return checks;
 }
 
 /** 断线前收到的最后一条和快照之间是不是还隔着没收到的 */
