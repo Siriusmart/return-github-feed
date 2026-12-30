@@ -144,6 +144,8 @@ const DATABASE_MARKS = [
 ] as const;
 /** 数据库按页存，一页最少这么大。比这还小的放不下内容；末尾多出几个字节的照样能用，所以不看是不是整数倍 */
 const DATABASE_PAGE = 512;
+/** 认记号要读开头这么多字节 */
+const HEAD_BYTES = 16;
 
 const pageSized = (info: Stats | BigIntStats) => info.isFile() && info.size >= DATABASE_PAGE;
 const isDatabaseHead = (head: Buffer) =>
@@ -151,26 +153,38 @@ const isDatabaseHead = (head: Buffer) =>
 
 /**
  * 按内容认 SQLite、DuckDB：可以叫任何名字，扩展名是 .js、.json 的也有，正常关掉以后旁边也没有别的文件了。
- * 读不了的说不清，也算
+ * 说不清的也算：读不了的，还有打开的不是 info 说的那一个：所在的文件夹可能刚被挪走，过一会儿又挪回来
  */
 function isDatabase(file: string, info: BigIntStats): boolean {
   if (!pageSized(info)) return false;
   let opened: number | undefined;
   try {
     opened = userFs.openSync(file, "r");
-    const head = Buffer.alloc(16);
-    userFs.readSync(opened, head, 0, head.length, 0);
-    return isDatabaseHead(head);
-  } catch (error) {
-    return !gone(error as NodeJS.ErrnoException);
+    if (!isSame(stampOf(info), userFs.fstatSync(opened, { bigint: true }))) return true;
+    const head = Buffer.alloc(HEAD_BYTES);
+    return userFs.readSync(opened, head, 0, HEAD_BYTES, 0) < HEAD_BYTES || isDatabaseHead(head);
+  } catch {
+    return true;
   } finally {
     if (opened !== undefined) userFs.closeSync(opened);
   }
 }
 
-/** 一个文件现在的样子。换成同名、同大小、同修改时间的另一个文件，inode 或 ctime 也会不一样 */
-function stampOf(info: BigIntStats): string {
-  return [info.mode, info.size, info.mtimeNs, info.ctimeNs, info.dev, info.ino].join("/");
+/** ctime 过了这么久没动，才拿它当「后来没变过」的依据：有的磁盘时间只记到秒 */
+const SETTLED_NS = 3_000_000_000n;
+const settled = (ctime: bigint) => BigInt(Date.now()) * 1_000_000n - ctime > SETTLED_NS;
+
+/** 哪个文件的哪一版。换成同名、同大小、同修改时间的另一个文件，inode 或 ctime 也会不一样 */
+const versionOf = (info: BigIntStats) =>
+  ["", info.size, info.mtimeNs, info.ctimeNs, info.ino].join("/");
+/** 一个文件现在的样子 */
+const stampOf = (info: BigIntStats) => `${info.mode}/${info.dev}${versionOf(info)}`;
+/** 打开的就是当时看到的那一个。不比 mode 和 dev：Windows 上按路径看和打开以后看，给的不一定一样 */
+const isSame = (stamp: string, opened: BigIntStats) => stamp.endsWith(versionOf(opened));
+
+/** 加到后面。一个目录里可能有十几万个文件，写成 push(...more) 会把调用栈撑爆 */
+export function append<T>(list: T[], more: Iterable<T>): void {
+  for (const item of more) list.push(item);
 }
 
 /** 几个一起看。用回调，比 promises 的快一倍：文件多的时候差得出来 */
@@ -187,19 +201,27 @@ export type PlainFiles = Map<string, string>;
 
 /**
  * 每个文件都打开看过、一个数据库都没有的目录：里面有哪些文件、各是什么样，合成一个指纹。依赖里动辄十几万个文件，
- * 挨个打开要好几秒，所以没动过的目录下次不用再打开。内容改过的话 ctime 一定会变
+ * 挨个打开要好几秒，所以没动过的目录下次不用再打开。内容改过的话 ctime 一定会变，但有的磁盘时间记得粗，刚改过的
+ * 文件再改一次可能还是同一个时间，所以要过一会儿才记（见 SETTLED_NS）
  */
 const withoutDatabases = new Set<string>();
 const REMEMBERED_DIRECTORIES = 200_000;
 
-/** names（相对路径）里哪些是数据库。看不了的说不清，也算。plain 里记下看过不是的 */
+/**
+ * names（相对路径）里哪些是数据库。看不了的说不清，也算。plain 里记下看过不是的。
+ *
+ * 先看每个文件的样子，再打开看内容，这中间文件夹可能被挪走、换成别的，过后又挪回来。所以打开以后再认一遍是不是同一个，
+ * 不是就不能算看过，下次重新看
+ */
 async function databasesAmong(
   checkout: string,
   names: readonly string[],
   plain?: PlainFiles,
 ): Promise<Set<string>> {
+  type Seen = { relative: string; stamp: string; plain: boolean };
   const found = new Set<string>();
-  const folders = new Map<string, Array<{ relative: string; stamp: string }>>();
+  const folders = new Map<string, Seen[]>();
+  const fresh = new Set<Seen>();
   await together(names, (relative, done) =>
     userFs.lstat(path.join(checkout, relative), { bigint: true }, (error, info) => {
       if (error) {
@@ -207,13 +229,15 @@ async function databasesAmong(
       } else if (pageSized(info)) {
         const folder = path.posix.dirname(relative);
         const files = folders.get(folder) ?? [];
-        files.push({ relative, stamp: stampOf(info) });
+        const file = { relative, stamp: stampOf(info), plain: false };
+        files.push(file);
         folders.set(folder, files);
+        if (!settled(info.ctimeNs)) fresh.add(file);
       }
       done();
     }),
   );
-  const unread: string[] = [];
+  const unread: Seen[] = [];
   const digests = new Map<string, string>();
   for (const [folder, files] of folders) {
     const list = files.map(({ relative, stamp }) => `${relative}\0${stamp}`).sort();
@@ -221,34 +245,42 @@ async function databasesAmong(
       .update(JSON.stringify([checkout, list]))
       .digest("base64url");
     // 挪到最后面：装不下时先忘掉最久没用的
-    if (withoutDatabases.delete(digest)) withoutDatabases.add(digest);
-    else {
+    if (withoutDatabases.delete(digest)) {
+      withoutDatabases.add(digest);
+      for (const file of files) file.plain = true;
+    } else {
       digests.set(folder, digest);
-      unread.push(...files.map(({ relative }) => relative));
+      append(unread, files);
     }
   }
-  await together(unread, (relative, done) =>
+  await together(unread, (file, done) => {
+    const { relative, stamp } = file;
     userFs.open(path.join(checkout, relative), "r", (error, opened) => {
       if (error) {
         if (!gone(error)) found.add(relative);
         return done();
       }
-      const head = Buffer.alloc(16);
-      userFs.read(opened, head, 0, head.length, 0, (failed) => {
-        if (failed || isDatabaseHead(head)) found.add(relative);
-        userFs.close(opened, () => done());
+      const finish = () => userFs.close(opened, () => done());
+      userFs.fstat(opened, { bigint: true }, (unknown, info) => {
+        const head = Buffer.alloc(HEAD_BYTES);
+        userFs.read(opened, head, 0, HEAD_BYTES, 0, (failed, size) => {
+          const short = !unknown && pageSized(info) && size < HEAD_BYTES;
+          if (unknown || failed || short || isDatabaseHead(head)) found.add(relative);
+          else file.plain = isSame(stamp, info) && !fresh.has(file);
+          finish();
+        });
       });
-    }),
-  );
-  for (const relative of found) digests.delete(path.posix.dirname(relative));
-  for (const digest of digests.values()) {
+    });
+  });
+  for (const [folder, digest] of digests) {
+    if (!folders.get(folder)!.every((file) => file.plain)) continue;
     if (withoutDatabases.size >= REMEMBERED_DIRECTORIES)
       withoutDatabases.delete(withoutDatabases.keys().next().value!);
     withoutDatabases.add(digest);
   }
   if (plain)
-    for (const { relative, stamp } of [...folders.values()].flat())
-      if (!found.has(relative)) plain.set(relative, stamp);
+    for (const files of folders.values())
+      for (const { relative, stamp, plain: seen } of files) if (seen) plain.set(relative, stamp);
   return found;
 }
 
@@ -300,7 +332,7 @@ async function precious(
       }
       if (regenerable(relative) && !databases.has(relative)) continue;
       if (inDependencies(relative) && (await keptInMain(checkout, main, relative))) continue;
-      found.push(...group);
+      append(found, group);
       break;
     }
   return found;
@@ -342,9 +374,9 @@ async function preciousInside(checkout: string, entries: string[], main: Main, p
         for (const child of children)
           (child.isDirectory() ? pending : files).push(`${relative}/${child.name}`);
       }
-      inside.push(...(await precious(checkout, files, main, plain)));
+      append(inside, await precious(checkout, files, main, plain));
     }
-    found.push(...(pending.length ? [entry] : inside));
+    append(found, pending.length ? [entry] : inside);
   }
   return found;
 }
@@ -445,7 +477,7 @@ async function screenshotBlockers(checkout: string, plain?: PlainFiles): Promise
   try {
     const info = await userFsPromises.lstat(path.join(checkout, SCREENSHOT_DIRECTORY));
     if (!info.isDirectory() || !(await walk(SCREENSHOT_DIRECTORY))) return [SCREENSHOT_DIRECTORY];
-    blockers.push(...(await databasesAmong(checkout, pictures, plain)));
+    append(blockers, await databasesAmong(checkout, pictures, plain));
   } catch {
     return [SCREENSHOT_DIRECTORY];
   }
@@ -569,8 +601,6 @@ export class UnexpectedFile extends Error {
 
 /** 目录删空的时候又冒出能重新生成的文件（还在打包），再删几遍 */
 const EMPTY_ATTEMPTS = 3;
-/** 目录的 ctime 过了这么久没动，才拿它当「里面没多出东西」的依据：有的磁盘时间只记到秒 */
-const SETTLED_NS = 3_000_000_000n;
 
 /**
  * 任务目录里的一个目录，和看到它时的身份。real 是软链都解开以后的位置；
@@ -907,7 +937,7 @@ class Remover {
         BARE_REPOSITORY.every((name) => has(place.at, name))
       )
         throw new UnexpectedFile(`${place.relative}/`);
-      if (BigInt(Date.now()) * 1_000_000n - ctime > SETTLED_NS) place.settled = ctime;
+      if (settled(ctime)) place.settled = ctime;
     }
     // 装着任务目录的文件夹也可能被挪走、再用软链指回来，所以这里还要核对整条路径
     assertInPlace(this.root);

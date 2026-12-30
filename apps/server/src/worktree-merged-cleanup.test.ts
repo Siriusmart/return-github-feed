@@ -376,6 +376,40 @@ describe("cleaning up merged worktrees", () => {
     const remove = (directory: string, confirmation: string) =>
       manager.removeManual(repo, { path: directory, confirmation, roomId: "general", by: "Alice" });
 
+    it("checks each one once when several windows open the list together", async () => {
+      const one = await add("one", "-b", "fix/one");
+      const two = await add("two", "-b", "fix/two");
+      type Inspect = (repository: unknown, item: { path: string }) => Promise<unknown>;
+      const target = manager as unknown as { inspectManual: Inspect };
+      const original = target.inspectManual.bind(manager);
+      const seen: string[] = [];
+      const waiting: Array<() => void> = [];
+      vi.spyOn(target, "inspectManual").mockImplementation(async (...args) => {
+        seen.push(args[1].path);
+        await new Promise<void>((resolve) => waiting.push(resolve));
+        return original(...args);
+      });
+      const release = () => waiting.splice(0).forEach((resolve) => resolve());
+      const lists = [listed(), listed(), listed()];
+      await vi.waitFor(() => expect(waiting).toHaveLength(2));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(seen.sort()).toEqual([one, two]);
+      // 点「刷新」是要看现在的样子：先前开始的那次可能已经看过去了
+      writeFileSync(path.join(one, "new.ts"), "export {};\n");
+      const fresh = manager.manual(repo, { fresh: true });
+      await vi.waitFor(() => expect(waiting).toHaveLength(4));
+      release();
+      expect((await fresh).find((item) => item.path === one)).toMatchObject({ untracked: true });
+      for (const rows of await Promise.all(lists))
+        expect(rows.map((item) => item.path)).toEqual([one, two]);
+      expect(seen).toHaveLength(4);
+      // 核对完了，下次重新看
+      const again = listed();
+      await vi.waitFor(() => expect(waiting).toHaveLength(2));
+      release();
+      expect((await again)[0]).toMatchObject({ path: one, untracked: true });
+    });
+
     it("lists them apart from registered ones and removes a reviewed one with its branch", async () => {
       const record = await create();
       const merged = await add("merged", "-b", "fix/merged");

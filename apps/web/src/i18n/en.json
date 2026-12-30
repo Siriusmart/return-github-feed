@@ -328,6 +328,7 @@
   "还有 {0} 个文件没列出。": "{0} more {0|file|files} not listed.",
   "另有 {0} 个提交没列：它们的改动在主分支上有一模一样的。": "{0} more {0|commit is|commits are} not listed: the main branch has identical changes.",
   "不是 Hive 建的目录": "Directories not created by Hive",
+  "正在看有没有不是 Hive 建的目录…": "Looking for directories not created by Hive…",
   "不是 Hive 建的目录（{0}）": "Directories not created by Hive ({0})",
   "这些目录现在不能一起删，没放进这一批。要删就单独点「查看并删除」：{0}": "These directories can no longer be deleted together, so they were left out. To delete one, click its own \"Review and delete\": {0}",
   "自己跑 git worktree add 建的，不会自动清理。Hive 不知道有没有人正在里面干活，删之前先看一眼。": "Created with git worktree add outside Hive; never cleaned up automatically. Hive can't tell whether someone is working in them, so take a look before deleting.",

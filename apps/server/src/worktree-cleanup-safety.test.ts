@@ -86,6 +86,11 @@ describe("what cleaning up worktrees must never delete", () => {
   /** 一个多行文件，只改其中几行。隔得远的几处，Git 能自动合到一起 */
   const text = (edits: Record<number, string> = {}) =>
     Array.from({ length: 40 }, (_, index) => `${edits[index] ?? `line ${index}`}\n`).join("");
+  /** 过了几秒 */
+  const later = (ms = 5_000) => {
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + ms);
+  };
   /** 删掉第一个文件之后马上动手脚 */
   function whenDeleting(change: () => unknown) {
     const unlink = userFs.unlinkSync;
@@ -1355,6 +1360,201 @@ describe("what cleaning up worktrees must never delete", () => {
             else await survivesCleanup(record, tip);
           },
         );
+
+        /** 第 3、30 行各是什么 */
+        const lines = async (cwd: string, first: string, second: string, message: string) =>
+          commitFile(cwd, "long.txt", text({ 3: first, 30: second }), message);
+
+        it.each([
+          ["from there", "stopped"],
+          ["earlier, and merged main later", "stopped"],
+          ["earlier", "stopped"],
+          ["from there", "picked that too"],
+        ])(
+          "notices what a line main had merged before did since (the branch started %s, main %s)",
+          async (started, then) => {
+            await lines(repo, "A", "A", "start");
+            const early = started === "from there" ? undefined : await create();
+            const side = await manualWorktree("side", "-b", "side");
+            const first = await lines(side, "B", "A", "side B");
+            const second = await lines(side, "A", "C", "side C");
+            await commitFile(repo, "one.txt", "one\n");
+            await git(repo, "merge", "--no-ff", "--no-edit", "side");
+            await lines(repo, "A", "A", "main starts over");
+            const record = early ?? (await create());
+            const added = await commitFile(record.path, "y.txt", "y\n");
+            const undo = async () => lines(side, "B", "A", "side back to B");
+            let last = "";
+            if (early) {
+              last = await undo();
+              await git(record.path, "merge", "--no-ff", "--no-edit", "side");
+              if (started.includes("later")) await git(record.path, "merge", "--no-edit", "main");
+            }
+            await moveMain();
+            await git(repo, "cherry-pick", added, first, second);
+            expect(state()).toEqual(["A", "C"]);
+            if (!early) {
+              last = await undo();
+              await git(record.path, "merge", "--no-ff", "--no-edit", "side");
+            }
+            await drop("side");
+            const tip = await git(record.path, "rev-parse", "HEAD");
+            if (then === "stopped") {
+              await survivesCleanup(record, tip);
+              const { total } = await manager.discardPreview(repo, record.path);
+              expect(total).toBeGreaterThanOrEqual(3);
+              return;
+            }
+            await git(repo, "cherry-pick", last);
+            expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+          },
+        );
+
+        it.each([
+          "in one commit",
+          "the undo first",
+          "the other edit first",
+          "the undo in two steps",
+        ])(
+          "notices main has an edit the side line took back while editing something else (%s)",
+          async (how) => {
+            await lines(repo, "A", "A", "start");
+            const record = await create();
+            const picked = [await commitFile(record.path, "y.txt", "y\n")];
+            let edit = "";
+            const tip = await sideOf(record, async (cwd) => {
+              picked.push(await commitFile(cwd, "z.txt", "z\n"));
+              edit = await lines(cwd, "B", "A", "side B");
+              if (how === "the undo first") await lines(cwd, "A", "A", "side undo");
+              if (how === "the other edit first") await lines(cwd, "B", "D", "side D");
+              if (how === "the undo in two steps") await lines(cwd, "E", "D", "side E, D");
+              await lines(cwd, "A", "D", "side A, D");
+            });
+            await moveMain();
+            await git(repo, "cherry-pick", ...picked);
+            await lines(repo, "A", "D", "main D");
+            await git(repo, "cherry-pick", edit);
+            expect(state()).toEqual(["B", "D"]);
+            await survivesCleanup(record, tip);
+          },
+        );
+
+        it.each([
+          ["on the branch", "picked it"],
+          ["on a side line", "picked it"],
+          ["on a side line", "merged it from another branch"],
+          ["on a side line", "picked it together with another file"],
+          ["on a side line", "kept to its own edits"],
+        ])(
+          "notices main has an edit taken back %s, after it had the whole change in one commit (main %s)",
+          async (where, then) => {
+            await lines(repo, "A", "A", "start");
+            const record = await create();
+            let edit = "";
+            const work = async (cwd: string) => {
+              edit = await lines(cwd, "B", "A", "edit");
+              await lines(cwd, "A", "D", "undo, D");
+            };
+            if (where === "on the branch") await work(record.path);
+            else {
+              await commitFile(record.path, "y.txt", "y\n");
+              await sideOf(record, work);
+            }
+            const tip = await git(record.path, "rev-parse", "HEAD");
+            await moveMain();
+            await git(repo, "merge", "--squash", record.branch);
+            await git(repo, "commit", "-m", "all of it");
+            expect(state()).toEqual(["A", "D"]);
+            expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+            if (then === "kept to its own edits") {
+              await lines(repo, "F", "D", "main F");
+              expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+              return;
+            }
+            if (then === "merged it from another branch") {
+              const other = await manualWorktree("other", "-b", "other");
+              await git(other, "cherry-pick", edit);
+              await commitFile(repo, "more.txt", "more\n");
+              await git(repo, "merge", "--no-ff", "--no-edit", "other");
+            } else await git(repo, "cherry-pick", edit);
+            if (then.includes("together")) {
+              await commitFile(repo, "more.txt", "more\n");
+              await git(repo, "reset", "--soft", "HEAD~2");
+              await git(repo, "commit", "-m", "both");
+            }
+            expect(state()).toEqual(["B", "D"]);
+            await survivesCleanup(record, tip);
+          },
+        );
+
+        it.each(["the same way", "another way", "the same way, without the side line's commit"])(
+          "still recognizes a side line both sides merged by hand (main did it %s)",
+          async (how) => {
+            // 主分支改写过历史（比如统一改了提交时间）：每个提交、每次合并都还在，只是提交号变了
+            await lines(repo, "A", "A", "start");
+            const record = await create();
+            const own = await lines(record.path, "B", "A", "ours");
+            const work = async (cwd: string, first: string, result: string) => {
+              const side = await manualWorktree(`side-${first}`, "-b", `side-${first}`);
+              await git(side, "reset", "--quiet", "--hard", first);
+              const edit = await lines(side, "C", "A", "theirs");
+              await git(cwd, "merge", "--no-commit", "--no-ff", `side-${first}`).catch(() => "");
+              writeFileSync(path.join(cwd, "long.txt"), text({ 3: result, 30: "A" }));
+              await git(cwd, "add", "-A");
+              await git(cwd, "commit", "-m", "merge by hand");
+              await drop(`side-${first}`);
+              return edit;
+            };
+            await work(record.path, record.baseCommit, "BC");
+            const tip = await commitFile(record.path, "y.txt", "y\n");
+            const start = await moveMain();
+            await git(repo, "cherry-pick", own);
+            if (how.includes("without")) {
+              await git(repo, "commit", "--allow-empty", "-m", "nothing");
+              await lines(repo, "BC", "A", "merge by hand");
+            } else await work(repo, start, how === "the same way" ? "BC" : "CB");
+            await git(repo, "cherry-pick", tip);
+            await lines(repo, state()[0]!, "D", "main moves on");
+            if (how === "the same way")
+              expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+            else await survivesCleanup(record, tip);
+          },
+        );
+
+        it("notices main has an edit the branch left out when it merged the side line", async () => {
+          await lines(repo, "A", "A", "start");
+          const record = await create();
+          const side = await manualWorktree("side", "-b", "side");
+          const edit = await lines(side, "B", "A", "edit");
+          await commitFile(record.path, "y.txt", "y\n");
+          await git(record.path, "merge", "--no-ff", "-s", "ours", "--no-edit", "side");
+          await drop("side");
+          const tip = await commitFile(record.path, "z.txt", "z\n");
+          await git(repo, "merge", "--squash", record.branch);
+          await git(repo, "commit", "-m", "all of it");
+          await lines(repo, "A", "D", "main D");
+          expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+          await git(repo, "cherry-pick", edit);
+          expect(state()).toEqual(["B", "D"]);
+          await survivesCleanup(record, tip);
+        });
+
+        it("notices main has it again after the branch came in through another one", async () => {
+          await lines(repo, "A", "A", "start");
+          const record = await create();
+          const edit = await lines(record.path, "B", "A", "edit");
+          const undo = await lines(record.path, "A", "D", "undo, D");
+          await moveMain();
+          const other = await manualWorktree("other", "-b", "other");
+          // 主线自己也改了这个文件的另一处，合到一起以后，整个文件和分支上哪一步都不一样
+          await commitFile(repo, "long.txt", text({ 3: "A", 15: "main", 30: "A" }), "main");
+          await git(other, "cherry-pick", edit, undo);
+          await git(repo, "merge", "--no-ff", "--no-edit", "other");
+          expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+          await git(repo, "cherry-pick", edit);
+          expect(state()).toEqual(["B", "D"]);
+          await survivesCleanup(record, await git(record.path, "rev-parse", "HEAD"));
+        });
 
         it.each(["merged the side line as a whole", "replayed every commit in a row"])(
           "still recognizes a side line with a line of its own when main %s",
@@ -2973,6 +3173,60 @@ esac`,
         },
       );
 
+      it.each(
+        ["dist/pkg/Cache.json", "node_modules/pkg/Cache", "output/pkg/data.png"].flatMap((name) =>
+          ["was gone", "was another folder", "was too short to tell"].map(
+            (what) => [name, what] as const,
+          ),
+        ),
+      )(
+        "does not take the database %s for a plain file because its folder %s for a moment",
+        async (name, what) => {
+          ignore("dist/", "node_modules/", "output/");
+          const record = await create();
+          const tip = await commitFile(record.path, "feature.txt", "done\n");
+          await git(repo, "merge", "--ff-only", record.branch);
+          const file = path.join(record.path, name);
+          const folder = path.dirname(file);
+          const away = path.join(root, "away");
+          mkdirSync(folder, { recursive: true });
+          const live = new Database(file);
+          live.exec("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('one'), ('two')");
+          live.close();
+          // 正要打开的时候，打包把整个文件夹挪走了；看完又原样挪回来，里面的文件没人动过
+          const open = userFs.open;
+          let moved = false;
+          const spy = vi.spyOn(userFs, "open").mockImplementation(((
+            at: string,
+            flags: string,
+            done: (error: NodeJS.ErrnoException | null, fd: number) => void,
+          ) => {
+            if (at === file && !moved) {
+              moved = true;
+              renameSync(folder, away);
+              if (what !== "was gone") {
+                mkdirSync(folder);
+                const size = what.includes("short")
+                  ? 4
+                  : statSync(path.join(away, path.basename(file))).size;
+                writeFileSync(file, Buffer.alloc(size, "x"));
+              }
+            }
+            open(at, flags, done);
+          }) as typeof open);
+          await status(record);
+          spy.mockRestore();
+          expect(moved).toBe(true);
+          if (what !== "was gone") rmSync(folder, { recursive: true });
+          renameSync(away, folder);
+          expect(rows(file)).toEqual(["one", "two"]);
+          const { leftovers } = await manager.leftoversPreview(repo, record.path);
+          expect(leftovers).toMatchObject({ files: 1, sensitive: [name] });
+          await survivesCleanup(record, tip);
+          expect(rows(file)).toEqual(["one", "two"]);
+        },
+      );
+
       it.each(["dist/data.js", "node_modules/pkg/data.js", "output/data.png"])(
         "opens %s only once, until it changes",
         async (name) => {
@@ -2992,10 +3246,15 @@ esac`,
           utimesSync(file, time, time);
           const opened = vi.spyOn(userFs, "open");
           const times = () => opened.mock.calls.filter(([at]) => at === file).length;
+          // 刚写好的，马上再改一次可能还是同一个时间：先不记
           expect(await status(record)).toMatchObject({ removable: true });
-          expect(times()).toBe(1);
           expect(await status(record)).toMatchObject({ removable: true });
-          expect(times()).toBe(1);
+          expect(times()).toBe(2);
+          later();
+          expect(await status(record)).toMatchObject({ removable: true });
+          expect(times()).toBe(3);
+          expect(await status(record)).toMatchObject({ removable: true });
+          expect(times()).toBe(3);
           // 换成一样大、修改时间也一样的数据库，还是同一个文件
           writeFileSync(file, readFileSync(seed));
           utimesSync(file, time, time);
@@ -3005,10 +3264,72 @@ esac`,
         },
       );
 
+      it.each(["was gone", "was another file", "was too short to tell"])(
+        "leaves a database alone when it %s for a moment while deleting",
+        async (what) => {
+          const { record } = await built("dist", false);
+          const tip = await git(record.path, "rev-parse", "HEAD");
+          const file = path.join(record.path, "dist/late.js");
+          const [away, decoy] = [path.join(root, "away"), path.join(root, "decoy")];
+          const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+          const original = target.removeCheckout.bind(manager);
+          vi.spyOn(target, "removeCheckout").mockImplementation(async (...args) => {
+            // 核对完才建出来的，正要打开看的时候又被挪开了一下
+            const live = new Database(file);
+            live.exec("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('one')");
+            live.close();
+            const size = what.includes("short") ? 4 : statSync(file).size;
+            writeFileSync(decoy, Buffer.alloc(size, "x"));
+            return original(...args);
+          });
+          const open = userFs.openSync;
+          let moved = 0;
+          vi.spyOn(userFs, "openSync").mockImplementation(((at: string, ...rest: ["r"]) => {
+            if (path.basename(String(at)) !== "late.js") return open(at, ...rest);
+            if (!existsSync(decoy)) return open(at, ...rest);
+            moved++;
+            renameSync(file, away);
+            if (what !== "was gone") renameSync(decoy, file);
+            try {
+              return open(at, ...rest);
+            } finally {
+              renameSync(away, file);
+            }
+          }) as typeof open);
+          await expect(manager.remove(repo, { path: record.path })).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          expect(moved).toBeGreaterThan(0);
+          vi.restoreAllMocks();
+          expect(rows(file)).toEqual(["one"]);
+          expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+        },
+      );
+
+      it("copes with a very large number of files in one folder", async () => {
+        const { record } = await built("dist", false);
+        writeFileSync(path.join(record.path, "dist/big.js"), Buffer.alloc(4096, "x"));
+        const readdir = userFs.promises.readdir;
+        let many = false;
+        vi.spyOn(userFs.promises, "readdir").mockImplementation((async (
+          at: string,
+          options: { withFileTypes: true },
+        ) => {
+          const children = await readdir(at, options);
+          if (path.basename(at) !== "dist") return children;
+          many = true;
+          const big = children.find(({ name }) => name === "big.js")!;
+          return Array.from({ length: 140_000 }, () => big);
+        }) as unknown as typeof readdir);
+        expect(await status(record)).toMatchObject({ removable: true });
+        expect(many).toBe(true);
+      });
+
       it("does not open a file again to delete it when nothing touched it since", async () => {
         const { record } = await built("dist", false);
         for (const at of ["a.js", "b.js"])
           writeFileSync(path.join(record.path, "dist", at), Buffer.alloc(4096, "x"));
+        later();
         const opened = vi.spyOn(userFs, "openSync");
         const changed = path.join(record.path, "dist/b.js");
         const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();

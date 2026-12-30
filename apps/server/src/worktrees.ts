@@ -30,6 +30,7 @@ import { gitOperationName, slowOps } from "./slow-ops.js";
 import { unmatchedOnTarget } from "./worktree-content.js";
 import { hiddenChanges } from "./worktree-hidden.js";
 import {
+  append,
   assertInPlace,
   identify,
   ignoredBlockers,
@@ -1100,6 +1101,11 @@ export class WorktreeManager {
   private readonly manualCache = new Map<
     string,
     { status: ManualWorktree; at: number; fingerprint: string }
+  >();
+  /** 正在核对的。几个窗口同时打开时，同一个目录只核对一次 */
+  private readonly manualInflight = new Map<
+    string,
+    { status: Promise<ManualWorktree>; fingerprint: string }
   >();
   private scanning: Promise<void> | undefined;
   private closed = false;
@@ -3144,7 +3150,7 @@ export class WorktreeManager {
         !operation &&
         !this.dependencyJobs.has(record.id)
       )
-        ignoredFiles.push(...(await deepScan().catch(later)));
+        append(ignoredFiles, await deepScan().catch(later));
       const ignored = ignoredFiles.length > 0;
       return {
         worktree: record,
@@ -3250,7 +3256,7 @@ export class WorktreeManager {
         ])
       ).flat();
     const ignoredFiles = await ignoredBlockers(directory, ignored, main, plain);
-    if (deep) ignoredFiles.push(...(await deepScan()));
+    if (deep) append(ignoredFiles, await deepScan());
     const settled = async () => {
       if (!isDeepStrictEqual(await look(), snapshot)) return false;
       try {
@@ -4130,7 +4136,8 @@ export class WorktreeManager {
    * 要让 git 删目录了（started）才记下 pendingRemoval，Server 这时退出，目录要是已经整个没了就能核销。
    * 删到一半停下的（stopped），一起记下缺了哪些文件：下次缺的还是那些，才能补回来接着删。没来得及记的
    * 说不清是谁删的，不能补回来，也不能接着删。丢弃没有 pendingRemoval，删到一半的要房主重新确认。
-   * 要连分支一起删的，之前「保留分支」的选择到 started 才作废；什么都没删成就还算数
+   * 要连分支一起删的，之前「保留分支」的选择到 started 才作废；git 报错、什么都没删成的，选择还算数。
+   * started 以后 Server 整个退出的来不及恢复：重启后照这一次选的接着做
    */
   private beginRemoval(
     record: ManagedWorktree,
@@ -4436,17 +4443,9 @@ export class WorktreeManager {
       while (next < items.length) {
         const index = next++;
         const item = items[index]!;
-        const fingerprint = JSON.stringify([item, targets]);
-        const ttl = this.options.statusCacheMs ?? 60_000;
-        let cached = options.fresh ? undefined : this.manualCache.get(item.path);
-        if (!cached || cached.fingerprint !== fingerprint || Date.now() - cached.at >= ttl) {
-          const status = await this.inspectManual(repository, item, targets);
-          this.manualCache.set(item.path, (cached = { status, at: Date.now(), fingerprint }));
-        }
+        const status = await this.manualStatus(repository, item, targets, options.fresh);
         const inUse = occupied.some((directory) => containsWorkspace(item.path, directory));
-        statuses[index] = inUse
-          ? { ...cached.status, blocked: "workspace", removable: false }
-          : cached.status;
+        statuses[index] = inUse ? { ...status, blocked: "workspace", removable: false } : status;
       }
     };
     await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, items.length) }, worker));
@@ -4455,6 +4454,33 @@ export class WorktreeManager {
       if (!present.has(key) && containsWorkspace(path.dirname(repository.repo), key))
         this.manualCache.delete(key);
     return statuses;
+  }
+
+  private async manualStatus(
+    repository: Repository,
+    item: Checkout & { otherHive?: true },
+    targets: MergeTarget[],
+    fresh = false,
+  ): Promise<ManualWorktree> {
+    const fingerprint = JSON.stringify([item, targets]);
+    if (!fresh) {
+      const cached = this.manualCache.get(item.path);
+      const ttl = this.options.statusCacheMs ?? 60_000;
+      if (cached?.fingerprint === fingerprint && Date.now() - cached.at < ttl) return cached.status;
+      const pending = this.manualInflight.get(item.path);
+      if (pending?.fingerprint === fingerprint) return pending.status;
+    }
+    // 点「刷新」要看现在的样子，早先开始的那次可能已经看过去了，所以另核对一次，后来的都等这一次
+    const running = { status: this.inspectManual(repository, item, targets), fingerprint };
+    this.manualInflight.set(item.path, running);
+    try {
+      const status = await running.status;
+      if (this.manualInflight.get(item.path) === running)
+        this.manualCache.set(item.path, { status, at: Date.now(), fingerprint });
+      return status;
+    } finally {
+      if (this.manualInflight.get(item.path) === running) this.manualInflight.delete(item.path);
+    }
   }
 
   private async manualCheckouts(
@@ -4565,7 +4591,7 @@ export class WorktreeManager {
       );
       // 见 inspect()：只在可能要一键删的时候才整个看
       if (merged.merged && !dirty && !untracked && !operation)
-        ignoredFiles.push(...(await deepScan()));
+        append(ignoredFiles, await deepScan());
       // 每次提交、切换分支都会追加这个文件；index 会被 git status 顺手改，不能用
       const activeAt = await lstat(path.join(gitDir, "logs", "HEAD")).then(
         (info) => info.mtime.toISOString(),
@@ -4785,6 +4811,7 @@ export class WorktreeManager {
           };
         });
         this.manualCache.delete(input.path);
+        this.manualInflight.delete(input.path);
         const branch = scope.branchKept ? undefined : scope.item.branch;
         return {
           branch,

@@ -432,7 +432,7 @@ describe("WorktreePanel", () => {
         <WorktreePanel roomId="general" api={client} onClose={() => undefined} />,
       );
       await screen.findByText("feat/clean");
-      expect(screen.queryByText(/不是 Hive 建的目录/)).toBeNull();
+      await waitFor(() => expect(screen.queryByText(/不是 Hive 建的目录/)).toBeNull());
       unmount();
       client.manualWorktrees.mockResolvedValue([
         manual("merged"),
@@ -450,6 +450,39 @@ describe("WorktreePanel", () => {
         expect(client.manualWorktrees).toHaveBeenLastCalledWith("general", { fresh: true }),
       );
     });
+
+    it.each(["finds some", "finds none", "fails"])(
+      "says it is still looking the first time, until it %s",
+      async (outcome) => {
+        const client = api();
+        let finish = () => undefined as void;
+        client.manualWorktrees.mockImplementationOnce(
+          () =>
+            new Promise((resolve, reject) => {
+              finish = () =>
+                outcome === "fails"
+                  ? reject(new Error("读不出来"))
+                  : resolve(outcome === "finds some" ? [manual("one")] : []);
+            }),
+        );
+        render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+        await screen.findByText("feat/clean");
+        const looking = "正在看有没有不是 Hive 建的目录…";
+        expect(screen.getByText(looking).getAttribute("role")).toBe("status");
+        await act(async () => finish());
+        expect(screen.queryByText(looking)).toBeNull();
+        if (outcome === "finds some") {
+          expect(screen.getByText("不是 Hive 建的目录（1）")).toBeTruthy();
+          // 之后再刷新，已经看到的还在，不换成这一句
+          client.manualWorktrees.mockImplementationOnce(() => new Promise(() => undefined));
+          fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+          await waitFor(() => expect(client.manualWorktrees).toHaveBeenCalledTimes(2));
+          expect(screen.queryByText(looking)).toBeNull();
+          expect(screen.getByText("不是 Hive 建的目录（1）")).toBeTruthy();
+        } else if (outcome === "fails") expect(screen.getByText("读不出来")).toBeTruthy();
+        else expect(screen.queryByText(/不是 Hive 建的目录/)).toBeNull();
+      },
+    );
 
     it("previews every selected one, then removes exactly what was shown", async () => {
       const client = api();

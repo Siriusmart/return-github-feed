@@ -44,6 +44,8 @@ export function ManualWorktrees({
 }) {
   const { manualWorktrees, manualWorktreePreview, removeManualWorktree } = api;
   const [rows, setRows] = useState<ManualWorktree[]>([]);
+  /** 第一次还没看完。目录多、依赖多的时候要十几秒，不说一声会以为没有 */
+  const [looking, setLooking] = useState(true);
   const [selected, setSelected] = useState<string[]>([]);
   const [previews, setPreviews] = useState<ManualWorktreePreview[]>();
   const sensitive = useSensitiveConfirm();
@@ -67,6 +69,8 @@ export function ManualWorktrees({
         setError(undefined);
       } catch (reason) {
         if (current === request.current) setError(errorText(reason));
+      } finally {
+        if (current === request.current) setLooking(false);
       }
     },
     [manualWorktrees, roomId],
@@ -140,6 +144,12 @@ export function ManualWorktrees({
     setBusy(false);
   };
 
+  if (looking && !rows.length)
+    return (
+      <section className="worktree-manual" aria-label={t("不是 Hive 建的目录")}>
+        <p role="status">{t("正在看有没有不是 Hive 建的目录…")}</p>
+      </section>
+    );
   if (!rows.length && !error && !result) return null;
   const blocked = busy || disabled || !api.canManage;
   const merged = rows.filter((item) => batchable(item) && !item.ignored);
