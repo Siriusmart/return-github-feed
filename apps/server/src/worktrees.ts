@@ -35,6 +35,7 @@ import {
   ignoredBlockers,
   nestedRepositories,
   preciousDependencies,
+  type PlainFiles,
   removeIgnored,
   scanLeftovers,
   surveyDirectories,
@@ -948,12 +949,12 @@ export function missingKey(directory: string, files: string[]): string {
 /** 动手以后停下来了，但 git 还没开始删目录：最多少了几个忽略文件，目录和分支都留着，照常能用 */
 class RemovalInterrupted extends HiveError {}
 /** git 删到一半停下了。missing 是紧接着看到缺了哪些文件，没看成就没有 */
-class RemovalHalfway extends Error {
+class RemovalHalfway extends HiveError {
   constructor(
-    readonly reason: unknown,
+    text: ServerText,
     readonly missing?: string,
   ) {
-    super(String(reason));
+    super("WORKTREE_GIT_FAILED", text);
   }
 }
 
@@ -3208,26 +3209,27 @@ export class WorktreeManager {
     const root = pinned ?? identifyCheckout(directory);
     // 暂存删除（D.）仍然挡住清理。
     const missing = (entry: string) => entry.startsWith("1 .D N... ");
-    const look = async () => {
-      const [status, hidden] = await Promise.all([
-        git(directory, [
-          "status",
-          "--porcelain=v2",
-          "-z",
-          "--branch",
-          "--no-ahead-behind",
-          "--ignore-submodules=none",
-          // matching 只列出直接匹配规则的目录，不逐个列出 node_modules 里的文件。
-          "--untracked-files=all",
-          "--ignored=matching",
-        ]),
-        hiddenChanges(directory, git),
+    const listed = async () => {
+      const status = await git(directory, [
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--no-ahead-behind",
+        "--ignore-submodules=none",
+        // matching 只列出直接匹配规则的目录，不逐个列出 node_modules 里的文件。
+        "--untracked-files=all",
+        "--ignored=matching",
       ]);
       const entries = status.split("\0").filter(Boolean);
       // porcelain v2 的普通条目在路径前有八个字段。保留路径中的空格、换行和前导短横线。
       const lost = entries.filter(missing).map((entry) => entry.split(" ").slice(8).join(" "));
-      // 要在 git status 之后看：文件夹这时还没动过，刚才列的就还作数
-      return { entries, hidden, lost, key: lost.length ? missingKey(directory, lost) : undefined };
+      // git status 一回来就看，不等别的检查：文件夹这时还没动过，刚才列的就还作数
+      return { entries, lost, key: lost.length ? missingKey(directory, lost) : undefined };
+    };
+    const look = async () => {
+      const [now, hidden] = await Promise.all([listed(), hiddenChanges(directory, git)]);
+      return { ...now, hidden };
     };
     const isIgnored = (entry: string) => entry.startsWith("! ");
     const snapshot = await look();
@@ -3237,16 +3239,17 @@ export class WorktreeManager {
     const directories: Directories = beforeRemoval
       ? await surveyDirectories(directory, ignored)
       : new Map();
+    const plain: PlainFiles | undefined = beforeRemoval ? new Map() : undefined;
     let known: Promise<string> | undefined;
     const main = () => (known ??= checkouts(directory).then((listed) => listed[0]!.path));
     const deepScan = async () =>
       (
         await Promise.all([
-          preciousDependencies(directory, ignored, main),
+          preciousDependencies(directory, ignored, main, plain),
           nestedRepositories(directory, ignored),
         ])
       ).flat();
-    const ignoredFiles = await ignoredBlockers(directory, ignored, main);
+    const ignoredFiles = await ignoredBlockers(directory, ignored, main, plain);
     if (deep) ignoredFiles.push(...(await deepScan()));
     const settled = async () => {
       if (!isDeepStrictEqual(await look(), snapshot)) return false;
@@ -3277,7 +3280,7 @@ export class WorktreeManager {
         entries.includes(`# branch.head ${branch}`) && entries.includes(`# branch.oid ${tip}`),
       settled,
       removeIgnored: (reviewed: ReviewedFiles) =>
-        removeIgnored(directory, root, directories, ignored, reviewed, main),
+        removeIgnored(directory, root, directories, ignored, reviewed, plain ?? new Map(), main),
       /** 还是核对过的那个目录。同步的，放在动手前最后一步 */
       assertInPlace: () => assertInPlace(root),
       /**
@@ -3295,7 +3298,7 @@ export class WorktreeManager {
         throw new UnexpectedFile(late?.slice(2) ?? "");
       },
       /** 现在缺了哪些已跟踪的文件 */
-      missingNow: async () => (await look()).key,
+      missingNow: async () => (await listed()).key,
     };
   }
 
@@ -3346,17 +3349,16 @@ export class WorktreeManager {
       // 没起来的、刚起来就被结束的，也一个文件都没动。不分清楚的话，房主以后自己删的文件会被当成清理留下的。
       // 只看这一次：再看一遍的话，中间房主删掉的就混进来了
       untouched ||= neverStarted.has(error as object);
+      const reason =
+        (error instanceof HiveError && error.text) ||
+        serverText("error.worktree.operation", { reason: (error as Error).message });
       if (!untouched) {
         const missing = await changes.missingNow().catch(() => {
-          throw new RemovalHalfway(error);
+          throw new RemovalHalfway(reason);
         });
-        if (missing) throw new RemovalHalfway(error, missing);
+        if (missing) throw new RemovalHalfway(reason, missing);
       }
-      const reason = error instanceof HiveError && error.text;
-      throw new RemovalInterrupted(
-        "WORKTREE_GIT_FAILED",
-        reason || serverText("error.worktree.operation", { reason: (error as Error).message }),
-      );
+      throw new RemovalInterrupted("WORKTREE_GIT_FAILED", reason);
     }
   }
 
@@ -4151,23 +4153,23 @@ export class WorktreeManager {
         this.save(record);
       },
       stopped: (error) => {
-        const halfway = error instanceof RemovalHalfway ? error : undefined;
+        const missing = error instanceof RemovalHalfway ? error.missing : undefined;
         if (!begun) this.stopClearing(record.id);
         else if (this.stillRegistered(record)) {
           if (error instanceof RemovalInterrupted) {
             record.phase = back;
             delete record.pendingRemoval;
             if (discardFailed) record.discardFailed = discardFailed;
-            if (keepBranch) record.keepBranch = keepBranch;
           } else {
             record.phase = "error";
             if (!pendingRemoval) record.discardFailed = true;
-            else if (halfway?.missing)
-              record.pendingRemoval = { ...pendingRemoval, missing: halfway.missing };
+            else if (missing) record.pendingRemoval = { ...pendingRemoval, missing };
           }
+          // 看到 git 真的删了文件，才算照新的决定做了
+          if (keepBranch && !missing) record.keepBranch = keepBranch;
           this.save(record);
         }
-        throw halfway ? halfway.reason : error;
+        throw error;
       },
     };
   }
@@ -4189,6 +4191,7 @@ export class WorktreeManager {
    * 丢弃会丢掉哪些提交，以及对应的确认凭据。绑定提交清单，也绑定给房主看的核对结果：
    * 主分支退回去以后，原来说「主分支上有一模一样的」那些就真的会丢，提交清单却看不出变化。
    * 不绑定主分支的提交号，主分支照常前进、结果没变时，房主看过的确认仍然有效。
+   * 也绑定「保留分支」：丢弃会连分支一起删，打开确认框以后又有人选了保留，就要重新看一遍。
    */
   private async discardScope(
     record: ManagedWorktree,
@@ -4213,6 +4216,7 @@ export class WorktreeManager {
           record.id,
           record.branch,
           record.discardRevision ?? null,
+          record.keepBranch ?? null,
           tip,
           hashes,
           review.remaining,

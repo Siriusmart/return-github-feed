@@ -142,46 +142,25 @@ const DATABASE_MARKS = [
   ["SQLite format 3\0", 0],
   ["DUCK", 8],
 ] as const;
-/** 数据库按页存，大小总是这个数的整数倍。别的文件碰巧也是的不多，不用个个打开看 */
+/** 数据库按页存，一页最少这么大。比这还小的放不下内容；末尾多出几个字节的照样能用，所以不看是不是整数倍 */
 const DATABASE_PAGE = 512;
 
-/** 大小像不像数据库 */
-const pagedSize = (info: Stats | BigIntStats) =>
-  info.isFile() && Number(info.size) > 0 && Number(info.size) % DATABASE_PAGE === 0;
-
-/** 哪些文件的大小像数据库。依赖里动辄十几万个文件，所以几个一起看。看不了的也算上，留给 isDatabase 去说清楚 */
-async function databaseSized(checkout: string, names: string[]): Promise<Set<string>> {
-  const found = new Set<string>();
-  let next = 0;
-  const work = async () => {
-    while (next < names.length) {
-      const relative = names[next++]!;
-      const sized = await new Promise<boolean>((resolve) =>
-        // 回调的比 promises 的快一倍，文件多的时候差得出来
-        userFs.lstat(path.join(checkout, relative), (error, info) =>
-          resolve(error ? !gone(error) : pagedSize(info)),
-        ),
-      );
-      if (sized) found.add(relative);
-    }
-  };
-  await Promise.all(Array.from({ length: STAT_CONCURRENCY }, work));
-  return found;
-}
+const pageSized = (info: Stats | BigIntStats) => info.isFile() && info.size >= DATABASE_PAGE;
+const isDatabaseHead = (head: Buffer) =>
+  DATABASE_MARKS.some(([mark, at]) => head.indexOf(mark, 0, "latin1") === at);
 
 /**
  * 按内容认 SQLite、DuckDB：可以叫任何名字，扩展名是 .js、.json 的也有，正常关掉以后旁边也没有别的文件了。
  * 读不了的说不清，也算
  */
-function isDatabase(file: string, known?: BigIntStats): boolean {
-  const info = known ?? lstatSync(file);
-  if (!info || !pagedSize(info)) return false;
+function isDatabase(file: string, info: BigIntStats): boolean {
+  if (!pageSized(info)) return false;
   let opened: number | undefined;
   try {
     opened = userFs.openSync(file, "r");
     const head = Buffer.alloc(16);
     userFs.readSync(opened, head, 0, head.length, 0);
-    return DATABASE_MARKS.some(([mark, at]) => head.indexOf(mark, 0, "latin1") === at);
+    return isDatabaseHead(head);
   } catch (error) {
     return !gone(error as NodeJS.ErrnoException);
   } finally {
@@ -192,6 +171,85 @@ function isDatabase(file: string, known?: BigIntStats): boolean {
 /** 一个文件现在的样子。换成同名、同大小、同修改时间的另一个文件，inode 或 ctime 也会不一样 */
 function stampOf(info: BigIntStats): string {
   return [info.mode, info.size, info.mtimeNs, info.ctimeNs, info.dev, info.ino].join("/");
+}
+
+/** 几个一起看。用回调，比 promises 的快一倍：文件多的时候差得出来 */
+async function together<T>(items: readonly T[], visit: (item: T, done: () => void) => void) {
+  let next = 0;
+  const work = async () => {
+    while (next < items.length) await new Promise<void>((done) => visit(items[next++]!, done));
+  };
+  await Promise.all(Array.from({ length: STAT_CONCURRENCY }, work));
+}
+
+/** 相对路径 → 打开看过、不是数据库时的样子 */
+export type PlainFiles = Map<string, string>;
+
+/**
+ * 每个文件都打开看过、一个数据库都没有的目录：里面有哪些文件、各是什么样，合成一个指纹。依赖里动辄十几万个文件，
+ * 挨个打开要好几秒，所以没动过的目录下次不用再打开。内容改过的话 ctime 一定会变
+ */
+const withoutDatabases = new Set<string>();
+const REMEMBERED_DIRECTORIES = 200_000;
+
+/** names（相对路径）里哪些是数据库。看不了的说不清，也算。plain 里记下看过不是的 */
+async function databasesAmong(
+  checkout: string,
+  names: readonly string[],
+  plain?: PlainFiles,
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  const folders = new Map<string, Array<{ relative: string; stamp: string }>>();
+  await together(names, (relative, done) =>
+    userFs.lstat(path.join(checkout, relative), { bigint: true }, (error, info) => {
+      if (error) {
+        if (!gone(error)) found.add(relative);
+      } else if (pageSized(info)) {
+        const folder = path.posix.dirname(relative);
+        const files = folders.get(folder) ?? [];
+        files.push({ relative, stamp: stampOf(info) });
+        folders.set(folder, files);
+      }
+      done();
+    }),
+  );
+  const unread: string[] = [];
+  const digests = new Map<string, string>();
+  for (const [folder, files] of folders) {
+    const list = files.map(({ relative, stamp }) => `${relative}\0${stamp}`).sort();
+    const digest = createHash("sha256")
+      .update(JSON.stringify([checkout, list]))
+      .digest("base64url");
+    // 挪到最后面：装不下时先忘掉最久没用的
+    if (withoutDatabases.delete(digest)) withoutDatabases.add(digest);
+    else {
+      digests.set(folder, digest);
+      unread.push(...files.map(({ relative }) => relative));
+    }
+  }
+  await together(unread, (relative, done) =>
+    userFs.open(path.join(checkout, relative), "r", (error, opened) => {
+      if (error) {
+        if (!gone(error)) found.add(relative);
+        return done();
+      }
+      const head = Buffer.alloc(16);
+      userFs.read(opened, head, 0, head.length, 0, (failed) => {
+        if (failed || isDatabaseHead(head)) found.add(relative);
+        userFs.close(opened, () => done());
+      });
+    }),
+  );
+  for (const relative of found) digests.delete(path.posix.dirname(relative));
+  for (const digest of digests.values()) {
+    if (withoutDatabases.size >= REMEMBERED_DIRECTORIES)
+      withoutDatabases.delete(withoutDatabases.keys().next().value!);
+    withoutDatabases.add(digest);
+  }
+  if (plain)
+    for (const { relative, stamp } of [...folders.values()].flat())
+      if (!found.has(relative)) plain.set(relative, stamp);
+  return found;
 }
 
 /** 主工作区在哪。很少用得上，用到才去问 git */
@@ -225,9 +283,14 @@ async function keptInMain(checkout: string, main: Main, relative: string): Promi
 }
 
 /** 依赖和构建产物里，删了找不回来的文件。同一个数据库的几个文件，有一个是就都是 */
-async function precious(checkout: string, names: string[], main: Main): Promise<string[]> {
+async function precious(
+  checkout: string,
+  names: string[],
+  main: Main,
+  plain?: PlainFiles,
+): Promise<string[]> {
   const found: string[] = [];
-  const sized = await databaseSized(checkout, names);
+  const databases = await databasesAmong(checkout, names, plain);
   let until = performance.now() + SLICE_MS;
   for (const group of byDatabase(names).values())
     for (const relative of group) {
@@ -235,8 +298,7 @@ async function precious(checkout: string, names: string[], main: Main): Promise<
         await setImmediate(undefined);
         until = performance.now() + SLICE_MS;
       }
-      const database = sized.has(relative) && isDatabase(path.join(checkout, relative));
-      if (regenerable(relative) && !database) continue;
+      if (regenerable(relative) && !databases.has(relative)) continue;
       if (inDependencies(relative) && (await keptInMain(checkout, main, relative))) continue;
       found.push(...group);
       break;
@@ -248,10 +310,10 @@ async function precious(checkout: string, names: string[], main: Main): Promise<
  * 依赖和构建产物能重新生成，清理时不挡、也不列出来。但里面可能混着删了找不回来的：本地配置、密钥、数据库、
  * 别的 Git 仓库，藏在哪一层都要找出来。entries 是 git 给的忽略路径，返回其中要让房主看到的；不跟随软链。
  */
-async function preciousInside(checkout: string, entries: string[], main: Main) {
+async function preciousInside(checkout: string, entries: string[], main: Main, plain?: PlainFiles) {
   const isDirectory = (entry: string) => entry.endsWith("/");
   const single = entries.filter((entry) => !isDirectory(entry));
-  const found = await precious(checkout, single, main);
+  const found = await precious(checkout, single, main, plain);
   for (const entry of entries.filter(isDirectory)) {
     const top = entry.replace(/\/$/, "");
     const inside: string[] = [];
@@ -280,23 +342,25 @@ async function preciousInside(checkout: string, entries: string[], main: Main) {
         for (const child of children)
           (child.isDirectory() ? pending : files).push(`${relative}/${child.name}`);
       }
-      inside.push(...(await precious(checkout, files, main)));
+      inside.push(...(await precious(checkout, files, main, plain)));
     }
     found.push(...(pending.length ? [entry] : inside));
   }
   return found;
 }
 
-/** 依赖目录里要让房主看到的。文件多，只在真要删或已经合入时才看 */
+/** 依赖目录里要让房主看到的。文件多，只在真要删或已经合入时才看。plain 见 databasesAmong */
 export function preciousDependencies(
   checkout: string,
   ignored: string[],
   main: Main,
+  plain?: PlainFiles,
 ): Promise<string[]> {
   return preciousInside(
     checkout,
     ignored.filter((entry) => disposableIgnored(entry) && inDependencies(entry)),
     main,
+    plain,
   );
 }
 
@@ -361,8 +425,9 @@ export async function nestedRepositories(checkout: string, ignored: string[]): P
  * 截图目录里挡住清理的条目（相对仓库根，目录带 `/`）；空数组表示整个目录都能删。
  * 只在 git 已经判定 `output/` 整个被忽略时调用，所以里面不会有被跟踪的文件。
  */
-async function screenshotBlockers(checkout: string): Promise<string[]> {
+async function screenshotBlockers(checkout: string, plain?: PlainFiles): Promise<string[]> {
   const blockers: string[] = [];
+  const pictures: string[] = [];
   let scanned = 0;
   const walk = async (relative: string): Promise<boolean> => {
     const directory = path.join(checkout, relative);
@@ -373,14 +438,14 @@ async function screenshotBlockers(checkout: string): Promise<string[]> {
         if (!(await walk(`${child}/`))) return false;
         continue;
       }
-      const file = path.join(checkout, child);
-      if (!entry.isFile() || !disposableScreenshot(child) || isDatabase(file)) blockers.push(child);
+      (entry.isFile() && disposableScreenshot(child) ? pictures : blockers).push(child);
     }
     return true;
   };
   try {
     const info = await userFsPromises.lstat(path.join(checkout, SCREENSHOT_DIRECTORY));
     if (!info.isDirectory() || !(await walk(SCREENSHOT_DIRECTORY))) return [SCREENSHOT_DIRECTORY];
+    blockers.push(...(await databasesAmong(checkout, pictures, plain)));
   } catch {
     return [SCREENSHOT_DIRECTORY];
   }
@@ -392,16 +457,18 @@ export async function ignoredBlockers(
   checkout: string,
   ignored: string[],
   main: Main,
+  plain?: PlainFiles,
 ): Promise<string[]> {
   const blocking = blockingIgnored(ignored);
   return [
     ...blocking.filter((entry) => entry !== SCREENSHOT_DIRECTORY),
     // 根目录的截图目录单独看里面是什么：全是图片就不挡，混了别的文件就只列那些文件
-    ...(blocking.includes(SCREENSHOT_DIRECTORY) ? await screenshotBlockers(checkout) : []),
+    ...(blocking.includes(SCREENSHOT_DIRECTORY) ? await screenshotBlockers(checkout, plain) : []),
     ...(await preciousInside(
       checkout,
       ignored.filter((entry) => disposableIgnored(entry) && !inDependencies(entry)),
       main,
+      plain,
     )),
   ];
 }
@@ -463,15 +530,15 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
         reviewed.set(relative, stampOf(info));
         item.files++;
         item.bytes += Number(info.size);
-        // 数据库多半不叫 .db：只看名字的话，房主不会知道里面有一份
-        if (isLocalOnly(relative) || isDatabase(path.join(checkout, relative), info))
-          local.add(relative);
+        if (isLocalOnly(relative)) local.add(relative);
       }
     }
     files += item.files;
     bytes += item.bytes;
     items.push(item);
   }
+  // 数据库多半不叫 .db：只看名字的话，房主不会知道里面有一份
+  for (const file of await databasesAmong(checkout, [...reviewed.keys()])) local.add(file);
   // 数据库和它旁边的文件是一份，有一个要确认就都列出来
   for (const base of new Set(Array.from(local, databaseName)))
     for (const file of databaseFiles(base)) if (reviewed.has(file)) local.add(file);
@@ -673,6 +740,7 @@ class Remover {
     private readonly root: Checkout,
     private readonly directories: Directories,
     private readonly reviewed: ReviewedFiles,
+    private readonly plain: PlainFiles,
     private readonly main: Main,
   ) {
     this.confirmed = new Set(Array.from(reviewed.keys(), confirmedKey));
@@ -775,17 +843,19 @@ class Remover {
     if (file.info.isDirectory()) throw new UnexpectedFile(file.relative);
     const base = databaseName(name);
     // 能重新生成的按名字删，数据库不行。旁边还有同一个数据库的别的文件时也算：可能刚刚才打开，所以现看，不用列目录
-    // 时的。给房主看过的也不行：它可能是个认不出内容的数据库，正常关掉以后旁边那几个文件会消失
+    // 时的。内容打开看过以后没动过的，不用再打开
     const alone = () =>
-      !this.confirmed.has(confirmedKey(file.relative)) &&
       databaseFiles(base).every((other) => other === name || !has(parent.at, other)) &&
-      !isDatabase(path.join(parent.at, name), file.info);
-    if (
+      (this.plain.get(file.relative) === stampOf(file.info) ||
+        !isDatabase(path.join(parent.at, name), file.info));
+    // Finder 随时会重写它自己的那个，变过也照删
+    const disposable =
       SCREENSHOT_NOISE.has(name) ||
       (((rule === "generated" && regenerable(file.relative)) ||
         (rule === "screenshots" && file.info.isFile() && disposableScreenshot(file.relative))) &&
-        alone())
-    ) {
+        // 给房主看过的不行：它可能是个认不出内容的数据库，正常关掉以后旁边那几个文件会消失
+        !this.confirmed.has(confirmedKey(file.relative)));
+    if (disposable && alone()) {
       this.unlink(parent, file);
       return true;
     }
@@ -906,7 +976,8 @@ class Remover {
 }
 
 /**
- * 逐个删掉忽略文件（ignored 是 git 给的路径，root 和 directories 是核对之前记下的）。git 不拦忽略文件，
+ * 逐个删掉忽略文件（ignored 是 git 给的路径，root 和 directories 是核对之前记下的，
+ * plain 是核对时打开看过、不是数据库的）。git 不拦忽略文件，
  * 整个交给 `git worktree remove`，核对之后才冒出来的 .env 会被一起带走。所以自己删，删每一个之前当场再认一次，
  * 遇到不认识的就停下，抛 UnexpectedFile。不跟随软链，也不会删到任务目录外面（见 Remover）。
  */
@@ -916,9 +987,10 @@ export async function removeIgnored(
   directories: Directories,
   ignored: string[],
   reviewed: ReviewedFiles,
+  plain: PlainFiles,
   main: Main,
 ): Promise<void> {
-  const remover = new Remover(checkout, root, directories, reviewed, main);
+  const remover = new Remover(checkout, root, directories, reviewed, plain, main);
   // 里层的先删：外层目录可能只是个容器，除了里面那些忽略文件不该再有别的
   const entries = [...ignored].sort((left, right) => right.length - left.length);
   const sweep = async () => {
