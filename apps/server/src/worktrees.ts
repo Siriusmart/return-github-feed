@@ -413,10 +413,20 @@ function registrationDirectories(parent: string) {
 function registrationLinks(gitDir: string, entry?: string) {
   const routes: WorkspaceRoute[] = [];
   const pointers: string[] = [];
-  const add = (file: string) => {
+  let indirect = false;
+  let marker: string | undefined;
+  const add = (file: string, base?: string) => {
     const route = workspacePathNow(file);
     routes.push(route);
-    return route?.at(-1);
+    const real = route?.at(-1);
+    // Git 的原生相对登记要从私有目录走 .. 再进入工作树，反向同理。
+    // 先完整解析并保留沿途占用，仅在原文正好是到实际终点的直达相对路径时免于绑定其他项。
+    if (route?.length !== 1) {
+      const direct = base && real && gitPath(base, path.relative(base, real));
+      if (!direct || direct.split(pathSeparator).join("/") !== file.split(pathSeparator).join("/"))
+        indirect = true;
+    }
+    return real;
   };
   const read = (file: string, prefix = "") => {
     const link = userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -440,22 +450,23 @@ function registrationLinks(gitDir: string, entry?: string) {
     const back = read(path.join(gitDir, "gitdir"));
     const common = read(path.join(gitDir, "commondir"));
     // 常规的 ../.. 只从私有目录回到公共目录，没有额外依赖。
-    if (common && (own !== gitDir || common !== gitPath(gitDir, "../.."))) add(common);
+    if (common && (own !== gitDir || common !== gitPath(gitDir, "../.."))) add(common, gitDir);
     if (back) {
-      const marker = add(back);
+      marker = add(back, gitDir);
       if (marker && path.basename(back) === ".git") {
         const forward = read(back, "gitdir: ");
-        if (forward) add(forward);
+        if (forward) add(forward, path.dirname(back));
       }
     }
     const config = path.join(gitDir, "config.worktree");
     if (userFs.lstatSync(config, { throwIfNoEntry: false })?.isSymbolicLink()) add(config);
-    if (entry) add(entry);
+    if (entry) add(entry, gitDir);
   } catch {
     // 超限、循环、不可读等情况不能证明删除不会破坏现有登记。
     routes.push(undefined);
+    indirect = true;
   }
-  return { gitDir, routes, pointers };
+  return { gitDir, routes, pointers, indirect, marker };
 }
 
 /** 主工作区和关联房间都可能经待删目录进入外部目录。保留最初的配置和路径，动手前再同步解析。 */
@@ -472,8 +483,11 @@ async function readCheckoutAccess(
   const config = await checkoutConfig(repository, root, worktreeGit, endpoints(initial), dirs);
   const registration = (dir: string) => registrationLinks(dir, config.privateEntry(dir));
   const registrations = dirs.map(registration);
-  // 普通直连的其他登记不进确认凭据，以便同批前一项删除后，后一项仍可继续。
-  const aliases = registrations.filter(({ routes }) => routes.some((route) => route?.length !== 1));
+  // 自己的正反向入口始终绑定。其他登记仅绑定绕行路径，同批删掉独立的前一项不影响后续确认。
+  const aliases = (directory: string) => {
+    const dotGit = path.join(directory, ".git");
+    return registrations.filter(({ indirect, marker }) => indirect || marker === dotGit);
+  };
   const others = (removed?: string) =>
     removed ? registrations.filter((item) => item.gitDir !== removed) : registrations;
   const read = (paths: WorkspaceRoute[]) => {
@@ -3627,20 +3641,19 @@ export class WorktreeManager {
     // Git 已移除工作树但还未写回执，原路径可能已换成普通目录或独立仓库。
     // linked worktree 的 .git 必须是文件。若整个路径消失，仍交给 reconcileRemoval 核实；
     // 无权读取等错误不能当成缺失。
-    if (record.pendingRemoval) {
-      const link = await lstat(path.join(record.path, ".git")).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-          return undefined;
-        },
-      );
-      if (!link && (await pathMissing(record.path)))
-        throw new WorktreeIdentityError(serverText("error.worktree.missingDirectory", params));
-      if (!link?.isFile())
-        throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
-    } else if (!checkout) {
+    if (!record.pendingRemoval && !checkout)
       throw new WorktreeIdentityError(serverText("error.worktree.notCheckout", params));
-    }
+    const link = await lstat(path.join(record.path, ".git")).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      },
+    );
+    if (record.pendingRemoval && !link && (await pathMissing(record.path)))
+      throw new WorktreeIdentityError(serverText("error.worktree.missingDirectory", params));
+    // 独立仓库的 .git 目录留给下面的仓库归属核对，以保留原有的具体错误。
+    if (!link?.isFile() && (record.pendingRemoval || !link?.isDirectory()))
+      throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
     // 一条 rev-parse 同时问两件事，按参数顺序各输出一行：仓库共用的 .git，和这个目录自己的 gitdir
     const [commonDir, gitDir] = await git(record.path, [
       "rev-parse",
@@ -3659,6 +3672,7 @@ export class WorktreeManager {
       });
     if (commonDir !== record.commonDir)
       throw new ReplacedCheckout(serverText("error.worktree.otherRepository", params));
+    if (!link.isFile()) throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
     // 恢复时，另一仓库的工作树也有 .git 文件。只用仓库归属确认替换，不因原仓库的列表漏项而继续删除。
     if (!checkout)
       throw new WorktreeIdentityError(serverText("error.worktree.notCheckout", params));
@@ -4937,7 +4951,7 @@ export class WorktreeManager {
           record.branch,
           record.discardRevision ?? null,
           access.routes,
-          access.aliases,
+          access.aliases(record.path),
           record.keepBranch ?? null,
           tip,
           hashes,
@@ -5564,7 +5578,7 @@ export class WorktreeManager {
           item.listed,
           room?.context ?? null,
           access.routes,
-          access.aliases,
+          access.aliases(directory),
           instance,
           storage.identity,
           item.branch ?? null,

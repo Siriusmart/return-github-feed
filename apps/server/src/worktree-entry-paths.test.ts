@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -787,6 +788,154 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
         () => redirect(task.via),
         () => redirect(outside),
       );
+    },
+  );
+
+  it.for([
+    ["absolute", 3],
+    ["relative", 3],
+    ["configured", 3],
+    ["first", 3],
+    ["last", 3],
+    ["space", 3],
+    ["relative", 2],
+    ["absolute", 2],
+    ["forward", 2],
+  ] as const)(
+    "#5759 keeps independent batch confirmations (%s, %s)",
+    async ([mode, count], context) => {
+      const native = ["relative", "configured", "first", "last"].includes(mode);
+      if (native) {
+        const help = await worktreeGit(repo, ["worktree", "add", "-h"]);
+        if (!(help.stdout + help.stderr).includes("relative-paths")) context.skip();
+      }
+      if (mode === "configured") await git(repo, "config", "worktree.useRelativePaths", "true");
+      const tasks = [];
+      for (let i = 0; i < count; i++) {
+        const branch = `fix/batch-${i}`;
+        const work = path.join(root, `item-${i}${mode === "space" ? " " : ""}`);
+        const relative =
+          mode === "relative" ||
+          mode === "configured" ||
+          (mode === "first" && i === 0) ||
+          (mode === "last" && i === count - 1);
+        const flags =
+          native && mode !== "configured"
+            ? [relative ? "--relative-paths" : "--no-relative-paths"]
+            : [];
+        await git(repo, "worktree", "add", ...flags, "-qb", branch, work);
+        const own = (await worktreeGit(work, ["rev-parse", "--absolute-git-dir"])).stdout.replace(
+          /\r?\n$/,
+          "",
+        );
+        const marker = path.join(work, ".git");
+        if (mode === "forward") writeFileSync(marker, `gitdir: ${path.relative(work, own)}\n`);
+        expect(path.isAbsolute(readFileSync(marker, "utf8").slice("gitdir: ".length))).toBe(
+          !relative && mode !== "forward",
+        );
+        expect(path.isAbsolute(readFileSync(path.join(own, "gitdir"), "utf8"))).toBe(!relative);
+        tasks.push({ work, own, branch });
+      }
+      const { context: panel, worktrees } = await manager.manualList(room(), room());
+      const previews = [];
+      for (const { work } of tasks) {
+        expect(worktrees?.find((item) => item.path === work)).toMatchObject({
+          removable: true,
+          merged: true,
+        });
+        previews.push(await manager.manualRoomPreview(room(), work, panel));
+      }
+      for (const { work, own, branch } of tasks) {
+        const preview = previews.find((item) => item.path === work)!;
+        await manager.manualList(room(), { ...panel, checkOnly: true });
+        expect(
+          await manager.removeManual(room(), {
+            path: work,
+            confirmation: preview.confirmation,
+            roomId: "panel",
+            by: "Alice",
+          }),
+        ).toMatchObject({ removed: true, branchDeleted: true });
+        expect(existsSync(work)).toBe(false);
+        expect(existsSync(own)).toBe(false);
+        expect(await git(repo, "branch", "--list", branch)).toBe("");
+      }
+      expect(await status(repo)).toBe("");
+    },
+  );
+
+  it.each(["manual", "discard"] as const)(
+    "#5759 rechecks the target's own relative pointer on %s",
+    async (action) => {
+      const task = await candidate(action);
+      const old = await task.preview();
+      const marker = path.join(task.work, ".git");
+      writeFileSync(marker, `gitdir: ${path.relative(task.work, task.own)}\n`);
+      expect(await status(task.work)).toBe("");
+      await expect(task.apply(old)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await task.intact();
+      const fresh = await task.preview();
+      expect(fresh).not.toBe(old);
+      expect(await task.apply(fresh)).toMatchObject({ removed: true, branchDeleted: true });
+    },
+  );
+
+  it.each(["manual", "discard"] as const)(
+    "#5759 rechecks a relative peer path with an extra directory on %s",
+    async (action) => {
+      const { own, write, check } = await unassignedPeer("commondir");
+      const task = await candidate(action);
+      const old = await task.preview();
+      const extra = path.join(root, "extra");
+      mkdirSync(extra);
+      // 终点与直连相同，但从 extra 折返的路径确实多依赖一层目录。
+      await write(path.relative(own, extra) + "/" + path.relative(extra, path.join(repo, ".git")));
+      await check();
+      await expect(task.apply(old)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await task.intact();
+      expect(await task.apply(await task.preview())).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      await check();
+    },
+  );
+
+  it.each(["manual", "remove", "discard", "auto"] as const)(
+    "#5759 refuses a symlink at the checkout root .git on %s and recovers",
+    async (action) => {
+      const task = await candidate(action);
+      const ready = action === "discard" ? { discardable: true } : { removable: true };
+      expect(await task.listing()).toMatchObject(ready);
+      const old = await task.preview();
+      const marker = path.join(task.work, ".git");
+      const original = readFileSync(marker);
+      const outside = path.join(root, "outside");
+      renameSync(marker, outside);
+      symlinkSync(outside, marker, "file");
+      expect(await status(task.work)).toBe("");
+      const cached = await task.listing();
+      const fresh = await task.listing(true);
+      const result = task.apply(old);
+      if (action === "auto") await result;
+      else await expect(result).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await task.intact();
+      for (const row of [cached, fresh]) {
+        expect(row).toMatchObject({ removable: false, error: expect.any(String) });
+        if (action !== "manual") expect(row).toMatchObject({ discardable: false });
+      }
+      await expect(task.preview()).rejects.toMatchObject({ code: "WORKTREE_IDENTITY" });
+      expect(lstatSync(marker).isSymbolicLink()).toBe(true);
+      expect(readFileSync(outside)).toEqual(original);
+      rmSync(marker);
+      writeFileSync(marker, original);
+      expect(await task.listing()).toMatchObject(ready);
+      const removed = await task.apply(await task.preview());
+      if (action !== "auto") expect(removed).toMatchObject({ removed: true, branchDeleted: true });
+      expect(existsSync(task.work)).toBe(false);
+      expect(existsSync(task.own)).toBe(false);
+      expect(await git(repo, "branch", "--list", task.branch)).toBe("");
+      expect(readFileSync(outside)).toEqual(original);
     },
   );
 
