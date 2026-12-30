@@ -38,6 +38,8 @@ export type FeishuContent = {
 
 export type FeishuContentOptions = {
   locale: ImLocale;
+  /** 原卡和富文本可能直接写机器人的 open_id，不经过提及表。 */
+  botOpenId?: string | undefined;
   /** @_user_1 这类占位换成 @名字，未传时原样保留序号 */
   mentions?: FeishuMention[];
   /** 图片、文件也在文字里写个占位（上下文、转发记录里要知道它在哪） */
@@ -54,8 +56,10 @@ function str(value: unknown): string {
 }
 
 /** 只在读取原始节点值时记下材料，不能把拼接时加的分隔符算作正文。 */
-type ReadValue = typeof str;
-type ReadMention = (id: unknown, name: unknown) => string;
+type ReadValue = (value: unknown, separate?: boolean) => string;
+type ReadMention = (id: unknown, name: unknown, separate?: boolean) => string;
+
+const NAME_CONTINUATION = /^[\p{L}\p{N}_.-]/u;
 
 function nonBlank(value: unknown): string {
   return typeof value === "string" && /[^\s\p{Cf}]/u.test(value) ? value : "";
@@ -72,18 +76,28 @@ function text(locale: ImLocale, key: ImTextKey, params?: ImTextParams): string {
 /** 新版卡片在简化结构里只剩这句（不同语言的客户端文案不同） */
 const UPGRADE_PLACEHOLDER = /升级至最新版本|請升級至最新版本|upgrade to the latest version/i;
 
-/** 卡片 Markdown 里的标签：<font>、<text_tag> 只留字，<at> 换成 @名字，<br> 换行，其余去掉 */
-function cardMarkdown(value: string, read: ReadValue): string {
-  const expanded = value.replace(/<at\b[^>]*\bid=["']?all["']?[^>]*>\s*<\/at>/gi, "@all");
-  const tags = /(<\/?[a-z_]+\b[^>]*>)/gi;
-  // 只处理标签之间的正文，空的 <at> 也可能排版出「@」。
-  return expanded
-    .split(tags)
-    .map((part, index) => (index % 2 ? part : read(part)))
-    .join("")
-    .replace(/<at\b[^>]*>([^<]*)<\/at>/gi, (_match, name: string) => (name ? `@${name}` : ""))
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(tags, "")
+/** 先去除同一行的样式，再分出独立的提及。不能让标签中的名字先被记成有效正文。 */
+function markdownNodes(value: string, rawCard = false): Node[] {
+  const styles = rawCard ? /<\/?(?!at\b)[a-z_]+\b[^>]*>/gi : /<\/?(?:font|text_tag)\b[^>]*>/gi;
+  const visible = value.replace(/<br\s*\/?>/gi, "\n").replace(styles, "");
+  const nodes: Node[] = [];
+  let start = 0;
+  for (const tag of visible.matchAll(/<at\b([^>]*?)(?:\/>|>([^<]*)<\/at\s*>)/gi)) {
+    const id = /(?:^|\s)(?:id|user_id|open_id)\s*=\s*["']?([^\s"'/>]+)/i.exec(tag[1]!)?.[1];
+    if (tag.index > start) nodes.push({ tag: "text", text: visible.slice(start, tag.index) });
+    nodes.push({
+      tag: "at",
+      user_id: id,
+      user_name: nonBlank(tag[2]) || (id === "all" ? "all" : ""),
+    });
+    start = tag.index + tag[0].length;
+  }
+  if (start < visible.length) nodes.push({ tag: "text", text: visible.slice(start) });
+  return nodes;
+}
+
+function cardMarkdown(value: string, read: ReadValue, mention: ReadMention): string {
+  return renderLine(markdownNodes(value, true), read, mention)
     .replace(/[ \t]+\n/g, "\n")
     .trim();
 }
@@ -162,10 +176,14 @@ const CARD_SKIP_KEYS = new Set([
  * 别的机器人可能把带票的链接写进表格、正文，卡片被转发、引用时都不能抄进房间
  */
 export function rawCardText(card: unknown, locale: ImLocale): string {
-  return renderRawCard(card, locale, str);
+  return renderRawCard(card, locale, contentReader(undefined, locale));
 }
 
-function renderRawCard(card: unknown, locale: ImLocale, read: ReadValue): string {
+function renderRawCard(
+  card: unknown,
+  locale: ImLocale,
+  { read, mention }: ReturnType<typeof contentReader>,
+): string {
   const lines: string[] = [];
   /** 图片占位：几张图各占一行，不和别的行一起去重 */
   const images = new Set<number>();
@@ -190,6 +208,10 @@ function renderRawCard(card: unknown, locale: ImLocale, read: ReadValue): string
     const node = value as Node;
     const tag = str(node.tag);
     if (CARD_SKIP_TAGS.has(tag)) return;
+    if (tag === "at") {
+      lines.push(mention(mentionId(node), node.user_name ?? node.name));
+      return;
+    }
     if (tag === "img" || tag === "image") {
       read(imageKey(node));
       pushImages(1);
@@ -215,7 +237,7 @@ function renderRawCard(card: unknown, locale: ImLocale, read: ReadValue): string
       return;
     }
     if ((tag === "markdown" || tag === "lark_md" || tag === "plain_text") && "content" in node) {
-      const content = cardMarkdown(str(pickI18n(node, "content")), read);
+      const content = cardMarkdown(str(pickI18n(node, "content")), read, mention);
       if (content) lines.push(content);
       return;
     }
@@ -227,7 +249,7 @@ function renderRawCard(card: unknown, locale: ImLocale, read: ReadValue): string
       }
       if (typeof child === "string") {
         if ((key === "content" || key === "text") && child.trim())
-          lines.push(cardMarkdown(child, read));
+          lines.push(cardMarkdown(child, read, mention));
         continue;
       }
       walk(child, depth + 1);
@@ -239,7 +261,7 @@ function renderRawCard(card: unknown, locale: ImLocale, read: ReadValue): string
   if (root.type === "template") {
     const data = root.data as { template_variable?: Record<string, unknown> } | undefined;
     for (const value of Object.values(data?.template_variable ?? {})) {
-      if (typeof value === "string" && value.trim()) lines.push(cardMarkdown(value, read));
+      if (typeof value === "string" && value.trim()) lines.push(cardMarkdown(value, read, mention));
       else walk(value, 1);
     }
     return stripSecretUrls(lines.join("\n").trim());
@@ -262,18 +284,44 @@ function renderRawCard(card: unknown, locale: ImLocale, read: ReadValue): string
     .trim();
 }
 
-/** 同一行的文字可能按样式分段。先拼回相邻的文字，序号才能一次读全；独立的 at 节点仍有明确边界。 */
-function textRuns<T extends { tag?: unknown; text?: unknown }>(row: T[]): T[] {
-  const result: T[] = [];
-  for (const node of row) {
-    const last = result.at(-1);
-    if (last?.tag === "text" && node?.tag === "text") {
-      result[result.length - 1] = { ...last, text: str(last.text) + str(node.text) };
+/** 同一行的文字可以跨样式分段。序号要拼回去再识别，独立提及、链接、换行则保留边界。 */
+function renderLine(
+  row: Node[],
+  read: ReadValue,
+  mention: ReadMention,
+  other?: (node: Node, separate: boolean) => string,
+  separateEnd = false,
+): string {
+  const runs: Node[] = [];
+  const append = (node: Node) => {
+    if (!node) return;
+    const last = runs.at(-1);
+    if (last?.tag === "text" && node.tag === "text") {
+      runs[runs.length - 1] = { tag: "text", text: str(last.text) + str(node.text) };
     } else {
-      result.push(node);
+      runs.push(node);
     }
+  };
+  for (const node of row) {
+    if (node?.tag === "md") markdownNodes(str(node.text) || str(node.content)).forEach(append);
+    else append(node);
   }
-  return result;
+  return runs
+    .map((node, index) => {
+      // 图片等节点在正文里可能不可见，不能用它们的说明文字判断名字是否已经隔开。
+      const next = runs[index + 1];
+      const separate = next
+        ? next.tag !== "text" || !str(next.text) || NAME_CONTINUATION.test(str(next.text))
+        : separateEnd;
+      if (node.tag === "text") return read(node.text, separate);
+      if (node.tag === "at") return mention(mentionId(node), node.user_name ?? node.name, separate);
+      return other?.(node, separate) ?? "";
+    })
+    .join("");
+}
+
+function mentionId(node: Node): string {
+  return nonBlank(node.user_id) || nonBlank(node.open_id) || nonBlank(node.id);
 }
 
 /** 卡片的简化结构（收消息事件、默认的查询接口给的）：title + 按行排的 elements */
@@ -284,27 +332,21 @@ function simpleCardText(
   mention: ReadMention,
 ): string {
   const rows = Array.isArray(content.elements) ? (content.elements as unknown[]) : [];
-  const renderNode = (node: Node): string => {
-    const tag = str(node?.tag);
-    if (tag === "text" || tag === "a") return read(node.text);
-    if (tag === "at") return mention(node.user_id, node.user_name);
+  const renderNode = (node: Node, separate: boolean): string => {
+    const tag = str(node.tag);
+    if (tag === "a") return read(node.text, separate);
     if (tag === "img") {
       read(imageKey(node));
       return cardImages(locale, 1);
     }
     if (tag === "note" && Array.isArray(node.elements)) {
-      return textRuns(node.elements as Node[])
-        .map(renderNode)
-        .join("");
+      return renderLine(node.elements, read, mention, renderNode, separate);
     }
     if (tag === "code_block") return `\n\`\`\`\n${read(node.text)}\n\`\`\`\n`;
     return "";
   };
   const lines = rows.map((row) =>
-    textRuns(Array.isArray(row) ? (row as Node[]) : [row as Node])
-      .map(renderNode)
-      .join("")
-      .trim(),
+    renderLine(Array.isArray(row) ? row : [row as Node], read, mention, renderNode).trim(),
   );
   return stripSecretUrls([read(content.title), ...lines].filter(Boolean).join("\n").trim());
 }
@@ -337,40 +379,33 @@ function postContent(
   const files: ImInboundFile[] = [];
   const at = options.fileMessageId ? { messageId: options.fileMessageId } : {};
   const lines = (Array.isArray(post?.content) ? post.content : []).map((row) =>
-    textRuns(Array.isArray(row) ? row : [])
-      .map((node) => {
-        switch (node?.tag) {
-          case "text":
-          case "md":
-            return read(node.text);
-          case "a": {
-            const href = str(node.href);
-            const label = str(node.text);
-            return href && label && label !== href
-              ? `[${read(label)}](${read(href)})`
-              : read(href || label);
-          }
-          case "at":
-            return mention(node.user_id, node.user_name);
-          case "img":
-          case "media": {
-            const image = node.tag === "img";
-            const key = nonBlank(image ? node.image_key : node.file_key);
-            if (key) {
-              read(key);
-              files.push({ key, kind: image ? "image" : "file", ...at });
-            }
-            return options.placeholders
-              ? text(options.locale, image ? "im.content.image" : "im.content.videoUnnamed")
-              : "";
-          }
-          case "code_block":
-            return `\n\`\`\`${str(node.language).toLowerCase()}\n${read(node.text)}\n\`\`\`\n`;
-          default:
-            return "";
+    renderLine(Array.isArray(row) ? row : [], read, mention, (node, separate) => {
+      switch (node.tag) {
+        case "a": {
+          const href = str(node.href);
+          const label = str(node.text);
+          return href && label && label !== href
+            ? `[${read(label)}](${read(href)})`
+            : read(href || label, separate);
         }
-      })
-      .join(""),
+        case "img":
+        case "media": {
+          const image = node.tag === "img";
+          const key = nonBlank(image ? node.image_key : node.file_key);
+          if (key) {
+            read(key);
+            files.push({ key, kind: image ? "image" : "file", ...at });
+          }
+          return options.placeholders
+            ? text(options.locale, image ? "im.content.image" : "im.content.videoUnnamed")
+            : "";
+        }
+        case "code_block":
+          return `\n\`\`\`${str(node.language).toLowerCase()}\n${read(node.text)}\n\`\`\`\n`;
+        default:
+          return "";
+      }
+    }),
   );
   return {
     text: [read(post?.title), ...lines]
@@ -401,25 +436,38 @@ function timeRange(start: unknown, end: unknown, now?: number): string {
 }
 
 /** 只扫描原文中的完整序号，不在换入的名字里继续替换。没有姓名的提及不能算作正文。 */
-function contentReader(mentions: FeishuMention[] | undefined) {
+function contentReader(
+  mentions: FeishuMention[] | undefined,
+  locale: ImLocale,
+  botOpenId?: string,
+) {
   let hasMaterial = false;
+  let omittedBot = false;
   const mark = (value: string) => {
     if (!hasMaterial && nonBlank(value)) hasMaterial = true;
   };
   const entries = new Map((mentions ?? []).filter((m) => nonBlank(m.key)).map((m) => [m.key, m]));
+  const byId = new Map((mentions ?? []).filter((m) => m.id).map((m) => [m.id, m]));
   const keys = [...entries.keys()]
     .sort((a, b) => b.length - a.length)
     .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const pattern = keys.length ? new RegExp(`(?:${keys.join("|")})(?!\\d)`, "g") : undefined;
-  const mention: ReadMention = (id, fallback) => {
-    const key = str(id);
-    const entry = entries.get(key);
-    if (entry?.omit) return "";
+  const mention: ReadMention = (id, fallback, separate) => {
+    const key = str(id).trim();
+    const entry = entries.get(key) ?? byId.get(key);
+    if (entry?.omit || (botOpenId && (key === botOpenId || entry?.id === botOpenId))) {
+      omittedBot = true;
+      return " ";
+    }
     const name = nonBlank(entry?.name) || nonBlank(fallback);
     mark(name);
-    return !mentions && key.startsWith("@_") ? key : `@${name}`;
+    if (!mentions && key.startsWith("@_")) return key;
+    // 单独的 @ 遇到紧随的英文会拼成选人指令，可能连同附件派到别的房间。
+    if (!name) return `[${text(locale, "im.content.someone")}]`;
+    // 平台提及的名字到此结束。紧跟的正文不能把 writer 变成另一个成员 writercode。
+    return `@${name}${separate ? " " : ""}`;
   };
-  const read: ReadValue = (value) => {
+  const read: ReadValue = (value, separate) => {
     const raw = str(value);
     if (!pattern || !raw) {
       mark(raw);
@@ -429,16 +477,20 @@ function contentReader(mentions: FeishuMention[] | undefined) {
     const rendered = raw.replace(pattern, (key: string, index: number) => {
       mark(raw.slice(start, index));
       start = index + key.length;
-      return mention(key, undefined);
+      return mention(
+        key,
+        undefined,
+        start === raw.length ? separate : NAME_CONTINUATION.test(raw.slice(start)),
+      );
     });
     mark(raw.slice(start));
     return rendered;
   };
-  return { read, mention, mark, hasMaterial: () => hasMaterial };
+  return { read, mention, mark, hasMaterial: () => hasMaterial, omittedBot: () => omittedBot };
 }
 
 export function applyMentions(value: string, mentions: FeishuMention[] | undefined): string {
-  return contentReader(mentions).read(value);
+  return contentReader(mentions, "zh-CN").read(value);
 }
 
 /** 一条飞书消息的内容归一成文字 + 要下载的图片、文件 */
@@ -463,7 +515,8 @@ export function parseFeishuContent(
   const placeholder = (key: ImTextKey, params?: ImTextParams) =>
     options.placeholders ? text(locale, key, params) : "";
   // 不从渲染结果反推有没有材料。用户写的「[图片]」是正文，空图片节点生成的同一句不是。
-  const { read, mention, mark, hasMaterial } = contentReader(options.mentions);
+  const reader = contentReader(options.mentions, locale, options.botOpenId);
+  const { read, mention, mark, hasMaterial } = reader;
   const resourceKey = (value: unknown) => {
     const key = nonBlank(value);
     mark(key);
@@ -527,7 +580,9 @@ export function parseFeishuContent(
         (elements === undefined || (Array.isArray(elements) && elements.every(Array.isArray)));
       const body = simple
         ? simpleCardText(content, locale, read, mention)
-        : renderRawCard(content, locale, read);
+        : renderRawCard(content, locale, reader);
+      if (!body && reader.omittedBot())
+        return done({ text: text(locale, "im.content.card"), files: [] });
       if (!body || UPGRADE_PLACEHOLDER.test(body)) {
         const title = str(content.title);
         return {
@@ -581,7 +636,7 @@ export function parseFeishuContent(
         text: text(locale, "im.content.vote", {
           topic: read(content.topic),
           options: (Array.isArray(content.options) ? content.options : [])
-            .map(read)
+            .map((option) => read(option))
             .filter(Boolean)
             .join(" / "),
         }),

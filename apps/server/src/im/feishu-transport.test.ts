@@ -846,12 +846,90 @@ describe("飞书私聊入站和补读的材料归属", () => {
       );
     }
     await vi.waitFor(() => expect(received).toHaveLength(2));
-    expect(received[0]).toMatchObject({ unsupportedKind: "card" });
+    expect(received[0]).toMatchObject({ externalId: "om_bot", placeholderOnly: true });
     expect(received[0]?.files).toBeUndefined();
     expect(received[1]).toMatchObject({
       text: expect.stringContaining("@小张"),
       files: [{ key: "img_ok" }],
     });
+  });
+
+  it.each(["直接收到", "补读无提及表", "仅事件有提及表", "仅原卡有提及表"])(
+    "%s时按原卡标签中的机器人 ID 排除空回答，同名的其他人仍能带入父附件",
+    async (source) => {
+      const { received, emit } = await started({
+        contextWanted: () => ({ parent: true, files: true }),
+      });
+      messages.set("om_p", [{ message_id: "om_p", ...image }]);
+      for (const id of [BOT, "ou_a"]) {
+        const message_id = `om_${id}`;
+        const key = "@_user_1";
+        const content = JSON.stringify({
+          body: { elements: [{ tag: "lark_md", content: `<at id="${id}">helper</at>` }] },
+        });
+        const direct = source === "直接收到";
+        if (!direct)
+          messages.set(message_id, [
+            {
+              message_id,
+              msg_type: "interactive",
+              body: { content },
+              ...(source === "仅原卡有提及表" && { mentions: [{ key, id, name: "helper" }] }),
+            },
+          ]);
+        emit(
+          event({
+            chat_type: "p2p",
+            message_id,
+            message_type: "interactive",
+            content: direct ? content : "{}",
+            parent_id: "om_p",
+            ...(source === "仅事件有提及表" && {
+              mentions: [{ key, id: { open_id: id }, name: "helper" }],
+            }),
+          }),
+        );
+      }
+      await vi.waitFor(() => expect(received).toHaveLength(2));
+      expect(received[0]).toMatchObject({ placeholderOnly: true });
+      expect(received[0]?.files).toBeUndefined();
+      expect(received[1]).toMatchObject({
+        text: expect.stringContaining("@helper"),
+        files: [{ key: "img_ok" }],
+      });
+      expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+    },
+  );
+
+  it.each(["p2p", "group"])("%s 缺姓名的提及紧接英文时不拼出点名指令", async (chat_type) => {
+    const { received, emit } = await started();
+    const robot = { key: "@_user_1", id: { open_id: BOT }, name: "助手" };
+    const person = { key: "@_user_2", id: { open_id: "ou_a" } };
+    for (const [i, mention] of [person, { ...person, name: "" }].entries()) {
+      const row = [
+        ...(chat_type === "group" ? [{ tag: "at", user_id: robot.key }] : []),
+        { tag: "at", user_id: person.key },
+        { tag: "text", text: "code review" },
+        { tag: "img", image_key: "img_ok" },
+      ];
+      emit(
+        event({
+          chat_type,
+          message_id: `om_post_${i}`,
+          message_type: "post",
+          content: JSON.stringify({ content: [row] }),
+          mentions: chat_type === "group" ? [robot, mention] : [mention],
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    for (const inbound of received) {
+      expect(inbound.text).toContain("code review");
+      expect(inbound.text).not.toMatch(/[@＠]code/);
+      expect(inbound.files).toMatchObject([{ key: "img_ok" }]);
+      expect(inbound.mentionedIds).toEqual(["ou_a"]);
+      if (chat_type === "group") expect(inbound.mentionsBot).toBe(true);
+    }
   });
 
   it("异聊天转发的附言不能拆出来单独作答", async () => {
@@ -1126,9 +1204,39 @@ describe("飞书回复和话题的上下文", () => {
     ["空代码块", "post", { content: [[{ tag: "code_block", language: "TypeScript", text: "" }]] }],
     ["空提及", "post", { content: [[{ tag: "at" }]] }],
     ["空表格", "interactive", { elements: [{ tag: "table", columns: [{}, {}] }] }],
-  ] as const)("私聊直接引用和逐层转发都不能只靠%s，群聊仍显示原排版", async (_, msg_type, body) => {
+    [
+      "跨样式的空提及",
+      "post",
+      {
+        content: [
+          [
+            { tag: "text", text: "@_user_1 @_user_1" },
+            { tag: "md", text: "0" },
+          ],
+        ],
+      },
+      ["@_user_1", "@_user_10"],
+    ],
+    [
+      "跨字体的空提及",
+      "interactive",
+      { elements: [{ tag: "markdown", content: '@_user_1 @_user_1<font color="green">0</font>' }] },
+      ["@_user_10", "@_user_1"],
+    ],
+    [
+      "仅提及当前机器人的原卡",
+      "interactive",
+      { elements: [{ tag: "lark_md", content: `<at id=${BOT}>助手</at>` }] },
+    ],
+  ] as const)("私聊直接引用和逐层转发都不能只靠%s，群聊仍显示原排版", async (...row) => {
+    const [, msg_type, body, keys] = row;
     const { received, emit } = await started({ contextWanted: () => ({ parent: true }) });
-    const leaf = { message_id: "om_leaf", msg_type, body: { content: JSON.stringify(body) } };
+    const leaf = {
+      message_id: "om_leaf",
+      msg_type,
+      body: { content: JSON.stringify(body) },
+      ...(keys && { mentions: keys.map((key) => ({ key })) }),
+    };
     const forward = { message_id: "om_fw", msg_type: "merge_forward" };
     messages.set("om_leaf", [leaf]);
     messages.set("om_fw", [forward, { ...leaf, upper_message_id: "om_fw" }]);

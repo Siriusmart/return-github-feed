@@ -348,6 +348,88 @@ describe("飞书消息内容归一", () => {
   const keys = Array.from({ length: 10 }, (_, i) => `@_user_${i + 1}`);
   const keyPair = "@_user_1 @_user_10";
   const unnamedPair = keyPair.split(" ").map((key) => ({ key }));
+  const adjacent = [
+    { tag: "at", user_id: keys[0] },
+    { tag: "text", text: "code review" },
+  ];
+  it.each([
+    ["text", { text: "@_user_1code review" }],
+    ["post", { content: [adjacent] }],
+    ["post", { content: [[{ tag: "text", text: "@_user_1code review" }]] }],
+    ["interactive", { elements: [adjacent] }],
+  ] as const)("无姓名提及不能与紧随的英文合成点名：%s %j", (type, body) => {
+    const user = { key: "@_user_1", id: "ou_a" };
+    for (const entry of [user, { ...user, name: "" }, { ...user, name: " \u200B " }]) {
+      const parsed = parseFeishuContent(type, JSON.stringify(body), { ...zh, mentions: [entry] });
+      expect(parsed.text).toContain("code review");
+      expect(parsed.text).not.toMatch(/[@＠]|undefined|ou_a|_user_1/);
+      expect(parsed.placeholderOnly).toBeUndefined();
+    }
+  });
+
+  it("手写的点名简写照常保留", () => {
+    const text = "@code review";
+    expect(parseFeishuContent("text", JSON.stringify({ text }), zh).text).toBe(text);
+  });
+
+  it.each([
+    ["text", { text: "@_user_1code review" }],
+    ["post", { content: [adjacent] }],
+    [
+      "post",
+      {
+        content: [
+          [
+            { tag: "text", text: "@_user_1" },
+            { tag: "img", image_key: "img_x", text: "[图片]" },
+            adjacent[1],
+          ],
+        ],
+      },
+    ],
+    [
+      "post",
+      { content: [[adjacent[0], { tag: "media", file_key: "v", text: "[视频]" }, adjacent[1]]] },
+    ],
+    ["interactive", { elements: [adjacent] }],
+    ["interactive", { elements: [[{ tag: "note", elements: [adjacent[0]] }, adjacent[1]]] }],
+    [
+      "interactive",
+      { elements: [{ tag: "markdown", content: "<at id=ou_a>writer</at>code review" }] },
+    ],
+  ] as const)("有姓名的提及也不能和正文拼出另一个收件人：%s %j", (type, body) => {
+    const parsed = parseFeishuContent(type, JSON.stringify(body), {
+      ...zh,
+      mentions: [{ key: "@_user_1", id: "ou_a", name: "writer" }],
+    });
+    expect(parsed.text).toContain("@writer code review");
+  });
+
+  it.each([
+    ["post", { content: [[{ tag: "at", user_id: "ou_bot", user_name: "助手" }]] }],
+    ["post", { content: [[{ tag: "md", text: "<at user_id='ou_bot'>助手</at>" }]] }],
+    ["interactive", { elements: [[{ tag: "md", text: "<at id=ou_bot>助手</at>" }]] }],
+    ["interactive", { elements: [[{ tag: "at", id: "ou_bot", user_name: "助手" }]] }],
+    ["interactive", { elements: [{ tag: "at", open_id: "ou_bot", user_name: "助手" }] }],
+    ["interactive", { elements: [[{ tag: "at", user_id: "ou_bot", user_name: "助手" }]] }],
+    ["interactive", { elements: [{ tag: "lark_md", content: '<at id="ou_bot">助手</at>' }] }],
+    ["interactive", { elements: [{ tag: "markdown", content: "<at id=ou_bot>助手</at>" }] }],
+    ["interactive", { elements: [{ tag: "markdown", content: "<at id=@_user_1>助手</at>" }] }],
+  ] as const)("仅提及当前机器人没有正文，同名其他用户照常保留：%s %j", (type, body) => {
+    const raw = JSON.stringify(body);
+    const mentions = raw.includes("@_user_1") ? [{ key: "@_user_1", id: "ou_bot" }] : [];
+    const self = parseFeishuContent(type, raw, { ...zh, mentions, botOpenId: "ou_bot" });
+    expect(self.placeholderOnly).toBe(true);
+    expect(self.text).not.toContain("助手");
+    const other = parseFeishuContent(type, raw, { ...zh, mentions, botOpenId: "ou_other" });
+    expect(other.placeholderOnly).toBeUndefined();
+    expect(other.text).toContain("@助手");
+  });
+
+  const splitKey = (left: string, right: string) => [
+    { tag: left, text: "@_user_1 @_user_1" },
+    { tag: right, text: "0" },
+  ];
   it.each([
     ["text", { text: keyPair }],
     ["post", { content: [[{ tag: "text", text: keyPair }]] }],
@@ -364,6 +446,12 @@ describe("飞书消息内容归一", () => {
     ],
     ["interactive", { elements: [[{ tag: "text", text: keyPair }]] }],
     ["interactive", { elements: [{ tag: "markdown", content: keyPair }] }],
+    ["post", { content: [splitKey("text", "md")] }],
+    ["post", { content: [splitKey("md", "text")] }],
+    [
+      "interactive",
+      { elements: [{ tag: "markdown", content: '@_user_1 @_user_1<font color="green">0</font>' }] },
+    ],
   ] as const)("提及序号按完整编号匹配，姓名和材料不受表顺序影响：%s %j", (msg_type, body) => {
     const item = { msg_type, body: { content: JSON.stringify(body) } };
     const first = { key: "@_user_1" };
@@ -413,8 +501,18 @@ describe("飞书消息内容归一", () => {
       { tag: "at", user_id: keys[0] },
       { tag: "text", text: "0" },
     ]);
-    expect(literal.text).toBe("@0");
+    expect(literal.text).toMatch(/0$/);
+    expect(literal.text).not.toMatch(/[@＠]0/);
     expect(literal.placeholderOnly).toBeUndefined();
+  });
+
+  it.each([
+    ["post", { content: [[{ tag: "text", text: keys[0] }], [{ tag: "md", text: "0" }]] }],
+    ["interactive", { elements: [{ tag: "markdown", content: "@_user_1<br>0" }] }],
+  ] as const)("换行后的独立数字不并入上一行的提及序号：%s", (type, body) => {
+    const parsed = parseFeishuContent(type, JSON.stringify(body), { ...zh, mentions: unnamedPair });
+    expect(parsed.text).toMatch(/0$/);
+    expect(parsed.placeholderOnly).toBeUndefined();
   });
 
   it("提及序号只替换一次，保留未登记的完整序号、名字里的序号和用户键入的零", () => {
@@ -434,7 +532,7 @@ describe("飞书消息内容归一", () => {
     const content = JSON.stringify({ content: [nodes] });
     const split = parseFeishuContent("post", content, { ...zh, mentions: unnamed });
     expect(split.placeholderOnly).toBe(true);
-    expect(split.text).toBe("@".repeat(keys.length));
+    expect(split.text).not.toMatch(/[@＠\d]|_user|undefined/);
   });
 
   it.each([

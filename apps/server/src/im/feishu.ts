@@ -323,9 +323,18 @@ function normalizeFeishu(
           ...(mention.mentioned_type === "bot" ? { bot: true } : {}),
         });
     }
-    mentions.push({ key: mention.key, name: mention.name ?? "", omit: isBot });
+    mentions.push({
+      key: mention.key,
+      name: mention.name ?? "",
+      omit: isBot,
+      ...(mention.id?.open_id ? { id: mention.id.open_id } : {}),
+    });
   }
-  const content = parseFeishuContent(message.message_type, message.content, { locale, mentions });
+  const content = parseFeishuContent(message.message_type, message.content, {
+    locale,
+    mentions,
+    botOpenId: message.chat_type === "p2p" ? botOpenId : undefined,
+  });
   // 谁进群了、谁改了群名之类的系统消息不记
   if (content.skip) return undefined;
   let text = content.text;
@@ -831,9 +840,11 @@ class FeishuTransport implements ImTransport {
       for (const { key, name, id } of item?.mentions ?? []) {
         if (!key) continue;
         const original = names.get(key);
+        const userId = id || original?.id;
         names.set(key, {
           key,
           name: name?.trim() || original?.name || "",
+          ...(userId ? { id: userId } : {}),
           omit: Boolean(original?.omit || (id && id === this.botOpenId)),
         });
       }
@@ -841,7 +852,9 @@ class FeishuTransport implements ImTransport {
         item && !(privateChatId && item.deleted)
           ? parseFeishuContent("interactive", item.body?.content, {
               locale: this.locale(),
-              ...(privateChatId ? { mentions: [...names.values()] } : {}),
+              ...(privateChatId
+                ? { mentions: [...names.values()], botOpenId: this.botOpenId }
+                : {}),
             })
           : undefined;
       if (privateChatId && card?.placeholderOnly)
@@ -979,7 +992,11 @@ class FeishuTransport implements ImTransport {
           }
         } else {
           // 套几层都按最外层那条（收到的、或被回复的那段记录）下载
-          const parsed = itemContent(item, { locale, fileMessageId: messageId });
+          const parsed = itemContent(item, {
+            locale,
+            fileMessageId: messageId,
+            botOpenId: privateChatId ? this.botOpenId : undefined,
+          });
           // 必须有实际的子消息，转发标题、已撤回提示和嵌套读取失败提示都不算。
           readable ||= fetched <= FORWARD_LIMITS.items && this.hasQuoteMaterial(parsed);
           entry.text = parsed.text;
@@ -1031,7 +1048,10 @@ class FeishuTransport implements ImTransport {
         long = Boolean(forward);
         missing = quoted && !forward;
       } else {
-        const parsed = itemContent(item, { locale });
+        const parsed = itemContent(item, {
+          locale,
+          botOpenId: privateChatId ? this.botOpenId : undefined,
+        });
         text = parsed.text;
         missing = quoted && !this.hasQuoteMaterial(parsed);
         if (relation === "parent" && request.files) files.push(...parsed.files);
