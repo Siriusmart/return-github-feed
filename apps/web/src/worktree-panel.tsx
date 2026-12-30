@@ -17,7 +17,7 @@ import {
 } from "./worktree-review";
 import { formatRelativeTime } from "./whiteboard";
 import { t } from "./i18n";
-import { serverString } from "./server-text";
+import { worktreeErrorText } from "./worktree-error";
 import { DocsLink } from "./docs-link";
 import { Button, IconButton } from "./button";
 import { Checkbox } from "./checkbox";
@@ -413,7 +413,7 @@ export function WorktreePanel({
                     </small>
                   )}
                   {item.error && !item.branchSwitched && (
-                    <small role="alert">{serverString(item.errorText, item.error)}</small>
+                    <small role="alert">{worktreeErrorText(item.errorText, item.error)}</small>
                   )}
                 </div>
               </label>
