@@ -381,6 +381,10 @@ export class ImStore {
     const externalColumns = db.pragma("table_info(im_external_rooms)") as Array<{ name: string }>;
     if (!externalColumns.some((column) => column.name === "session_id"))
       db.exec("ALTER TABLE im_external_rooms ADD COLUMN session_id TEXT");
+    if (!externalColumns.some((column) => column.name === "input_id"))
+      db.exec("ALTER TABLE im_external_rooms ADD COLUMN input_id TEXT");
+    if (!externalColumns.some((column) => column.name === "message_id"))
+      db.exec("ALTER TABLE im_external_rooms ADD COLUMN message_id TEXT");
     const deliveryColumns = db.pragma("table_info(im_deliveries)") as Array<{ name: string }>;
     if (!deliveryColumns.some((column) => column.name === "rich_json")) {
       db.exec("ALTER TABLE im_deliveries ADD COLUMN rich_json TEXT");
@@ -684,14 +688,23 @@ export class ImStore {
     externalId: string,
     roomId: string,
     sessionId?: string,
+    source?: { inputId: string } | { messageId: string },
   ): void {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, created_at) VALUES(?, ?, ?, ?, ?)
-         ON CONFLICT(connection_id, external_id) DO UPDATE SET room_id = excluded.room_id, session_id = excluded.session_id, created_at = excluded.created_at`,
+        `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, input_id, message_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, external_id) DO UPDATE SET room_id = excluded.room_id, session_id = excluded.session_id, input_id = excluded.input_id, message_id = excluded.message_id, created_at = excluded.created_at`,
       )
-      .run(connectionId, externalId, roomId, sessionId ?? null, new Date(now).toISOString());
+      .run(
+        connectionId,
+        externalId,
+        roomId,
+        sessionId ?? null,
+        source && "inputId" in source ? source.inputId : null,
+        source && "messageId" in source ? source.messageId : null,
+        new Date(now).toISOString(),
+      );
     this.db
       .prepare("DELETE FROM im_external_rooms WHERE created_at < ?")
       .run(new Date(now - 30 * 24 * 60 * 60_000).toISOString());
@@ -704,10 +717,24 @@ export class ImStore {
   externalRoute(connectionId: string, externalId: string) {
     const row = this.db
       .prepare(
-        "SELECT room_id, session_id FROM im_external_rooms WHERE connection_id = ? AND external_id = ?",
+        "SELECT room_id, session_id, input_id, message_id FROM im_external_rooms WHERE connection_id = ? AND external_id = ?",
       )
-      .get(connectionId, externalId) as { room_id: string; session_id: string | null } | undefined;
-    return row && { roomId: row.room_id, sessionId: row.session_id ?? "main" };
+      .get(connectionId, externalId) as
+      | {
+          room_id: string;
+          session_id: string | null;
+          input_id: string | null;
+          message_id: string | null;
+        }
+      | undefined;
+    return (
+      row && {
+        roomId: row.room_id,
+        sessionId: row.session_id ?? "main",
+        ...(row.input_id ? { inputId: row.input_id } : {}),
+        ...(row.message_id ? { messageId: row.message_id } : {}),
+      }
+    );
   }
 
   /** 老版同一张合并卡可能横跨多条会话，不能任取一条作追问目标。 */

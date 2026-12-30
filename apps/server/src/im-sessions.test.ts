@@ -34,6 +34,22 @@ function action(card: Sent, op: string) {
   return item!.value;
 }
 
+function helperNumber(menu: Sent) {
+  const number = menu.text.match(/^(\d+)\. helper$/m)?.[1];
+  expect(number).toBeDefined();
+  return number!;
+}
+
+function replaceHelper(db: HiveDatabase) {
+  const rename = db
+    .connection()
+    .prepare(
+      "UPDATE participants SET username = ?, username_key = ? WHERE room_id = 'general' AND username = ?",
+    );
+  expect(rename.run("renamed", "renamed", "helper").changes).toBe(1);
+  expect(rename.run("helper", "helper", "helper2").changes).toBe(1);
+}
+
 // 真正的消息入库、Agent 派发、提问和推送队列。只有飞书一端用内存记录代替网络。
 async function setup() {
   const sent: Sent[] = [];
@@ -63,6 +79,7 @@ async function setup() {
         events = callbacks;
       },
       sendText: async (chatId, text, replyTo) => record(chatId, text, replyTo),
+      sendFile: async (chatId, file, replyTo) => record(chatId, file.name, replyTo),
       sendRich: async (chatId, rich, text, replyTo) => record(chatId, text, replyTo, rich),
       updateRich: async () => {},
       download,
@@ -129,6 +146,8 @@ async function setup() {
   const find = (match: (item: Sent) => boolean) =>
     vi.waitUntil(() => sent.find(match), { timeout: 3000, interval: 10 });
   const responseTo = (id: string) => find((item) => item.replyTo === id);
+  const postedAfter = (before: number) =>
+    vi.waitUntil(() => db.getMessages("general", before).find((item) => item.senderName === "rd"));
   const deliverOne = async (text: string, input: Partial<ImInbound>) => {
     const before = db.latestSeq("general");
     await responseTo(emit(text, input));
@@ -191,6 +210,8 @@ async function setup() {
   return {
     db,
     api,
+    host,
+    headers,
     sent,
     transport,
     helper,
@@ -200,6 +221,7 @@ async function setup() {
     click,
     find,
     responseTo,
+    postedAfter,
     deliverOne,
     posted,
     push,
@@ -316,8 +338,19 @@ describe("飞书私聊里的房间子会话", () => {
   });
 
   it.each(["根消息", "直接引用"])("%s追问只带同会话已投递的话题历史", async (kind) => {
-    const { db, join, api, push, emit, posted, responseTo, download, deliverOne, click } =
-      await setup();
+    const {
+      db,
+      join,
+      api,
+      push,
+      emit,
+      posted,
+      responseTo,
+      download,
+      deliverOne,
+      click,
+      postedAfter,
+    } = await setup();
     await api("/api/rooms", { id: "side", name: "side" });
     await join("rd", "side");
     await join("helper2");
@@ -366,7 +399,7 @@ describe("飞书私聊里的房间子会话", () => {
         [pending, "@hel 等待选人"],
         [downloading, "下载中的资料 [文件]"],
       ] as const;
-      const follow = await deliverOne("继续讨论", {
+      const input: Partial<ImInbound> = {
         ...thread,
         context: {
           items: history.map(([externalId, text]) => ({
@@ -376,14 +409,28 @@ describe("飞书私聊里的房间子会话", () => {
             text,
           })),
         },
-      });
-      expect(follow.sessionId).toBe(sessionId);
-      expect(follow.content).toContain("甲的上下文");
-      expect(follow.content).not.toMatch(/异房资料|乙的资料|等待选人|下载中的资料|\[文件\]/);
-      expect(db.invocationsForMessage(follow.id).map((task) => task.agentName)).toEqual(["helper"]);
+      };
+      const checkHistory = (follow: ChatMessage) => {
+        expect(follow.sessionId).toBe(sessionId);
+        expect.soft(follow.content).toContain("甲的上下文");
+        expect(follow.content).not.toMatch(/异房资料|乙的资料|等待选人|下载中的资料|\[文件\]/);
+        expect(db.invocationsForMessage(follow.id).map((task) => task.agentName)).toEqual([
+          "helper",
+        ]);
+      };
+      checkHistory(await deliverOne("继续讨论", input));
+      for (const method of ["卡片", "编号"]) {
+        if (method === "编号") await responseTo(emit("/cards off"));
+        const before = db.latestSeq("general");
+        const choose = await responseTo(emit(`@hel ${method}追问`, input));
+        if (method === "编号") emit(helperNumber(choose));
+        else
+          click(choose, choose.rich!.actions!.find(({ value }) => value.agent === "helper")!.value);
+        checkHistory(await postedAfter(before));
+      }
     } finally {
       resume();
-      await responseTo(downloading);
+      await posted("下载中的资料");
     }
   });
 
@@ -536,6 +583,115 @@ describe("飞书私聊里的房间子会话", () => {
     const follow = await posted("读文件");
     expect(follow.sessionId).toBe(sessionId);
     expect(db.invocationsForMessage(follow.id).map((task) => task.agentName)).toEqual(["helper"]);
+  });
+
+  it.each(["换对象", "设主 Agent"])(
+    "收到未派活的文字回执后%s，引用回执不能自动派活",
+    async (change) => {
+      const { db, emit, responseTo, join, download, postedAfter } = await setup();
+      await join("writer");
+      const sessionId = db.createSession("general", "留档");
+      if (change === "设主 Agent") await responseTo(emit("/cards off"));
+      await responseTo(emit(`/session ${sessionId}`));
+      const receipts = [
+        await responseTo(emit("一条记录")),
+        await responseTo(emit("", { files: [{ kind: "file", key: "archive" }] })),
+      ];
+      const records = db.getMessages("general").filter((item) => item.senderName === "rd");
+      expect(records).toHaveLength(2);
+      for (const record of records) expect(db.invocationsForMessage(record.id)).toEqual([]);
+      await responseTo(emit("/session main"));
+      if (change === "换对象") await responseTo(emit("/to writer"));
+      else db.updateRoom("general", { leadAgent: "writer", leadMode: "manual" });
+      const before = db.latestSeq("general");
+      for (const { externalId, text } of receipts) {
+        expect(text).toContain("已发到房间");
+        const missing = await responseTo(emit("@unknown 追问", { replyToExternalId: externalId }));
+        expect.soft(missing.text).toContain("找不到你点名的成员");
+        expect.soft(db.latestSeq("general")).toBe(before);
+        for (const ref of [
+          { replyToExternalId: externalId },
+          { rootExternalId: externalId },
+          {
+            rootExternalId: externalId,
+            threadId: "topic",
+            files: [{ kind: "file" as const, key: "report" }],
+          },
+        ]) {
+          const reply = await responseTo(emit("继续", ref));
+          expect.soft(reply.text).toContain("没有交给任何 Agent");
+          expect.soft(db.latestSeq("general")).toBe(before);
+        }
+      }
+      expect(download).toHaveBeenCalledTimes(1);
+      emit("@helper 继续", { replyToExternalId: receipts[0]!.externalId });
+      const follow = await postedAfter(before);
+      expect(follow.sessionId).toBe(sessionId);
+      expect(db.invocationsForMessage(follow.id).map((task) => task.agentName)).toEqual(["helper"]);
+    },
+  );
+
+  it("引用回复卡下单独发来的文件，跟随原发言人和会话，原件失效后不改派", async () => {
+    const { db, host, headers, helper, join, emit, find, responseTo, postedAfter } = await setup();
+    await join("writer");
+    const sessionId = db.createSession("general", "附件来源");
+    const form = new FormData();
+    form.append("file", new Blob(["notes"]), "notes.txt");
+    const upload = await fetch(`http://${host}/api/rooms/general/attachments`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    expect(upload.status).toBe(201);
+    const { id } = (await upload.json()) as { id: string };
+    helper.send({
+      type: "message.send",
+      clientMessageId: "report",
+      content: "请查看文件 @rd",
+      sessionId,
+      attachmentIds: [id],
+    });
+    const file = await find((item) => item.text === "notes.txt");
+    expect(file.replyTo).toBeTruthy();
+    await responseTo(emit("/to writer"));
+    for (const ref of [
+      { replyToExternalId: file.externalId },
+      { rootExternalId: file.externalId, threadId: "topic" },
+    ]) {
+      const before = db.latestSeq("general");
+      emit("补充一下", ref);
+      const follow = await postedAfter(before);
+      expect.soft(follow.sessionId).toBe(sessionId);
+      expect
+        .soft(db.invocationsForMessage(follow.id).map((task) => task.agentName))
+        .toEqual(["helper"]);
+    }
+    const source = db
+      .getMessages("general")
+      .find((item) => item.attachments?.some((attachment) => attachment.id === id))!;
+    db.deleteMessage(db.findParticipant("general", "helper")!, source.id);
+    const before = db.latestSeq("general");
+    const rejected = await responseTo(emit("继续", { replyToExternalId: file.externalId }));
+    expect(rejected.text).toContain("无法确定");
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it("普通文字没有收件人时，直接引用和仅给根 ID 均可原地追加记录", async () => {
+    const { db, emit, responseTo, deliverOne } = await setup();
+    const sessionId = db.createSession("general", "记录");
+    await responseTo(emit(`/session ${sessionId}`));
+    const rootExternalId = emit("未派活的原始文字");
+    await responseTo(rootExternalId);
+    await responseTo(emit("/session main"));
+    for (const ref of [
+      { replyToExternalId: rootExternalId },
+      { rootExternalId, replyToExternalId: rootExternalId },
+      { rootExternalId },
+    ]) {
+      const reply = await deliverOne("补充", ref);
+      expect(reply.sessionId).toBe(sessionId);
+      expect(db.invocationsForMessage(reply.id)).toEqual([]);
+    }
   });
 
   it("同名会话各自合并推送，引用和单节追问都能回到原会话", async () => {
@@ -702,6 +858,9 @@ describe("飞书私聊里的房间子会话", () => {
       expect(store.externalRoute(connection.id, externalId)).toBeUndefined();
       const input = emit("@helper 仍可定位的根消息");
       const progress = await responseTo(input);
+      const mergedForwardId = "om_forward";
+      const comment = emit("@helper 归纳一下\n\n转发记录", { mergedForwardId });
+      await responseTo(comment);
       const before = db.latestSeq("general");
       for (const [index, ref] of [
         { replyToExternalId: externalId },
@@ -709,6 +868,9 @@ describe("飞书私聊里的房间子会话", () => {
         { rootExternalId: externalId, threadId: "topic" },
         { replyToExternalId: externalId, rootExternalId: input },
         { replyToExternalId: externalId, rootExternalId: progress.externalId, threadId: "topic" },
+        { replyToExternalId: externalId, rootExternalId: comment },
+        { replyToExternalId: externalId, rootExternalId: mergedForwardId },
+        { replyToExternalId: externalId, rootExternalId: mergedForwardId, threadId: "topic" },
       ].entries()) {
         const context = { items: [], ...(failure === "empty" ? {} : { unavailable: failure }) };
         const hint = await responseTo(emit("过期的追问", { ...ref, context }));
@@ -962,17 +1124,110 @@ describe("飞书私聊里的房间子会话", () => {
     const { db, picker, choice, click, push, id, emit, responseTo } = await awaitingChoice("选人");
     const card = await push(id);
     const before = db.latestSeq("general");
-    const rename = db
-      .connection()
-      .prepare(
-        "UPDATE participants SET username = ?, username_key = ? WHERE room_id = 'general' AND username = ?",
-      );
-    expect(rename.run("renamed", "renamed", "helper").changes).toBe(1);
-    expect(rename.run("helper", "helper", "helper2").changes).toBe(1);
+    replaceHelper(db);
     expect(click(picker, choice.value)?.toast?.type).not.toBe("success");
     await responseTo(emit("继续检查", { replyToExternalId: card.externalId }));
     expect(db.latestSeq("general")).toBe(before);
   });
+
+  it.each(["继续问它", "旧版配置"])("%s选定后切房，跟随原成员改名而不认同名新人", async (kind) => {
+    const { db, api, join, emit, push, click, responseTo, postedAfter } = await setup();
+    await join("helper2");
+    const original = db.findParticipant("general", "helper")!;
+    await api("/api/rooms", { id: "side", name: "侧房" });
+    await join("rd", "side");
+    await join("helper", "side");
+    const store = new ImStore(db.connection(), SecretBox.open(undefined));
+    const connection = store.listConnections()[0]!;
+    if (kind === "旧版配置") {
+      await responseTo(emit("/to helper"));
+      store.kvDelete(connection.id, "targetId:general");
+      const menu = await responseTo(emit("/to"));
+      expect(menu.rich?.tag).toContain("helper");
+    } else {
+      const card = await push(db.createSession("general", "测试"));
+      expect(click(card, action(card, "follow"))?.toast?.type).toBe("success");
+    }
+    expect(store.kvKeys(connection.id, "targetId:")).toContain("targetId:general");
+    await responseTo(emit("/room side"));
+    await responseTo(emit("/to helper"));
+    replaceHelper(db);
+    await responseTo(emit("/room general"));
+    const before = db.latestSeq("general");
+    emit("继续处理");
+    const message = await postedAfter(before);
+    expect(message.mentions).toEqual(["renamed"]);
+    expect(db.invocationsForMessage(message.id).map((task) => task.agentId)).toEqual([original.id]);
+  });
+
+  it("选定的人被移出房间后文字、文件都不改派；手动取消指定后恢复主 Agent", async () => {
+    const { db, join, emit, responseTo, postedAfter, download } = await setup();
+    await join("helper2");
+    await join("lead");
+    db.updateRoom("general", { leadAgent: "lead", leadMode: "manual" });
+    await responseTo(emit("/to helper"));
+    replaceHelper(db);
+    db.setRoomBlocked(db.findParticipant("general", "renamed")!, true);
+    const before = db.latestSeq("general");
+    expect((await responseTo(emit("先查一下"))).text).toContain("切换对象");
+    const file = emit("", { files: [{ kind: "file", key: "private" }] });
+    expect((await responseTo(file)).text).toContain("切换对象");
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    await responseTo(emit("/to off"));
+    emit("重新发送");
+    const message = await postedAfter(before);
+    expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual(["lead"]);
+  });
+
+  it.each(["回复卡", "合并卡", "编号菜单"])(
+    "%s不能把原成员的对话交给接替旧名的新人",
+    async (kind) => {
+      const { db, join, push, emit, send, clock, find, helper, click, responseTo, postedAfter } =
+        await setup();
+      await join("helper2");
+      const writer = await join("writer");
+      const source = db.createSession("general", "甲");
+      const current = db.createSession("general", "乙");
+      await responseTo(emit(`/session ${current}`));
+      await responseTo(emit("/to writer"));
+      if (kind === "编号菜单") {
+        await responseTo(emit("/cards off"));
+        const number = helperNumber(await responseTo(emit("/to")));
+        replaceHelper(db);
+        expect.soft((await responseTo(emit(number))).text).toContain("已失效");
+      } else {
+        let card: Sent;
+        if (kind === "合并卡") {
+          await responseTo(emit("/level agents"));
+          send(helper, source, "甲的结果");
+          send(writer, source, "甲的补充");
+          await vi.waitUntil(() => db.getMessages("general", 0, undefined, source).length === 2);
+          clock.offset += DIGEST_WINDOW_MS + 1_000;
+          emit("/menu");
+          card = await find((item) => item.rich?.sections?.length === 2);
+        } else card = await push(source);
+        const section = card.rich?.sections?.find((item) => item.body === "甲的结果");
+        const follow = section
+          ? section.menu!.find(({ value }) => value.do === "follow")!.value
+          : action(card, "follow");
+        replaceHelper(db);
+        expect.soft(click(card, follow)?.toast?.type).not.toBe("success");
+      }
+      const writerId = db.findParticipant("general", "writer")!.id;
+      for (const type of ["text", "image", "file"] as const) {
+        const before = db.latestSeq("general");
+        if (type === "text") emit("继续写");
+        else emit("", { files: [{ kind: type, key: type }] });
+        const message = await postedAfter(before);
+        if (type !== "text") expect(message.attachments).toHaveLength(1);
+        expect.soft(message.sessionId).toBe(current);
+        expect
+          .soft(db.invocationsForMessage(message.id).map((task) => task.agentId))
+          .toEqual([writerId]);
+      }
+    },
+  );
 
   it.each(["选房", "选人"])("%s完成后原输入和结果卡都跟随实际选择", async (kind) => {
     const { db, api, id, input, picker, choice, click, emit, responseTo, posted } =
@@ -1004,7 +1259,20 @@ describe("飞书私聊里的房间子会话", () => {
     expect((await posted("仍在当前房间", "gen2")).sessionId).toBeUndefined();
   });
 
-  it("缩写选人后保留原输入的文件和会话", async () => {
+  it("单步选人失败后恢复会话再点，不误报已发送，也不重新投递", async () => {
+    const { db, api, id, picker, choice, click } = await awaitingChoice("选人");
+    const before = db.latestSeq("general");
+    await api("/api/rooms/general/sessions", { id, archived: true });
+    const result = click(picker, choice.value);
+    expect(result?.toast?.text).toContain("已归档");
+    await api("/api/rooms/general/sessions", { id, archived: false });
+    const repeated = click(picker, choice.value);
+    expect(repeated?.toast?.text).not.toContain("已经发出");
+    expect(repeated?.toast?.type).not.toBe("success");
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it("缩写选人上传中重复点击不误报已发送，只发一次并保留原输入的文件和会话", async () => {
     const { db, join, emit, click, download, responseTo, posted } = await setup();
     const id = db.createSession("general", "附件任务");
     await join("helper2");
@@ -1013,13 +1281,35 @@ describe("飞书私聊里的房间子会话", () => {
       emit("@hel 检查报告", { files: [{ kind: "file", key: "report" }] }),
     );
     await responseTo(emit("/session main"));
-    click(picker, picker.rich!.actions!.find((item) => item.value.agent === "helper")!.value);
+    let resume!: () => void;
+    download.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      return { name: "report.txt", data: Buffer.from("report") };
+    });
+    const select = () =>
+      click(picker, picker.rich!.actions!.find((item) => item.value.agent === "helper")!.value);
+    const before = db.latestSeq("general");
+    select();
+    await vi.waitUntil(() => !!resume);
+    try {
+      const repeated = select();
+      expect.soft(repeated?.toast?.text).toContain("正在处理附件");
+      expect.soft(repeated?.toast?.type).not.toBe("success");
+      expect(db.latestSeq("general")).toBe(before);
+    } finally {
+      resume();
+    }
     expect(await posted("检查报告")).toMatchObject({
       sessionId: id,
       mentions: ["helper"],
       attachments: [{ name: "report.txt" }],
     });
     expect(download).toHaveBeenCalledTimes(1);
+    expect(
+      db.getMessages("general", before).filter((message) => message.senderName === "rd"),
+    ).toHaveLength(1);
   });
 
   it("补全期间只切换对话对象，先前的消息不能发给新对象", async () => {

@@ -313,6 +313,8 @@ export type ImRich = {
   }>;
   /** actions 是一组选项：都是小按钮、自动换行，不收进「…」 */
   picker?: boolean;
+  /** 仅供服务端核对改投时的收件人，不随每个下拉选项发送到飞书。 */
+  rerouteRecipients?: Record<string, { recipient: string; mentions?: string }>;
   /** 私聊的会话选择卡片末尾可以新建子会话。创建时从原卡片查房间，表单只带标题。 */
   sessionForm?: { roomId: string };
   /** 房间消息、任务卡和提醒的原始会话。仅在房主私聊出站时显示会话名。 */

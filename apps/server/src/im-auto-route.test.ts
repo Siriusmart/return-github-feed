@@ -736,16 +736,22 @@ describe("飞书私聊免切房间", () => {
     });
   });
 
+  type PickOptions = {
+    withFile?: boolean;
+    untargeted?: boolean;
+    mention?: string;
+    lead?: boolean;
+  };
+
   /** 模型先分到 zwork，有主 Agent 时推送进度卡，否则发分房通知。general 已选子会话，默认选 helper。 */
   async function prepareMove({
     withFile = false,
     notification = false,
     untargeted = false,
-  }: {
-    withFile?: boolean;
-    notification?: boolean;
-    untargeted?: boolean;
-  }) {
+    mention = "",
+    lead = false,
+    ambiguous = false,
+  }: PickOptions & { notification?: boolean; ambiguous?: boolean }) {
     const ctx = await setup({
       cards: true,
       sessions: true,
@@ -753,13 +759,15 @@ describe("飞书私聊免切房间", () => {
     });
     const { api, fake, db, join, clock, posted, command } = ctx;
     await join("writer", "agent", "general");
+    if (lead) await api("PATCH", "/api/rooms/general", { leadAgent: "helper" });
     if (!notification) await api("PATCH", "/api/rooms/zwork", { leadAgent: "rd-codex" });
+    if (ambiguous) await join("helper2", "agent", "general");
     const session = db.createSession("general", "目标一");
     await command(`/session ${session}`);
     if (!untargeted) await command("/to helper");
     await command("/auto on");
     clock.offset += 16 * 60_000;
-    const text = "订单接口又超时了，帮我看下";
+    const text = `${mention} 订单接口又超时了，帮我看下${ambiguous ? " @hel" : ""}`.trim();
     const input = fake.emit({
       text,
       ...(withFile ? { files: [{ kind: "file", key: "report" }] } : {}),
@@ -806,23 +814,22 @@ describe("飞书私聊免切房间", () => {
     withFile = false,
     untargeted = false,
     ambiguous = false,
-  }: {
-    withFile?: boolean;
-    untargeted?: boolean;
-    ambiguous?: boolean;
-  }) {
+    mention = ambiguous ? "@hel" : "",
+    lead = false,
+  }: PickOptions & { ambiguous?: boolean }) {
     const ctx = await setup({ cards: true, sessions: true });
     const { api, join, fake, db, command } = ctx;
     await api("POST", "/api/rooms", { id: "gen2", name: "gen2" });
     await join("rd", "human", "gen2");
     await join("writer", "agent", "general");
+    if (lead) await api("PATCH", "/api/rooms/general", { leadAgent: "helper" });
     if (ambiguous) await join("helper2", "agent", "general");
     const session = db.createSession("general", "选房目标");
     await command(`/session ${session}`);
     if (!untargeted) await command("/to helper");
     const text = "请检查报告";
     const input = fake.emit({
-      text: `#gen ${ambiguous ? "@hel " : ""}${text}`,
+      text: ["#gen", mention, text].filter(Boolean).join(" "),
       ...(withFile ? { files: [{ kind: "file", key: "report" }] } : {}),
     });
     const choice = await until(() => fake.sent.find((item) => item.replyTo === input));
@@ -830,6 +837,127 @@ describe("飞书私聊免切房间", () => {
     const move = () => fake.click(choice, general.value);
     return { ctx, command, session, input, text, choice, move, refs: [input, choice.externalId] };
   }
+
+  describe.each(["选房", "改投"])("%s卡片校验", (kind) => {
+    const prepare = kind === "选房" ? prepareRoomPick : prepareMove;
+    const verifyNotSent = (pick: Awaited<ReturnType<typeof prepare>>, before: number) => {
+      const { db, fake } = pick.ctx;
+      expect(db.latestSeq("general")).toBe(before);
+      if ("original" in pick) {
+        const saved = db.getMessage(pick.original.id);
+        expect(saved?.content).toBe(pick.original.content);
+        expect(saved?.deletedAt).toBeUndefined();
+      }
+      expect(fake.download).not.toHaveBeenCalled();
+    };
+
+    it.each(["@helper", "@hel"])("点名 %s 且身份不变，仍派给原成员", async (mention) => {
+      const { ctx, move, session } = await prepare({ mention, untargeted: true });
+      const { db } = ctx;
+      const recipient = db.findParticipant("general", "helper")!;
+      expect(move()?.rich?.resolved?.ok).toBe(true);
+      const messages = db.getMessages("general", 0, 10, session);
+      expect(messages).toHaveLength(1);
+      expect(db.invocationsForMessage(messages[0]!.id).map((task) => task.agentId)).toEqual([
+        recipient.id,
+      ]);
+    });
+
+    it.each([
+      ["@helper", false],
+      ["@helper", true],
+      ["@hel", false],
+      ["@hel", true],
+    ] as const)("点名 %s 后成员改名，不交给同名新人（带附件 %s）", async (mention, withFile) => {
+      const pick = await prepare({ withFile, mention, untargeted: true });
+      const { db, fake } = pick.ctx;
+      const rename = db
+        .connection()
+        .prepare(
+          "UPDATE participants SET username = ?, username_key = ? WHERE room_id = 'general' AND username = ?",
+        );
+      expect(rename.run("renamed", "renamed", "helper").changes).toBe(1);
+      expect(rename.run("helper", "helper", "writer").changes).toBe(1);
+      const before = db.latestSeq("general");
+      fake.download.mockClear();
+      expect.soft(pick.move()?.toast?.type).toBe("error");
+      verifyNotSent(pick, before);
+    });
+
+    it.each(["归档会话", "新增主 Agent", "更换主 Agent"])(
+      "%s 后点击失败，恢复再点不补发",
+      async (reason) => {
+        const lead = reason === "更换主 Agent";
+        const pick = await prepare({
+          withFile: reason !== "新增主 Agent",
+          untargeted: reason !== "归档会话",
+          lead,
+        });
+        const { api, db, fake } = pick.ctx;
+        const change = async (restore: boolean) => {
+          const result =
+            reason === "归档会话"
+              ? await api("POST", "/api/rooms/general/sessions", {
+                  id: pick.session,
+                  archived: !restore,
+                })
+              : await api("PATCH", "/api/rooms/general", {
+                  leadAgent: restore ? (lead ? "helper" : null) : "writer",
+                });
+          expect(result.status).toBe(200);
+        };
+        await change(false);
+        const before = db.latestSeq("general");
+        fake.download.mockClear();
+        const first = pick.move();
+        expect(first?.toast?.type).toBe("error");
+        await change(true);
+        expect.soft(pick.move()?.toast?.text).toBe(first?.toast?.text);
+        verifyNotSent(pick, before);
+      },
+    );
+  });
+
+  it.each([
+    ["选房", false],
+    ["选房", true],
+    ["改投", false],
+    ["改投", true],
+  ] as const)(
+    "%s卡打开后关闭按钮，编号选人完成后首卡也更新（带附件 %s）",
+    async (kind, withFile) => {
+      const prepare = kind === "选房" ? prepareRoomPick : prepareMove;
+      const { ctx, command, session, input, choice, move, text } = await prepare({
+        withFile,
+        ambiguous: true,
+        untargeted: true,
+      });
+      const { fake, db, posted } = ctx;
+      await command("/cards off");
+      expect(move()?.toast?.type).toBe("info");
+      const menu = await until(() =>
+        fake.sent.find((item) => item.replyTo === input && item.text.includes("回复编号")),
+      );
+      const number = /^(\d+)\. helper$/m.exec(menu.text)?.[1];
+      expect(number).toBeDefined();
+      fake.emit({ text: number! });
+      const message = await posted(
+        "general",
+        kind === "选房" ? `@helper ${text}` : text.replace("@hel", "@helper"),
+      );
+      expect(message.sessionId).toBe(session);
+      expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+        "helper",
+      ]);
+      expect(message.attachments?.length ?? 0).toBe(withFile ? 1 : 0);
+      await vi.waitFor(() =>
+        expect(fake.updates.get(choice.externalId)).toMatchObject({
+          source: { roomId: "general", sessionId: session },
+          resolved: { ok: true },
+        }),
+      );
+    },
+  );
 
   it.each([
     ["选房", "helper"],

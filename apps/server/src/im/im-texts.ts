@@ -182,6 +182,10 @@ export const imTexts = {
     zh: "没能读取转发的聊天记录，记录和留言都没发出。请重新转发。",
     en: "Could not read the forwarded conversation. Neither the conversation nor your comment was sent. Please forward it again.",
   },
+  "im.session.invalidRecipient": {
+    zh: "找不到你点名的成员，请确认名字后重新引用。",
+    en: "Could not find the mentioned member. Check the name and reply again.",
+  },
   "im.session.noRecipient": {
     zh: "原消息没有交给任何 Agent。请重新引用，并在消息里写明 @谁。",
     en: "No agent received the original message. Reply again and mention the agent to ask.",
@@ -566,6 +570,10 @@ export const imTexts = {
     en: "You're no longer talking to a specific agent.",
   },
   "im.to.clearedShort": { zh: "已取消指定", en: "Cleared" },
+  "im.to.stale": {
+    zh: "原对话对象已不在房间里，请在「切换对象」里重新选择。",
+    en: "The selected agent is no longer in this room. Choose another in Switch agent.",
+  },
   "im.to.ambiguous": {
     zh: "对上了多个：{names}，请写得更具体些。",
     en: "That matches several agents: {names}. Try a longer name.",

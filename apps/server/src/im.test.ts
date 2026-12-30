@@ -3482,7 +3482,8 @@ describe("IM 推送档位", () => {
     expect(click()).toMatchObject({ rich: { resolved: { text: "已发给 rd-claude" } } });
     const woken = await one.next((event) => event.type === "agent.mentioned");
     expect((woken as { message: ChatMessage }).message.content).toBe("@rd-claude 看下这个");
-    expect(click()).toMatchObject({ toast: { type: "info" }, rich: { resolved: { ok: false } } });
+    // 重复回调只回显已送达的结果，不能把成功卡片覆盖成失败。
+    expect(click()).toEqual({ toast: { type: "info", text: "已发给 rd-claude" } });
     // 没对上：原样进房间，提示用法
     fake.emit({ text: "today 天气不错" });
     const plainMessage = await rd.next(
