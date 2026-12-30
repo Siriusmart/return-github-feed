@@ -91,6 +91,16 @@ function Room({
   );
 }
 
+/** 用鼠标或手指点一下 */
+const tap = (target: Element, timeStamp: number) => {
+  for (const type of ["pointerdown", "mousedown", "click"]) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 });
+    Object.defineProperty(event, "timeStamp", { value: timeStamp });
+    fireEvent(target, event);
+    if (type === "mousedown" && target.closest(".voice-strip"))
+      expect(event.defaultPrevented).toBe(true);
+  }
+};
 const input = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息" });
 const type = (text: string) => fireEvent.change(input(), { target: { value: text } });
 const press = (key: string, more: KeyboardEventInit = {}) =>
@@ -259,15 +269,6 @@ describe("语音输入接到输入框", () => {
   it("状态条上的按钮都不抢焦点；点完原处换成「发送」，接着连点也不会发出去", () => {
     render(<Room />);
     type("帮我看一下");
-    const tap = (target: Element, timeStamp: number) => {
-      for (const type of ["pointerdown", "mousedown", "click"]) {
-        const event = new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 });
-        Object.defineProperty(event, "timeStamp", { value: timeStamp });
-        fireEvent(target, event);
-        if (type === "mousedown" && target.closest(".voice-strip"))
-          expect(event.defaultPrevented).toBe(true);
-      }
-    };
     const states: [VoiceState, string][] = [
       [{ phase: "listening", partial: "", silent: false }, "完成"],
       [{ phase: "finishing", partial: "", slow: true }, "不等了"],
@@ -286,6 +287,23 @@ describe("语音输入接到输入框", () => {
     // 停一下再点就是要发送
     tap(screen.getByRole("button", { name: "发送" }), now + 1_000);
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("连点麦克风停下来：后面几下不会又录上；刚打开就想停，马上点照样停", () => {
+    render(<Room />);
+    const mic = (name: string) => screen.getByRole("button", { name });
+    let now = 200_000;
+    tap(mic("语音输入"), now);
+    become({ phase: "starting" });
+    tap(mic("结束语音输入"), (now += 200));
+    expect(voice.toggle).toHaveBeenCalledTimes(2);
+    for (const phase of ["finishing", "idle", "idle"] as const) {
+      become(phase === "idle" ? { phase } : { phase, partial: "", slow: false });
+      tap(mic("语音输入"), (now += 340));
+    }
+    expect(voice.toggle).toHaveBeenCalledTimes(2);
+    tap(mic("语音输入"), now + 700);
+    expect(voice.toggle).toHaveBeenCalledTimes(3);
   });
 
   it("连点「重试」：第二下不会点到换上来的「完成」", () => {

@@ -17,7 +17,7 @@ import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
-import { roomFrame, useRoomZoom } from "./agent-room-gestures";
+import { coveredHeight, roomFrame, useRoomZoom, visibleFrame } from "./agent-room-gestures";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { automaticLook, deskLogo, LOOK_COUNT } from "./agent-room-looks";
 import { ProviderLogo } from "./provider-logos";
@@ -936,16 +936,14 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   // 电视、便签、白板等也在浮层下，和工位一样要把键盘焦点移到可见范围内。
   const station = control.closest(".office-station");
   const frame = roomFrame(area);
-  const view = frame.getBoundingClientRect();
-  // 输入栏长高后盖住的高度。
-  const height =
-    frame.clientHeight - (area.querySelector<HTMLElement>(".office-clearance")?.offsetHeight ?? 0);
   // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。
   const art =
     !keyboard && canvasAgent && control.dataset.agentId === canvasAgent
       ? control.querySelector(".office-art")?.getBoundingClientRect()
       : undefined;
   const rect = art?.height ? art : control.getBoundingClientRect();
+  const { x, y } = visibleFrame(area, rect);
+  const height = y.end - y.start;
   // 浮层之间露出的入口可以直接点开。返回时如果原位仍能点到，就不必把它移回取景框。
   if (!keyboard && frame !== area) {
     const hit = area.ownerDocument.elementFromPoint(
@@ -966,8 +964,18 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
     }
     return end > length - 4 || end - start > length - 8 ? end - length + 4 : Math.min(0, start - 4);
   };
-  area.scrollLeft += offset(rect.left - view.left, rect.right - view.left, frame.clientWidth);
-  area.scrollTop += offset(top - view.top, rect.bottom - view.top, height);
+  area.scrollLeft += offset(rect.left - x.start, rect.right - x.start, x.end - x.start);
+  area.scrollTop += offset(top - y.start, rect.bottom - y.start, height);
+  // 全景时场景自己没得滚，放得很大时又比露出来的高：还在屏幕外的由外层补上。
+  const outer = keyboard ? area.closest("#root") : null;
+  if (!outer) return;
+  const now = control.getBoundingClientRect();
+  const missing = (start: number, end: number, length: number) => {
+    const spare = length - 4 - end;
+    return spare < 0 ? -spare : -Math.max(0, Math.min(4 - start, spare));
+  };
+  outer.scrollLeft += missing(now.left, now.right, outer.clientWidth);
+  outer.scrollTop += missing(now.top, now.bottom, outer.clientHeight);
 }
 
 // 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
@@ -1005,13 +1013,13 @@ function useCamera(
     const area = floor.current;
     const clearance = area?.querySelector<HTMLElement>(".office-clearance");
     if (!area || !clearance || typeof ResizeObserver === "undefined") return;
-    let covered = clearance.offsetHeight;
+    let covered = coveredHeight(area);
     const observer = new ResizeObserver(() => {
-      const bottom = roomFrame(area).getBoundingClientRect().bottom;
-      const before = bottom - covered;
-      covered = clearance.offsetHeight;
+      const before = visibleFrame(area, undefined, covered).y.end;
+      const bottom = visibleFrame(area).y.end;
+      covered = coveredHeight(area);
       const rect = area.ownerDocument.activeElement?.getBoundingClientRect();
-      if (rect && rect.top < before && rect.bottom > bottom - covered)
+      if (rect && bottom < before && rect.top < before && rect.bottom > bottom)
         revealFloorControl(area, "restore", canvasAgent.current);
     });
     observer.observe(clearance);

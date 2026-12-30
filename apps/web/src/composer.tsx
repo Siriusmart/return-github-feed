@@ -308,7 +308,12 @@ export function Composer({
         const control = (event.target as Element).closest(
           ".voice-strip button, .composer-mic, .composer[data-floor-focus] .composer-input",
         );
-        if (control) startPressSeries(control, event);
+        if (!control) return;
+        // 麦克风是同一个按钮管开和关：点它停下时连点了几下，不能又录上
+        const starts = voicePhase === "idle" || voicePhase === "notice";
+        startPressSeries(control, event, {
+          once: control.matches(".composer-mic") && !starts,
+        });
       }}
     >
       {showJumpToBottom && !mentionContext && (

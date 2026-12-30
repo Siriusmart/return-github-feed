@@ -5,6 +5,9 @@ import { startPressSeries } from "./press-series";
 
 const done = document.createElement("button");
 const send = document.createElement("button");
+/** 第一下按的时候，「发送」已经在 (90–134, 112–156) 了 */
+let beside = false;
+let once = false;
 const clicked = vi.fn();
 const pressed = vi.fn();
 let now = 0;
@@ -21,20 +24,26 @@ function tap(target: Element, { x = 100, y = 100, after = 300, detail = 1 } = {}
       detail,
     });
     Object.defineProperty(event, "timeStamp", { value: now });
-    return { event, passed: target.dispatchEvent(event) };
+    return target.dispatchEvent(event);
   };
-  const { event } = fire("pointerdown");
-  if (target === done) startPressSeries(done, event as PointerEvent);
-  const takesFocus = fire("mousedown").passed;
+  fire("pointerdown");
+  const takesFocus = fire("mousedown");
   fire("click");
   return takesFocus;
 }
+
+done.addEventListener("pointerdown", (event) => startPressSeries(done, event, { once }));
 
 beforeEach(() => {
   document.body.append(done, send);
   for (const type of ["pointerdown", "mousedown"]) send.addEventListener(type, pressed);
   send.addEventListener("click", clicked);
   now += 10_000;
+  beside = once = false;
+  const box = new DOMRect(90, 112, 44, 44);
+  document.elementFromPoint = (x, y) =>
+    beside && x >= box.left && x < box.right && y >= box.top && y < box.bottom ? send : null;
+  vi.spyOn(send, "getBoundingClientRect").mockReturnValue(box);
 });
 afterEach(() => {
   // 换个地方点一下，把上一条的收掉
@@ -48,6 +57,23 @@ it("连点「完成」，后面几下落到挪过来的「发送」上：不发�
   expect(tap(send, { x: 110, y: 112 })).toBe(false);
   expect(clicked).not.toHaveBeenCalled();
   expect(pressed).not.toHaveBeenCalled();
+});
+
+it("「发送」原来就在旁边：马上点它照常发送，挪到原处的那一截还是不算", () => {
+  beside = true;
+  tap(done);
+  expect(tap(send, { y: 108, after: 200 })).toBe(false);
+  expect(clicked).not.toHaveBeenCalled();
+  for (const y of [112, 124]) expect(tap(send, { y, after: 200 })).toBe(true);
+  expect(clicked).toHaveBeenCalledTimes(2);
+});
+
+it("一直盯着挪过来的按钮点，两秒后就算数，不会永远点不动", () => {
+  tap(done);
+  for (let i = 0; i < 4; i++) tap(send, { after: 500 });
+  expect(clicked).not.toHaveBeenCalled();
+  tap(send, { after: 500 });
+  expect(clicked).toHaveBeenCalledOnce();
 });
 
 it("停一下再点、换个地方点都照常；之后的连点也不再拦", () => {
@@ -65,6 +91,18 @@ it("接着点它自己照常算", () => {
   done.addEventListener("click", again);
   tap(done);
   tap(done, { after: 100 });
+  expect(again).toHaveBeenCalledTimes(2);
+  done.removeEventListener("click", again);
+});
+
+it("once：接着点它自己也不算，连点多久都不算；停一下再点才算", () => {
+  const again = vi.fn();
+  done.addEventListener("click", again);
+  once = true;
+  tap(done);
+  for (let i = 0; i < 9; i++) expect(tap(done, { after: 300 })).toBe(false);
+  expect(again).toHaveBeenCalledOnce();
+  tap(done, { after: 700 });
   expect(again).toHaveBeenCalledTimes(2);
   done.removeEventListener("click", again);
 });

@@ -10,6 +10,39 @@ export function roomFrame(area: HTMLElement) {
   return frame?.clientWidth ? frame : area;
 }
 
+/**
+ * 取景框里看得见的一块。矮屏和缩小的窗口由外层滚动，取景框会有一截在屏幕外；
+ * 选着工位时输入栏长高，还会盖住下面一截。露出来的放不下 size 时按整个取景框算，再靠外层滚过去。
+ */
+export function visibleFrame(
+  area: HTMLElement,
+  size = { width: 0, height: 0 },
+  covered = coveredHeight(area),
+) {
+  const frame = roomFrame(area);
+  const outer = area.closest("#root");
+  const { left, top } = frame.getBoundingClientRect();
+  const clip = (start: number, end: number, limit: number, needed: number) => {
+    const from = Math.max(start, 0);
+    const to = Math.min(end, limit);
+    return to - from < needed + 8 ? { start, end } : { start: from, end: to };
+  };
+  return {
+    x: clip(left, left + frame.clientWidth, outer?.clientWidth || window.innerWidth, size.width),
+    y: clip(
+      top,
+      top + frame.clientHeight - covered,
+      outer?.clientHeight || window.innerHeight,
+      size.height,
+    ),
+  };
+}
+
+/** 输入栏长高后盖住的高度 */
+export function coveredHeight(area: HTMLElement) {
+  return area.querySelector<HTMLElement>(".office-clearance")?.offsetHeight ?? 0;
+}
+
 function pinchPoint(event: TouchEvent, area: HTMLElement) {
   if (event.touches.length !== 2) return;
   const a = event.touches[0]!;

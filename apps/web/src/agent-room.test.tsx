@@ -811,6 +811,50 @@ describe("3D 房间操作与绘制", () => {
     expect(seat.getBoundingClientRect().bottom).toBe(230);
   });
 
+  it.each([
+    ["场景能滚，在露出来的一截里放好", 1_000, 0, 440, 60, [264, 0]],
+    ["全景滚不动，由外层补上", 0, 0, 230, 60, [0, 54]],
+    ["回头选到屏幕上方的，外层往回滚", 0, 60, 30, 60, [0, 26]],
+    ["比露出来的一截还高，先放进取景框再由外层滚", 1_000, 0, 440, 170, [314, 60]],
+    ["本来就看得见", 1_000, 0, 120, 60, [0, 0]],
+  ] as const)(
+    "矮屏上取景框有一截在屏幕外，键盘选中的工位连短线都看得见：%s",
+    (_, reach, start, top, size, [scene, page]) => {
+      // 屏幕高 240，取景框从 80 到 300
+      const root = document.createElement("div");
+      root.id = "root";
+      document.body.append(root);
+      const room = renderRoom(data([job("Bot")]));
+      root.append(room.container);
+      const area = room.container.querySelector<HTMLElement>(".office-floor")!;
+      const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+      let scrolled = 0;
+      let outer: number = start;
+      Object.defineProperties(area, {
+        clientHeight: { value: 220 },
+        clientWidth: { value: 320 },
+        scrollTop: {
+          get: () => scrolled,
+          set: (y: number) => (scrolled = Math.max(0, Math.min(y, reach))),
+        },
+      });
+      Object.defineProperties(root, {
+        clientHeight: { value: 240 },
+        clientWidth: { value: 320 },
+        scrollTop: { get: () => outer, set: (y: number) => (outer = y) },
+      });
+      vi.spyOn(area, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(0, 80 - outer, 320, 220),
+      );
+      vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(10, top - scrolled - outer, 60, size),
+      );
+      seat.focus();
+      expect([scrolled, outer]).toEqual([scene, page]);
+      root.remove();
+    },
+  );
+
   it("空房和筛选无匹配时，提示独立于可平移和缩放的楼层", () => {
     const view = renderRoom(data([], [], { participants: [] }));
     const floor = view.container.querySelector(".office-floor")!;
