@@ -208,6 +208,29 @@ describe("manual worktree panel context", () => {
     },
   );
 
+  it.each(["offline", "changed"])(
+    "keeps the branch retention reason if the next refresh fails (%s)",
+    async (failure) => {
+      const client = api();
+      client.removeManualWorktree.mockResolvedValueOnce({
+        branchDeleted: false,
+        branchError: "分支仍在使用，已保留",
+      });
+      client.manualWorktrees
+        .mockResolvedValueOnce(list)
+        .mockRejectedValueOnce(
+          failure === "offline" ? new Error("offline") : { code: "WORKTREE_CONTEXT_CHANGED" },
+        );
+      render(panel(client));
+      await review();
+      fireEvent.click(await screen.findByLabelText("这些文件我确认不要了"));
+      fireEvent.click(screen.getByText("确认删除"));
+      if (failure === "offline") await screen.findByText("offline");
+      else await blocked();
+      expect(screen.getByText(/已删除 1 个目录/).textContent).toContain("分支仍在使用，已保留");
+    },
+  );
+
   it("uses the original repository after failed removal and remains stopped through refresh", async () => {
     const client = api();
     client.removeManualWorktree.mockRejectedValueOnce({ code: "WORKTREE_UNSAFE" });

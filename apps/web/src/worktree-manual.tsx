@@ -247,13 +247,14 @@ export function ManualWorktrees({
     const current = request.current;
     setBusy(true);
     const problems: string[] = [];
+    const retainedBranches: string[] = [];
     let removed = 0;
     for (const preview of previews) {
       if (current !== request.current) break;
       try {
         const response = await removeManualWorktree(roomId, preview);
         removed++;
-        if (response.branchError) problems.push(response.branchError);
+        if (response.branchError) retainedBranches.push(response.branchError);
       } catch (reason) {
         problems.push(errorText(reason));
         if (contextChanged(reason)) {
@@ -268,6 +269,7 @@ export function ManualWorktrees({
     setResult(
       [
         t("已删除 {0} 个目录，保留 {1} 个。", { 0: removed, 1: previews.length - removed }),
+        ...retainedBranches,
         ...(refreshed ? problems : []),
       ].join("\n"),
     );

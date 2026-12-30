@@ -235,6 +235,102 @@ function manualInstance(repository: Repository, directory: string, gitDir: strin
   };
 }
 
+/** 子目录本身没换，也可能在 Git 查询期间新建了仓库。沿实际路径找到当前生效的 .git。 */
+function manualPanelRoot(workspace: string) {
+  for (let at = workspace; ; at = path.dirname(at)) {
+    const has = (name: string) => userFs.lstatSync(path.join(at, name), { throwIfNoEntry: false });
+    if (has(".git")) return at;
+    if (
+      path.dirname(at) === at ||
+      (has("HEAD") && (has("commondir") || (has("objects") && has("refs"))))
+    )
+      throw manualContextChanged();
+  }
+}
+
+/** Git 会把 core.worktree 的软链解析掉。保留原路径，等查完主目录再核对一次。 */
+async function manualPanelConfig({ repo, commonDir }: Repository) {
+  // 只在本次查询前后比对。其他配置变化不让已打开的面板永久失效。
+  const stamps = () =>
+    ["config", "config.worktree"].map((name) => {
+      const stat = userFs.statSync(path.join(commonDir, name), {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      return stat && [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size];
+    });
+  const before = stamps();
+  // Git 确定主工作区时不展开 include。实际目录始终以 rev-parse 的结果为准。
+  const result = await worktreeGit(repo, [
+    "config",
+    "--null",
+    "--no-includes",
+    "--path",
+    "--get",
+    "core.worktree",
+  ]);
+  let configured: string | undefined;
+  if (result.code === 0) {
+    const [value, end] = result.stdout.split("\0");
+    if (!value || end !== "") throw manualContextChanged();
+    configured = path.resolve(commonDir, value);
+  } else if (result.code !== 1) throw manualContextChanged();
+  return (main: string) =>
+    (!configured || userFs.realpathSync.native(configured) === main) &&
+    isDeepStrictEqual(before, stamps());
+}
+
+async function manualPanelLocation(cwd: string, commonDir: string) {
+  const lines = (
+    await git(cwd, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+      "--git-dir",
+      "--show-toplevel",
+    ])
+  )
+    .replace(/\r?\n$/, "")
+    .split(/\r?\n/);
+  const [common, own, top] = lines;
+  if (
+    lines.length !== 3 ||
+    !common ||
+    !own ||
+    !top ||
+    userFs.realpathSync.native(common) !== commonDir
+  )
+    throw manualContextChanged();
+  return { gitDir: userFs.realpathSync.native(own), top: manualFolder(top) };
+}
+
+/** worktree list 首项可能是独立的 Git 目录，也不反映 core.worktree。主工作区只认 Git 实际解析的根目录。 */
+async function manualPanelCheckout(repository: Repository, workspace: string, root: string) {
+  const { repo, commonDir } = repository;
+  const sameConfig = await manualPanelConfig(repository);
+  const checkout = await manualPanelLocation(workspace, commonDir);
+  const linked = checkout.gitDir !== commonDir;
+  // 关联工作树只知道自己的根。若独立 Git 目录无法反查主工作区，拒绝把元数据目录当成主目录。
+  const primary = linked ? await manualPanelLocation(repo, commonDir) : checkout;
+  if (
+    primary.gitDir !== commonDir ||
+    containsWorkspace(commonDir, primary.top.real) ||
+    (linked ? checkout.top.real !== root : root !== repo && repo !== commonDir) ||
+    manualPanelRoot(workspace) !== root ||
+    !sameConfig(primary.top.real)
+  )
+    throw manualContextChanged();
+  const origin = linked
+    ? manualInstance(repository, root, checkout.gitDir)
+    : manualRepository({ ...repository, repo: root });
+  // core.worktree 可指向没有 .git 的普通目录。若有 .git，则必须指回同一仓库。
+  const main = primary.top;
+  const binding = userFs.lstatSync(path.join(main.real, ".git"), { throwIfNoEntry: false })
+    ? manualRepository({ ...repository, repo: main.real })
+    : undefined;
+  return { origin, main, binding };
+}
+
 /** 判断合入时比对的主分支：远端跟踪分支在前，本机分支在后。内容在哪一个上都不会丢 */
 type MergeTarget = { ref: string; name: string; commit: string };
 type MergeResult = {
@@ -4512,10 +4608,12 @@ export class WorktreeManager {
       throw manualContextChanged();
     try {
       const workspace = manualFolder(room.workspace);
+      const root = manualPanelRoot(workspace.real);
       const repository = await worktreeRepository(room.workspace);
+      const checkout = await manualPanelCheckout(repository, workspace.real, root);
       const identity = manualRepository(repository);
       const repositoryId = createHash("sha256")
-        .update(JSON.stringify([room, workspace, identity]))
+        .update(JSON.stringify([room, workspace, identity, checkout]))
         .digest("hex");
       if (
         (expected.repositoryId !== undefined && expected.repositoryId !== repositoryId) ||
@@ -4523,7 +4621,7 @@ export class WorktreeManager {
         !this.sameManualRoom(room)
       )
         throw manualContextChanged();
-      const context = { ...room, repo: repository.repo, repositoryId };
+      const context = { ...room, repo: checkout.main.real, repositoryId };
       return { repository, identity, context };
     } catch (error) {
       if (error instanceof HiveError && error.code === "WORKTREE_GIT_LIMIT") throw error;
@@ -4913,7 +5011,7 @@ export class WorktreeManager {
     expected: ManualWorktreeContext,
   ): Promise<ManualWorktreePreview> {
     const { repository, identity, context } = await this.manualContext(room, expected);
-    if (expected.roomId !== room.roomId || expected.repo !== repository.repo)
+    if (expected.roomId !== room.roomId || expected.repo !== context.repo)
       throw manualContextChanged();
     try {
       const preview = await this.reviewManual(repository, directory, room, identity);
