@@ -178,6 +178,18 @@ export const imTexts = {
     zh: "消息没发出，请查看私聊里的提示。",
     en: "Message not sent. Check the notice in your direct chat.",
   },
+  "im.session.forwardFailed": {
+    zh: "没能读取转发的聊天记录，记录和留言都没发出。请重新转发。",
+    en: "Could not read the forwarded conversation. Neither the conversation nor your comment was sent. Please forward it again.",
+  },
+  "im.session.noRecipient": {
+    zh: "原消息没有交给任何 Agent。请重新引用，并在消息里写明 @谁。",
+    en: "No agent received the original message. Reply again and mention the agent to ask.",
+  },
+  "im.session.selectAgent": {
+    zh: "已选好房间，请在选人卡片上选择 Agent 后发送。",
+    en: "Room selected. Choose an agent on the next card to send the message.",
+  },
   "im.session.uploading": {
     zh: "正在处理附件，完成后会更新这张卡片。",
     en: "Processing attachments. This card will update when done.",

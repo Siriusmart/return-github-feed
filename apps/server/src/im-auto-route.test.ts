@@ -304,6 +304,10 @@ describe("飞书私聊免切房间", () => {
       (await api("GET", "/api/im/connections")).body.connections[0].roomId as string;
     const sentText = (text: string) =>
       until(() => fake.sent.find((item) => item.text.includes(text)));
+    const command = async (text: string) => {
+      const id = fake.emit({ text });
+      await until(() => fake.sent.find((item) => item.replyTo === id));
+    };
     /**
      * 房间里的 Agent 在跑 rd 从网页派的活时向 rd 提问（hive_ask_human）：返回提问那条和推到私聊的提问卡片。
      * 网页派活不经过飞书，不会让这个会话粘住哪个房间
@@ -373,6 +377,7 @@ describe("飞书私聊免切房间", () => {
       posted,
       currentRoom,
       sentText,
+      command,
     };
   }
 
@@ -731,29 +736,27 @@ describe("飞书私聊免切房间", () => {
     });
   });
 
-  /** 模型先分到 zwork，有主 Agent 时推送进度卡，否则发分房通知。general 已选子会话和 helper。 */
+  /** 模型先分到 zwork，有主 Agent 时推送进度卡，否则发分房通知。general 已选子会话，默认选 helper。 */
   async function prepareMove({
     withFile = false,
     notification = false,
+    untargeted = false,
   }: {
     withFile?: boolean;
     notification?: boolean;
+    untargeted?: boolean;
   }) {
     const ctx = await setup({
       cards: true,
       sessions: true,
       answer: async () => ({ roomId: "zwork", confidence: 0.9, by: "model" }),
     });
-    const { api, fake, db, join, clock, posted } = ctx;
+    const { api, fake, db, join, clock, posted, command } = ctx;
     await join("writer", "agent", "general");
     if (!notification) await api("PATCH", "/api/rooms/zwork", { leadAgent: "rd-codex" });
     const session = db.createSession("general", "目标一");
-    const command = async (text: string) => {
-      const id = fake.emit({ text });
-      await until(() => fake.sent.find((item) => item.replyTo === id));
-    };
     await command(`/session ${session}`);
-    await command("/to helper");
+    if (!untargeted) await command("/to helper");
     await command("/auto on");
     clock.offset += 16 * 60_000;
     const text = "订单接口又超时了，帮我看下";
@@ -783,8 +786,204 @@ describe("飞书私聊免切房间", () => {
       expect(result.status).toBe(200);
     };
     const move = () => fake.click(choice, target.value);
-    return { ctx, move, command, session, input, text, original, notice, choice, deleteSession };
+    const refs = [input, choice.externalId, notice.externalId];
+    return {
+      ctx,
+      move,
+      command,
+      session,
+      input,
+      text,
+      original,
+      notice,
+      choice,
+      deleteSession,
+      refs,
+    };
   }
+
+  async function prepareRoomPick({
+    withFile = false,
+    untargeted = false,
+    ambiguous = false,
+  }: {
+    withFile?: boolean;
+    untargeted?: boolean;
+    ambiguous?: boolean;
+  }) {
+    const ctx = await setup({ cards: true, sessions: true });
+    const { api, join, fake, db, command } = ctx;
+    await api("POST", "/api/rooms", { id: "gen2", name: "gen2" });
+    await join("rd", "human", "gen2");
+    await join("writer", "agent", "general");
+    if (ambiguous) await join("helper2", "agent", "general");
+    const session = db.createSession("general", "选房目标");
+    await command(`/session ${session}`);
+    if (!untargeted) await command("/to helper");
+    const text = "请检查报告";
+    const input = fake.emit({
+      text: `#gen ${ambiguous ? "@hel " : ""}${text}`,
+      ...(withFile ? { files: [{ kind: "file", key: "report" }] } : {}),
+    });
+    const choice = await until(() => fake.sent.find((item) => item.replyTo === input));
+    const general = choice.rich!.actions!.find((entry) => entry.value.room === "general")!;
+    const move = () => fake.click(choice, general.value);
+    return { ctx, command, session, input, text, choice, move, refs: [input, choice.externalId] };
+  }
+
+  it.each([
+    ["选房", "helper"],
+    ["选房", "未选"],
+    ["改投", "helper"],
+    ["改投", "未选"],
+  ])("%s卡打开后换会话和对象，文件仍按卡片打开时的选择（%s）投递", async (kind, target) => {
+    const options = { withFile: true, untargeted: target === "未选" };
+    const { ctx, command, session, move, text } =
+      kind === "选房" ? await prepareRoomPick(options) : await prepareMove(options);
+    await command("/session main");
+    await command("/to writer");
+    move();
+    const posted = await until(() =>
+      ctx.db.getMessages("general").find((item) => item.content.endsWith(text)),
+    );
+    expect(posted).toMatchObject({ sessionId: session, attachments: [{ name: "report.txt" }] });
+    expect(ctx.db.invocationsForMessage(posted.id).map((task) => task.agentName)).toEqual(
+      options.untargeted ? [] : [target],
+    );
+    ctx.fake.emit({ text: "新会话里的下一句" });
+    expect((await ctx.posted("general", "@writer 新会话里的下一句")).sessionId).toBeUndefined();
+  });
+
+  it.each(["选房", "改投"])("%s后没有实际调用，引用原件或回执不自动派给后选的人", async (kind) => {
+    const { ctx, command, session, refs, move, text } =
+      kind === "选房"
+        ? await prepareRoomPick({ untargeted: true })
+        : await prepareMove({ untargeted: true });
+    const { fake, db, posted } = ctx;
+    expect(move()?.rich?.resolved?.ok).toBe(true);
+    const original = await posted("general", text);
+    expect(original.sessionId).toBe(session);
+    expect(db.invocationsForMessage(original.id)).toHaveLength(0);
+    await command("/session main");
+    await command("/to writer");
+    for (const ref of refs) {
+      const before = db.latestSeq("general");
+      const reply = fake.emit({ replyToExternalId: ref, text: "请看一下" });
+      await until(
+        () =>
+          fake.sent.some((item) => item.replyTo === reply) || db.latestSeq("general") !== before,
+      );
+      expect.soft(db.latestSeq("general"), ref).toBe(before);
+      expect
+        .soft(fake.sent.find((item) => item.replyTo === reply)?.text ?? "", ref)
+        .toMatch(/@|点名/);
+      fake.emit({ rootExternalId: ref, threadId: "thread", text: "@helper 请看一下" });
+      const named = await posted("general", "@helper 请看一下");
+      expect(named.sessionId).toBe(session);
+      expect(db.invocationsForMessage(named.id).map((task) => task.agentName)).toEqual(["helper"]);
+    }
+  });
+
+  it.each([false, true])(
+    "先选房再选人，首张卡等待最终结果且可引用（带附件 %s）",
+    async (withFile) => {
+      const { ctx, command, session, input, choice, move, text } = await prepareRoomPick({
+        withFile,
+        ambiguous: true,
+        untargeted: true,
+      });
+      const { fake, db, posted } = ctx;
+      const first = move();
+      expect
+        .soft(first?.toast)
+        .toMatchObject({ type: "info", text: expect.stringMatching(/选人|选择 Agent/) });
+      expect.soft(first?.rich?.resolved).toBeUndefined();
+      expect(move()?.toast).toEqual(first?.toast);
+      const agents = await until(() =>
+        fake.sent.find(
+          (item) =>
+            item.replyTo === input &&
+            item.rich?.actions?.some((entry) => entry.value.do === "pick"),
+        ),
+      );
+      expect(db.getMessages("general").filter((item) => item.content.endsWith(text))).toHaveLength(
+        0,
+      );
+      expect(fake.download).not.toHaveBeenCalled();
+      const selected = agents.rich!.actions!.find((entry) => entry.value.agent === "helper")!;
+      const second = fake.click(agents, selected.value);
+      // 飞书重复回调不能让已发出或仍在上传的卡片改成失败，也不能再次下载。
+      expect(fake.click(agents, selected.value)?.rich).toBeUndefined();
+      const original = await posted("general", `@helper ${text}`);
+      expect(original.sessionId).toBe(session);
+      expect(db.invocationsForMessage(original.id).map((task) => task.agentName)).toEqual([
+        "helper",
+      ]);
+      expect(original.attachments?.length ?? 0).toBe(withFile ? 1 : 0);
+      expect(fake.download).toHaveBeenCalledTimes(withFile ? 1 : 0);
+      expect(db.getMessages("general").filter((item) => item.content.endsWith(text))).toHaveLength(
+        1,
+      );
+      await vi.waitFor(() => {
+        for (const card of [
+          fake.updates.get(choice.externalId),
+          second?.rich ?? fake.updates.get(agents.externalId),
+        ]) {
+          expect(card).toMatchObject({
+            source: { roomId: "general", sessionId: session },
+            resolved: { ok: true },
+          });
+        }
+      });
+      await command("/session main");
+      await command("/to writer");
+      for (const replyToExternalId of [choice.externalId, agents.externalId, input]) {
+        fake.emit({ text: "确认结果", replyToExternalId });
+        const message = await posted("general", "@helper 确认结果");
+        expect(message.sessionId).toBe(session);
+        expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+          "helper",
+        ]);
+      }
+    },
+  );
+
+  it("选好房间后子会话被归档，选人失败同时更新两张卡片，原输入不能被追问补投", async () => {
+    const { ctx, command, session, input, choice, move } = await prepareRoomPick({
+      withFile: true,
+      ambiguous: true,
+    });
+    const { fake, db, api } = ctx;
+    expect(move()?.toast?.type).toBe("info");
+    const agents = await until(() =>
+      fake.sent.find(
+        (item) =>
+          item.replyTo === input && item.rich?.actions?.some((entry) => entry.value.do === "pick"),
+      ),
+    );
+    const selected = agents.rich!.actions!.find((entry) => entry.value.agent === "helper")!;
+    await command("/session main");
+    await command("/to writer");
+    expect(
+      (await api("POST", "/api/rooms/general/sessions", { id: session, archived: true })).status,
+    ).toBe(200);
+    const before = db.latestSeq("general");
+    const result = fake.click(agents, selected.value);
+    expect(result?.rich?.resolved?.ok).toBe(false);
+    await vi.waitFor(() => expect(fake.updates.get(choice.externalId)?.resolved?.ok).toBe(false));
+    expect(
+      (await api("POST", "/api/rooms/general/sessions", { id: session, archived: false })).status,
+    ).toBe(200);
+    const repeated = fake.click(agents, selected.value);
+    expect(repeated?.toast?.text).toBe(result?.rich?.resolved?.text);
+    expect(repeated?.rich).toBeUndefined();
+    for (const replyToExternalId of [choice.externalId, agents.externalId, input]) {
+      const ref = fake.emit({ text: "继续", replyToExternalId });
+      await until(() => fake.sent.find((item) => item.replyTo === ref));
+    }
+    expect(db.latestSeq("general")).toBe(before);
+    expect(fake.download).not.toHaveBeenCalled();
+  });
 
   it.each([
     ["进度卡", "正常"],
@@ -897,6 +1096,45 @@ describe("飞书私聊免切房间", () => {
       expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([agent]);
     }
   });
+
+  it.each(["选房前", "附件下载中"])(
+    "%s设置主 Agent，原本没选人的文件不能派给后来的人",
+    async (when) => {
+      const { ctx, move, choice, text } = await prepareRoomPick({
+        withFile: true,
+        untargeted: true,
+      });
+      const { api, db, fake } = ctx;
+      const setLead = async () => {
+        const result = await api("PATCH", "/api/rooms/general", { leadAgent: "writer" });
+        expect(result.status).toBe(200);
+      };
+      if (when === "选房前") {
+        await setLead();
+        expect(move()?.toast?.type).toBe("error");
+        expect(fake.download).not.toHaveBeenCalled();
+      } else {
+        let resume!: () => void;
+        fake.download.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+          return { name: "report.txt", data: Buffer.from("test") };
+        });
+        move();
+        await until(() => !!resume);
+        try {
+          await setLead();
+        } finally {
+          resume();
+        }
+        const card = await until(() => fake.updates.get(choice.externalId));
+        expect.soft(card.resolved?.ok).toBe(false);
+        expect(fake.download).toHaveBeenCalledTimes(1);
+      }
+      expect(db.getMessages("general").some((item) => item.content.endsWith(text))).toBe(false);
+    },
+  );
 
   it("改投期间目标子会话被删，重下附件完成后两张卡都更新为未发送", async () => {
     const { ctx, notice, choice, move, text, deleteSession } = await prepareMove({

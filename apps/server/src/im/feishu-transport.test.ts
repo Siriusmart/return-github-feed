@@ -290,6 +290,169 @@ describe("飞书转发的聊天记录", () => {
     expect(received[0]).toMatchObject({ unsupported: true, unsupportedKind: "forward" });
   });
 
+  const privateForward = (ref: Record<string, string> = {}) =>
+    event({
+      chat_type: "p2p",
+      message_id: "om_records",
+      message_type: "merge_forward",
+      content: "{}",
+      ...ref,
+    });
+  const privateText = (id: string, value: string) =>
+    event({ chat_type: "p2p", message_id: id, ...text(value) });
+
+  it.each([
+    ["空记录", { parent_id: "om_original" }, { replyToExternalId: "om_original" }],
+    ["拒绝读取", { root_id: "om_original" }, { rootExternalId: "om_original" }],
+    ["超时", { thread_id: "omt_thread" }, { threadId: "omt_thread" }],
+  ] as const)(
+    "引用的转发%s时，留言与记录共同失败，保留引用和两个 ID",
+    async (mode, ref, origin) => {
+      const { received, emit } = await started({
+        contextWanted: (message) =>
+          message.externalId === "om_records"
+            ? { parent: true, root: true, files: true }
+            : undefined,
+      });
+      messages.set("om_original", [
+        {
+          message_id: "om_original",
+          msg_type: "image",
+          body: { content: JSON.stringify({ image_key: "origin-image" }) },
+        },
+      ]);
+      if (mode === "拒绝读取") failures.set("om_records", { response: { data: { code: 230027 } } });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (mode === "超时")
+        request.mockImplementationOnce(async () => {
+          await gate;
+          return { code: 0, data: { items: [] } };
+        });
+      vi.useFakeTimers();
+      try {
+        emit(privateForward(ref));
+        emit(privateText("om_note", "请归纳"));
+        emit(event({ chat_type: "p2p", message_id: "om_follow", parent_id: "om_note" }));
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(received).toHaveLength(2);
+        expect(received[0]).toMatchObject({
+          ...origin,
+          externalId: "om_note",
+          mergedForwardId: "om_records",
+          unsupported: true,
+          unsupportedKind: "forward",
+        });
+        expect(received[0]?.files).toBeUndefined();
+        expect(received[1]).toMatchObject({
+          externalId: "om_follow",
+          replyToExternalId: "om_note",
+        });
+        release();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(received).toHaveLength(2);
+        expect(getCalls()).toHaveLength(1);
+      } finally {
+        release();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ["读到记录", true, true],
+    ["记录不可用", true, false],
+    ["普通转发", false, true],
+  ] as const)(
+    "%s时在转发和留言之间切换对象，只有引用转发沿用原版本",
+    async (_, quoted, readable) => {
+      let version = 1;
+      const onMessage = vi.fn<ImTransportEvents["onMessage"]>();
+      const { emit } = await started({ sessionVersion: () => version, onMessage });
+      if (readable) {
+        messages.set("om_records", [
+          { message_id: "om_records", msg_type: "merge_forward" },
+          {
+            message_id: "om_piece",
+            upper_message_id: "om_records",
+            msg_type: "text",
+            sender: user("ou_a", "甲"),
+            body: text("记录"),
+          },
+        ]);
+      }
+      vi.useFakeTimers();
+      try {
+        emit(privateForward(quoted ? { root_id: "om_card" } : {}));
+        await vi.advanceTimersByTimeAsync(500);
+        version++;
+        emit(privateText("om_note", "概括一下"));
+        emit(privateText("om_next", "下一条"));
+        await vi.advanceTimersByTimeAsync(1_001);
+        const calls = onMessage.mock.calls;
+        if (quoted) {
+          expect(calls).toMatchObject([
+            [
+              { externalId: "om_note", mergedForwardId: "om_records", rootExternalId: "om_card" },
+              1,
+            ],
+            [{ externalId: "om_next", text: "下一条" }, 2],
+          ]);
+          if (readable) expect(calls[0]![0].text).toContain("概括一下");
+          else
+            expect(calls[0]![0]).toMatchObject({ unsupported: true, unsupportedKind: "forward" });
+        } else {
+          expect(calls).toMatchObject([
+            [{ externalId: "om_records" }, 1],
+            [{ externalId: "om_note", text: "概括一下" }, 2],
+            [{ externalId: "om_next", text: "下一条" }, 2],
+          ]);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["/docs 下的记录", "/session main", "/to writer", "切换会话"])(
+    "引用转发后的「%s」单独解析，也不再把下一条文字并入记录",
+    async (command) => {
+      const { received, emit } = await started();
+      vi.useFakeTimers();
+      try {
+        emit(privateForward({ parent_id: "om_card" }));
+        emit(privateText("om_command", command));
+        emit(privateText("om_next", "普通消息"));
+        await vi.advanceTimersByTimeAsync(1_501);
+        expect(received).toMatchObject([
+          { externalId: "om_records", unsupported: true, unsupportedKind: "forward" },
+          { externalId: "om_command", text: command },
+          { externalId: "om_next", text: "普通消息" },
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("未带引用的转发读取失败时仍单独交出留言", async () => {
+    const { received, emit } = await started();
+    vi.useFakeTimers();
+    try {
+      emit(privateForward());
+      emit(privateText("om_note", "请归纳"));
+      await vi.advanceTimersByTimeAsync(1_501);
+      expect(received).toMatchObject([
+        { externalId: "om_records", unsupported: true, unsupportedKind: "forward" },
+        { externalId: "om_note", text: "请归纳" },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("同一个会话按到达顺序交出：先到的转发还在拉，后到的文字排在它后面", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));

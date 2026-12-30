@@ -261,6 +261,7 @@ type Normalized = { inbound: ImInbound; content: FeishuContent };
 type ForwardWindow = {
   senderId: string;
   until: number;
+  quoted: boolean;
   comment?: ImInbound;
   version: number | undefined;
 };
@@ -635,7 +636,8 @@ class FeishuTransport implements ImTransport {
       open &&
       !open.comment &&
       open.senderId === inbound.senderId &&
-      open.version === version &&
+      // 引用转发和附言之间切换了会话或对象，仍以原版本一起交给中枢拒收。
+      (open.quoted || open.version === version) &&
       Date.now() <= open.until &&
       inbound.text &&
       !inbound.text.trimStart().startsWith("/") &&
@@ -651,6 +653,8 @@ class FeishuTransport implements ImTransport {
       open.comment = inbound;
       return;
     }
+    // 附言只能紧跟引用转发。命令、另一条引用等已经独立处理，后续文字不能再并回去。
+    if (open?.quoted && open.senderId === inbound.senderId) this.openForwards.delete(chatId);
     const previous = this.chains.get(chatId);
     const hasRef =
       inbound.replyToExternalId ||
@@ -668,7 +672,12 @@ class FeishuTransport implements ImTransport {
     }
     const forwardWindow: ForwardWindow | undefined =
       content.mergeForward && inbound.chatType === "p2p"
-        ? { senderId: inbound.senderId, until: Date.now() + FORWARD_COMMENT_WINDOW_MS, version }
+        ? {
+            senderId: inbound.senderId,
+            until: Date.now() + FORWARD_COMMENT_WINDOW_MS,
+            quoted: Boolean(hasRef),
+            version,
+          }
         : undefined;
     if (forwardWindow) this.openForwards.set(chatId, forwardWindow);
     const next = (previous ?? Promise.resolve())
@@ -685,15 +694,16 @@ class FeishuTransport implements ImTransport {
           if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
           if (this.openForwards.get(chatId) === forwardWindow) this.openForwards.delete(chatId);
           const comment = forwardWindow.comment;
-          if (comment && !complete.unsupported) {
+          if (comment && (!complete.unsupported || forwardWindow.quoted)) {
+            // 引用转发失败时也保留两个 ID 和原引用，避免附言或对它的追问被当成新会话的输入。
             complete = {
               ...complete,
               externalId: comment.externalId,
               mergedForwardId: complete.externalId,
-              text: `${comment.text}\n\n${complete.text}`,
+              text: complete.unsupported ? complete.text : `${comment.text}\n\n${complete.text}`,
             };
           } else if (comment) {
-            // 记录没读出来：留言照常单独交出
+            // 没带引用的记录读不出来时，留言照常单独交出。
             events.onMessage(complete, version);
             complete = comment;
           }
@@ -746,6 +756,8 @@ class FeishuTransport implements ImTransport {
             ...(forward.files.length ? { files: forward.files } : {}),
           }
         : { ...result, unsupported: true, unsupportedKind: "forward" };
+      // 私聊转发无法读取时就此结束，不能把父消息的附件带进失败的输入。
+      if (!forward && inbound.chatType === "p2p") return result;
     } else if (content.rawCard) {
       const item = await this.getMessage(inbound.externalId)
         .then((items) => items.find((entry) => entry.message_id === inbound.externalId))
