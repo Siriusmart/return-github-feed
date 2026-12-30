@@ -901,6 +901,68 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
     },
   );
 
+  it.for([
+    ["discard", "relative to absolute", false],
+    ["discard", "absolute to relative", false],
+    ["discard", ".git", false],
+    ["discard", ".git", true],
+    ["manual", "relative to absolute", false],
+    ["manual", "absolute to relative", false],
+    ["manual", ".git", false],
+    ["manual", ".git", true],
+    ["discard", "gitdir", false],
+    ["discard", "commondir", false],
+    ["discard", "unchanged", false],
+    ["discard", "unchanged", true],
+  ] as const)(
+    "#5781 binds the original Git pointer on %s (%s, native relative %s)",
+    async ([action, change, native], context) => {
+      if (native) {
+        const help = await worktreeGit(repo, ["worktree", "add", "-h"]);
+        if (!(help.stdout + help.stderr).includes("relative-paths")) context.skip();
+        await git(repo, "config", "worktree.useRelativePaths", "true");
+      }
+      const task = await candidate(action);
+      const marker = path.join(task.work, ".git");
+      const back = path.join(task.own, "gitdir");
+      expect(path.isAbsolute(readFileSync(back, "utf8"))).toBe(!native);
+      expect(path.isAbsolute(readFileSync(marker, "utf8").slice("gitdir: ".length))).toBe(!native);
+      // 保留 ..，确保拼接后的路径逐字相同。
+      const relative = path.relative(task.work, task.own);
+      const absolute = task.work + path.sep + relative;
+      const point = (value: string) => writeFileSync(marker, `gitdir: ${value}\n`);
+      if (change === "relative to absolute") point(relative);
+      if (change === "absolute to relative") point(absolute);
+      const before = await task.preview();
+      if (change === "relative to absolute") point(absolute);
+      if (change === "absolute to relative") point(relative);
+      if (change === ".git" || change === "gitdir" || change === "commondir") {
+        const file = change === ".git" ? marker : path.join(task.own, change);
+        const saved = path.join(root, "saved");
+        renameSync(file, saved);
+        writeFileSync(file, readFileSync(saved));
+        expect(statSync(file, { bigint: true }).ino).not.toBe(
+          statSync(saved, { bigint: true }).ino,
+        );
+      }
+      expect(await status(task.work)).toBe("");
+      expect(await git(task.work, "rev-parse", "--absolute-git-dir")).toBe(task.own);
+      let confirmation = before;
+      if (change !== "unchanged") {
+        // 先直接提交旧凭据，不能让第二次预览改变这次核对的条件。
+        await expect(task.apply(before)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        await task.intact();
+        expect(await status(task.work)).toBe("");
+        confirmation = await task.preview();
+        expect(confirmation).not.toBe(before);
+      }
+      expect(await task.apply(confirmation)).toMatchObject({ removed: true, branchDeleted: true });
+      expect(existsSync(task.work)).toBe(false);
+      expect(existsSync(task.own)).toBe(false);
+      expect(await git(repo, "branch", "--list", task.branch)).toBe("");
+    },
+  );
+
   it.each(["manual", "remove", "discard", "auto"] as const)(
     "#5759 refuses a symlink at the checkout root .git on %s and recovers",
     async (action) => {

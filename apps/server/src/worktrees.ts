@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
+import type { BigIntStats, Dirent } from "node:fs";
 import { userFs, userFsPromises } from "./user-fs.js";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -203,24 +203,32 @@ function manualFolder(directory: string) {
   return { real, id: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}` };
 }
 
-function readManualLink(file: string, prefix = "") {
-  const entry = userFs.lstatSync(file, { bigint: true });
-  // 工作树的 .git 必须是普通文件。私有登记里的两个指针可以是软链，
-  // 但要同时绑定链接和实际文件，内容中的相对路径仍以登记目录为基准。
-  const linked = !prefix && entry.isSymbolicLink();
-  const source = linked ? userFs.realpathSync.native(file) : file;
-  const stat = linked ? userFs.lstatSync(source, { bigint: true }) : entry;
-  if (!stat.isFile() || !stat.ino) throw new Error("Invalid worktree link");
+/** 相对指向加上绝对前缀后，拼接结果可能完全相同。确认要认拼接前的原文及文件本身。 */
+function pointerVersion(entry: BigIntStats, source: string, prefix: string) {
+  const linked = entry.isSymbolicLink();
+  const stat = linked ? userFs.lstatSync(source, { bigint: true, throwIfNoEntry: false }) : entry;
+  if (!stat?.isFile()) return;
+  if (!stat.ino) throw new Error("Cannot identify worktree link");
   const text = readGitPointer(source, stat.size);
   const target = text.slice(prefix.length);
-  if (!text.startsWith(prefix) || !target) throw new Error("Invalid worktree link");
+  if (!text.startsWith(prefix) || !target) return;
   return {
     target,
-    real: realGitPath(path.dirname(file), target),
     id:
       `${stat.dev}/${stat.ino}/${stat.birthtimeNs}/${stat.ctimeNs}` +
       (linked ? `/${entry.dev}/${entry.ino}/${entry.ctimeNs}/${source}` : ""),
   };
+}
+
+function readManualLink(file: string, prefix = "") {
+  const entry = userFs.lstatSync(file, { bigint: true });
+  // 工作树的 .git 必须是普通文件。私有登记里的两个指针可以是软链，
+  // 但要同时绑定链接和实际文件，内容中的相对路径仍以登记目录为基准。
+  if (prefix && !entry.isFile()) throw new Error("Invalid worktree link");
+  const source = entry.isSymbolicLink() ? userFs.realpathSync.native(file) : file;
+  const pointer = pointerVersion(entry, source, prefix);
+  if (!pointer) throw new Error("Invalid worktree link");
+  return { ...pointer, real: realGitPath(path.dirname(file), pointer.target) };
 }
 
 /** Git repair 可以原地改写指向。正向、反向都核对实际指向，兼容相对路径。 */
@@ -412,7 +420,7 @@ function registrationDirectories(parent: string) {
  * 文件本身、文件里写的路径都可能借道另一棵工作树。没有房间使用的登记也要保留。 */
 function registrationLinks(gitDir: string, entry?: string) {
   const routes: WorkspaceRoute[] = [];
-  const pointers: string[] = [];
+  const pointers: { file: string; target: string; id: string }[] = [];
   let indirect = false;
   let marker: string | undefined;
   const add = (file: string, base?: string) => {
@@ -433,17 +441,10 @@ function registrationLinks(gitDir: string, entry?: string) {
     if (!link) return;
     const source = link.isSymbolicLink() ? add(file) : file;
     if (!source) return;
-    const stat =
-      source === file ? link : userFs.lstatSync(source, { bigint: true, throwIfNoEntry: false });
-    if (!stat?.isFile()) return;
-    const text = readGitPointer(source, stat.size);
-    if (!text.startsWith(prefix) || text.length === prefix.length) return;
-    if (link.isSymbolicLink())
-      pointers.push(
-        `${link.dev}/${link.ino}/${link.ctimeNs}/${stat.dev}/${stat.ino}/${stat.ctimeNs}`,
-      );
-    const value = text.slice(prefix.length);
-    return gitPath(path.dirname(file), value);
+    const pointer = pointerVersion(link, source, prefix);
+    if (!pointer) return;
+    pointers.push({ file, ...pointer });
+    return gitPath(path.dirname(file), pointer.target);
   };
   try {
     const own = add(gitDir);
