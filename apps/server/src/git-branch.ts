@@ -4,9 +4,12 @@ import path from "node:path";
 const { existsSync, readFileSync, statSync } = userFs;
 
 /** Git 先跟随软链再走 ..。path.resolve 和 path.join 都会提前消掉 link/..。 */
+export function gitPath(directory: string, value: string) {
+  return path.isAbsolute(value) ? value : directory + path.sep + value;
+}
+
 export function realGitPath(directory: string, value: string) {
-  const raw = path.isAbsolute(value) ? value : directory + path.sep + value;
-  return userFs.realpathSync.native(raw);
+  return userFs.realpathSync.native(gitPath(directory, value));
 }
 
 /**

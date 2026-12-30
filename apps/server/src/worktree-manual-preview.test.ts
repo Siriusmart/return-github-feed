@@ -192,6 +192,163 @@ describe("manual worktree panel identity", () => {
       expect(existsSync(path.join(directory, relative))).toBe(true);
     });
 
+    async function trackEntry(target: string) {
+      const entry = path.join(directory, "exit");
+      symlinkSync(target, entry, "junction");
+      await git(directory, "add", "exit");
+      await git(
+        directory,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "track entry",
+      );
+      return entry;
+    }
+
+    it("protects a primary entry and the linked room's own private worktree entry independently", async () => {
+      await linkedRoom();
+      const sibling = path.dirname(room().workspace);
+      const entry = await trackEntry(sibling);
+      await git(repo, "config", "extensions.worktreeConfig", "true");
+      await git(repo, "config", "--worktree", "core.worktree", repo);
+      const set = (value: string) => git(sibling, "config", "--worktree", "core.worktree", value);
+      await set(sibling);
+      const before = await review();
+      await set(entry);
+      for (const op of operations)
+        await expect(request(op, before.context)).rejects.toMatchObject(changed);
+      await expect(confirm(before.confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await expect(review()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(await tip()).toBe(before.headCommit);
+      expect(realpathSync.native(entry)).toBe(sibling);
+      await set(sibling);
+      expect(await confirm((await review()).confirmation)).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      expect(await git(sibling, "rev-parse", "--show-toplevel")).toBe(sibling);
+    });
+
+    it("protects a primary entry change between two safe routes to the same endpoint", async () => {
+      const alias = path.join(root, "alias");
+      symlinkSync(repo, alias, "junction");
+      await git(repo, "config", "core.worktree", repo);
+      const before = await review();
+      await git(repo, "config", "core.worktree", alias);
+      for (const op of operations)
+        await expect(request(op, before.context)).rejects.toMatchObject(changed);
+      await expect(confirm(before.confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(await tip()).toBe(before.headCommit);
+      const next = await review();
+      expect(next.context.repo).toBe(before.context.repo);
+      expect(await confirm(next.confirmation)).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+    });
+
+    it.each(["config", "config.worktree", "disabled"])(
+      "protects the primary configuration file reached through the checkout (%s)",
+      async (kind) => {
+        const primary = path.join(root, "primary");
+        const outside = path.join(root, "settings");
+        mkdirSync(primary);
+        mkdirSync(outside);
+        const entry = await trackEntry(outside);
+        const local = kind === "config.worktree";
+        if (local) await git(repo, "config", "extensions.worktreeConfig", "true");
+        await git(repo, "config", ...(local ? ["--worktree"] : []), "core.worktree", primary);
+        const before = await review();
+        const name = kind === "config" ? kind : "config.worktree";
+        const source = path.join(repo, ".git", name);
+        const saved = path.join(outside, name);
+        if (kind === "disabled") writeFileSync(saved, "[core]\n  worktree = ignored\n");
+        else renameSync(source, saved);
+        symlinkSync(path.join(entry, name), source, "file");
+        const { context, worktrees } = await manager.manualList(room(), room());
+        expect(context.repo).toBe(primary);
+        await expect(confirm(before.confirmation)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        expect(worktrees).toMatchObject([
+          { path: directory, blocked: "workspace", removable: false },
+        ]);
+        await expect(manager.manualRoomPreview(room(), directory, context)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        expect(await tip()).toBe(before.headCommit);
+        expect(realpathSync.native(source)).toBe(saved);
+        rmSync(source);
+        // 引用事务要求共享 config 是普通文件。独立配置可以经无关路径读取。
+        if (kind === "config") renameSync(saved, source);
+        else symlinkSync(saved, source, "file");
+        expect(await confirm((await review()).confirmation)).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+        expect(await git(repo, "rev-parse", "--show-toplevel")).toBe(primary);
+        expect(existsSync(source)).toBe(true);
+      },
+    );
+
+    it.each(["disabled", "overridden"] as const)(
+      "keeps the effective primary entry when another core.worktree is %s",
+      async (kind) => {
+        const primary = path.join(root, "primary");
+        mkdirSync(primary);
+        const entry = await trackEntry(primary);
+        if (kind === "disabled") {
+          await git(repo, "config", "core.worktree", primary);
+          await git(
+            repo,
+            "config",
+            "--file",
+            path.join(repo, ".git/config.worktree"),
+            "core.worktree",
+            entry,
+          );
+        } else {
+          await git(repo, "config", "extensions.worktreeConfig", "true");
+          await git(directory, "config", "--worktree", "core.worktree", directory);
+          await git(repo, "config", "--worktree", "core.worktree", primary);
+          await git(repo, "config", "--local", "core.worktree", entry);
+        }
+        const preview = await review();
+        expect(preview.context.repo).toBe(primary);
+        expect(await confirm(preview.confirmation)).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+        expect(await git(repo, "rev-parse", "--show-toplevel")).toBe(primary);
+      },
+    );
+
+    it("protects a primary entry when listing and confirming directly by repository path", async () => {
+      const via = await trackEntry(repo);
+      const before = await manager.manualPreview(repo, directory);
+      await git(repo, "config", "core.worktree", via);
+      const rows = await manager.manual(repo);
+      await expect(
+        manager.removeManual(repo, {
+          roomId,
+          by: "Alice",
+          path: directory,
+          confirmation: before.confirmation,
+        }),
+      ).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(rows).toMatchObject([{ path: directory, blocked: "workspace", removable: false }]);
+      await expect(manager.manualPreview(repo, directory)).rejects.toMatchObject({
+        code: "WORKTREE_UNSAFE",
+      });
+      expect(await tip()).toBe(before.headCommit);
+      expect(realpathSync.native(via)).toBe(repo);
+    });
+
     it("blocks removal of a directory containing the actual primary checkout", async () => {
       const primary = path.join(directory, "primary");
       mkdirSync(primary);

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { realGitPath } from "./git-branch.js";
+import { gitPath } from "./git-branch.js";
 import { userFs } from "./user-fs.js";
 
 type Git = typeof import("./worktrees.js").worktreeGit;
@@ -28,12 +28,8 @@ async function config(git: Git, cwd: string, file: string, type: "--bool" | "--p
   return value;
 }
 
-export function manualPathMatches(directory: string, value: string | undefined, expected: string) {
-  return value === undefined || realGitPath(directory, value) === expected;
-}
-
 /** 在查询位置前取配置，等主目录和房间的 Git 查询都结束后再同步核对。 */
-export async function manualPanelConfig({ repo, commonDir }: Repository, root: string, git: Git) {
+export async function checkoutConfig({ repo, commonDir }: Repository, root: string, git: Git) {
   let gitDir = commonDir;
   if (root !== repo) {
     const own = await git(root, ["rev-parse", "--absolute-git-dir"]);
@@ -60,9 +56,19 @@ export async function manualPanelConfig({ repo, commonDir }: Repository, root: s
     linked && perWorktree
       ? ((await config(git, root, local, "--path", "core.worktree")) ?? sharedPath)
       : undefined;
-  return (own: string, main: string) =>
-    gitDir === own &&
-    manualPathMatches(commonDir, mainPath, main) &&
-    manualPathMatches(gitDir, ownPath, root) &&
-    files.every((file, i) => stamp(file) === before[i]);
+  // 相对路径以该工作区的 Git 目录为基准。保留生效的入口，真实终点相同也可能依赖不同的软链。
+  const primaryEntry = mainPath && gitPath(commonDir, mainPath);
+  const ownEntry = ownPath && gitPath(gitDir, ownPath);
+  const entries = [primaryEntry, ownEntry].filter((entry): entry is string => entry !== undefined);
+  // 只看生效的值，但配置文件本身也不能因清理变成断链。stat 跟随软链，单看终点版本无法区分入口。
+  const linkedFile = (file: string) =>
+    userFs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink();
+  return {
+    entries: () => [...entries, ...files.filter(linkedFile)],
+    unchanged: () => files.every((file, i) => stamp(file) === before[i]),
+    matches: (own: string, main: string) =>
+      gitDir === own &&
+      (!primaryEntry || userFs.realpathSync.native(primaryEntry) === main) &&
+      (!ownEntry || userFs.realpathSync.native(ownEntry) === root),
+  };
 }

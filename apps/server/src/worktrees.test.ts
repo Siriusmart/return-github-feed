@@ -992,6 +992,88 @@ describe("managed worktrees", () => {
     },
   );
 
+  it.each(["checkout", "gitdir", "archived room"])(
+    "preserves the primary checkout entry during automatic cleanup and recovers after moving it (%s)",
+    async (kind) => {
+      const { worktree } = await create();
+      const outside = path.join(root, "outside");
+      const primary = path.join(outside, "data");
+      mkdirSync(primary, { recursive: true });
+      symlinkSync(outside, path.join(worktree.path, "exit"), "junction");
+      await git(worktree.path, "add", "exit");
+      await git(worktree.path, "commit", "-qm", "track primary entry");
+      await git(repo, "merge", "--ff-only", worktree.branch);
+      const head = await git(repo, "rev-parse", worktree.branch);
+      const own = await git(worktree.path, "rev-parse", "--absolute-git-dir");
+      await git(repo, "config", "extensions.worktreeConfig", "true");
+      const set = (value: string) => git(repo, "config", "--worktree", "core.worktree", value);
+      await set(primary);
+      expect((await manager.list(repo))[0]?.removable).toBe(true);
+      if (kind !== "checkout") symlinkSync(outside, path.join(own, "exit"), "junction");
+      const entry = path.join(kind === "checkout" ? worktree.path : own, "exit/data");
+      if (kind === "archived room") {
+        database.createRoom({ id: "other", workspace: entry });
+        database.updateRoom("other", { archived: true });
+      } else await set(path.relative(worktree.commonDir, entry));
+      const [row] = await manager.list(repo);
+      await manager.scan();
+      for (const file of ["first.txt", ".git", "exit"])
+        expect(existsSync(path.join(worktree.path, file))).toBe(true);
+      expect(existsSync(path.join(own, "gitdir"))).toBe(true);
+      expect(await git(repo, "rev-parse", worktree.branch)).toBe(head);
+      expect(realpathSync.native(entry)).toBe(primary);
+      if (kind === "archived room") database.updateRoom("other", { workspace: primary });
+      else {
+        expect(row?.removable).toBe(false);
+        await set(primary);
+      }
+      expect((await manager.list(repo))[0]?.removable).toBe(true);
+      await manager.scan();
+      expect(existsSync(worktree.path)).toBe(false);
+      expect(await git(repo, "rev-parse", "--show-toplevel")).toBe(primary);
+    },
+  );
+
+  it.each(["remove", "discard"])(
+    "preserves the primary checkout entry on managed %s",
+    async (kind) => {
+      const { worktree } = await create();
+      const entry = path.join(worktree.path, "entry");
+      symlinkSync(repo, entry, "junction");
+      await git(worktree.path, "add", "entry");
+      await git(worktree.path, "commit", "-qm", "primary entry");
+      if (kind === "remove") await git(repo, "merge", "--ff-only", worktree.branch);
+      const head = await git(repo, "rev-parse", worktree.branch);
+      const preview =
+        kind === "discard" ? await manager.discardPreview(repo, worktree.path) : undefined;
+      const remove = (review?: WorktreeDiscardPreview) =>
+        review
+          ? manager.discard(repo, {
+              path: worktree.path,
+              expectedCommit: review.headCommit,
+              confirmation: review.confirmation,
+              by: "Alice",
+            })
+          : manager.remove(repo, { path: worktree.path });
+      await git(repo, "config", "core.worktree", entry);
+      await expect(remove(preview)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await expect(
+        kind === "discard"
+          ? manager.discardPreview(repo, worktree.path)
+          : manager.leftoversPreview(repo, worktree.path),
+      ).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(realpathSync.native(entry)).toBe(repo);
+      expect(await git(repo, "rev-parse", worktree.branch)).toBe(head);
+      await git(repo, "config", "--unset", "core.worktree");
+      expect(
+        await remove(preview && (await manager.discardPreview(repo, worktree.path))),
+      ).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+    },
+  );
+
   it("rejects a registered leaf symlink hidden by .. during automatic cleanup", async () => {
     const { worktree } = await create();
     await change(worktree);
