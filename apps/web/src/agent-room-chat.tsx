@@ -39,6 +39,7 @@ function defaultOpen() {
 // 房间够大时，对话停靠在左下角，输入框是它的最后一行。放不下时改用按钮打开弹窗。
 export function useStudioChat(scope: string, roomRef: RefObject<HTMLElement | null>) {
   const toggle = useRef<HTMLButtonElement>(null);
+  const fold = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
   const [wide, setWide] = useState(false);
   const [shown, setShown] = useState(defaultOpen);
@@ -51,8 +52,11 @@ export function useStudioChat(scope: string, roomRef: RefObject<HTMLElement | nu
     const stage = room.closest(".chat-views") ?? room;
     const measure = () => {
       const next = stage.clientWidth >= 960 && stage.clientHeight >= 400;
-      if (!next && room.querySelector(".office-dock")?.contains(document.activeElement))
-        refocus.current = true;
+      // 换布局会卸掉现在这一套按钮和列表。焦点在里面时，交给另一套里同样作用的按钮。
+      const leaving = next
+        ? [toggle.current, document.querySelector(".studio-chat-dialog")]
+        : [room.querySelector(".office-dock")];
+      if (leaving.some((el) => el?.contains(document.activeElement))) refocus.current = true;
       setWide(next);
     };
     measure();
@@ -63,7 +67,7 @@ export function useStudioChat(scope: string, roomRef: RefObject<HTMLElement | nu
   }, [roomRef]);
   useLayoutEffect(() => setPopup(false), [wide, scope]);
   useLayoutEffect(() => {
-    if (!wide && refocus.current) returnFocus(toggle.current);
+    if (refocus.current) returnFocus(wide ? fold.current : toggle.current);
     refocus.current = false;
   }, [wide]);
   function show(next: boolean) {
@@ -99,6 +103,7 @@ export function useStudioChat(scope: string, roomRef: RefObject<HTMLElement | nu
         <Icon name="message" size={16} />
       </IconButton>
     ),
+    fold,
     title,
   };
 }
@@ -212,11 +217,26 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   const [reading, setReading] = useState<number>();
   const anchors = useRef<{ node: Element; top: number }[] | undefined>(undefined);
   const previousLatest = useRef(rows.at(-1)?.seq);
+  // 跟随时最后一次对齐到底部的位置，以及当时列表的大小。
+  const aligned = useRef({ top: -1, width: 0, height: 0 });
+  function toBottom(el: HTMLElement) {
+    el.scrollTop = el.scrollHeight;
+    aligned.current = { top: el.scrollTop, width: el.clientWidth, height: el.clientHeight };
+  }
   function follow() {
-    const el = list.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (list.current) toBottom(list.current);
     anchors.current = undefined;
     setReading(undefined);
+  }
+  function scrolled() {
+    const el = list.current;
+    if (!el) return;
+    // 滚动事件晚一帧才到，拖动窗口时列表可能又变了大小，浏览器也会自己收回滚动位置。
+    // 尺寸变了随后会重新对齐，位置没动就是刚才对齐引起的，都不是人在往上翻。
+    const { top, width, height } = aligned.current;
+    const resized = el.clientWidth !== width || el.clientHeight !== height;
+    if (!anchors.current && (resized || Math.abs(el.scrollTop - top) < 1)) return;
+    remember();
   }
   function remember() {
     const el = list.current;
@@ -244,7 +264,7 @@ function useChatScroll(rows: readonly ChatMessage[]) {
       if (!el) return;
       const held = anchors.current;
       if (!held) {
-        el.scrollTop = el.scrollHeight;
+        toBottom(el);
         // 连续来信不能把仍可用回车打开的焦点行推到视口上方。
         const focused = document.activeElement;
         if (focused?.parentElement === el && focused.nextElementSibling) {
@@ -276,7 +296,7 @@ function useChatScroll(rows: readonly ChatMessage[]) {
     observer.observe(el);
     return () => observer.disconnect();
   }, [rows]);
-  return { list, remember, follow, reading };
+  return { list, scrolled, follow, reading };
 }
 
 function ChatFeed({
@@ -287,7 +307,7 @@ function ChatFeed({
   atlas,
   onLocate,
 }: Omit<Props, "chat" | "messages" | "roomId" | "sessionId"> & { rows: ChatMessage[] }) {
-  const { list, remember, follow, reading } = useChatScroll(rows);
+  const { list, scrolled, follow, reading } = useChatScroll(rows);
   const [cursor, setCursor] = useState<string>();
   const focused = useRef<HTMLElement | null>(null);
   const options = useTimeOptions();
@@ -391,7 +411,7 @@ function ChatFeed({
         hidden={!rows.length}
         className="studio-chat-list"
         ref={list}
-        onScroll={remember}
+        onScroll={scrolled}
         onKeyDown={navigate}
         onFocus={(e) => {
           focused.current = e.target;
@@ -439,7 +459,7 @@ function ChatFeed({
 }
 
 export function StudioChat({ chat, roomId, sessionId, messages, ...other }: Props) {
-  const fold = useRef<HTMLButtonElement>(null);
+  const { fold } = chat;
   const dock = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (chat.wide && dock.current) restoreDockSize(dock.current);

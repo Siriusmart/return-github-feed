@@ -1151,7 +1151,18 @@ describe("RoomWorkspace", () => {
       act(() => editor.focus());
       expect(bar.hasAttribute("data-floor-focus")).toBe(false);
       expect(editor.value).toBe(draft);
+      // 停靠时鼠标点得到的工位没被长稿盖住，按下不收起，只有键盘走到才收。
+      const room = container.querySelector<HTMLElement>(".agent-room")!;
+      room.dataset.dock = "open";
+      const keyboard = vi.spyOn(seat, "matches").mockReturnValue(false);
       act(() => seat.focus());
+      expect(bar.hasAttribute("data-floor-focus")).toBe(false);
+      keyboard.mockReturnValue(true);
+      act(() => editor.focus());
+      act(() => seat.focus());
+      expect(bar.hasAttribute("data-floor-focus")).toBe(true);
+      keyboard.mockRestore();
+      delete room.dataset.dock;
       act(() => out.current!.workspace.setRoomViewOpen(false));
       expect(bar.hasAttribute("data-floor-focus")).toBe(false);
       expect(listeners.size).toBe(0);

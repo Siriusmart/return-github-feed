@@ -103,8 +103,11 @@ describe("工作区最小尺寸", () => {
     expect(place).toContain("height: var(--dock-h);");
     expect(place).not.toContain("--studio-composer-height");
     const dock = rule(css, ".office-dock > .studio-chat");
-    expect(dock).toContain("height: max(100%, var(--studio-composer-height, 0px) + 172px);");
-    expect(dock).toContain("max-height: calc(100cqh - 2 * var(--dock-gap));");
+    expect(dock).toContain(
+      "height: max(100%, var(--studio-composer-height, 0px) + var(--dock-read));",
+    );
+    // 顶上始终留一行给筛选和提醒，再长的草稿也不盖住它们。
+    expect(dock).toContain("max-height: calc(100cqh - var(--dock-gap) - 48px);");
     expect(dock).toContain("padding-bottom: var(--studio-composer-height, 0px);");
     const composer = rule(
       css,
@@ -112,6 +115,9 @@ describe("工作区最小尺寸", () => {
     );
     expect(composer).toContain("inset: auto auto var(--dock-gap) var(--dock-gap);");
     expect(composer).toContain("width: var(--dock-w);");
+    // 收起后按一行草稿的高度占位，写短句时房间和提醒都不动。
+    const folded = rule(css, '.agent-room[data-dock="folded"] .office-dock');
+    expect(folded).toContain("height: 158px;");
   });
 
   it("悬浮输入栏的普通附件队列内部滚动，矮横屏只占一行", () => {

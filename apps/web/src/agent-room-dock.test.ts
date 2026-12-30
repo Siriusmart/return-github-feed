@@ -20,7 +20,8 @@ const docks = [
   { width: 0.36, height: 0.46 },
   { width: 0.3, height: 0.9 },
   { width: 0.6, height: 0.35 },
-  { width: 0.36, height: 0.12 },
+  { width: 0.36, height: 0.19 },
+  { width: 0.72, height: 0.26 },
 ];
 
 describe("停靠时的房间全景", () => {
@@ -34,14 +35,15 @@ describe("停靠时的房间全景", () => {
         ]);
         for (const screen of screens) {
           for (const shape of docks) {
+            const speech = groups > 0;
             const dock = {
-              right: Math.max(360, screen.width * shape.width) + 24,
+              right: Math.min(Math.max(360, screen.width * shape.width), screen.width - 398) + 24,
               top: screen.height * (1 - shape.height) - 24,
             };
             const scrolls = levels.length > 1;
-            const { size, left } = dockedView({ ...screen, dock, large, caption: 14, scrolls });
+            const { size, left } = dockedView({ ...screen, dock, large, speech, scrolls });
             const x = left + (screen.width - left - size) / 2;
-            const y = (screen.height - 14 - size * (large ? 0.85 : 0.72)) / 2;
+            const y = (screen.height - (speech ? 50 : 14) - size * (large ? 0.85 : 0.72)) / 2;
             const name = JSON.stringify({ groups, members, screen, shape, size, left });
             expect(size, name).toBeGreaterThan(300);
             expect(x + size, name).toBeLessThanOrEqual(screen.width + 1);
@@ -52,6 +54,8 @@ describe("停靠时的房间全景", () => {
             for (const { spot } of seats)
               expect(free(spot[0] - spot[2] / 2, spot[1]), name + JSON.stringify(spot)).toBe(true);
             if (!large) expect(free(355, 565), name).toBe(true);
+            // 发言条贴着画面底边，窗口右边要留得下一句话。
+            if (speech) expect(x + size - dock.right, name).toBeGreaterThanOrEqual(239);
           }
         }
       }
@@ -59,7 +63,7 @@ describe("停靠时的房间全景", () => {
   });
 
   it("窗口收起或变矮后房间放大，窗口变宽后房间让开", () => {
-    const room = { width: 1738, height: 970, large: false, caption: 14 };
+    const room = { width: 1738, height: 970, large: false };
     const open = dockedView({ ...room, dock: { right: 672, top: 500 } });
     const folded = dockedView({ ...room, dock: { right: 672, top: 848 } });
     const wide = dockedView({ ...room, dock: { right: 1000, top: 500 } });

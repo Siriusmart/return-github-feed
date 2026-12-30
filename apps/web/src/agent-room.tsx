@@ -983,7 +983,7 @@ function useCamera(
   large: boolean,
   dense: boolean,
   fallback: boolean,
-  dock: { on: boolean; caption: number; scrolls: boolean },
+  dock: { on: boolean; speech: boolean; scrolls: boolean },
 ) {
   const floor = useRef<HTMLDivElement>(null);
   const canvasAgent = useRef<string | undefined>(undefined);
@@ -1007,7 +1007,7 @@ function useCamera(
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  const { on: docked, caption, scrolls } = dock;
+  const { on: docked, speech, scrolls } = dock;
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
@@ -1035,14 +1035,12 @@ function useCamera(
         // 取景框在窗口右侧，放大和键盘定位用它。全景可以更大，只要窗口不压住工位。
         const box = panel.getBoundingClientRect();
         const right = inner.right - bounds.left;
-        // 窗口被拖高后，左上角放不下两行进展。
-        setCramped(box.height > 0 && box.top - bounds.top < 130);
         const view = dockedView({
           width: right,
           height: frame.clientHeight,
           dock: { right: box.right - bounds.left + 10, top: box.top - inner.top - 10 },
           large,
-          caption,
+          speech,
           scrolls,
         });
         // 名单逐行排在画面下方，要整列让开窗口。
@@ -1051,11 +1049,19 @@ function useCamera(
         area.style.setProperty("--fit-insets", `${top} ${side} ${bottom} ${left}px`);
         const size = Math.min(view.size, (right - left) * 0.99);
         area.style.setProperty("--fit-width", size + "px");
-        // 左上角那列进展排到房间左墙为止。
-        area.parentElement?.style.setProperty(
-          "--house-left",
-          Math.round(left + (right - left - size) / 2) + "px",
-        );
+        // 左上角那列进展排到房间左墙为止，再往右会盖住工位。左边太窄时排在房间上方，两处都放不下两行就不显示。
+        const wall = Math.round(left + (right - left - size) / 2);
+        const beside = wall >= 224;
+        const free = beside ? box.top - bounds.top : directory || scrolls ? 0 : view.top;
+        const room = area.parentElement?.style;
+        room?.setProperty("--tracker-width", (beside ? Math.min(wall - 24, 340) : 340) + "px");
+        room?.setProperty("--tracker-floor", (beside ? bounds.height : Math.round(free)) + "px");
+        setCramped(box.height > 0 && free < 168);
+        // 圆桌的发言条在画面下方居中。会被窗口盖住时，改从窗口右边开始排。
+        const clear = box.right - bounds.left + 10;
+        area.style.setProperty("--speech-stage", clear + "px");
+        area.style.setProperty("--speech-left", Math.max(0, clear - left) + "px");
+        area.style.setProperty("--speech-room", Math.max(0, wall + size - clear) + "px");
         across = right - left;
       }
       const short = frame.clientHeight < 225;
@@ -1081,7 +1087,7 @@ function useCamera(
       observer?.disconnect();
       pointer?.removeEventListener?.("change", fit);
     };
-  }, [query, large, directory, fallback, autoFit, span, labels, docked, caption, scrolls]);
+  }, [query, large, directory, fallback, autoFit, span, labels, docked, speech, scrolls]);
   return {
     floor,
     canvasAgent,
@@ -1228,7 +1234,7 @@ export default function AgentRoom(props: RoomProps) {
     failed && !scene,
     {
       on: docked,
-      caption: levels.some((level) => level.meetings.some((table) => table.speech)) ? 50 : 14,
+      speech: levels.some((level) => level.meetings.some((table) => table.speech)),
       scrolls: levels.length > 1,
     },
   );
@@ -1254,7 +1260,17 @@ export default function AgentRoom(props: RoomProps) {
     ) {
       returnFocus(overviewButton.current);
     }
-  }, [seats, waiting, pendingOpen, selected, activityOpen, editing, completed, restoreFailed]);
+  }, [
+    seats,
+    waiting,
+    pendingOpen,
+    selected,
+    activityOpen,
+    editing,
+    completed,
+    restoreFailed,
+    tracking,
+  ]);
   const openedFrom = useReturnFocusOnClose(
     pendingOpen || activityOpen || Boolean(selected || editing || props.messageOpen),
     (agent) =>

@@ -8,8 +8,11 @@ import {
 import { t } from "./i18n";
 import { Tooltip } from "./tooltip";
 
-/** 对话窗口能拖到的范围。右侧始终给房间和工具条留出位置。样式表里的 --dock-w / --dock-h 用同一组数。 */
-export const DOCK_LIMITS = { minWidth: 360, minHeight: 220, besideWidth: 460, aboveHeight: 28 };
+/**
+ * 对话窗口能拖到的范围。右侧始终给房间和工具条留出位置，上方留出筛选和提醒那一行。
+ * 最矮时仍放得下标题、一条发言和一行草稿。样式表里的 --dock-w / --dock-h 用同一组数。
+ */
+export const DOCK_LIMITS = { minWidth: 360, minHeight: 240, besideWidth: 460, aboveHeight: 62 };
 const sizeKey = "superhive.studio.chat.size";
 const STEP = 24;
 
@@ -34,30 +37,37 @@ type DockedRoom = {
   /** 对话窗口的右边缘和上边缘，已含间距 */
   dock: { right: number; top: number };
   large: boolean;
-  /** 画面下方名牌、发言条占的高度 */
-  caption: number;
+  /** 圆桌下方有发言条 */
+  speech?: boolean;
   /** 多层大厅会上下滚动，窗口两侧的工位都可能滚到它的高度 */
   scrolls?: boolean;
 };
 
 /**
  * 全景取多大、放在哪。先按高度取最大，再右移到窗口不压工位。右边放不下就缩小一点重试。
- * left 是画面居中范围的左边缘。
+ * left 是画面居中范围的左边缘，top 是房间上方空出来的高度。
  */
-export function dockedView({ width, height, dock, large, caption, scrolls }: DockedRoom) {
+export function dockedView({ width, height, dock, large, speech, scrolls }: DockedRoom) {
   const ratio = large ? 0.85 : 0.72;
+  // 画面下方名牌、发言条占的高度
+  const caption = speech ? 50 : 14;
   const largest = Math.min(width * 0.99, Math.max(640, (height - caption) / ratio));
   const beside = width - dock.right;
+  const above = (size: number) => (height - caption - size * ratio) / 2;
   for (let size = largest; size > beside; size -= 2) {
-    const top = (height - caption - size * ratio) / 2;
+    const top = above(size);
     let x = (width - size) / 2;
     for (const [left, bottom] of large ? hallEdge : studioEdge) {
       if (scrolls || top < 0 || top + (bottom * size) / 1000 > dock.top)
         x = Math.max(x, dock.right - (left * size) / 1000);
     }
-    if (x + size <= width) return { size: Math.floor(size), left: Math.ceil(2 * x + size - width) };
+    // 发言条比工位低，窗口再矮也会碰到。至少在窗口右边给它留出一句话的宽度。
+    if (speech) x = Math.max(x, dock.right + 240 - size);
+    if (x + size <= width)
+      return { size: Math.floor(size), left: Math.ceil(2 * x + size - width), top };
   }
-  return { size: Math.floor(Math.min(largest, beside * 0.99)), left: Math.ceil(dock.right) };
+  const size = Math.floor(Math.min(largest, beside * 0.99));
+  return { size, left: Math.ceil(dock.right), top: above(size) };
 }
 
 type Size = { width?: number; height?: number };
@@ -92,6 +102,9 @@ export function DockGrips() {
   const size = useRef<Size>(undefined);
   size.current ??= savedSize();
   const [box, setBox] = useState({ width: 0, height: 0, maxWidth: 0, maxHeight: 0 });
+  const stop = useRef<(() => void) | undefined>(undefined);
+  // 拖到一半窗口可能被收起，或变窄后换成弹窗，把手收不到松开事件。
+  useLayoutEffect(() => () => stop.current?.(), []);
   const parts = () => {
     const dock = corner.current?.closest<HTMLElement>(".office-dock");
     const room = dock?.closest<HTMLElement>(".agent-room");
@@ -136,28 +149,53 @@ export function DockGrips() {
     const now = parts();
     if (!now || event.button !== 0 || event.isPrimary === false) return;
     event.preventDefault();
+    stop.current?.();
     const handle = event.currentTarget;
     const edge = handle.dataset.edge;
     const { pointerId, clientX, clientY } = event;
-    handle.setPointerCapture(pointerId);
-    document.body.classList.add("resizing-dock");
-    const move = (next: PointerEvent) => {
-      if (next.pointerId !== pointerId) return;
-      change({
-        ...(edge !== "top" ? { width: now.width + next.clientX - clientX } : {}),
-        ...(edge !== "right" ? { height: now.height - next.clientY + clientY } : {}),
-      });
-    };
-    const events = ["pointerup", "pointercancel", "lostpointercapture"] as const;
-    const end = (next: PointerEvent) => {
-      if (next.pointerId !== pointerId) return;
-      handle.removeEventListener("pointermove", move);
-      for (const type of events) handle.removeEventListener(type, end);
+    const before = { ...size.current };
+    const drag = new AbortController();
+    const { signal } = drag;
+    const end = () => {
+      if (signal.aborted) return;
+      drag.abort();
+      stop.current = undefined;
       document.body.classList.remove("resizing-dock");
       save();
     };
-    handle.addEventListener("pointermove", move);
-    for (const type of events) handle.addEventListener(type, end);
+    stop.current = end;
+    handle.setPointerCapture(pointerId);
+    document.body.classList.add("resizing-dock");
+    handle.addEventListener(
+      "pointermove",
+      (next: PointerEvent) => {
+        if (next.pointerId !== pointerId) return;
+        change({
+          ...(edge !== "top" ? { width: now.width + next.clientX - clientX } : {}),
+          ...(edge !== "right" ? { height: now.height - next.clientY + clientY } : {}),
+        });
+      },
+      { signal },
+    );
+    const release = (next: PointerEvent) => {
+      if (next.pointerId === pointerId) end();
+    };
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const)
+      handle.addEventListener(type, release, { signal });
+    window.addEventListener("blur", end, { signal });
+    // 拖动时按 Esc 是放弃这次调整，不收起窗口。
+    window.addEventListener(
+      "keydown",
+      (key) => {
+        if (key.key !== "Escape") return;
+        key.preventDefault();
+        key.stopPropagation();
+        size.current = before;
+        applySize(now.dock, before);
+        end();
+      },
+      { capture: true, signal },
+    );
   }
   function nudge(event: KeyboardEvent<HTMLElement>) {
     const wide = event.currentTarget.dataset.edge === "right";

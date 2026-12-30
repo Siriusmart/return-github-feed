@@ -229,6 +229,14 @@ describe("工作室房间对话", () => {
     fireEvent.click(toggle());
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(document.activeElement).toBe(toggle());
+    // 变宽时按钮和弹窗都会卸掉，焦点交给停靠窗口的收起按钮。
+    resize(1250, 400);
+    expect(document.activeElement).toBe(fold());
+    resize(959, 400);
+    fireEvent.click(toggle());
+    act(() => screen.getByText("消息 2").closest("button")!.focus());
+    resize(1250, 400);
+    expect(document.activeElement).toBe(fold());
     resize(1250, 399);
     expect(screen.queryByRole("complementary")).toBeNull();
     resize(1250, 400);
@@ -248,8 +256,8 @@ describe("工作室房间对话", () => {
     fireEvent.click(fold());
     expect(document.querySelector(".studio-chat-list")).toBeTruthy();
   });
-  it("拖动或用方向键调整窗口大小，不超出房间，重进保留，双击恢复默认", () => {
-    size(1200, 700);
+  it("拖动或用方向键调整窗口大小，不超出房间，中断后不残留，重进保留，双击恢复默认", () => {
+    const resize = size(1200, 700);
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
       () => new DOMRect(14, 300, 500, 380),
     );
@@ -272,20 +280,59 @@ describe("工作室房间对话", () => {
     pointer("pointermove", 560, 260);
     expect(now()).toEqual(["560px", "420px"]);
     pointer("pointermove", 5000, -5000);
-    expect(now()).toEqual(["740px", "672px"]);
+    expect(now()).toEqual(["740px", "638px"]);
     pointer("pointermove", -5000, 5000);
-    expect(now()).toEqual(["360px", "220px"]);
+    expect(now()).toEqual(["360px", "240px"]);
     pointer("pointerup", 0, 0);
     pointer("pointermove", 560, 260);
-    expect(now()).toEqual(["360px", "220px"]);
-    expect(document.body.classList.contains("resizing-dock")).toBe(false);
+    expect(now()).toEqual(["360px", "240px"]);
+    const dragging = () => document.body.classList.contains("resizing-dock");
+    expect(dragging()).toBe(false);
+    // 拖到一半按 Esc 是放弃这次调整，窗口不收起。
+    pointer("pointerdown", 500, 300);
+    pointer("pointermove", 560, 260);
+    expect(now()).toEqual(["560px", "420px"]);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect([...now(), dragging()]).toEqual(["360px", "240px", false]);
+    pointer("pointermove", 560, 260);
+    expect(now()).toEqual(["360px", "240px"]);
+    expect(view.container.querySelector(".studio-chat-list")).toBeTruthy();
+    // 拖到一半窗口变窄换成弹窗，把手已经不在，禁选也要一起清掉。
+    pointer("pointerdown", 500, 300);
+    expect(dragging()).toBe(true);
+    resize(959, 700);
+    expect(screen.queryByRole("separator")).toBeNull();
+    expect(dragging()).toBe(false);
     view.unmount();
+    resize(1200, 700);
     const again = render(<Room messages={[msg(1)]} />);
     const restored = again.container.querySelector<HTMLElement>(".chat-main")!;
     expect(restored.style.getPropertyValue("--dock-width")).toBe("360px");
     fireEvent.doubleClick(screen.getAllByRole("separator")[0]!);
     expect(restored.style.getPropertyValue("--dock-width")).toBe("");
     expect(localStorage.getItem("superhive.studio.chat.size")).toBe("{}");
+  });
+  it("拖小窗口后仍跟随新消息，迟到的滚动事件不算上翻，自己上翻才停住", () => {
+    size(1200, 700);
+    const view = render(<Room messages={[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((i) => msg(i))} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    let height = 300;
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    chatLayout(list, {});
+    const show = (last: number) =>
+      view.rerender(<Room messages={Array.from({ length: last }, (_, i) => msg(i + 1))} />);
+    show(11);
+    expect(list.scrollTop).toBe(580);
+    // 列表先变矮，上一次对齐的滚动事件这时才到，离底部已经有 200。
+    height = 100;
+    fireEvent.scroll(list);
+    show(12);
+    expect(list.scrollTop).toBe(860);
+    fireEvent.scroll(list);
+    list.scrollTop = 300;
+    fireEvent.scroll(list);
+    show(13);
+    expect(list.scrollTop).toBe(300);
   });
   it("窄屏正反 Tab 只停选中行，方向键和首尾键浏览，撤回最后一条移回关闭键", () => {
     size(390, 780);

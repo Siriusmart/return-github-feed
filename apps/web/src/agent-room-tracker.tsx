@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from "react";
 import type { ChatMessage } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { taskTitle } from "./activity-tasks";
@@ -33,6 +34,7 @@ const preview = (message: ChatMessage | undefined) =>
  */
 export function StudioTracker(props: Props) {
   const { waiting, completed, seats, messages, atlas } = props;
+  const list = useRef<HTMLElement>(null);
   // 自己说过的话最能说明进展，还没开口时写任务标题。上一个任务留下的话不算。
   const progress = ({ task, output }: Seat) => {
     if (output && task && output.createdAt >= (task.startedAt ?? task.createdAt))
@@ -72,9 +74,21 @@ export function StudioTracker(props: Props) {
       .filter((seat) => !asked.has(seat.agent.id))
       .map((seat) => row(seat, "working", progress(seat), () => props.inspect(seat))),
   ];
-  if (!rows.length) return null;
+  const shown = rows.length > 0;
+  // 键盘走进来时长稿才收起，列表随后变高。重新把选中的那行滚到看得见的地方。
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const row = document.activeElement;
+      if (el.contains(row)) row?.scrollIntoView({ block: "nearest" });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [shown]);
+  if (!shown) return null;
   return (
-    <section className="office-tracker" aria-label={t("房间动态")}>
+    <section ref={list} className="office-tracker" aria-label={t("房间动态")}>
       {rows}
     </section>
   );

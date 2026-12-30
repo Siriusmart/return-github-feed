@@ -4,7 +4,13 @@
   --dock-gap: 14px;
   --bar-space: 62px;
   --dock-w: min(max(360px, var(--dock-width, clamp(400px, 36%, 680px))), max(360px, 100% - 460px));
-  --dock-h: min(max(220px, var(--dock-height, clamp(300px, 46%, 460px))), 100% - 28px);
+  --dock-h: min(max(240px, var(--dock-height, clamp(300px, 46%, 460px))), 100% - 62px);
+  /* 标题和前文留多高。写一行时正好不超出占位框，写长了且房间够高才多留几行，方便对着回复。 */
+  --dock-read: clamp(124px, var(--studio-composer-height, 0px) + 8px, min(20cqh, 184px));
+  --dock-now: max(
+    var(--dock-h),
+    min(var(--studio-composer-height, 0px) + var(--dock-read), 100% - 62px)
+  );
 }
 .office-dock {
   position: absolute;
@@ -15,8 +21,9 @@
   height: var(--dock-h);
   pointer-events: none;
 }
+/* 收起时按写一行草稿的高度占位，短句不会让窗口盖到新的地方。 */
 .agent-room[data-dock="folded"] .office-dock {
-  height: 108px;
+  height: 158px;
 }
 /* 没有输入框的只读房间和已归档话题，收起后只留标题一行。 */
 .chat-views.in-room:not(:has(~ .composer[data-studio]))
@@ -24,20 +31,20 @@
   .office-dock {
   height: 42px;
 }
-/* 长稿和附件向上撑高窗口，占位框不变，房间不跟着动。 */
+/* 长稿和附件向上撑高窗口，占位框不变，房间不跟着动。键盘走到被盖住的入口时，由 composer.tsx 暂时收起长稿。 */
 .office-dock > .studio-chat {
   --dock-tint: 80%;
   position: absolute;
   inset: auto 0 0;
-  height: max(100%, var(--studio-composer-height, 0px) + 172px);
-  max-height: calc(100cqh - 2 * var(--dock-gap));
+  height: max(100%, var(--studio-composer-height, 0px) + var(--dock-read));
+  max-height: calc(100cqh - var(--dock-gap) - 48px);
   padding-bottom: var(--studio-composer-height, 0px);
   border-radius: 20px;
   pointer-events: auto;
   background: color-mix(in srgb, var(--studio-panel) var(--dock-tint), transparent);
 }
 .office-dock > .studio-chat[data-collapsed] {
-  height: max(100%, var(--studio-composer-height, 0px) + 42px);
+  height: calc(var(--studio-composer-height, 0px) + 42px);
 }
 :root:not([data-theme="dark"]) .office-dock > .studio-chat {
   --dock-tint: 86%;
@@ -132,7 +139,7 @@
 .chat-views.in-room:has(> .agent-room[data-dock]) ~ .composer[data-studio] {
   inset: auto auto var(--dock-gap) var(--dock-gap);
   width: var(--dock-w);
-  max-height: calc(100% - 214px);
+  max-height: calc(100% - 186px);
   margin: 0;
   padding: 6px 8px 8px;
 }
@@ -215,10 +222,18 @@ body.resizing-dock {
     order: -1;
     margin-right: auto;
   }
-  .office-replay {
+  .office-replay.office-replay {
+    position: static;
     margin: 0;
     max-width: 320px;
     box-shadow: var(--studio-elevation);
+  }
+  .office-speech {
+    left: var(--speech-left, 5cqw);
+    max-width: min(74%, var(--speech-room, 90cqw));
+  }
+  &[data-zoomed] .office-speech {
+    left: var(--speech-stage, 5cqw);
   }
 }
 .agent-room[data-dock]:not([data-zoomed]) .office-floor {
@@ -262,21 +277,33 @@ body.resizing-dock {
   z-index: 1;
   top: 10px;
   left: var(--dock-gap);
-  width: clamp(200px, var(--house-left, 320px) - 24px, 340px);
+  width: var(--tracker-width, 300px);
   box-sizing: border-box;
-  max-height: calc(100% - var(--dock-h) - 2 * var(--dock-gap) - 10px);
+  --tracker-space: min(
+    100% - var(--dock-now) - 2 * var(--dock-gap) - 10px,
+    var(--tracker-floor, 100%) - 10px
+  );
+  /* 长稿顶上来时跟着变矮，一行都放不下就整列收起，不留半行在窗口边上。 */
+  max-height: min(var(--tracker-space), max(0px, (var(--tracker-space) - 60px) * 999));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
   pointer-events: none;
   border-radius: 16px;
   /* 人多时可以往下滚，底边渐隐提示后面还有。 */
-  padding-bottom: 14px;
   mask-image: linear-gradient(to top, transparent, #000 16px);
+}
+.office-tracker::after {
+  content: "";
+  display: block;
+  height: 14px;
 }
 .office-tools:has(> .control) ~ .office-tracker {
   top: 48px;
-  max-height: calc(100% - var(--dock-h) - 2 * var(--dock-gap) - 48px);
+  --tracker-space: min(
+    100% - var(--dock-now) - 2 * var(--dock-gap) - 48px,
+    var(--tracker-floor, 100%) - 48px
+  );
 }
 .agent-room[data-zoomed] .office-tracker {
   padding: 5px;
@@ -285,6 +312,7 @@ body.resizing-dock {
   mask-image: none;
 }
 .office-tracker-row {
+  scroll-margin-block: 2px 16px;
   width: 100%;
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr);

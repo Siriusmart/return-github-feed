@@ -38,9 +38,13 @@ function useStudioComposer(studio: boolean) {
     // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
     const focus = ({ target }: FocusEvent) => {
       if (!(target instanceof Element) || target.closest(".office-replay")) return;
-      // 停靠在左下角时输入栏不盖住工位，长稿照常留着。
-      const over = target.closest(".agent-room:not([data-dock]) .office-floor");
-      bar.toggleAttribute("data-floor-focus", Boolean(over));
+      const docked = target.closest(".agent-room[data-dock]");
+      const behind = target.closest(
+        docked ? ".office-floor, .office-tracker, .office-tools > .control" : ".office-floor",
+      );
+      // 停靠时长稿只会盖住一部分入口，鼠标点得到的都没被盖住。按下时保持原样，收起只为键盘走到的入口。
+      if (docked && behind && !target.matches(":focus-visible")) return;
+      bar.toggleAttribute("data-floor-focus", Boolean(behind));
     };
     main.addEventListener("focusin", focus);
     return () => {
