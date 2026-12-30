@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  isServerTextKey,
   manualWorktreeListSchema,
   manualWorktreePreviewSchema,
   serverText,
@@ -7,6 +8,7 @@ import {
   type ManualWorktreeContext,
   type ManualWorktreeList,
   type ManualWorktreePreview,
+  type WireServerText,
 } from "@superhive/protocol";
 import { serverString } from "./server-text";
 import type { LocalAgentsState } from "./local-agents";
@@ -31,17 +33,22 @@ const errorText = (reason: unknown) => (reason instanceof Error ? reason.message
 const label = (item: Pick<ManualWorktree, "branch" | "headCommit">) =>
   item.branch ?? t("不在分支上（{0}）", { 0: item.headCommit?.slice(0, 7) ?? "?" });
 
+// 渲染器会把无法翻译的嵌套文案替换为空串。任一层不认识，都应保留完整原文。
+function canTranslateBranchNotice(text: WireServerText): boolean {
+  return (
+    isServerTextKey(text.key) &&
+    Object.values(text.params ?? {}).every(
+      (value) => typeof value !== "object" || (value !== null && canTranslateBranchNotice(value)),
+    )
+  );
+}
+
 function branchNotice(
   preview: ManualWorktreePreview,
   response: Awaited<ReturnType<ManualApi["removeManualWorktree"]>>,
 ) {
   const text = response.branchErrorText;
-  // 旧网页可能只认得外层文案。嵌套原因无法翻译时，保留服务端完整原文。
-  const detail = text?.params?.reason;
-  const reason =
-    typeof detail === "object" && !serverString(detail)
-      ? response.branchError
-      : serverString(text, response.branchError);
+  const reason = text && canTranslateBranchNotice(text) ? serverString(text) : response.branchError;
   // 分支删除后恢复失败也会返回警告，Git 不一定给出具体原因。
   const branch = response.branch ?? preview.branch;
   if (response.branchDeleted && branch && reason !== undefined)

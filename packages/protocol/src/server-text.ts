@@ -313,8 +313,8 @@ export const serverTexts = {
     en: "The checkout was removed. {branch} is the main branch or has an alias pointing at it, so it was kept.",
   },
   "error.worktree.manualUnsafe": {
-    zh: "没有删除：里面有没提交的改动或文件、被 git 锁住，或者是某个房间、Agent 的工作目录。{path}",
-    en: "Not removed: it has uncommitted changes or files, is locked by git, or is the working directory of a room or an agent. {path}",
+    zh: "{path} 未删除。这个目录里有没提交的改动或文件、被 Git 锁住，或者正用作房间或 Agent 的工作目录。",
+    en: "{path} was not removed. It has uncommitted changes or files, is locked by Git, or is the working directory of a room or an agent.",
   },
   "error.worktree.manualChanged": {
     zh: "{path} 未删除。你看过清单之后，这个目录、它的分支或主分支有变化。请刷新后重新核对再确认。",

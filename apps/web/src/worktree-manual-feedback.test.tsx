@@ -163,6 +163,16 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
     expect(await confirm()).toMatch(/\/two.*EACCES/);
   });
 
+  it("shows the rejected directory once before its reason", async () => {
+    const path = "/two [copy]";
+    const reason = serverString(serverText("error.worktree.manualUnsafe", { path }));
+    await review([topic, preview(path)], [{ branchDeleted: true }, new Error(reason)]);
+    const result = await confirm();
+    expect(result.split(path)).toHaveLength(2);
+    expect(result).toContain(`\n${path} `);
+    expect(result).toContain(en ? "uncommitted" : "没提交");
+  });
+
   it("counts only the directories included in the confirmation", async () => {
     const remove = await review(
       [topic, { ...preview("/two", "other"), merged: false }],
@@ -213,6 +223,26 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
     expect(result).toContain(serverString(detail));
     expect(result).toMatch(/next.*fatal: EBUSY/);
     expect(result).not.toContain("旧版原文");
+  });
+
+  it("falls back to the full original if a deeply nested translation key is unknown", async () => {
+    const failed = (branch: string, detail: WireServerText): Response => ({
+      branchDeleted: false,
+      branchError: "original reason E_BUSY_5499",
+      branchErrorText: serverText("error.worktree.branchDeleteFailed", {
+        branch,
+        reason: serverText("error.worktree.operation", { reason: detail }),
+      }),
+    });
+    const known = serverText("error.worktree.identity", { path: "/two" });
+    await review(
+      [topic, preview("/two", "next")],
+      [failed("topic", { key: "future.key" }), failed("next", known)],
+    );
+    const result = await confirm();
+    expect(result).toMatch(/\/one.*original reason E_BUSY_5499/);
+    expect(result).toContain(serverString(known));
+    expect(result.split("E_BUSY_5499")).toHaveLength(2);
   });
 
   it("reports warnings even when the server says the branch was deleted", async () => {
