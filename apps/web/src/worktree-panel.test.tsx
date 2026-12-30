@@ -173,6 +173,46 @@ describe("WorktreePanel", () => {
     },
   );
 
+  it.each(["zh-CN", "en"] as const)(
+    "distinguishes undone work from a line comparison in %s (#5586)",
+    (locale) => {
+      setLocalePreference(locale);
+      try {
+        const english = locale === "en";
+        const preview = {
+          total: 2,
+          commits: [
+            { hash: "a".repeat(40), subject: "undo x" },
+            { hash: "b".repeat(40), subject: "add x" },
+          ],
+        };
+        const { rerender } = render(
+          <DiscardReview preview={{ ...preview, noNetChanges: "main" }} />,
+        );
+        expect(
+          screen.getByText(english ? /no net change.*main/i : /main.*没有净变化/),
+        ).toBeTruthy();
+        expect(screen.getByText(/undo x/)).toBeTruthy();
+        expect(screen.getByText(/add x/)).toBeTruthy();
+        expect(screen.queryByText(/没能逐行核对|comparison was unavailable/)).toBeNull();
+        // 旧版 Server 对同一场景返回缺零行，不能据此断定这些提交曾经合入。
+        rerender(
+          <DiscardReview
+            preview={{ ...preview, unmatched: { target: "main", total: 0, files: [], omitted: 0 } }}
+          />,
+        );
+        expect(screen.getByText(english ? /reverted changes/i : /撤回的改动/)).toBeTruthy();
+        expect(
+          screen.queryByText(/都能找到|解过冲突|everything this branch|conflicts were resolved/),
+        ).toBeNull();
+        expect(screen.getByText(/undo x/)).toBeTruthy();
+        expect(screen.getByText(/add x/)).toBeTruthy();
+      } finally {
+        setLocalePreference("zh-CN");
+      }
+    },
+  );
+
   it("synchronizes both entry points and ignores a stale list in the other panel", async () => {
     const client = api();
     const screenView = (editing: string) => (
@@ -450,13 +490,13 @@ describe("WorktreePanel", () => {
     await waitFor(() =>
       expect(client.discardWorktree).toHaveBeenCalledWith("general", "odd", preview),
     );
-    // 全都能找到时明说，不再只警告要丢提交；勾选不沿用上一次的
+    // 逐行比较没发现缺失时也要说清局限，勾选不沿用上一次的
     client.worktreeDiscardPreview.mockResolvedValueOnce({
       ...preview,
       unmatched: { target: "origin/main", total: 0, files: [], omitted: 0 },
     });
     fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
-    await screen.findByText(/逐行核对过：这条分支改过的内容在 origin\/main 上都能找到/);
+    await screen.findByText(/与 origin\/main 逐行比较，未发现缺失的行/);
     expect(screen.getByLabelText("这些文件我确认不要了")).toHaveProperty("checked", false);
     expect(screen.queryByText(/没能逐个核对/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));

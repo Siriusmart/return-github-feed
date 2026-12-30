@@ -64,7 +64,6 @@ export function blockingIgnored(entries: string[]): string[] {
  * SQLite、DuckDB 放在数据库旁边的几个文件，叫数据库的名字加上这个后缀。刚写进去的内容先放在这里，
  * 数据库自己叫什么、变没变都看不出来。旁边没有数据库、只剩它一个的也算
  */
-const DATABASE_COMPANIONS = ["-wal", "-shm", "-journal", ".wal"];
 const COMPANION = /(-(wal|shm|journal)|\.wal)$/iu;
 
 /** 按名字就看得出是数据库的 */
@@ -119,21 +118,6 @@ function isRepository(names: string[]): boolean {
 function companionOf(name: string): string | undefined {
   const base = name.replace(COMPANION, "");
   return base && base !== name ? base : undefined;
-}
-
-/** 和这个文件可能是同一个数据库的，不管现在有没有 */
-function relatedFiles(name: string): Set<string> {
-  const related = new Set<string>();
-  for (let base: string | undefined = name; base !== undefined; base = companionOf(base)) {
-    related.add(base);
-    for (const suffix of DATABASE_COMPANIONS) related.add(base + suffix);
-    // DuckDB 的日志本身也能当作库名。目录刚列完才留下的孤立双后缀日志也要当场检查。
-    for (const suffix of [".wal", ".WAL"]) {
-      related.add(base + suffix + ".wal");
-      related.add(base + suffix + ".WAL");
-    }
-  }
-  return related;
 }
 
 /** macOS 上组合字符的两种写法是同一个文件：git 给的是一种，列目录看到的可能是另一种 */
@@ -393,11 +377,11 @@ async function keptInMain(
     ]);
     if (!left || !right?.equals(left) || isDatabaseHead(left)) return undefined;
     const stamps = before.map(stampOf);
-    const beside = files.flatMap((file) => [...relatedFiles(file)].filter((it) => it !== file));
+
     return () => {
       try {
         // 旁边有日志的是数据库，不管叫什么
-        if (beside.some((file) => lstatSync(file))) return false;
+        if (files.some((file) => hasLog(path.dirname(file), path.basename(file)))) return false;
         return look()?.every((info, at) => stampOf(info) === stamps[at]) ?? false;
       } catch {
         return false;
@@ -841,6 +825,15 @@ const has = (at: string, name: string) => stat(at, name) !== undefined;
 /** 数据库的几个文件都不会是目录 */
 const hasFile = (at: string, name: string) => stat(at, name)?.isDirectory() === false;
 
+/** 不能从名字猜几种后缀，也不能沿用上次列目录的结果。刚删掉另一个文件时，旁边就可能
+ * 出现任意大小写、多层后缀的日志。只对日志名计算分组、查文件类型。 */
+function hasLog(directory: string, name: string): boolean {
+  const key = groupKey(name);
+  return userFs
+    .readdirSync(directory)
+    .some((other) => COMPANION.test(other) && groupKey(other) === key && hasFile(directory, other));
+}
+
 function linkOf(at: string): string | undefined {
   const info = lstatSync(`${at}/.git`);
   return info && stampOf(info);
@@ -949,8 +942,6 @@ export function assertInPlace(root: Checkout): void {
 class Remover {
   /** 放在一边的，按份算（见 groupKey）。names 是走到过的那几个，只删它们：Git 跟踪着的留给 git 自己删 */
   private readonly aside = new Map<string, { parent: Place; names: Set<string> }>();
-  /** 每个目录按组记下日志和确认过的数据库成员。普通依赖文件不存，也不为每个文件重列目录 */
-  private readonly siblings = new Map<string, Map<string, string[]>>();
 
   constructor(
     private readonly checkout: string,
@@ -959,6 +950,7 @@ class Remover {
     private readonly reviewed: ReviewedFiles,
     private readonly plain: PlainFiles,
     private readonly main: Main,
+    private readonly sameDepth?: () => boolean,
   ) {}
 
   get waiting(): boolean {
@@ -999,22 +991,22 @@ class Remover {
     for (const [key, { files, database }] of this.reviewed.groups)
       if (database && !this.aside.has(key)) throw new UnexpectedFile(files[0]!);
     const groups = [...this.aside];
-    // 删可再生成的文件花了时间，重新列一次每个有待确认文件的目录。
-    this.siblings.clear();
     for (const [key, { parent }] of groups) {
       yield;
       this.assertReviewed(parent, key);
     }
     for (const [key, { parent, names }] of groups) {
       yield;
-      const { database } = this.assertReviewed(parent, key, true);
+      const { database } = this.reviewed.groups.get(key)!;
+      const removed = new Set<string>();
       // 名字短的是数据库自己，它的日志后删
       for (const name of [...names].sort((left, right) => left.length - right.length)) {
         const file = this.look(parent, name);
         if (file && !this.wasReviewed(file)) throw new UnexpectedFile(file.relative);
-        const result = file ? this.unlink(parent, file) : "gone";
+        const result = file ? this.unlink(parent, file, undefined, removed) : "gone";
         if (result === "changed" || (result === "gone" && database))
           throw new UnexpectedFile(join(parent, name));
+        removed.add(pathKey(name));
       }
     }
     this.aside.clear();
@@ -1028,6 +1020,7 @@ class Remover {
       if (!(yield* this.empty(directory, rule))) return false;
       if (!present(parent)) return true;
       this.assertOrdinary(parent);
+      if (this.sameDepth && !this.sameDepth()) throw new UnexpectedFile(directory.relative);
       try {
         // 只删得掉空目录：列完以后又冒出来的会留在里面，再来一遍就看得到
         userFs.rmdirSync(path.join(parent.at, name));
@@ -1049,7 +1042,6 @@ class Remover {
     );
     if (isRepository(children.map((child) => child.name)))
       throw new UnexpectedFile(`${directory.relative}/`);
-    this.indexSiblings(directory, children);
     let emptied = true;
     for (const child of children) {
       yield;
@@ -1059,34 +1051,6 @@ class Remover {
       emptied &&= removed;
     }
     return emptied;
-  }
-
-  private indexSiblings(parent: Place, children: { name: string; isDirectory(): boolean }[]) {
-    const groups = new Map<string, string[]>();
-    for (const child of children) {
-      if (child.isDirectory()) continue;
-      const log = COMPANION.test(child.name);
-      if (!log && !this.reviewed.groups.size) continue;
-      const key = groupKey(join(parent, child.name));
-      if (!log && !this.reviewed.groups.get(key)?.database) continue;
-      const names = groups.get(key);
-      if (names) names.push(child.name);
-      else groups.set(key, [child.name]);
-    }
-    this.siblings.set(parent.real, groups);
-    return groups;
-  }
-
-  private siblingsOf(parent: Place, key: string, fresh = false) {
-    let groups = this.siblings.get(parent.real);
-    if (!groups || fresh) {
-      if (!current(parent)) return undefined;
-      groups = this.indexSiblings(
-        parent,
-        this.attempt(parent, () => userFs.readdirSync(parent.at, { withFileTypes: true })),
-      );
-    }
-    return groups.get(key);
   }
 
   private *removeFile(parent: Place, name: string, rule: Rule): Work<boolean> {
@@ -1105,7 +1069,6 @@ class Remover {
     if (info.isDirectory()) throw new UnexpectedFile(relative);
     const key = groupKey(relative);
     const reviewed = this.reviewed.groups.get(key);
-    if (!reviewed?.database && this.siblingsOf(parent, key)) throw new UnexpectedFile(relative);
     // 能重新生成的按名字删，给房主看过的不行：它可能是个认不出内容的数据库，正常关掉以后旁边那几个文件会消失。
     // Finder 随时会重写它自己的那个，看过以后变了也照删，除非看的时候它是个数据库
     const disposable = SCREENSHOT_NOISE.has(name)
@@ -1130,13 +1093,8 @@ class Remover {
     return true;
   }
 
-  /**
-   * 不是数据库。旁边有同一个数据库的别的文件时也算是：可能刚刚才打开，所以现看，不用列目录时的。
-   * 内容打开看过以后没动过的，不用再打开
-   */
+  /** 内容打开看过以后没动过的，不用再打开。日志留到 unlink 时再查。 */
   private isPlain(parent: Place, { name, relative, info }: Found): boolean {
-    for (const other of relatedFiles(name))
-      if (other !== name && hasFile(parent.at, other)) return false;
     return (
       this.plain.get(relative) === stampOf(info) || !isDatabase(path.join(parent.at, name), info)
     );
@@ -1147,35 +1105,27 @@ class Remover {
   }
 
   /** 这一份还是房主看过的样子：哪个文件都没变，旁边没多出别的，是数据库的话一个也不少 */
-  private assertReviewed(parent: Place, key: string, deleting = false): ReviewedGroup {
+  private assertReviewed(parent: Place, key: string, removed?: ReadonlySet<string>): void {
     const group = this.reviewed.groups.get(key)!;
-    // 普通文件可能刚有了日志。确认的数据库在真正删除前再当场核对整组磁盘原名，
-    // 不能拿同一个 inode 的别名冒充，也不能漏掉不同大小写或多层后缀的日志。
-    const siblings = this.siblingsOf(parent, key, deleting && !!group.database);
     if (group.database) {
-      const expected = group.database.names;
-      if (
-        group.database.parent !== identityOf(parent) ||
-        siblings?.length !== expected.length ||
-        siblings.sort().some((name, at) => name !== expected[at])
-      )
+      // 认磁盘原名，不拿 inode 相同的别名顶替。组内每删一个之前复查剩余成员。
+      if (!current(parent) || group.database.parent !== identityOf(parent))
         throw new UnexpectedFile(group.files[0]!);
-    } else if (siblings) throw new UnexpectedFile(join(parent, siblings[0]!));
-    const names = group.files.map((file) => path.posix.basename(file));
-    const known = new Set<string>();
-    for (const [at, name] of names.entries()) {
+      const expected = group.database.names.filter((name) => !removed?.has(pathKey(name)));
+      const siblings = this.attempt(parent, () => userFs.readdirSync(parent.at))
+        .filter((name) => groupKey(join(parent, name)) === key && hasFile(parent.at, name))
+        .sort();
+      if (siblings.length !== expected.length || siblings.some((name, at) => name !== expected[at]))
+        throw new UnexpectedFile(group.files[0]!);
+    } else if (current(parent) && hasLog(parent.at, path.posix.basename(group.files[0]!))) {
+      throw new UnexpectedFile(group.files[0]!);
+    }
+    for (const relative of group.files) {
+      const name = path.posix.basename(relative);
+      if (removed?.has(pathKey(name))) continue;
       const file = this.look(parent, name);
-      if (file ? !this.wasReviewed(file) : group.database)
-        throw new UnexpectedFile(group.files[at]!);
-      if (file) known.add(identityOf(file.info));
+      if (file ? !this.wasReviewed(file) : group.database) throw new UnexpectedFile(relative);
     }
-    for (const other of new Set(names.flatMap((name) => [...relatedFiles(name)]))) {
-      const file = this.look(parent, other);
-      // 不分大小写的磁盘上，换个写法看到的还是刚才那几个
-      if (file && !file.info.isDirectory() && !known.has(identityOf(file.info)))
-        throw new UnexpectedFile(file.relative);
-    }
-    return group;
   }
 
   /**
@@ -1205,14 +1155,25 @@ class Remover {
    */
   private unlink(
     parent: Place,
-    { name, info }: Found,
+    { name, info, relative }: Found,
     same?: StillSame,
+    removed?: ReadonlySet<string>,
   ): "deleted" | "gone" | "changed" {
+    // 列目录也要花时间。刚列完才出现的日志看不到，动手前还要核对目录有没有变过。
+    const before = current(parent);
+    if (!before) return "gone";
+    const key = groupKey(relative);
+    if (this.reviewed.groups.get(key)?.database) this.assertReviewed(parent, key, removed);
+    else if (this.attempt(parent, () => hasLog(parent.at, name)))
+      throw new UnexpectedFile(relative);
     this.assertOrdinary(parent);
     const file = path.join(parent.at, name);
     const now = this.attempt(parent, () => lstatSync(file));
     if (!now) return "gone";
     if (stampOf(now) !== stampOf(info) || (same && !same())) return "changed";
+    const after = current(parent);
+    if (!after || stampOf(after) !== stampOf(before) || (this.sameDepth && !this.sameDepth()))
+      throw new UnexpectedFile(relative);
     try {
       // 删不掉就停下报错，不改权限再试：Windows 上的只读文件和目录联接（pnpm 用它代替软链），Node 自己就删得掉
       userFs.unlinkSync(file);
@@ -1282,8 +1243,9 @@ export async function removeIgnored(
   reviewed: ReviewedFiles,
   plain: PlainFiles,
   main: Main,
+  sameDepth?: () => boolean,
 ): Promise<void> {
-  const remover = new Remover(checkout, root, directories, reviewed, plain, main);
+  const remover = new Remover(checkout, root, directories, reviewed, plain, main, sameDepth);
   // 里层的先删：外层目录可能只是个容器，除了里面那些忽略文件不该再有别的
   const entries = [...ignored].sort((left, right) => right.length - left.length);
   const sweep = async () => {

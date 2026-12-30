@@ -131,13 +131,10 @@ function UnmatchedNote({ unmatched }: { unmatched: WorktreeUnmatched | undefined
   if (!unmatched) return <p>{t("没能逐行核对，请自己确认内容已经在主分支上。")}</p>;
   if (!unmatched.total)
     return (
-      <p className="worktree-matched">
-        {t(
-          "逐行核对过：这条分支改过的内容在 {0} 上都能找到，多半是合入时解过冲突，提交对不上了。",
-          {
-            0: unmatched.target,
-          },
-        )}
+      <p className="worktree-caution">
+        {t("与 {0} 逐行比较，未发现缺失的行。已经撤回的改动也可能得到这个结果，请核对提交记录。", {
+          0: unmatched.target,
+        })}
       </p>
     );
   return (
@@ -165,15 +162,23 @@ export function DiscardReview({
 }: {
   preview: Pick<
     WorktreeDiscardPreview,
-    "commits" | "total" | "equivalent" | "unmatched" | "unverified" | "unproven"
+    "commits" | "total" | "equivalent" | "unmatched" | "noNetChanges" | "unverified" | "unproven"
   >;
 }) {
   const equivalent = preview.equivalent ?? 0;
   const omitted = preview.total - equivalent - preview.commits.length;
   return (
     <>
-      {(!preview.unproven || !!preview.unmatched?.total) && (
-        <UnmatchedNote unmatched={preview.unmatched} />
+      {preview.noNetChanges ? (
+        <p className="worktree-caution">
+          {t("与 {0} 的共同祖先相比，待核对的文件没有净变化。请检查下列提交，改动可能已被撤回。", {
+            0: preview.noNetChanges,
+          })}
+        </p>
+      ) : (
+        (!preview.unproven || !!preview.unmatched?.total) && (
+          <UnmatchedNote unmatched={preview.unmatched} />
+        )
       )}
       {preview.unverified && (
         <p className="worktree-caution">

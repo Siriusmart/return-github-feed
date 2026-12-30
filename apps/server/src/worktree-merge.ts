@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WorktreeStatus } from "@superhive/protocol";
 import { readableName, unquoteName } from "./git-names.js";
-import { userFsPromises } from "./user-fs.js";
+import { userFs, userFsPromises } from "./user-fs.js";
 
 type TryGit = typeof import("./worktrees.js").worktreeGit;
 type RunGit = (
@@ -340,6 +340,20 @@ type Decided = {
   edited: boolean;
 };
 
+/** 历史核对结束前，连进行中的计算也只能给本次查询用。浅克隆截断处的同一个提交，父提交和改动都会不同。 */
+type Query = Repository & {
+  edits: Map<string, Edit>;
+  manual: Map<string, ReadonlySet<string>>;
+  decided: Map<string, Decided>;
+};
+
+/** 只在核实过整次查询后写入，挪到末尾，先淘汰最久没用的。 */
+function cache<T>(known: Map<string, T>, key: string, value: T) {
+  known.delete(key);
+  if (known.size >= CACHE_LIMIT) known.delete(known.keys().next().value!);
+  known.set(key, value);
+}
+
 /** 见 MergeHistory.missing */
 type Missing = { commits: Map<string, string[]>; unproven: boolean };
 
@@ -355,14 +369,10 @@ type Missing = { commits: Map<string, string[]>; unproven: boolean };
 export class MergeHistory {
   /** 按提交号缓存：提交的内容不会变 */
   private readonly edits = new Map<string, Edit>();
-  /** 正在算的：同时检查的几条任务线不重复算同一个提交 */
-  private readonly inflight = new Map<string, Promise<Edit>>();
   /** 合并提交里人手工改过的文件，按提交号缓存 */
   private readonly manual = new Map<string, ReadonlySet<string>>();
   /** 每个合并定下来的文件，按提交号缓存 */
   private readonly decided = new Map<string, Decided>();
-  /** 作废缓存时，较早启动的并行查询也不能再写回去 */
-  private generation = 0;
 
   constructor(
     private readonly git: RunGit,
@@ -370,51 +380,59 @@ export class MergeHistory {
   ) {}
 
   /** 浅克隆看不到更早的改动，断开处的提交也算不对。加深克隆不一定改变分支，列表还要认这份边界文件 */
-  async shallowBoundary({ commonDir }: Repository): Promise<string | undefined> {
-    try {
-      const info = await userFsPromises.lstat(path.join(commonDir, "shallow"), { bigint: true });
-      return `${info.dev}/${info.ino}/${info.ctimeNs}/${info.size}`;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    }
+  shallowBoundary({ commonDir }: Repository): string | undefined {
+    const file = path.join(commonDir, "shallow");
+    const options = { bigint: true, throwIfNoEntry: false } as const;
+    const info = userFs.lstatSync(file, options);
+    if (!info) return undefined;
+    const stamp = (entry: NonNullable<typeof info>) =>
+      `${entry.dev}/${entry.ino}/${entry.ctimeNs}/${entry.mtimeNs}/${entry.size}`;
+    if (!info.isSymbolicLink()) return stamp(info);
+    // Git 读的是链接指向的文件。它可以被单独改写，链接和公共目录的时间都不变。
+    const target = userFs.statSync(file, options);
+    return `${stamp(info)}:${target ? stamp(target) : "missing"}`;
   }
 
-  /** 一次核对开始和结束时比对。中途截短再补全时，shallow 已经消失，但所在目录变过。
-   * 其他 Git 操作碰到这个目录时本轮也保守处理，不影响已经完整核实过的提交。 */
-  async fullHistoryVersion(repository: Repository): Promise<string | undefined> {
-    const info = await userFsPromises.stat(repository.commonDir, { bigint: true });
-    if (await this.shallowBoundary(repository)) return undefined;
-    return `${info.dev}/${info.ino}/${info.ctimeNs}/${info.mtimeNs}`;
+  /** 核对整次读取，中途截短再补全时，shallow 已经消失，但所在目录变过。
+   * 跨请求只绑定边界，主分支正常前进时不会单因所在目录变过就要求重新确认。 */
+  snapshot(repository: Repository) {
+    const info = userFs.statSync(repository.commonDir, { bigint: true });
+    const boundary = this.shallowBoundary(repository);
+    const version = `${info.dev}/${info.ino}/${info.ctimeNs}/${info.mtimeNs}/${boundary ?? ""}`;
+    return { boundary, version };
   }
 
-  /** 历史不全时不去算，给 otherwise。算到一半才变成不全的，结果和记下的都不能要 */
+  fullHistoryVersion(repository: Repository): string | undefined {
+    const { boundary, version } = this.snapshot(repository);
+    return boundary ? undefined : version;
+  }
+
+  /** 读取期间历史深度没变，才把本次计算的新结果同步发布给其他查询。失败或中断时整批丢弃。 */
   private async whole<T, U>(
     repository: Repository,
-    work: () => Promise<T>,
+    work: (query: Query) => Promise<T>,
     otherwise: () => Promise<U> | U,
   ): Promise<T | U> {
-    const before = await this.fullHistoryVersion(repository);
+    const before = this.fullHistoryVersion(repository);
     if (!before) return otherwise();
-    let complete = false;
-    try {
-      const result = await work();
-      complete = before === (await this.fullHistoryVersion(repository));
-      if (complete) return result;
-    } finally {
-      // 中途截短历史也可能直接让 Git 报错，不能留下已经算了一半的改动。
-      if (!complete) {
-        this.generation++;
-        for (const known of [this.edits, this.manual, this.decided, this.inflight]) known.clear();
-      }
-    }
-    return otherwise();
+    const query: Query = {
+      ...repository,
+      edits: new Map(),
+      manual: new Map(),
+      decided: new Map(),
+    };
+    const result = await work(query);
+    if (before !== this.fullHistoryVersion(repository)) return otherwise();
+    for (const [id, edit] of query.edits) this.remember(id, edit);
+    for (const [id, paths] of query.manual) cache(this.manual, id, paths);
+    for (const [id, decision] of query.decided) cache(this.decided, id, decision);
+    return result;
   }
 
   check(repository: Repository, tip: string, target: string): Promise<MergeCheck> {
     return this.whole(
       repository,
-      () => this.judge(repository, tip, target),
+      (query) => this.judge(query, tip, target),
       // 看得见的这一段里就是祖先的，补全了也还是
       async () =>
         (await this.revisions(repository.repo, tip, target)).length
@@ -423,7 +441,7 @@ export class MergeHistory {
     );
   }
 
-  private async judge(repository: Repository, tip: string, target: string): Promise<MergeCheck> {
+  private async judge(repository: Query, tip: string, target: string): Promise<MergeCheck> {
     const { repo } = repository;
     const scope = await this.scope(repository, tip, target);
     const { own, history, graph } = scope;
@@ -465,13 +483,13 @@ export class MergeHistory {
   missing(repository: Repository, tip: string, target: string): Promise<Missing | undefined> {
     return this.whole(
       repository,
-      () => this.search(repository, tip, target),
+      (query) => this.search(query, tip, target),
       () => undefined,
     );
   }
 
   private async search(
-    repository: Repository,
+    repository: Query,
     tip: string,
     target: string,
   ): Promise<Missing | undefined> {
@@ -543,12 +561,11 @@ export class MergeHistory {
    * 只有合进来的那边改过、结果也照着它的不算，那是别处的改动，比如中途合并主分支带来的
    */
   private async decisions(
-    { repo, commonDir }: Repository,
+    { repo, commonDir, decided: pending }: Query,
     merges: Revision[],
     changes: ReadonlyMap<string, Change[]>,
   ): Promise<ReadonlyMap<string, Decided>> {
     const result = new Map<string, Decided>();
-    const generation = this.generation;
     const decide = async ({ hash, parents }: Revision): Promise<Decided> => {
       const own = parents[0]!;
       const made = new Map((changes.get(hash) ?? []).map(({ path, after }) => [path, after]));
@@ -587,12 +604,12 @@ export class MergeHistory {
       await Promise.all(
         merges.slice(start, start + MERGE_CONCURRENCY).map(async (merge) => {
           const id = `${commonDir}\0${merge.hash}`;
-          const decided = this.decided.get(id) ?? (await decide(merge));
-          result.set(merge.hash, decided);
-          if (generation !== this.generation) return;
-          if (this.decided.size >= CACHE_LIMIT)
-            this.decided.delete(this.decided.keys().next().value!);
-          this.decided.set(id, decided);
+          let decision = pending.get(id) ?? this.decided.get(id);
+          if (!decision) {
+            decision = await decide(merge);
+            pending.set(id, decision);
+          }
+          result.set(merge.hash, decision);
         }),
       );
     return result;
@@ -604,10 +621,10 @@ export class MergeHistory {
     tip: string,
     without: string[],
   ): Promise<Map<string, string[]> | undefined> {
-    const work = async () => {
+    const work = async (query: Query) => {
       const revisions = await this.revisions(repository.repo, tip, ...without);
       if (revisions.length > HISTORY_LIMIT) return undefined;
-      const edits = await this.manualEdits(repository, revisions.filter(isMerge));
+      const edits = await this.manualEdits(query, revisions.filter(isMerge));
       return edits && readable([...edits].filter(([, paths]) => paths.size > 0));
     };
     return this.whole(repository, work, () => undefined);
@@ -617,7 +634,7 @@ export class MergeHistory {
    * 要核对的提交。fork 是目标分支自己那条线（沿第一个父提交）上最后一个分支也有的提交，不用最近的共同祖先：
    * 分支可能是从别的分支上分出来的、或者合并过别的分支，那个祖先在旁边的线上，目标分支合它的时候不一定留下了它的内容。
    */
-  private async scope(repository: Repository, tip: string, target: string) {
+  private async scope(repository: Query, tip: string, target: string) {
     const { repo } = repository;
     const [own, history] = await Promise.all([
       this.revisions(repo, tip, target),
@@ -646,7 +663,7 @@ export class MergeHistory {
     return stdout.split("\n").filter(Boolean);
   }
 
-  private landing(repository: Repository, graph: CommitGraph, edits: ReadonlyMap<string, Edit>) {
+  private landing(repository: Query, graph: CommitGraph, edits: ReadonlyMap<string, Edit>) {
     const { repo } = repository;
     return new Landing(graph, edits, {
       between: (from, to) => this.between(repo, from, to),
@@ -669,19 +686,17 @@ export class MergeHistory {
    * 再合一遍照样丢，看不出来。系统级的 gitattributes 由 worktreeGit 关掉。
    */
   private async manualEdits(
-    { repo, commonDir }: Repository,
+    { repo, commonDir, manual: pending }: Query,
     merges: Revision[],
   ): Promise<Map<string, ReadonlySet<string>> | undefined> {
     const result = new Map<string, ReadonlySet<string>>();
-    const generation = this.generation;
     const learn = (hash: string, paths: ReadonlySet<string>) => {
       result.set(hash, paths);
-      if (generation !== this.generation) return;
-      if (this.manual.size >= CACHE_LIMIT) this.manual.delete(this.manual.keys().next().value!);
-      this.manual.set(`${commonDir}\0${hash}`, paths);
+      pending.set(`${commonDir}\0${hash}`, paths);
     };
     const unknown = merges.filter(({ hash }) => {
-      const paths = this.manual.get(`${commonDir}\0${hash}`);
+      const id = `${commonDir}\0${hash}`;
+      const paths = pending.get(id) ?? this.manual.get(id);
       if (paths) result.set(hash, paths);
       return !paths;
     });
@@ -782,46 +797,32 @@ export class MergeHistory {
     return result;
   }
 
-  /** 目标分支上各提交改了什么（顺序和 revisions 一样）。目标分支前进以后只算新增的；别的检查正在算的就等它的结果 */
+  /** 命中的和新算的最后按 revisions 的顺序返回，逐笔核对要按这个顺序倒查。 */
   private async targetEdits(
-    { repo, commonDir }: Repository,
+    { repo, commonDir, edits }: Query,
     revisions: Revision[],
   ): Promise<Map<string, Edit>> {
     const id = (hash: string) => `${commonDir}\0${hash}`;
-    const result = new Map<string, Promise<Edit> | Edit>();
-    const missing: Revision[] = [];
-    for (const revision of revisions) {
-      const known = this.recall(id(revision.hash)) ?? this.inflight.get(id(revision.hash));
-      if (known) result.set(revision.hash, known);
-      else missing.push(revision);
-    }
-    let previous: Promise<unknown> = Promise.resolve();
+    const result = new Map<string, Edit>();
+    const missing = revisions.filter(({ hash }) => {
+      const known = edits.get(id(hash)) ?? this.recall(id(hash));
+      if (known) result.set(hash, known);
+      return !known;
+    });
     for (let start = 0; start < missing.length; start += BATCH) {
       const batch = missing.slice(start, start + BATCH);
-      const job = previous.then(() => this.changes(repo, batch));
-      previous = job;
+      const computed = await this.changes(repo, batch);
       for (const { hash } of batch) {
-        const pending = job.then((computed) => {
-          const changes = computed.get(hash) ?? [];
-          const edit: Edit = {
-            key: changeKey(changes),
-            changes: new Map(changes.map(({ path, before, after }) => [path, { before, after }])),
-          };
-          if (this.inflight.get(id(hash)) === pending) this.remember(id(hash), edit);
-          return edit;
-        });
-        this.inflight.set(id(hash), pending);
-        void pending
-          .finally(() => {
-            if (this.inflight.get(id(hash)) === pending) this.inflight.delete(id(hash));
-          })
-          .catch(() => undefined);
-        result.set(hash, pending);
+        const changes = computed.get(hash) ?? [];
+        const edit: Edit = {
+          key: changeKey(changes),
+          changes: new Map(changes.map(({ path, before, after }) => [path, { before, after }])),
+        };
+        edits.set(id(hash), edit);
+        result.set(hash, edit);
       }
     }
-    const edits = new Map<string, Edit>();
-    for (const { hash } of revisions) edits.set(hash, await result.get(hash)!);
-    return edits;
+    return new Map(revisions.map(({ hash }) => [hash, result.get(hash)!]));
   }
 
   /** 有就挪到最后，淘汰时先丢最久没用过的 */
@@ -835,8 +836,6 @@ export class MergeHistory {
   }
 
   private remember(id: string, edit: Edit): void {
-    this.edits.delete(id);
-    if (this.edits.size >= CACHE_LIMIT) this.edits.delete(this.edits.keys().next().value!);
-    this.edits.set(id, edit);
+    cache(this.edits, id, edit);
   }
 }

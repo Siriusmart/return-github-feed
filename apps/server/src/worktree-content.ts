@@ -87,7 +87,7 @@ export async function unmatchedOnTarget(
   tip: string,
   git: Git,
   only?: string[],
-): Promise<WorktreeUnmatched | undefined> {
+): Promise<WorktreeUnmatched | "noNetChanges" | undefined> {
   const run = async (args: string[], input?: string) => {
     const result = await git(repo, args, input);
     return result.code === 0 ? result.stdout : undefined;
@@ -101,8 +101,8 @@ export async function unmatchedOnTarget(
   const wanted = only && new Set(only);
   const stats = changed.split("\0").filter((stat) => stat && (!wanted || wanted.has(pathOf(stat))));
   const files = stats.map(pathOf);
-  // 要核对的文件最后和分叉时一样：改了又改回去，或者压根没有要看的
-  if (wanted && !files.length) return { target: target.name, total: 0, files: [], omitted: 0 };
+  // 待核对的文件改过又改回来时，没有逐行比较过，不能用「缺 0 行」冒充找到了那些改动。
+  if (wanted?.size && !files.length) return "noNetChanges";
   const binary = stats.map((stat) => stat.startsWith("-\t"));
   // cat-file 一行一个，带换行的文件名没法问；名字有解不出来的字节时问到的不是它，会当成两边都没有
   if (!files.length || files.length > FILE_LIMIT || files.some((file) => /[\n\uFFFD]/.test(file)))

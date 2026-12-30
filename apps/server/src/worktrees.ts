@@ -238,6 +238,7 @@ export type WorktreeCleanupBatch = {
 type DiscardReview = {
   remaining: string[];
   unmatched?: WorktreeUnmatched;
+  noNetChanges?: string;
   /** 提交太多、历史不全，或者有认不出来的文件名：没能逐个核对，remaining 就是全部 */
   unverified?: true;
   /** 没有哪个提交缺，却证明不了合入过：见 MergeHistory.missing */
@@ -764,7 +765,8 @@ export async function worktreeRepository(workspace: string): Promise<Repository>
 async function deleteVerifiedBranch(
   record: Pick<ManagedWorktree, "repo" | "path" | "branch" | "target">,
   tip: string,
-  targets: MergeTarget[] = [],
+  targets: MergeTarget[] | undefined,
+  sameDepth: () => boolean,
 ): Promise<{ branchDeleted: boolean; branchError?: string }> {
   const { repo, branch } = record;
   const busy = zhText(serverText("error.worktree.branchRetained", { branch }));
@@ -787,11 +789,11 @@ async function deleteVerifiedBranch(
     if (reason) return reason;
     deleted = await withVerifiedTarget(
       record,
-      targets,
+      targets ?? [],
       async (_, commit) => {
         // 目录一删，这条分支就空出来了，刚才看的时候可能正有人切过来。锁住以后再认一遍
         reason = await kept(commonDir);
-        return !reason && (await commit());
+        return !reason && sameDepth() && (await commit());
       },
       { ref, commit: tip },
     );
@@ -3063,14 +3065,14 @@ export class WorktreeManager {
     target: string,
   ): Promise<MergeCheck> {
     const key = `${record.repo}\0${tip}\0${target}`;
-    const before = await this.history.fullHistoryVersion(record);
+    const before = this.history.fullHistoryVersion(record);
     const cached = this.mergeCache.get(key);
     if (cached && before) return cached;
     const result = await slowOps.track("worktrees.merged", { repo: record.path }, () =>
       this.history.check(record, tip, target),
     );
     // 历史补全以后，同样两个提交算出来的会不一样
-    if (!before || before !== (await this.history.fullHistoryVersion(record))) return result;
+    if (!before || before !== this.history.fullHistoryVersion(record)) return result;
     if (this.mergeCache.size >= MERGE_CACHE_LIMIT)
       this.mergeCache.delete(this.mergeCache.keys().next().value!);
     this.mergeCache.set(key, result);
@@ -3289,8 +3291,17 @@ export class WorktreeManager {
       matches: (branch: string, tip: string) =>
         entries.includes(`# branch.head ${branch}`) && entries.includes(`# branch.oid ${tip}`),
       settled,
-      removeIgnored: (reviewed: ReviewedFiles) =>
-        removeIgnored(directory, root, directories, ignored, reviewed, plain ?? new Map(), main),
+      removeIgnored: (reviewed: ReviewedFiles, sameDepth?: () => boolean) =>
+        removeIgnored(
+          directory,
+          root,
+          directories,
+          ignored,
+          reviewed,
+          plain ?? new Map(),
+          main,
+          sameDepth,
+        ),
       /** 还是核对过的那个目录。同步的，放在动手前最后一步 */
       assertInPlace: () => assertInPlace(root),
       /**
@@ -3328,12 +3339,18 @@ export class WorktreeManager {
     reviewed = NOTHING_REVIEWED,
     ready: () => Promise<() => void>,
     started: () => void = () => undefined,
+    sameDepth?: () => boolean,
   ): Promise<void> {
     try {
-      await changes.removeIgnored(reviewed);
+      if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
+      await changes.removeIgnored(reviewed, sameDepth);
       const confirm = await changes.cleared(ready);
       confirm();
       changes.assertInPlace();
+      if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
+      // 登记清理进度可能在等待数据库写锁。登记后、启动 Git 前最后核对一次。
+      started();
+      if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
     } catch (error) {
       if (error instanceof HiveError || error instanceof CleanupDeferred) throw error;
       throw error instanceof UnexpectedFile
@@ -3348,7 +3365,6 @@ export class WorktreeManager {
             }),
           );
     }
-    started();
     let untouched = false;
     try {
       const result = await worktreeGit(repo, ["worktree", "remove", "--", directory]);
@@ -3445,7 +3461,7 @@ export class WorktreeManager {
     });
     const snapshot = await this.buildSnapshot(repository);
     const { tips } = snapshot;
-    const shallow = await this.history.shallowBoundary(repository);
+    const shallow = this.history.shallowBoundary(repository);
     const statuses: Array<WorktreeStatus | undefined> = Array.from({ length: records.length });
     let next = 0;
     const worker = async () => {
@@ -3798,13 +3814,16 @@ export class WorktreeManager {
         const { operation, gitDir } = await this.identity(record);
         if (operation) throw operationInProgress(record.path, operation);
         const targets = await mergeTargets(record.repo, record.target);
+        const boundary = this.history.shallowBoundary(record);
+        const sameDepth = () => this.history.shallowBoundary(record) === boundary;
         const { status: merge, evidence } = await this.merged(record, tip, targets);
-        if (!merge.merged || !evidence) throw unsafe();
+        if (!merge.merged || !evidence || !sameDepth()) throw unsafe();
         const paths = input.automatic ? await this.workspacePaths() : undefined;
         const occupied = () =>
           this.dependencyJobs.has(record.id) || this.options.activeInvocations(record).length !== 0;
         /** 登记、批次和自动清理的条件还都成立。都是同步的，放在动手前最后一步 */
         const allowed = (current = paths) =>
+          sameDepth() &&
           this.stillRegistered(record) &&
           (!input.batchId || !!this.cleanupBatch(input.batchId)) &&
           (!current || this.canAutoRemove(record, tip, current));
@@ -3899,6 +3918,7 @@ export class WorktreeManager {
             kept?.reviewed,
             ready,
             removal.started,
+            sameDepth,
           ).catch(removal.stopped);
           if (!deleteBranch)
             return {
@@ -3915,7 +3935,7 @@ export class WorktreeManager {
           return {
             removed: true as const,
             ...(held() && this.stillRegistered(record)
-              ? await deleteVerifiedBranch(record, tip)
+              ? await deleteVerifiedBranch(record, tip, [], sameDepth)
               : {
                   branchDeleted: false,
                   branchError: zhText(serverText("error.worktree.identity", { path: record.path })),
@@ -3924,7 +3944,10 @@ export class WorktreeManager {
         });
         // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过。
         if (deleteBranch && !result.branchDeleted && this.stillRegistered(record))
-          result = { removed: true, ...(await deleteVerifiedBranch(record, tip, [evidence])) };
+          result = {
+            removed: true,
+            ...(await deleteVerifiedBranch(record, tip, [evidence], sameDepth)),
+          };
         if (this.stillRegistered(record)) this.finishRemoval(record, false, result);
         // 提交号不在主分支上的分支删了就只能靠提交号找回；残留文件删了找不回来。两种都留个底
         if (leftovers || (result.branchDeleted && merge.mergeMethod !== "ancestor"))
@@ -3962,17 +3985,19 @@ export class WorktreeManager {
       );
     const headCommit = await commit(record.repo, `refs/heads/${record.branch}`);
     const targets = await mergeTargets(record.repo, record.target);
-    const [{ hashes, review, confirmation }, changes] = await Promise.all([
+    const [{ hashes, review, confirmation, history }, changes] = await Promise.all([
       this.discardScope(record, headCommit, targets),
       this.changes(record.path),
     ]);
     const kept = changes.ignoredFiles.length
       ? await this.leftoversOf(record.path, changes)
       : undefined;
+    const details = await this.describeReview(record.repo, hashes, review);
+    history.check();
     return {
       headCommit,
       total: hashes.length,
-      ...(await this.describeReview(record.repo, hashes, review)),
+      ...details,
       confirmation,
       ...(kept ? { leftovers: kept.leftovers } : {}),
     };
@@ -4002,14 +4027,18 @@ export class WorktreeManager {
   private async describeReview(
     repo: string,
     hashes: string[],
-    { remaining, unmatched, unverified, unproven }: DiscardReview,
+    { remaining, unmatched, noNetChanges, unverified, unproven }: DiscardReview,
   ): Promise<
-    Pick<WorktreeDiscardPreview, "commits" | "equivalent" | "unmatched" | "unverified" | "unproven">
+    Pick<
+      WorktreeDiscardPreview,
+      "commits" | "equivalent" | "unmatched" | "noNetChanges" | "unverified" | "unproven"
+    >
   > {
     return {
       commits: await this.listCommits(repo, remaining),
       ...(remaining.length < hashes.length ? { equivalent: hashes.length - remaining.length } : {}),
       ...(unmatched ? { unmatched } : {}),
+      ...(noNetChanges ? { noNetChanges } : {}),
       ...(unverified ? { unverified } : {}),
       ...(unproven ? { unproven } : {}),
     };
@@ -4031,12 +4060,13 @@ export class WorktreeManager {
       .update(JSON.stringify([record.repo, tip, targets, hashes]))
       .digest("hex");
     // 只取了最近一段历史的，核对不了。补全以后重新算，所以也不记住
-    const before = await this.history.fullHistoryVersion(record);
+    const before = this.history.fullHistoryVersion(record);
     if (!before) return { remaining: hashes, unverified: true };
     const known = this.discardReviews.get(key);
     if (known) return known;
     let remaining = hashes;
     let unmatched: WorktreeUnmatched | undefined;
+    let noNetChanges: string | undefined;
     let verified = false;
     let unproven = false;
     try {
@@ -4059,18 +4089,19 @@ export class WorktreeManager {
             ? [...new Set([...edits.values(), ...missing.commits.values()].flat())]
             : undefined;
         const result = await unmatchedOnTarget(record.repo, target, tip, worktreeGit, files);
-        if (result && (!unmatched || result.total < unmatched.total)) unmatched = result;
+        if (result === "noNetChanges") noNetChanges ??= target.name;
+        else if (result && (!unmatched || result.total < unmatched.total)) unmatched = result;
         if (unmatched?.total === 0) break;
       }
     } catch {
       // git 太慢或对象缺失：照旧列出全部提交，由房主自己判断。不记住，下次重新算
       return { remaining: hashes, unverified: true };
     }
-    if (before !== (await this.history.fullHistoryVersion(record)))
+    if (before !== this.history.fullHistoryVersion(record))
       return { remaining: hashes, unverified: true };
     const review: DiscardReview = {
       remaining,
-      ...(unmatched ? { unmatched } : {}),
+      ...(unmatched ? { unmatched } : noNetChanges && remaining.length ? { noNetChanges } : {}),
       ...(verified ? {} : { unverified: true }),
       ...(unproven && !remaining.length ? { unproven: true } : {}),
     };
@@ -4205,17 +4236,31 @@ export class WorktreeManager {
     this.save(record);
   }
 
+  /** 从列提交之前就记下历史边界。读取期间截短再补全也要重新预览；动手时再同步核对深度。
+   * Git 锁引用、删目录时也会改动公共目录，因此跨操作只核对 shallow 本身。 */
+  private reviewHistory(repository: RepositoryRef, manual: boolean) {
+    const { boundary, version } = this.history.snapshot(repository);
+    const sameDepth = () => this.history.shallowBoundary(repository) === boundary;
+    const check = () => {
+      if (this.history.snapshot(repository).version !== version)
+        throw new HiveError(
+          "WORKTREE_UNSAFE",
+          serverText(manual ? "error.worktree.manualChanged" : "error.worktree.discardChanged", {
+            path: repository.path,
+          }),
+        );
+    };
+    return { boundary, check, sameDepth };
+  }
+
   /**
    * 丢弃会丢掉哪些提交，以及对应的确认凭据。绑定提交清单，也绑定给房主看的核对结果：
    * 主分支退回去以后，原来说「主分支上有一模一样的」那些就真的会丢，提交清单却看不出变化。
    * 不绑定主分支的提交号，主分支照常前进、结果没变时，房主看过的确认仍然有效。
    * 也绑定「保留分支」：丢弃会连分支一起删，打开确认框以后又有人选了保留，就要重新看一遍。
    */
-  private async discardScope(
-    record: ManagedWorktree,
-    tip: string,
-    targets: MergeTarget[],
-  ): Promise<{ hashes: string[]; review: DiscardReview; confirmation: string }> {
+  private async discardScope(record: ManagedWorktree, tip: string, targets: MergeTarget[]) {
+    const history = this.reviewHistory(record, false);
     const hashes = (
       await git(record.repo, [
         "rev-list",
@@ -4228,6 +4273,7 @@ export class WorktreeManager {
       .split("\n")
       .filter(Boolean);
     const review = await this.discardReview(record, targets, tip, hashes);
+    history.check();
     const confirmation = createHash("sha256")
       .update(
         JSON.stringify([
@@ -4238,13 +4284,15 @@ export class WorktreeManager {
           tip,
           hashes,
           review.remaining,
+          history.boundary ?? null,
           review.unmatched ?? null,
+          review.noNetChanges ?? null,
           review.unverified ?? null,
           review.unproven ?? null,
         ]),
       )
       .digest("hex");
-    return { hashes, review, confirmation };
+    return { hashes, review, confirmation, history };
   }
 
   /**
@@ -4311,7 +4359,12 @@ export class WorktreeManager {
           throw reviewLegacy(record);
         const tip = input.expectedCommit;
         const targets = await mergeTargets(record.repo, record.target);
-        const { hashes: discarded, confirmation } = await this.discardScope(record, tip, targets);
+        const {
+          hashes: discarded,
+          confirmation,
+          history,
+        } = await this.discardScope(record, tip, targets);
+        history.check();
         if (input.confirmation !== confirmation) throw changed();
         const { operation, gitDir } = await this.identity(record);
         if (operation) throw operationInProgress(record.path, operation);
@@ -4332,7 +4385,7 @@ export class WorktreeManager {
         await refuseSubmodules(record, gitDir);
         const deleteBranch = async (unlocked?: MergeTarget[]) =>
           this.stillRegistered(record)
-            ? deleteVerifiedBranch(record, tip, unlocked)
+            ? deleteVerifiedBranch(record, tip, unlocked, history.sameDepth)
             : {
                 branchDeleted: false,
                 branchError: zhText(serverText("error.worktree.identity", { path: record.path })),
@@ -4344,11 +4397,12 @@ export class WorktreeManager {
           async (held): Promise<{ branchDeleted: boolean; branchError?: string }> => {
             if (!(await this.settled(record, gitDir, changes, input.legacyCheckout)) || !idle())
               throw unsafe();
-            if (!held()) throw changed();
+            if (!held() || !history.sameDepth()) throw changed();
             const ready = async () => {
               const same = await this.sameCheckout(record, gitDir, input.legacyCheckout);
               return () => {
-                if (!same || !idle() || !held()) throw removalInterrupted(record.path);
+                if (!same || !idle() || !held() || !history.sameDepth())
+                  throw removalInterrupted(record.path);
               };
             };
             record.discardRevision = randomUUID();
@@ -4360,6 +4414,7 @@ export class WorktreeManager {
               kept?.reviewed,
               ready,
               removal.started,
+              history.sameDepth,
             ).catch(removal.stopped);
             return held() ? deleteBranch() : { branchDeleted: false };
           },
@@ -4663,6 +4718,7 @@ export class WorktreeManager {
     await refuseSubmodules({ path: directory }, gitDir);
     const targets = await mergeTargets(repository.repo, repository.target);
     const ref = { ...repository, path: directory, branch: item.branch };
+    const history = this.reviewHistory(ref, true);
     const { status: merge } = await this.merged(ref, head, targets);
     // 主分支也可能检出在别的目录里：目录可以删，分支不能动
     const branchKept =
@@ -4693,6 +4749,7 @@ export class WorktreeManager {
     const kept = changes.ignoredFiles.length
       ? await this.leftoversOf(directory, changes)
       : undefined;
+    history.check();
     const confirmation = createHash("sha256")
       .update(
         JSON.stringify([
@@ -4705,7 +4762,9 @@ export class WorktreeManager {
           merge.merged,
           hashes,
           review.remaining,
+          history.boundary ?? null,
           review.unmatched ?? null,
+          review.noNetChanges ?? null,
           review.unverified ?? null,
           review.unproven ?? null,
           kept?.leftovers.confirmation ?? null,
@@ -4716,6 +4775,7 @@ export class WorktreeManager {
       item,
       head,
       instance,
+      history,
       targets,
       holder,
       merge,
@@ -4776,15 +4836,18 @@ export class WorktreeManager {
   async manualPreview(workspace: string, directory: string): Promise<ManualWorktreePreview> {
     const repository = await worktreeRepository(workspace);
     const scope = await this.manualScope(repository, directory);
+    const details =
+      scope.review.remaining.length || scope.review.unmatched || scope.review.unproven
+        ? await this.describeReview(repository.repo, scope.hashes, scope.review)
+        : { commits: [] };
+    scope.history.check();
     return {
       path: directory,
       ...(scope.item.branch ? { branch: scope.item.branch } : {}),
       headCommit: scope.head,
       merged: scope.merge.merged,
       total: scope.hashes.length,
-      ...(scope.review.remaining.length || scope.review.unmatched || scope.review.unproven
-        ? await this.describeReview(repository.repo, scope.hashes, scope.review)
-        : { commits: [] }),
+      ...details,
       confirmation: scope.confirmation,
       ...(scope.branchKept ? { branchKept: true as const } : {}),
       ...(scope.item.otherHive ? { otherHive: true as const } : {}),
@@ -4808,6 +4871,7 @@ export class WorktreeManager {
     await this.manualScope(repository, input.path);
     return this.serial(repository.repo, "remove manual", async () => {
       const scope = await this.manualScope(repository, input.path, true);
+      scope.history.check();
       if (scope.confirmation !== input.confirmation) throw changed();
       const { targets, holder } = scope;
       const locks = holder ? [...targets, holder] : targets;
@@ -4818,14 +4882,23 @@ export class WorktreeManager {
           this.manualUnchanged(repository, scope),
           scope.changes.settled(),
         ]);
-        if (!settled || !unchanged() || !held()) throw changed();
+        if (!settled || !unchanged() || !held() || !scope.history.sameDepth()) throw changed();
         const { changes, reviewed } = scope;
-        await this.removeCheckout(repository.repo, input.path, changes, reviewed, async () => {
-          const still = await this.manualUnchanged(repository, scope);
-          return () => {
-            if (!still() || !held()) throw removalInterrupted(input.path);
-          };
-        });
+        await this.removeCheckout(
+          repository.repo,
+          input.path,
+          changes,
+          reviewed,
+          async () => {
+            const still = await this.manualUnchanged(repository, scope);
+            return () => {
+              if (!still() || !held() || !scope.history.sameDepth())
+                throw removalInterrupted(input.path);
+            };
+          },
+          undefined,
+          scope.history.sameDepth,
+        );
         this.manualCache.delete(input.path);
         this.manualInflight.delete(input.path);
         const branch = scope.branchKept ? undefined : scope.item.branch;
@@ -4833,7 +4906,12 @@ export class WorktreeManager {
           branch,
           result:
             branch && held()
-              ? await deleteVerifiedBranch({ ...record, branch }, scope.head)
+              ? await deleteVerifiedBranch(
+                  { ...record, branch },
+                  scope.head,
+                  [],
+                  scope.history.sameDepth,
+                )
               : { branchDeleted: false },
         };
       }).catch((error: unknown) => {
@@ -4843,7 +4921,12 @@ export class WorktreeManager {
       let result: { branchDeleted: boolean; branchError?: string } = removed.result;
       // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过
       if (branch && !result.branchDeleted)
-        result = await deleteVerifiedBranch({ ...record, branch }, scope.head, targets);
+        result = await deleteVerifiedBranch(
+          { ...record, branch },
+          scope.head,
+          targets,
+          scope.history.sameDepth,
+        );
       this.options.audit?.(
         zhText(
           serverText("worktree.manualRemoved", {

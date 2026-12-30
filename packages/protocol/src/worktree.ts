@@ -168,7 +168,7 @@ export const worktreeLeftoversPreviewSchema = z.object({
   leftovers: worktreeLeftoversSchema,
 });
 
-/** 逐行核对：分支改过的行，有哪些在主分支上找不到。解过冲突后合入的，提交对不上，靠它判断有没有漏 */
+/** 逐行核对最终的净改动。缺 0 行也不能证明各个提交都合入了。 */
 export const worktreeUnmatchedSchema = z.object({
   target: z.string(),
   total: z.number().int().nonnegative(),
@@ -189,7 +189,9 @@ export const worktreeDiscardPreviewSchema = z.object({
   unverified: z.literal(true).optional(),
   /** 没发现缺哪个提交，却证明不了整条分支都合进去了：没有哪个提交要列，但还不能当成已合入 */
   unproven: z.literal(true).optional(),
-  /** 改动太多、或含有比不了的二进制文件时没有这一项 */
+  /** 有提交需要房主核对，但待比较的文件相对这个目标分支的比较起点没有净变化 */
+  noNetChanges: z.string().optional(),
+  /** 没有可比的净改动或没能核对时没有这一项 */
   unmatched: worktreeUnmatchedSchema.optional(),
   leftovers: worktreeLeftoversSchema.optional(),
 });

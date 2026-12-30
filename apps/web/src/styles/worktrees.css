@@ -250,10 +250,6 @@
   color: var(--warning);
 }
 
-.worktree-panel .worktree-matched {
-  color: var(--accent);
-}
-
 .worktree-panel .worktree-caution {
   color: var(--warning);
 }

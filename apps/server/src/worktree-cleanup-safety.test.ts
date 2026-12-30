@@ -23,7 +23,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ManagedWorktree, Participant } from "@superhive/protocol";
+import {
+  manualWorktreePreviewSchema,
+  worktreeDiscardPreviewSchema,
+  type ManagedWorktree,
+  type Participant,
+} from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
 import { userFs, userFsPromises } from "./user-fs.js";
 import { WorktreeManager, missingKey, worktreeGit } from "./worktrees.js";
@@ -104,6 +109,19 @@ describe("what cleaning up worktrees must never delete", () => {
       change();
     });
     return () => fired;
+  }
+
+  /** 第 at 次调用 name 之后马上动手脚，正好落在核对和删除之间 */
+  function after(name: string, at: number, change: () => unknown) {
+    const target = internals<Record<string, (...args: unknown[]) => Promise<unknown>>>();
+    const original = target[name]!.bind(manager);
+    let calls = 0;
+    vi.spyOn(target, name).mockImplementation(async (...args) => {
+      const result = await original(...args);
+      if (++calls === at) await change();
+      return result;
+    });
+    return () => calls;
   }
 
   /** 每条 git 命令跑之前先跑一段脚本，用来卡在两条命令中间动手脚。返回还原的函数 */
@@ -2257,6 +2275,27 @@ describe("what cleaning up worktrees must never delete", () => {
         expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
       });
 
+      it.each(["managed", "manual"])(
+        "does not claim to have found a change that was undone (#5586, %s)",
+        async (kind) => {
+          const record = await create();
+          const merge = await crossed(record);
+          const own = await thereAndBack(record);
+          await merge();
+          const other = await manualWorktree("other", "-b", "other");
+          await git(other, "reset", "--quiet", "--hard", record.branch);
+          const preview =
+            kind === "managed"
+              ? await manager.discardPreview(repo, record.path)
+              : await manager.manualPreview(repo, other);
+          expect(preview.commits.map(({ hash }) => hash)).toEqual(own.reverse());
+          expect(preview.unmatched).toBeUndefined();
+          const schema =
+            kind === "managed" ? worktreeDiscardPreviewSchema : manualWorktreePreviewSchema;
+          expect(schema.parse(preview)).toHaveProperty("noNetChanges", "main");
+        },
+      );
+
       it.each(["nothing of its own", "work main squashed"])(
         "asks the owner about a branch with %s, because nobody can tell what it changed",
         async (what) => {
@@ -2507,6 +2546,262 @@ describe("what cleaning up worktrees must never delete", () => {
         await complete();
         expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
       });
+
+      it.each(["pending", "computed"])(
+        "does not share %s edits from an unfinished shallow query (#5586)",
+        async (stage) => {
+          // main 的第一笔还删除了 first.txt，只有截断历史后才像是单独加了 x。
+          await git(repo, "rm", "--quiet", "first.txt");
+          const first = await commitFile(repo, "x.txt", "x\n");
+          await git(repo, "rm", "--quiet", "x.txt");
+          await git(repo, "commit", "-m", "drop x");
+          const record = await shallow("main", 2);
+          await complete();
+          await git(record.path, "reset", "--quiet", "--hard", "main~2");
+          await commitFile(record.path, "x.txt", "x\n");
+          await git(record.path, "revert", "--no-edit", "HEAD");
+          const tip = await git(record.path, "rev-parse", "HEAD");
+          const { history } = internals<{
+            history: Record<
+              "search" | "targetEdits" | "changes",
+              (...args: unknown[]) => Promise<unknown>
+            >;
+          }>();
+          const search = history.search.bind(history);
+          const edits = history.targetEdits.bind(history);
+          const changes = history.changes.bind(history);
+          let second: ReturnType<typeof status> | undefined;
+          let reading!: () => void;
+          const started = new Promise<void>((resolve) => {
+            reading = resolve;
+          });
+          vi.spyOn(history, "search").mockImplementationOnce(async (...args) => {
+            await git(repo, "fetch", "--quiet", "--depth=2");
+            return search(...args);
+          });
+          vi.spyOn(history, "changes").mockImplementation(async (...args) => {
+            const got = await changes(...args);
+            const batch = args[1] as { hash: string; parents: string[] }[];
+            if (
+              stage === "pending" &&
+              !second &&
+              batch.some(({ hash, parents }) => hash === first && !parents.length)
+            ) {
+              await complete();
+              second = status(record);
+              await Promise.race([started, second]);
+            }
+            return got;
+          });
+          vi.spyOn(history, "targetEdits").mockImplementation(async (...args) => {
+            const pending = edits(...args);
+            if (second) reading();
+            const got = await pending;
+            if (stage === "computed" && !second) {
+              await complete();
+              second = status(record);
+              await second;
+            }
+            return got;
+          });
+          const preview = await manager
+            .discardPreview(repo, record.path)
+            .catch((error: unknown) => error);
+          expect(await second).toMatchObject({ merged: false });
+          expect(await manager.list(repo, { fresh: true })).toMatchObject([{ merged: false }]);
+          expect(preview).toMatchObject({ code: "WORKTREE_UNSAFE" });
+          vi.restoreAllMocks();
+          await survivesCleanup(record, tip);
+          expect((await manager.discardPreview(repo, record.path)).commits.length).toBeGreaterThan(
+            0,
+          );
+        },
+      );
+
+      const partialTask = async (kind: string) => {
+        const task = await manualWorktree("task", "-b", "task");
+        const first = await commitFile(task, "a.txt", "only on task\n");
+        const tip = await commitFile(task, "b.txt", "also only on task\n");
+        const record = await shallow("task", 1);
+        const manual = kind === "manual";
+        const directory = manual ? await manualWorktree("other", "-b", "other") : record.path;
+        if (manual) await git(directory, "reset", "--quiet", "--hard", tip);
+        const preview = () =>
+          manual ? manager.manualPreview(repo, directory) : manager.discardPreview(repo, directory);
+        const discard = (confirmation: string) =>
+          manual
+            ? removeManual(directory, confirmation)
+            : manager.discard(repo, {
+                path: directory,
+                expectedCommit: tip,
+                confirmation,
+                by: "Alice",
+              });
+        return {
+          directory,
+          branch: manual ? "other" : record.branch,
+          first,
+          tip,
+          preview,
+          discard,
+        };
+      };
+      it.each(["managed", "manual"])(
+        "refuses to review a list read at a different depth (#5586, %s)",
+        async (kind) => {
+          const { first, tip, preview } = await partialTask(kind);
+          const target = internals<{ discardReview: (...args: unknown[]) => Promise<unknown> }>();
+          const review = target.discardReview.bind(manager);
+          vi.spyOn(target, "discardReview").mockImplementationOnce(async (...args) => {
+            await complete();
+            return review(...args);
+          });
+          await expect(preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          expect((await preview()).commits.map(({ hash }) => hash)).toEqual([tip, first]);
+        },
+      );
+
+      it.each(
+        ["managed", "manual"].flatMap((kind) =>
+          ["before", "scope", "ignored", "checkout", "stable"].map((when) => [kind, when] as const),
+        ),
+      )(
+        "binds the %s discard to the same history through deletion (%s, #5586)",
+        async (kind, when) => {
+          const { directory, branch, first, tip, preview, discard } = await partialTask(kind);
+          const shallow = await preview();
+          expect(shallow).toMatchObject({ total: 1, commits: [{ hash: tip }], unverified: true });
+          if (when === "stable") {
+            await expect(discard(shallow.confirmation)).resolves.toMatchObject({
+              removed: true,
+              branchDeleted: true,
+            });
+            expect(existsSync(directory)).toBe(false);
+            return;
+          }
+          if (when === "before") await complete();
+          if (when === "scope")
+            after(kind === "managed" ? "discardScope" : "manualScope", 2, complete);
+          if (when === "ignored" || when === "checkout") {
+            const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+            const remove = target.removeCheckout.bind(manager);
+            vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
+              if (when === "ignored") await complete();
+              else {
+                const ready = args[4] as () => Promise<() => void>;
+                args[4] = async () => {
+                  const check = await ready();
+                  await complete();
+                  return check;
+                };
+              }
+              return remove(...args);
+            });
+          }
+          await expect(discard(shallow.confirmation)).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          expect(existsSync(directory)).toBe(true);
+          expect(await git(repo, "rev-parse", branch)).toBe(tip);
+          const fresh = await preview();
+          expect(fresh.commits.map(({ hash }) => hash)).toEqual([tip, first]);
+          expect(fresh.confirmation).not.toBe(shallow.confirmation);
+          await expect(discard(fresh.confirmation)).resolves.toMatchObject({
+            removed: true,
+            branchDeleted: true,
+          });
+        },
+      );
+
+      it.each(["managed", "manual"])(
+        "keeps the branch if history changes after deleting the %s directory (#5586)",
+        async (kind) => {
+          const { directory, branch, tip, preview, discard } = await partialTask(kind);
+          const { confirmation } = await preview();
+          after("removeCheckout", 1, complete);
+          await expect(discard(confirmation)).resolves.toMatchObject({
+            removed: true,
+            branchDeleted: false,
+          });
+          expect(existsSync(directory)).toBe(false);
+          expect(await git(repo, "rev-parse", branch)).toBe(tip);
+          expect(await git(repo, "rev-parse", "--is-shallow-repository")).toBe("false");
+        },
+      );
+
+      it("stops if history changes while writing the removal record (#5586)", async () => {
+        const { directory, branch, tip, preview, discard } = await partialTask("managed");
+        const { confirmation } = await preview();
+        const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+        const remove = target.removeCheckout.bind(manager);
+        vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
+          const started = args[5] as () => void;
+          args[5] = () => {
+            started();
+            execFileSync("git", ["fetch", "--quiet", "--unshallow"], { cwd: repo });
+          };
+          return remove(...args);
+        });
+        await expect(discard(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(await git(repo, "rev-parse", "--is-shallow-repository")).toBe("false");
+        expect(existsSync(directory)).toBe(true);
+        expect(await git(repo, "rev-parse", branch)).toBe(tip);
+        expect(manager.allRecords()[0]).toMatchObject({ phase: "ready" });
+        expect(manager.allRecords()[0]).not.toHaveProperty("discardFailed");
+      });
+
+      it.skipIf(process.platform === "win32").each(["managed", "manual"])(
+        "rechecks the actual shallow file behind a symlink (#5586, %s)",
+        async (kind) => {
+          const { directory, branch, first, tip, preview, discard } = await partialTask(kind);
+          await complete();
+          const boundary = path.join(root, "boundary");
+          writeFileSync(boundary, tip + "\n");
+          symlinkSync(boundary, path.join(repo, ".git", "shallow"));
+          const old = await preview();
+          expect(old).toMatchObject({ total: 1, unverified: true });
+          after(kind === "managed" ? "discardScope" : "manualScope", 2, () =>
+            writeFileSync(boundary, ""),
+          );
+          await expect(discard(old.confirmation)).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          expect(existsSync(directory)).toBe(true);
+          expect(await git(repo, "rev-parse", branch)).toBe(tip);
+          expect((await preview()).commits.map(({ hash }) => hash)).toEqual([tip, first]);
+        },
+      );
+
+      it.each(["agent", "automatic"])(
+        "rechecks depth just before %s cleanup of a squash (#5586)",
+        async (kind) => {
+          const task = await manualWorktree("task", "-b", "task");
+          await commitFile(task, "y.txt", "1\n");
+          const tip = await commitFile(task, "y.txt", "2\n");
+          await moveMain();
+          await git(repo, "merge", "--squash", "task");
+          await git(repo, "commit", "-m", "all of it");
+          const record = await shallow("task", 1);
+          await complete();
+          expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+          const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+          const remove = target.removeCheckout.bind(manager);
+          vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
+            await git(repo, "fetch", "--quiet", "--depth=1");
+            return remove(...args);
+          });
+          if (kind === "automatic") {
+            manager.setAutoCleanup("general", true);
+            await manager.scan();
+          } else
+            await expect(
+              manager.remove(repo, { path: record.path, expectedCommit: tip }),
+            ).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          expect(await git(repo, "rev-parse", "--is-shallow-repository")).toBe("true");
+          expect(existsSync(record.path)).toBe(true);
+          expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+        },
+      );
 
       it("still recognizes an ordinary merge", async () => {
         const task = await manualWorktree("task", "-b", "task");
@@ -3351,19 +3646,6 @@ esac`,
   );
 
   describe("changes that show up while it is checking", () => {
-    /** 第 at 次调用 name 之后马上动手脚，正好落在核对和删除之间 */
-    function after(name: string, at: number, change: () => unknown) {
-      const target = internals<Record<string, (...args: unknown[]) => Promise<unknown>>>();
-      const original = target[name]!.bind(manager);
-      let calls = 0;
-      vi.spyOn(target, name).mockImplementation(async (...args) => {
-        const result = await original(...args);
-        if (++calls === at) await change();
-        return result;
-      });
-      return () => calls;
-    }
-
     it.each([".env", "vendor/late.txt"])(
       "keeps %s that appears during the last look at the leftovers",
       async (late) => {
@@ -4969,6 +5251,84 @@ esac`,
             expect(fired()).toBe(true);
             expect(existsSync(at(name))).toBe(true);
             expect(existsSync(at(log))).toBe(true);
+          },
+        );
+
+        it.each(
+          [
+            ["dist/Cache", "dist/cache.wal-wal"],
+            ["dist/Cache", "dist/Cache-wal.wal"],
+            ["dist/Cache", "dist/Cache.wal.wal.wal"],
+            ["vendor/Cache", "vendor/Cache.wal-shm"],
+            ["node_modules/pkg/Cache", "node_modules/pkg/Cache.wal-shm"],
+            ["x.tsbuildinfo", "x.tsbuildinfo.wal-journal"],
+            ["dist/ı", "dist/I.wal"],
+          ].flatMap(([file, log]) =>
+            // vendor/ 需要房主确认，自动清理不碰。
+            (["managed", "manual", "automatic"] as const)
+              .filter((kind) => kind !== "automatic" || !file!.startsWith("vendor/"))
+              .map((kind) => [file!, log!, kind] as const),
+          ),
+        )("keeps %s when %s appears during %s cleanup (#5586)", async (name, log, kind) => {
+          const { directory, record, at, put, review, remove } = await reviewing(
+            kind === "automatic" ? "managed" : kind,
+            "node_modules/",
+            "*.tsbuildinfo*",
+            "dist/",
+            "vendor/",
+          );
+          put(name, "original");
+          put(path.join(path.dirname(name), "000-long-name.tsbuildinfo"));
+          expect(await review()).toEqual([]);
+          const fired = whenDeleting(() => put(log, "new"));
+          if (kind === "automatic") {
+            manager.setAutoCleanup("general", true);
+            await manager.scan();
+          } else await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          expect(fired()).toBe(true);
+          expect(existsSync(directory)).toBe(true);
+          expect(await branchExists(record?.branch ?? "fix/by-hand")).toBe(true);
+          expect(readFileSync(at(name), "utf8")).toBe("original");
+          expect(readFileSync(at(log), "utf8")).toBe("new");
+          expect(await review()).toEqual([name, log].sort());
+        });
+
+        it.each(kinds)(
+          "rechecks remaining database members after each unlink (#5586, %s)",
+          async (kind) => {
+            const { at, put, review, remove } = await reviewing(kind, "dist/");
+            put("dist/Cache");
+            put("dist/Cache.wal");
+            expect(await review()).toEqual(["dist/Cache", "dist/Cache.wal"]);
+            const fired = whenDeleting(() => put("dist/Cache.wal-shm"));
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            expect(fired()).toBe(true);
+            expect(existsSync(at("dist/Cache.wal"))).toBe(true);
+            expect(existsSync(at("dist/Cache.wal-shm"))).toBe(true);
+          },
+        );
+
+        it.each(kinds)(
+          "keeps a file if a log arrives just after listing the folder (#5586, %s)",
+          async (kind) => {
+            const { at, put, review, remove } = await reviewing(kind, "dist/");
+            put("dist/Cache");
+            expect(await review()).toEqual([]);
+            const { lstatSync: stat } = userFs;
+            let reads = 0;
+            rightBeforeDeleting(() => {
+              vi.spyOn(userFs, "lstatSync").mockImplementation(((file: string, options: object) => {
+                const info = stat(file, options);
+                // 第一次认文件，第二次是已列完目录、即将动手时的复查。
+                if (path.basename(String(file)) === "Cache" && ++reads === 2)
+                  put("dist/cache-wal.WAL");
+                return info;
+              }) as typeof stat);
+            });
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            expect(reads).toBeGreaterThanOrEqual(2);
+            expect(existsSync(at("dist/Cache"))).toBe(true);
+            expect(existsSync(at("dist/cache-wal.WAL"))).toBe(true);
           },
         );
 
