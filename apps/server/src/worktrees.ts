@@ -947,6 +947,15 @@ export function missingKey(directory: string, files: string[]): string {
 
 /** 动手以后停下来了，但 git 还没开始删目录：最多少了几个忽略文件，目录和分支都留着，照常能用 */
 class RemovalInterrupted extends HiveError {}
+/** git 删到一半停下了。missing 是紧接着看到缺了哪些文件，没看成就没有 */
+class RemovalHalfway extends Error {
+  constructor(
+    readonly reason: unknown,
+    readonly missing?: string,
+  ) {
+    super(String(reason));
+  }
+}
 
 function removalInterrupted(directory: string) {
   return new RemovalInterrupted(
@@ -3285,6 +3294,8 @@ export class WorktreeManager {
         const late = left.entries.find((entry) => /^[?!] /.test(entry) && !kept.includes(entry));
         throw new UnexpectedFile(late?.slice(2) ?? "");
       },
+      /** 现在缺了哪些已跟踪的文件 */
+      missingNow: async () => (await look()).key,
     };
   }
 
@@ -3294,7 +3305,8 @@ export class WorktreeManager {
    *
    * 逐个删可能要好几秒，这期间目录可能又被用上。所以删完再核对一次能不能清：ready 先做要等的检查，
    * 再返回最后同步比一遍的那一步，不能清了要自己抛错；紧接着调用 started，然后就让 git 动手。
-   * git 动手之前停下的都抛 RemovalInterrupted 或 HiveError，这时目录和分支都还在
+   * git 动手之前停下的都抛 RemovalInterrupted 或 HiveError，这时目录和分支都还在。之后停下的，一个文件都没少时
+   * 也抛 RemovalInterrupted，少了抛 RemovalHalfway
    */
   private async removeCheckout(
     repo: string,
@@ -3331,11 +3343,15 @@ export class WorktreeManager {
       untouched = result.code === 128;
       gitOutput(result);
     } catch (error) {
-      // 没起来的、刚起来就被结束的，也一个文件都没动。不分清楚的话，房主以后自己删的文件会被当成清理留下的
-      untouched ||=
-        neverStarted.has(error as object) ||
-        (await changes.cleared(() => Promise.resolve(true)).catch(() => false));
-      if (!untouched) throw error;
+      // 没起来的、刚起来就被结束的，也一个文件都没动。不分清楚的话，房主以后自己删的文件会被当成清理留下的。
+      // 只看这一次：再看一遍的话，中间房主删掉的就混进来了
+      untouched ||= neverStarted.has(error as object);
+      if (!untouched) {
+        const missing = await changes.missingNow().catch(() => {
+          throw new RemovalHalfway(error);
+        });
+        if (missing) throw new RemovalHalfway(error, missing);
+      }
       const reason = error instanceof HiveError && error.text;
       throw new RemovalInterrupted(
         "WORKTREE_GIT_FAILED",
@@ -3670,8 +3686,11 @@ export class WorktreeManager {
     input: {
       path: string;
       deleteBranch?: boolean;
-      /** 房主自己在面板上点的。只有这样才能把之前「保留分支」的选择改过来，Agent 没写要不要留时不算 */
-      byOwner?: boolean;
+      /**
+       * 房主在面板上确认连分支一起删时，看到的是哪一次「保留分支」的选择（ManagedWorktree.keepBranch）。
+       * 对得上才能改过来：不带的、确认框打开以后又有人选过保留的，都照旧保留
+       */
+      keepBranch?: string | undefined;
       expectedCommit?: string;
       legacyCheckout?: string | undefined;
       expected?: Pick<ManagedWorktree, "id" | "roomId" | "branch">;
@@ -3701,9 +3720,10 @@ export class WorktreeManager {
       )
         throw unsafe();
       return this.writing(record.id, async () => {
-        // 说过要留着分支就先记下：这次没清成、登记又恢复成没清理过的样子，之后的自动清理也得照办
-        if (input.deleteBranch === false && !input.resume && !record.keepBranch) {
-          record.keepBranch = true;
+        // 说过要留着分支就先记下：这次没清成、登记又恢复成没清理过的样子，之后的自动清理也得照办。
+        // 每次都换新的编号，之前打开的确认框就改不了它
+        if (input.deleteBranch === false && !input.resume) {
+          record.keepBranch = randomUUID();
           this.save(record);
         }
         const checkout = pinCheckout(record.path);
@@ -3751,12 +3771,9 @@ export class WorktreeManager {
         const tip = await commit(record.repo, `refs/heads/${record.branch}`);
         if (status.headCommit !== tip || (input.expectedCommit && tip !== input.expectedCommit))
           throw unsafe();
-        if (input.deleteBranch && input.byOwner && record.keepBranch) {
-          if (!this.stillRegistered(record)) throw unsafe();
-          delete record.keepBranch;
-          this.save(record);
-        }
-        const deleteBranch = input.deleteBranch !== false && !record.keepBranch;
+        const deleteBranch =
+          input.deleteBranch !== false &&
+          (!record.keepBranch || input.keepBranch === record.keepBranch);
         const pending = record.checkoutMarked ? interruptedRemoval(record, tip) : undefined;
         if (
           input.resume
@@ -3846,8 +3863,8 @@ export class WorktreeManager {
             };
           };
           // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
-          // 上次删到一半的，缺的文件到这里都已经补齐，再停下就和没清理过一样
-          const resumed = input.resume && pending ? { ...pending } : undefined;
+          // 上次删到一半的，缺的文件到这里都已经补齐，再停下就和没清理过一样。那以后又说要留着分支的，跟着改
+          const resumed = input.resume && pending ? { ...pending, deleteBranch } : undefined;
           delete resumed?.missing;
           const removal = this.beginRemoval(
             record,
@@ -4109,15 +4126,16 @@ export class WorktreeManager {
   /**
    * 登记清理的进度。先只删忽略文件，目录照常能用，停下来（包括 Server 退出）就回到 back，刚接手它的任务能开工。
    * 要让 git 删目录了（started）才记下 pendingRemoval，Server 这时退出，目录要是已经整个没了就能核销。
-   * 删到一半停下的（stopped），马上再记下缺了哪些文件：下次缺的还是那些，才能补回来接着删。没来得及记的
-   * 说不清是谁删的，不能补回来，也不能接着删。丢弃没有 pendingRemoval，删到一半的要房主重新确认
+   * 删到一半停下的（stopped），一起记下缺了哪些文件：下次缺的还是那些，才能补回来接着删。没来得及记的
+   * 说不清是谁删的，不能补回来，也不能接着删。丢弃没有 pendingRemoval，删到一半的要房主重新确认。
+   * 要连分支一起删的，之前「保留分支」的选择到 started 才作废；什么都没删成就还算数
    */
   private beginRemoval(
     record: ManagedWorktree,
     back: "ready" | "error" = record.phase === "ready" ? "ready" : "error",
     pendingRemoval?: ManagedWorktree["pendingRemoval"],
-  ): { started: () => void; stopped: (error: unknown) => Promise<never> } {
-    const { discardFailed } = record;
+  ): { started: () => void; stopped: (error: unknown) => never } {
+    const { discardFailed, keepBranch } = record;
     let begun = false;
     delete record.pendingRemoval;
     record.phase = "removing";
@@ -4129,36 +4147,27 @@ export class WorktreeManager {
         delete record.clearing;
         delete record.discardFailed;
         if (pendingRemoval) record.pendingRemoval = pendingRemoval;
+        if (pendingRemoval?.deleteBranch) delete record.keepBranch;
         this.save(record);
       },
-      stopped: async (error) => {
+      stopped: (error) => {
+        const halfway = error instanceof RemovalHalfway ? error : undefined;
         if (!begun) this.stopClearing(record.id);
         else if (this.stillRegistered(record)) {
-          const restore = () => {
+          if (error instanceof RemovalInterrupted) {
             record.phase = back;
             delete record.pendingRemoval;
-            delete record.discardFailed;
             if (discardFailed) record.discardFailed = discardFailed;
-            this.save(record);
-          };
-          if (error instanceof RemovalInterrupted) restore();
-          else {
+            if (keepBranch) record.keepBranch = keepBranch;
+          } else {
             record.phase = "error";
             if (!pendingRemoval) record.discardFailed = true;
-            this.save(record);
-            const left = await this.changes(record.path, undefined, false, false).catch(
-              () => undefined,
-            );
-            if (left && this.stillRegistered(record)) {
-              if (!left.missingKey) restore();
-              else if (pendingRemoval) {
-                record.pendingRemoval = { ...pendingRemoval, missing: left.missingKey };
-                this.save(record);
-              }
-            }
+            else if (halfway?.missing)
+              record.pendingRemoval = { ...pendingRemoval, missing: halfway.missing };
           }
+          this.save(record);
         }
-        throw error;
+        throw halfway ? halfway.reason : error;
       },
     };
   }

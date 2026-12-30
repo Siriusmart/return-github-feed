@@ -46,6 +46,8 @@ function sameCheckout(previous: WorktreeStatus | undefined, current: WorktreeSta
     previous.worktree.branch === current.worktree.branch &&
     previous.headCommit === current.headCommit &&
     previous.legacyCheckout === current.legacyCheckout &&
+    // 别的窗口或 Agent 又选过「保留分支」，这边还没看到，不能照旧连分支一起删。
+    previous.worktree.keepBranch === current.worktree.keepBranch &&
     // 丢弃失败过一次，之前打开的确认框就作废，要重新核对提交。
     previous.worktree.discardRevision === current.worktree.discardRevision
   );
@@ -172,13 +174,17 @@ export function WorktreePanel({
       for (const item of items)
         if (!item.removable)
           next.set(item.worktree.id, await api.worktreeLeftovers(roomId, item.worktree.id));
+      // 取清单时可能又刷新过，变了的要重新选
+      const current = items.filter((item) =>
+        sameCheckout(item, listed.current.get(item.worktree.id)),
+      );
       setDiscarding(undefined);
       setLeftovers(next);
       sensitive.reset();
       // 上次选过保留、没清成的，这次默认还是保留
-      if (items.some((item) => item.worktree.keepBranch)) setKeepBranch(true);
-      setSelected(items.map((item) => item.worktree.id));
-      setConfirmCleanup(true);
+      setKeepBranch(current.some((item) => item.worktree.keepBranch));
+      setSelected(current.map((item) => item.worktree.id));
+      setConfirmCleanup(current.length > 0);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -198,6 +204,7 @@ export function WorktreePanel({
           ...(!item.removable && leftovers.has(item.worktree.id)
             ? { leftovers: leftovers.get(item.worktree.id)!.leftovers.confirmation }
             : {}),
+          ...(item.worktree.keepBranch ? { keepBranch: item.worktree.keepBranch } : {}),
         })),
         deleteBranch: !keepBranch,
       });

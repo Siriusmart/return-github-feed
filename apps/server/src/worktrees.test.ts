@@ -1361,15 +1361,18 @@ describe("managed worktrees", () => {
     });
 
     /** git 已经开始删目录，删掉一个文件就被结束了（超时、Server 退出） */
+    /** git 删掉一个文件以后停下。返回还原的函数 */
     function killedHalfWay(w: ManagedWorktree) {
-      const internals = manager as unknown as {
-        removeCheckout: (...args: unknown[]) => Promise<void>;
-      };
-      return vi.spyOn(internals, "removeCheckout").mockImplementation(async (...args) => {
-        (args[5] as () => void)();
-        rmSync(path.join(w.path, "first.txt"));
-        throw new Error("killed");
-      });
+      const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+      const bin = mkdtempSync(path.join(root, "bin-"));
+      const file = path.join(w.path, "first.txt");
+      writeFileSync(
+        path.join(bin, "git"),
+        `#!/bin/sh\ncase "$*" in *" worktree remove "*) rm '${file}'; echo killed >&2; exit 1; esac\nexec '${real}' "$@"\n`,
+      );
+      chmodSync(path.join(bin, "git"), 0o755);
+      vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH ?? ""}`);
+      return () => vi.unstubAllEnvs();
     }
 
     it.each([
@@ -1402,14 +1405,14 @@ describe("managed worktrees", () => {
       const original = await manager.discardPreview(repo, w.path);
       await expect(discard(original)).rejects.toMatchObject(
         killed
-          ? { message: "killed" }
+          ? { message: expect.stringContaining("killed") }
           : { code: "WORKTREE_UNSAFE", message: expect.stringContaining(file) },
       );
       spy.mockRestore();
       manager = new WorktreeManager({ database, activeInvocations: () => active });
       expect((await manager.list(repo))[0]?.discardable).toBe(false);
       if (killed) {
-        killed.mockRestore();
+        killed();
         await git(w.path, "checkout", "--", ".");
       } else {
         expect(readFileSync(file, "utf8")).toBe("keep");
@@ -2383,10 +2386,10 @@ describe("managed worktrees", () => {
       await expect(manager.remove(repo, { path: w.path, deleteBranch: false })).rejects.toThrow(
         "killed",
       );
-      killed.mockRestore();
+      killed();
       expect(manager.allRecords()[0]).toMatchObject({
         phase: "error",
-        pendingRemoval: { deleteBranch: false },
+        pendingRemoval: { deleteBranch: false, missing: expect.any(String) },
       });
       manager = new WorktreeManager({ database, activeInvocations: () => [] });
       manager.setAutoCleanup("general", false);

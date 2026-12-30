@@ -195,6 +195,32 @@ class CommitGraph {
   }
 }
 
+/** 一个文件走的一步 */
+type Way = {
+  /** 没有的话，是合并前后没变，但合进来的那边改过又撤了，或者合并时没要 */
+  step?: string;
+  /**
+   * 这一步是合并进来的，光看合并前后不知道那边的每一步是不是都带来了（来回改过、和这边的改动混到了一起），
+   * 所以那边的每一步也得一起进来
+   */
+  beside?: readonly string[];
+  /** 合进来的那边，是从合并前的样子一个提交一个提交改到合并后的。照着这几步走也行，和没分出去过一样 */
+  flat?: readonly string[];
+};
+/** 一个文件在一条线上走过的路，沿第一个父提交走 */
+type Trail = {
+  /** 每一步，包括分支自己的哪些改动，走之前和走完各是什么样。一直没变过的不知道是什么样 */
+  legs: Array<{ way: Way; steps: string[]; from: string | undefined; state: string | undefined }>;
+  /** 从自己改的第一步起，走过的各个样子 */
+  states: string[];
+  /** 不和别处的改动混在一起，也没回到过以前的样子：头尾对得上，中间就一步没少 */
+  simple: boolean;
+  /** 全是普通提交改的，目标分支上都没有 */
+  plain: boolean;
+  /** 这条线或者合进它的线上，有哪个样子出现过不止一次 */
+  repeats: boolean;
+};
+
 /** 一个文件在分支上走过的路 */
 type Course = {
   /** 分叉时的样子 */
@@ -207,10 +233,11 @@ type Course = {
   repeats: boolean;
   /**
    * 从分叉点那时的样子，一步步怎么改到最后。空的是分叉点上已经是最后的样子。分支中途合并过目标分支、两边又都改过它时
-   * 说不清，没有，那就证明不了它走完了。
-   * beside：这一步是合并进来的，它在那边来回改过，光看合并前后不知道是不是全带来了，所以那边的每一步也得一起进来
+   * 说不清，没有，那就证明不了它走完了
    */
-  route?: ReadonlyArray<{ step: string; beside?: readonly string[] }>;
+  route?: Way[];
+  /** 分支在走到分叉点那时的样子之前，自己改过它的每一步（分叉点是中途合并过来的） */
+  dropped: string[];
   /** 分支上所有提交改它的每一步，不在 route 上的也算 */
   steps: ReadonlySet<string>;
 };
@@ -234,6 +261,11 @@ type Compare = {
 /** 从哪个样子改到哪个样子 */
 const step = ({ before, after }: Omit<Change, "path">) => `${before}>${after}`;
 const isMerge = ({ parents }: Revision) => parents.length > 1;
+const MERGED = "merge ";
+/** 哪个提交改的一步。合并时改的另外记，和普通提交改的对不到一起 */
+const besideStep = (revision: Revision, change: Omit<Change, "path">) =>
+  `${isMerge(revision) ? MERGED : ""}${step(change)}`;
+const distinct = (list: string[]) => new Set(list).size === list.length;
 /** 每一步都有，重复的要有那么多次 */
 function includesAll(steps: string[] = [], needed: readonly string[] = []): boolean {
   const left = [...steps];
@@ -243,34 +275,119 @@ function includesAll(steps: string[] = [], needed: readonly string[] = []): bool
 const absent = (version: string) => /^0+ 0+$/.test(version);
 
 /**
+ * wanted 里的每个文件在一条线上怎么走的，合进来的线也一条条走到底。mine 说这个提交对这个文件的改动是不是分支自己的：
+ * 目标分支上有的提交不是，已经原样进去了；自动合出来的也不是，只是把别处的改动带过来。
+ * known 是主线从头到尾没变过的文件一直是什么样，不知道的没有。
+ */
+function trails(
+  graph: CommitGraph,
+  changes: ReadonlyMap<string, Change[]>,
+  wanted: { has(path: string): boolean },
+  mine: (revision: Revision, path: string) => boolean,
+  known: (path: string) => string | undefined,
+): ReadonlyMap<string, Trail> {
+  const sides = new Map<string, Line[]>();
+  for (const line of graph.lines)
+    if (line.into)
+      sides.set(line.into.merge.hash, [...(sides.get(line.into.merge.hash) ?? []), line]);
+
+  const follow = (line: Line): Map<string, Trail> => {
+    const result = new Map<string, Trail>();
+    for (const { hash } of line.commits)
+      for (const { path, before } of changes.get(hash) ?? [])
+        if (wanted.has(path) && !result.has(path)) result.set(path, begin(before));
+    for (const revision of line.commits) {
+      const edits = new Map<string, Change>();
+      for (const change of changes.get(revision.hash) ?? [])
+        if (wanted.has(change.path)) edits.set(change.path, change);
+      const joined = new Map<string, Trail[]>();
+      for (const side of sides.get(revision.hash) ?? [])
+        for (const [path, trail] of follow(side))
+          joined.set(path, [...(joined.get(path) ?? []), trail]);
+      for (const path of new Set([...edits.keys(), ...joined.keys()])) {
+        const trail = result.get(path) ?? begin(line === graph.main ? known(path) : undefined);
+        result.set(path, trail);
+        extend(trail, revision, path, edits.get(path), joined.get(path) ?? []);
+      }
+    }
+    for (const trail of result.values())
+      if (!distinct(trail.states)) Object.assign(trail, { simple: false, repeats: true });
+    return result;
+  };
+  const begin = (before?: string): Trail => ({
+    legs: [],
+    states: before === undefined ? [] : [before],
+    simple: true,
+    plain: true,
+    repeats: false,
+  });
+  /** 接着走一步：这个提交自己改了什么，合进来的那些线上又是怎么走的 */
+  const extend = (
+    trail: Trail,
+    revision: Revision,
+    path: string,
+    change: Change | undefined,
+    others: Trail[],
+  ) => {
+    const from = trail.states.at(-1);
+    const state = change?.after ?? from;
+    const beside = others.flatMap(({ legs }) => legs.flatMap(({ steps }) => steps));
+    const edited = change !== undefined && mine(revision, path);
+    const steps = edited ? [...beside, besideStep(revision, change)] : beside;
+    const only = others.length === 1 ? others[0]! : undefined;
+    const reaches = only?.states.at(-1) === state;
+    const follows = reaches && only!.states[0] === from;
+    // 那边一步步走过来，正好走到合并后的样子；或者总共就一步，合并时又确实改了
+    const whole =
+      !beside.length ||
+      (change ? beside.length === 1 || (only?.simple && follows) : only?.simple && reaches);
+    const way: Way = {
+      ...(change ? { step: step(change) } : {}),
+      ...(whole ? {} : { beside }),
+      ...(only?.plain && follows && beside.length > 1 ? { flat: beside } : {}),
+    };
+    const started = trail.legs.some((leg) => leg.steps.length);
+    if (way.step || way.beside) trail.legs.push({ way, steps, from, state });
+    if (!change) trail.simple &&= Boolean(whole);
+    // 自己还没改过，只是跟着目标分支走
+    else if (!started && !steps.length) trail.states = [];
+    // 自己改过以后又混进了别处的改动，或者合并时手工改的，光看样子分不出有没有撤掉
+    else trail.simple &&= Boolean(whole) && steps.length > 0 && !(edited && isMerge(revision));
+    trail.plain &&= !isMerge(revision) && steps.length > 0;
+    trail.repeats ||= others.some(({ repeats }) => repeats);
+    if (change) trail.states.push(change.after);
+  };
+  return follow(graph.main);
+}
+
+/**
  * 分支碰过的每个文件都要看，净改动里没有的也算：改了又撤回的，目标分支可能只有前一半。
- * chain 是分支上有、分叉点上没有的提交（父提交在前），graph 是它们排成的线。
+ * chain 是分支上有、分叉点上没有的提交（父提交在前），graph 是它们排成的线，mine 见 trails。
  * remade 是合并提交里和每个父提交都不一样的文件，别的提交可能没碰过它。
  * forked 是分叉点上的样子，只有目标分支后来改过的文件才有。
  */
 function courses(
   chain: Revision[],
   graph: CommitGraph,
+  mine: (revision: Revision, path: string) => boolean,
   changes: ReadonlyMap<string, Change[]>,
   net: ReadonlyMap<string, Change>,
   remade: Iterable<string>,
   forked: ReadonlyMap<string, string>,
 ): Wanted {
-  const entering = graph.entering();
-  const walked = new Map<string, Array<Change & { hash: string }>>();
+  const last = new Map<string, string>();
   for (const { hash } of graph.main.commits)
-    for (const change of changes.get(hash) ?? [])
-      walked.set(change.path, [...(walked.get(change.path) ?? []), { ...change, hash }]);
+    for (const { path, after } of changes.get(hash) ?? []) last.set(path, after);
 
   type Growing = Course & Record<"old" | "steps" | "made", Set<string>>;
   const wanted = new Map<string, Growing>();
   const want = (path: string) => {
     if (wanted.has(path)) return;
     // 净改动里没有的，最后和分叉时一样。哪边都没有改它的提交，就用不上它是什么样子
-    const same = forked.get(path) ?? walked.get(path)?.at(-1)?.after ?? "";
+    const same = forked.get(path) ?? last.get(path) ?? "";
     const { before, after } = net.get(path) ?? { before: same, after: same };
     const sets = { old: new Set<string>(), steps: new Set<string>(), made: new Set<string>() };
-    wanted.set(path, { before, after, repeats: false, ...sets });
+    wanted.set(path, { before, after, repeats: false, dropped: [], ...sets });
   };
   for (const path of [...net.keys(), ...remade]) want(path);
   for (const revision of chain)
@@ -288,28 +405,19 @@ function courses(
       course.made.add(change.after);
     }
 
-  /** 主线上的这个合并带进来的提交，各自怎么改的这个文件 */
-  const beside = (merge: string, path: string) =>
-    (entering.get(merge) ?? []).flatMap((revision) =>
-      isMerge(revision)
-        ? []
-        : (changes.get(revision.hash) ?? []).filter((change) => change.path === path).map(step),
-    );
+  // 沿第一个父提交一直没变过，净改动里也没有的话，就一直是分叉点上的样子
+  const known = (path: string) => (net.has(path) ? undefined : wanted.get(path)!.before);
+  const walked = trails(graph, changes, wanted, mine, known);
   for (const [path, course] of wanted) {
-    const moves = walked.get(path) ?? [];
-    const states = moves.length ? [moves[0]!.before, ...moves.map((change) => change.after)] : [];
-    course.repeats ||= new Set(states).size < states.length;
     course.old.add(course.before).delete(course.after);
+    const { legs, repeats } = walked.get(path) ?? { legs: [], repeats: false };
+    course.repeats ||= repeats;
+    const states = [legs.length ? legs[0]!.from : known(path), ...legs.map(({ state }) => state)];
     // 分叉点上的样子分支可能经过不止一次，按最早那次算
-    const from = states.indexOf(course.before);
-    if (from >= 0)
-      course.route = moves.slice(from).map((change) => ({
-        step: step(change),
-        ...(course.repeats && entering.has(change.hash)
-          ? { beside: beside(change.hash, path) }
-          : {}),
-      }));
-    else if (!moves.length && !net.has(path)) course.route = [];
+    const at = states.indexOf(course.before);
+    if (at < 0) continue;
+    course.route = legs.slice(at).map(({ way }) => way);
+    course.dropped = legs.slice(0, at).flatMap(({ steps }) => steps);
   }
   return wanted;
 }
@@ -346,6 +454,8 @@ class Landing {
     const paths = new Set(now);
     const versions = new Map([...wanted].map(([path, { before }]) => [path, before]));
     const progress = new Map<string, number>();
+    /** 正在走的这一步，照着合进来的那边走到第几个提交了 */
+    const within = new Map<string, number>();
     const arrived = (path: string) => (progress.get(path) ?? 0) === wanted.get(path)!.route?.length;
     let proven = false;
     let squashed = false;
@@ -364,10 +474,23 @@ class Landing {
       const brought = new Map<string, string[]>();
       for (const revision of entering.get(hash) ?? [])
         for (const [path, change] of this.edits.get(revision.hash)!.changes) {
-          if (!changes.has(path) || !wanted.get(path)?.steps.has(step(change))) continue;
-          back(path, position);
-          if (!isMerge(revision)) brought.set(path, [...(brought.get(path) ?? []), step(change)]);
+          if (!wanted.get(path)?.steps.has(step(change))) continue;
+          if (changes.has(path)) back(path, position);
+          brought.set(path, [...(brought.get(path) ?? []), besideStep(revision, change)]);
         }
+      const advance = (path: string, taken?: string) => {
+        const next = progress.get(path) ?? 0;
+        const wants = wanted.get(path)!.route?.[next];
+        if (!wants) return;
+        const inside = within.get(path) ?? 0;
+        if (wants.step === taken && includesAll(brought.get(path), wants.beside))
+          within.delete(path);
+        else if (!taken || wants.flat?.[inside] !== taken) return;
+        else if (inside + 1 < wants.flat.length) return void within.set(path, inside + 1);
+        else within.delete(path);
+        progress.set(path, next + 1);
+      };
+      for (const path of brought.keys()) if (!changes.has(path)) advance(path);
       for (const [path, { after }] of changes) {
         const course = wanted.get(path);
         if (!course) continue;
@@ -379,10 +502,7 @@ class Landing {
         if (undone || course.steps.has(taken)) back(path, position);
         if (!arrived(path)) {
           if (old) paths.delete(path);
-          const next = progress.get(path) ?? 0;
-          const wants = course.route?.[next];
-          if (wants?.step === taken && includesAll(brought.get(path), wants.beside))
-            progress.set(path, next + 1);
+          advance(path, taken);
         }
         if (after === course.after) now.add(path);
         else now.delete(path);
@@ -683,6 +803,7 @@ export class MergeHistory {
   private async landing({
     repository,
     tip,
+    own,
     history,
     graph,
     fork,
@@ -690,10 +811,11 @@ export class MergeHistory {
   }: Awaited<ReturnType<MergeHistory["scope"]>>) {
     const { repo } = repository;
     const merges = chain.filter(({ parents }) => parents.length > 1);
-    const [edits, changes, remade, net] = await Promise.all([
+    const [edits, changes, remade, manual, net] = await Promise.all([
       this.targetEdits(repository, history),
       this.changes(repo, chain),
       this.remade(repo, merges),
+      this.manualEdits(repository, merges),
       fork ? this.between(repo, fork, tip) : new Map<string, Change>(),
     ]);
     const landing = new Landing(graph, edits, {
@@ -706,17 +828,48 @@ export class MergeHistory {
     for (const { hash } of graph.main.commits)
       for (const [path, { before }] of edits.get(hash)!.changes)
         if (!forked.has(path)) forked.set(path, before);
-    const own = new CommitGraph(chain, tip);
-    const wanted = courses(chain, own, changes, net, remade, forked);
+    const lines = new CommitGraph(chain, tip);
+    const unlanded = new Set(own.map(({ hash }) => hash));
+    // 认不出合并时有没有人改过的，当成改过
+    const mine = (revision: Revision, path: string) =>
+      unlanded.has(revision.hash) &&
+      (!isMerge(revision) || (manual?.get(revision.hash)?.has(path) ?? true));
+    const wanted = courses(chain, lines, mine, changes, net, remade, forked);
+    await this.settleDropped(repository, lines, fork, wanted);
     const key = changeKey([...net.values()]);
     const whole =
       key &&
       graph.main.commits.some(({ hash }) => edits.get(hash)!.key === key) &&
       [...wanted.values()].every(({ route }) => route) &&
       !chain.some(({ hash }) => changeKey(changes.get(hash) ?? []) === key) &&
-      !(await this.settledEarly(repo, chain, own, changes, wanted));
+      !(await this.settledEarly(repo, chain, lines, changes, wanted));
     const work: Work = { wanted, net, ...(whole ? { squash: key } : {}) };
     return { landing, changes, work };
+  }
+
+  /**
+   * 分支先自己改过、后来又合并了目标分支，这时文件和目标分支上一样：那几步要么是从目标分支摘来的，要么撤掉了。
+   * 撤掉的也得进来过才算：目标分支后来可能只摘了撤掉之前的那一步。
+   */
+  private async settleDropped(
+    repository: Repository,
+    lines: CommitGraph,
+    fork: string | undefined,
+    wanted: Wanted,
+  ): Promise<void> {
+    const dropped = [...wanted].filter(([, course]) => course.dropped.length);
+    const start = lines.main.commits[0]?.parents[0];
+    if (!dropped.length || !fork) return;
+    const earlier = await this.revisions(repository.repo, fork, ...(start ? [start] : []));
+    // 太多就不找了，都当成撤掉的
+    const edits = earlier.length > HISTORY_LIMIT ? [] : await this.targetEdits(repository, earlier);
+    const had = new Set<string>();
+    for (const [, { changes }] of edits)
+      for (const [path, change] of changes) had.add(`${path}\0${step(change)}`);
+    for (const [path, { route, dropped: steps }] of dropped) {
+      const beside = steps.filter((one) => !had.has(`${path}\0${one.replace(MERGED, "")}`));
+      if (beside.length) route!.unshift({ beside });
+    }
   }
 
   /**
@@ -737,7 +890,9 @@ export class MergeHistory {
     for (const revision of chain) {
       const { hash, parents } = revision;
       const list = (changes.get(hash) ?? []).filter(({ path }) => wanted.has(path));
-      if (list.length && !isMerge(revision)) edited.push(hash);
+      // 合并多半只是把别处的样子带过来，把已经是最后样子的改走才算
+      const away = ({ path, before }: Change) => before === wanted.get(path)!.after;
+      if (isMerge(revision) ? list.some(away) : list.length) edited.push(hash);
       const [from] = parents;
       if (from === undefined) continue;
       if (!left.has(from)) {

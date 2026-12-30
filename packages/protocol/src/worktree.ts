@@ -55,8 +55,11 @@ export const managedWorktreeSchema = z.object({
   discardFailed: z.literal(true).optional(),
   /** 每次动手丢弃时换新。之前打开的确认框和在途请求随之失效，重启后也一样。 */
   discardRevision: z.string().uuid().optional(),
-  /** 清理时选过「保留分支」。那次没清成也一直算数，之后的自动和批量清理都不删这条分支，直到房主自己改主意。 */
-  keepBranch: z.literal(true).optional(),
+  /**
+   * 清理时选过「保留分支」。那次没清成也一直算数，之后的自动和批量清理都不删这条分支，直到房主自己改主意。
+   * 每次选都换新：之前打开的确认框没见过这一次，不能把它改掉。
+   */
+  keepBranch: z.string().uuid().optional(),
   /** 仅在通过全部检查、即将让 git 删目录时记录。仅凭 error 或 removing 无法区分创建失败、丢弃和清理中断。 */
   pendingRemoval: z
     .object({
@@ -209,6 +212,8 @@ export const cleanupWorktreesRequestSchema = z.object({
         headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
         legacyCheckout: legacyCheckoutSchema,
         leftovers: confirmationSchema.optional(),
+        /** 确认时看到的 ManagedWorktree.keepBranch。连分支一起删时要带，对不上就照旧保留分支；旧页面不带 */
+        keepBranch: z.string().uuid().optional(),
       }),
     )
     .min(1)

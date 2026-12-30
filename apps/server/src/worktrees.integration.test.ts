@@ -1825,13 +1825,16 @@ describe("worktree MCP permissions and bindings", () => {
     const review = await app.inject({ url: `${base}/items/${worktree.id}/leftovers`, headers });
     expect(review.json()).toMatchObject({ leftovers: { files: 1, items: [{ path: "dev.log" }] } });
     const item = { id: worktree.id, headCommit: review.json().headCommit };
-    expect((await post("/cleanup", { items: [item] })).json().results).toMatchObject([
-      { removed: false },
-    ]);
+    const refused = await post("/cleanup", { items: [item], deleteBranch: false });
+    expect(refused.json().results).toMatchObject([{ removed: false }]);
+    // 没清成，但「保留分支」记下了。看到了这次选择再确认连分支一起删，才算改主意
+    const { keepBranch } = (await app.inject({ url: `${base}?fresh=1`, headers })).json()
+      .worktrees[0].worktree;
+    expect(keepBranch).toEqual(expect.any(String));
     expect(
       (
         await post("/cleanup", {
-          items: [{ ...item, leftovers: review.json().leftovers.confirmation }],
+          items: [{ ...item, leftovers: review.json().leftovers.confirmation, keepBranch }],
         })
       ).json().results,
     ).toMatchObject([{ removed: true, branchDeleted: true }]);

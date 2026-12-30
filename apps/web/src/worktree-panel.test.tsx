@@ -7,6 +7,7 @@ import type {
   ManualWorktreePreview,
   WorktreeDiscardPreview,
   WorktreeLeftovers,
+  WorktreeLeftoversPreview,
   WorktreeStatus,
 } from "@superhive/protocol";
 import { WorktreePanel } from "./worktree-panel";
@@ -959,7 +960,8 @@ describe("WorktreePanel", () => {
     async (kept) => {
       const client = api();
       const item = row("merged", true);
-      if (kept) item.worktree.keepBranch = true;
+      const choice = "11111111-1111-4111-8111-111111111111";
+      if (kept) item.worktree.keepBranch = choice;
       client.worktrees.mockResolvedValue({
         worktrees: [item],
         autoCleanup: false,
@@ -973,13 +975,83 @@ describe("WorktreePanel", () => {
       if (kept) fireEvent.click(keep);
       fireEvent.click(screen.getByText("确认清理"));
       await waitFor(() =>
-        expect(client.cleanupWorktrees).toHaveBeenCalledWith(
-          "general",
-          expect.objectContaining({ deleteBranch: true }),
-        ),
+        expect(client.cleanupWorktrees).toHaveBeenCalledWith("general", {
+          items: [
+            {
+              id: "merged",
+              headCommit: item.headCommit,
+              ...(kept ? { keepBranch: choice } : {}),
+            },
+          ],
+          deleteBranch: true,
+        }),
       );
     },
   );
+
+  it.each(["while the confirmation is open", "while the list of files is loading"])(
+    "asks again when somebody else decided to keep the branch %s",
+    async (when) => {
+      const client = api();
+      const loading = when.includes("loading");
+      const listed: WorktreeStatus = loading
+        ? { ...row("merged", true), removable: false, ignored: true, clearable: true }
+        : row("merged", true);
+      const inventory = { worktrees: [listed], autoCleanup: false, cleanupBatch: null };
+      client.worktrees.mockResolvedValue(inventory);
+      let answer: ((files: WorktreeLeftoversPreview) => void) | undefined;
+      if (loading)
+        client.worktreeLeftovers.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+      render(<WorktreePanel roomId="general" api={client} onClose={vi.fn()} />);
+      const checkbox = await screen.findByLabelText("选择目录 feat/merged");
+      fireEvent.click(checkbox);
+      fireEvent.click(screen.getByText("清理选中（1）"));
+      if (!loading)
+        expect((await screen.findByLabelText<HTMLInputElement>("保留分支")).checked).toBe(false);
+      const keepBranch = "22222222-2222-4222-8222-222222222222";
+      client.worktrees.mockResolvedValue({
+        ...inventory,
+        worktrees: [{ ...listed, worktree: { ...listed.worktree, keepBranch } }],
+      });
+      // 页面重新可见时会自己刷新一次
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() => expect(checkbox).toHaveProperty("checked", false));
+      if (loading) {
+        await act(async () => answer!({ headCommit: "b".repeat(40), leftovers: leftovers() }));
+        expect(screen.queryByText("确认清理")).toBeNull();
+      } else fireEvent.click(screen.getByText("确认清理"));
+      expect(checkbox).toHaveProperty("checked", false);
+      expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+      // 重新选的时候，默认就是保留
+      if (!loading) fireEvent.click(screen.getByText("取消"));
+      fireEvent.click(checkbox);
+      fireEvent.click(screen.getByText("清理选中（1）"));
+      expect((await screen.findByLabelText<HTMLInputElement>("保留分支")).checked).toBe(true);
+    },
+  );
+
+  it("does not carry the choice to keep a branch over to another worktree", async () => {
+    const client = api();
+    const kept = row("kept", true);
+    kept.worktree.keepBranch = "33333333-3333-4333-8333-333333333333";
+    client.worktrees.mockResolvedValue({
+      worktrees: [kept, row("other", true)],
+      autoCleanup: false,
+      cleanupBatch: null,
+    });
+    render(<WorktreePanel roomId="general" api={client} onClose={vi.fn()} />);
+    for (const [id, keep] of [
+      ["kept", true],
+      ["other", false],
+    ] as const) {
+      const checkbox = await screen.findByLabelText(`选择目录 feat/${id}`);
+      fireEvent.click(checkbox);
+      fireEvent.click(screen.getByText("清理选中（1）"));
+      expect((await screen.findByLabelText<HTMLInputElement>("保留分支")).checked).toBe(keep);
+      fireEvent.click(screen.getByText("取消"));
+      fireEvent.click(checkbox);
+    }
+  });
 
   it("requires a new selection after a legacy checkout is rebuilt at the same commit", async () => {
     const client = api();

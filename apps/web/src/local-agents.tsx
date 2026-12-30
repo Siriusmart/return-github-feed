@@ -128,7 +128,13 @@ export type RemoteJoinRequest = {
 };
 
 type WorktreeCleanupInput = {
-  items: Array<{ id: string; headCommit: string; legacyCheckout?: string; leftovers?: string }>;
+  items: Array<{
+    id: string;
+    headCommit: string;
+    legacyCheckout?: string;
+    leftovers?: string;
+    keepBranch?: string;
+  }>;
   deleteBranch: boolean;
 };
 

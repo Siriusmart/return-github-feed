@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -145,14 +145,37 @@ const DATABASE_MARKS = [
 /** 数据库按页存，大小总是这个数的整数倍。别的文件碰巧也是的不多，不用个个打开看 */
 const DATABASE_PAGE = 512;
 
-/** 源码和文本。依赖里绝大多数是它们，逐个去看太慢，也没有数据库会叫这种名字 */
-const TEXT_FILE = /\.(?:[cm]?[jt]sx?|map|json|css|scss|less|html?|mdx?|svg|ya?ml|flow)$/i;
+/** 大小像不像数据库 */
+const pagedSize = (info: Stats | BigIntStats) =>
+  info.isFile() && Number(info.size) > 0 && Number(info.size) % DATABASE_PAGE === 0;
 
-/** 按内容认 SQLite、DuckDB：可以叫任何名字，正常关掉以后旁边也没有别的文件了。读不了的说不清，也算 */
+/** 哪些文件的大小像数据库。依赖里动辄十几万个文件，所以几个一起看。看不了的也算上，留给 isDatabase 去说清楚 */
+async function databaseSized(checkout: string, names: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  let next = 0;
+  const work = async () => {
+    while (next < names.length) {
+      const relative = names[next++]!;
+      const sized = await new Promise<boolean>((resolve) =>
+        // 回调的比 promises 的快一倍，文件多的时候差得出来
+        userFs.lstat(path.join(checkout, relative), (error, info) =>
+          resolve(error ? !gone(error) : pagedSize(info)),
+        ),
+      );
+      if (sized) found.add(relative);
+    }
+  };
+  await Promise.all(Array.from({ length: STAT_CONCURRENCY }, work));
+  return found;
+}
+
+/**
+ * 按内容认 SQLite、DuckDB：可以叫任何名字，扩展名是 .js、.json 的也有，正常关掉以后旁边也没有别的文件了。
+ * 读不了的说不清，也算
+ */
 function isDatabase(file: string, known?: BigIntStats): boolean {
-  if (TEXT_FILE.test(file)) return false;
   const info = known ?? lstatSync(file);
-  if (!info?.isFile() || !info.size || Number(info.size) % DATABASE_PAGE) return false;
+  if (!info || !pagedSize(info)) return false;
   let opened: number | undefined;
   try {
     opened = userFs.openSync(file, "r");
@@ -204,6 +227,7 @@ async function keptInMain(checkout: string, main: Main, relative: string): Promi
 /** 依赖和构建产物里，删了找不回来的文件。同一个数据库的几个文件，有一个是就都是 */
 async function precious(checkout: string, names: string[], main: Main): Promise<string[]> {
   const found: string[] = [];
+  const sized = await databaseSized(checkout, names);
   let until = performance.now() + SLICE_MS;
   for (const group of byDatabase(names).values())
     for (const relative of group) {
@@ -211,8 +235,8 @@ async function precious(checkout: string, names: string[], main: Main): Promise<
         await setImmediate(undefined);
         until = performance.now() + SLICE_MS;
       }
-      const file = path.join(checkout, relative);
-      if (regenerable(relative) && !isDatabase(file)) continue;
+      const database = sized.has(relative) && isDatabase(path.join(checkout, relative));
+      if (regenerable(relative) && !database) continue;
       if (inDependencies(relative) && (await keptInMain(checkout, main, relative))) continue;
       found.push(...group);
       break;
@@ -246,17 +270,17 @@ async function preciousInside(checkout: string, entries: string[], main: Main) {
             }),
         })),
       );
+      const files: string[] = [];
       for (const { relative, children } of listed) {
         scanned += children.length;
         if (isRepository(children.map((child) => child.name))) {
           inside.push(`${relative}/`);
           continue;
         }
-        const files: string[] = [];
         for (const child of children)
           (child.isDirectory() ? pending : files).push(`${relative}/${child.name}`);
-        inside.push(...(await precious(checkout, files, main)));
       }
+      inside.push(...(await precious(checkout, files, main)));
     }
     found.push(...(pending.length ? [entry] : inside));
   }
@@ -406,7 +430,7 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
     if (isRepository(await userFsPromises.readdir(path.join(checkout, relative))))
       return { ok: false, reason: "repository", path: relative };
   const items: WorktreeLeftovers["items"] = [];
-  const sensitive: string[] = [];
+  const local = new Set<string>();
   const directories: string[] = [];
   const reviewed = new Map<string, string>();
   let scanned = 0;
@@ -439,14 +463,19 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
         reviewed.set(relative, stampOf(info));
         item.files++;
         item.bytes += Number(info.size);
-        if (isLocalOnly(relative)) sensitive.push(relative);
+        // 数据库多半不叫 .db：只看名字的话，房主不会知道里面有一份
+        if (isLocalOnly(relative) || isDatabase(path.join(checkout, relative), info))
+          local.add(relative);
       }
     }
     files += item.files;
     bytes += item.bytes;
     items.push(item);
   }
-  sensitive.sort();
+  // 数据库和它旁边的文件是一份，有一个要确认就都列出来
+  for (const base of new Set(Array.from(local, databaseName)))
+    for (const file of databaseFiles(base)) if (reviewed.has(file)) local.add(file);
+  const sensitive = [...local].sort();
   return {
     ok: true,
     leftovers: {
