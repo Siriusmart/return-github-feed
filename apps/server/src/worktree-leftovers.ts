@@ -60,14 +60,19 @@ export function blockingIgnored(entries: string[]): string[] {
   );
 }
 
+/** 按名字就看得出是数据库的 */
+const DATABASE_NAMES = [
+  /\.(db3?|s3db|sqlite[23]?|duckdb)(\.wal)?$/i,
+  // 数据库刚写进去的内容先放在旁边这几个文件里，数据库自己叫什么、变没变都看不出来
+  /-(wal|shm|journal)$/i,
+];
+
 /** 密钥之外，删了同样找不回来的：各种 .local 配置、环境变量文件和本地数据库 */
 const LOCAL_ONLY = [
   /\.local(\.[^.]+)?$/i,
   /^local\.(properties|settings\.json|ya?ml|toml)$/i,
   /^\.(envrc|dev\.vars)(\..+)?$/i,
-  /\.(db3?|s3db|sqlite[23]?|duckdb)(\.wal)?$/i,
-  // 数据库刚写进去的内容先放在旁边这几个文件里，数据库自己叫什么、变没变都看不出来
-  /-(wal|shm|journal)$/i,
+  ...DATABASE_NAMES,
 ];
 
 export function isLocalOnly(relative: string): boolean {
@@ -316,32 +321,65 @@ async function databasesAmong(
 /** 主工作区在哪。很少用得上，用到才去问 git */
 export type Main = () => Promise<string>;
 
-/**
- * 主工作区同一个位置有一模一样的一份：依赖包自带的文件，删了也还有。那一份得实实在在放在主工作区里：
- * 中间隔着软链的，可能指回来就是要删的这一份。哪边旁边有数据库的日志都不行：新内容先写在日志里，主文件一样，
- * 里面的数据也可能不一样
- */
-async function keptInMain(checkout: string, main: Main, relative: string): Promise<boolean> {
+/** 打开 file 读出来。读的不是 info 说的那一个就返回 undefined：所在的文件夹可能刚被换掉，过一会儿又换回来 */
+async function readExactly(file: string, info: BigIntStats): Promise<Buffer | undefined> {
+  const opened = await userFsPromises.open(file, "r");
   try {
-    const [root, removed] = await Promise.all([
-      userFsPromises.realpath(await main()),
+    if (!isSame(stampOf(info), await opened.stat({ bigint: true }))) return undefined;
+    return await opened.readFile();
+  } finally {
+    await opened.close();
+  }
+}
+
+/**
+ * 依赖包自带的本地配置，主工作区同一个位置有一模一样的一份，删了也还有。那一份得实实在在放在主工作区里：
+ * 中间隔着软链的，可能指回来就是要删的这一份。比的时候哪一层文件夹被换掉过也不算，哪怕已经换了回来：
+ * 挪走再挪回来，它或者上一层的 ctime 一定会变。seen 是要删的这一份当时的样子。
+ *
+ * 数据库从来不算：内容可能还在日志里，日志可能跟着另一个名字走，也可能下一刻才写，主文件一样不等于里面的数据一样
+ */
+async function keptInMain(
+  checkout: string,
+  main: Main,
+  relative: string,
+  seen?: string,
+): Promise<boolean> {
+  if (!inDependencies(relative) || DATABASE_NAMES.some((pattern) => pattern.test(relative)))
+    return false;
+  try {
+    const [removed, root] = await Promise.all([
       userFsPromises.realpath(checkout),
+      userFsPromises.realpath(await main()),
     ]);
-    const copy = path.join(root, relative);
-    if (
-      (await userFsPromises.realpath(copy)) !== copy ||
-      (copy + path.sep).startsWith(removed + path.sep)
-    )
-      return false;
-    const files = [path.join(checkout, relative), copy];
-    const look = () =>
-      Promise.all(files.map((file) => userFsPromises.lstat(file, { bigint: true })));
-    const [own, other] = await look();
-    if (!own!.isFile() || !other!.isFile() || own!.size !== other!.size) return false;
-    if (own!.size > SAME_FILE_LIMIT) return false;
-    const [left, right] = await Promise.all(files.map((file) => userFsPromises.readFile(file)));
-    if (!left!.equals(right!)) return false;
-    // 比完内容再看：比的时候可能正好有人打开了它。也可能正好关掉，日志写回了主文件，所以最后再看一眼内容变没变
+    const files = [path.join(removed, relative), path.join(root, relative)];
+    if ((files[1]! + path.sep).startsWith(removed + path.sep)) return false;
+    // 两边从各自的根目录起，一层层往里的文件夹
+    const folders = [removed, root];
+    const parts = path.posix.dirname(relative).split("/");
+    parts.forEach((_, at) => {
+      const inner = parts.slice(0, at + 1).join("/");
+      folders.push(path.join(removed, inner), path.join(root, inner));
+    });
+    const look = async () => {
+      const real = await Promise.all(files.map((file) => userFsPromises.realpath(file)));
+      if (real.some((file, at) => file !== files[at])) return undefined;
+      return Promise.all(
+        [...files, ...folders].map((file) => userFsPromises.lstat(file, { bigint: true })),
+      );
+    };
+    const before = await look();
+    if (!before) return false;
+    const [own, other] = before as [BigIntStats, BigIntStats];
+    if (seen !== undefined && stampOf(own) !== seen) return false;
+    if (!own.isFile() || !other.isFile() || own.size !== other.size) return false;
+    if (own.size > SAME_FILE_LIMIT) return false;
+    const [left, right] = await Promise.all([
+      readExactly(files[0]!, own),
+      readExactly(files[1]!, other),
+    ]);
+    if (!left || !right?.equals(left) || isDatabaseHead(left)) return false;
+    // 旁边有日志的是数据库，不管叫什么。比完内容再看：比的时候可能正好有人打开了它
     const beside = files.flatMap((file) => [...relatedFiles(file)].filter((it) => it !== file));
     const found = await Promise.all(
       beside.map((file) =>
@@ -353,13 +391,13 @@ async function keptInMain(checkout: string, main: Main, relative: string): Promi
     );
     if (found.includes(true)) return false;
     const now = await look();
-    return stampOf(now[0]!) === stampOf(own!) && stampOf(now[1]!) === stampOf(other!);
+    return now !== undefined && now.every((info, at) => stampOf(info) === stampOf(before[at]!));
   } catch {
     return false;
   }
 }
 
-/** 依赖和构建产物里，删了找不回来的文件。同一个数据库的几个文件，有一个是就都是 */
+/** 依赖和构建产物里，删了找不回来的文件。同一个数据库的几个文件一起算；旁边有这几个文件的，不管叫什么都是数据库 */
 async function precious(
   checkout: string,
   names: string[],
@@ -369,17 +407,19 @@ async function precious(
   const found: string[] = [];
   const databases = await databasesAmong(checkout, names, { plain });
   let until = performance.now() + SLICE_MS;
-  for (const group of byDatabase(names).values())
-    for (const relative of group) {
-      if (performance.now() > until) {
-        await setImmediate(undefined);
-        until = performance.now() + SLICE_MS;
-      }
-      if (regenerable(relative) && !databases.has(relative)) continue;
-      if (inDependencies(relative) && (await keptInMain(checkout, main, relative))) continue;
-      append(found, group);
-      break;
+  for (const group of byDatabase(names).values()) {
+    if (performance.now() > until) {
+      await setImmediate(undefined);
+      until = performance.now() + SLICE_MS;
     }
+    const file = group[0]!;
+    if (
+      group.length > 1 ||
+      databases.has(file) ||
+      !(regenerable(file) || (await keptInMain(checkout, main, file)))
+    )
+      append(found, group);
+  }
   return found;
 }
 
@@ -816,6 +856,8 @@ class Remover {
   private readonly aside = new Map<string, { parent: Place; base: string }>();
   /** 房主看过的文件属于哪些数据库（普通文件就是它自己），不分大小写 */
   private readonly confirmed: ReadonlySet<string>;
+  /** 房主看过的每一份有哪几个文件，见 byDatabase */
+  private readonly together: ReadonlyMap<string, readonly string[]>;
 
   constructor(
     private readonly checkout: string,
@@ -826,6 +868,7 @@ class Remover {
     private readonly main: Main,
   ) {
     this.confirmed = new Set(Array.from(reviewed.keys(), confirmedKey));
+    this.together = byDatabase(reviewed.keys());
   }
 
   get waiting(): boolean {
@@ -859,13 +902,16 @@ class Remover {
     else yield* this.removeFile(parent, name, rule);
   }
 
-  /** 放在一边的那些：先全部认一遍，有一个变了就一个都不删；数据库正在写的话，几个文件都还在 */
+  /** 放在一边的那些：先全部认一遍，有一个变了、少了就一个都不删；数据库正在写的话，几个文件都还在 */
   *removeAside(): Work {
     const groups = [...this.aside.values()];
     const unchanged = ({ parent, base }: { parent: Place; base: string }) => {
       const files = this.group(parent, base);
       const strange = files.find((file) => !this.wasReviewed(file));
       if (strange) throw new UnexpectedFile(strange.relative);
+      const left = new Set(files.map((file) => file.relative));
+      const lost = this.together.get(join(parent, base))?.find((file) => !left.has(file));
+      if (left.size && lost) throw new UnexpectedFile(lost);
       return files;
     };
     for (const group of groups) {
@@ -956,19 +1002,20 @@ class Remover {
       this.aside.set(key, { parent, base });
       return false;
     }
-    for (const { relative } of files)
-      if (
-        rule !== "generated" ||
-        !inDependencies(relative) ||
-        !(yield keptInMain(this.checkout, this.main, relative))
-      )
-        throw new UnexpectedFile(strange.relative);
+    // 给房主看过的，变成什么样都得停：哪怕换上来的和主工作区那份一样
+    const stamp = stampOf(file.info);
+    if (
+      rule !== "generated" ||
+      this.confirmed.has(confirmedKey(file.relative)) ||
+      regenerable(file.relative) ||
+      files.length > 1 ||
+      !(yield keptInMain(this.checkout, this.main, file.relative, stamp))
+    )
+      throw new UnexpectedFile(strange.relative);
     // 等的时候可能又变了，那就不是刚才比过的那一份
     const now = this.group(parent, base);
-    const stamps = (list: Found[]) => list.map((item) => `${item.name}\0${stampOf(item.info)}`);
-    if (stamps(now).join("\n") !== stamps(files).join("\n"))
-      throw new UnexpectedFile(strange.relative);
-    for (const item of now) if (!this.unlink(parent, item)) throw new UnexpectedFile(item.relative);
+    if (now.length !== 1 || stampOf(now[0]!.info) !== stamp || !this.unlink(parent, file))
+      throw new UnexpectedFile(file.relative);
     return true;
   }
 
@@ -976,10 +1023,14 @@ class Remover {
     return this.reviewed.get(relative) === stampOf(info);
   }
 
-  /** 这个数据库现在的几个文件；普通文件就是它自己。base 见 databaseName，它自己可能不在，数据库叫的是 base.wal */
+  /**
+   * 这个数据库现在的几个文件；普通文件就是它自己。base 见 databaseName，它自己可能不在，数据库叫的是 base.wal，
+   * 或者只剩下 base.wal.wal，所以房主看过的那几个也要找
+   */
   private group(parent: Place, base: string): Found[] {
     const found: Found[] = [];
-    const names = new Set(databaseFiles(base));
+    const known = this.together.get(join(parent, base)) ?? [];
+    const names = new Set([...databaseFiles(base), ...known.map((it) => path.posix.basename(it))]);
     // 加进去的接着也会看到
     for (const name of names) {
       const file = this.look(parent, name);
@@ -1022,36 +1073,8 @@ class Remover {
     if (!now) return true;
     if (stampOf(now) !== stampOf(info)) return false;
     try {
+      // 删不掉就停下报错，不改权限再试：Windows 上的只读文件和目录联接（pnpm 用它代替软链），Node 自己就删得掉
       userFs.unlinkSync(file);
-    } catch (error) {
-      if (codeOf(error) === "ENOENT") return true;
-      if (process.platform !== "win32" || codeOf(error) !== "EPERM")
-        throw this.readable(error, parent);
-      return this.unlinkOnWindows(parent, file, info);
-    }
-    return true;
-  }
-
-  /**
-   * Windows 删不掉只读文件，要先改成可写；目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身。
-   * 刚才没删掉的工夫里可能又换成了别的，所以每动一次手之前都再看一眼
-   */
-  private unlinkOnWindows(parent: Place, file: string, info: BigIntStats): boolean {
-    const now = () => this.attempt(parent, () => lstatSync(file));
-    const same = now();
-    if (!same) return true;
-    if (stampOf(same) !== stampOf(info)) return false;
-    try {
-      if (info.isSymbolicLink()) userFs.rmdirSync(file);
-      else {
-        userFs.chmodSync(file, 0o666);
-        // 改过权限，ctime 会变，别的不会
-        const writable = now();
-        if (!writable) return true;
-        const kept = (item: BigIntStats) => [identityOf(item), item.size, item.mtimeNs].join("/");
-        if (kept(writable) !== kept(info)) return false;
-        userFs.unlinkSync(file);
-      }
     } catch (error) {
       if (codeOf(error) !== "ENOENT") throw this.readable(error, parent);
     }

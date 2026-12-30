@@ -2777,20 +2777,19 @@ describe("managed worktrees", () => {
     };
     const remembered = vi.spyOn(history, "remember");
     const computed = () => remembered.mock.calls.map(([id]) => id.split("\0").at(-1));
+    // 文件和 main 现在的不一样就是没合入，用不着翻 main 的历史
     expect((await manager.list(repo))[0]?.merged).toBe(false);
-    expect(computed().sort()).toEqual([first, second].sort());
-    remembered.mockClear();
-    // main 前进：旧提交都在缓存里，只看新来的这一个
-    const third = await commitOnMain("c.txt");
-    expect((await manager.list(repo))[0]?.merged).toBe(false);
-    expect(computed()).toEqual([third]);
-    // 新提交正好是这条分支的 squash：照样认出来
-    remembered.mockClear();
+    expect(computed()).toEqual([]);
     await git(repo, "merge", "--squash", worktree.branch);
     await git(repo, "commit", "-m", "squashed feature");
     const squash = await git(repo, "rev-parse", "HEAD");
     expect((await manager.list(repo))[0]).toMatchObject({ mergeMethod: "squash", merged: true });
-    expect(computed()).toEqual([squash]);
+    expect(computed().sort()).toEqual([first, second, squash].sort());
+    remembered.mockClear();
+    // main 前进：旧提交都在缓存里，只看新来的这一个
+    const third = await commitOnMain("c.txt");
+    expect((await manager.list(repo))[0]).toMatchObject({ mergeMethod: "squash", merged: true });
+    expect(computed()).toEqual([third]);
   });
 
   it("recognizes a squash whose diff is larger than the git output limit", async () => {
