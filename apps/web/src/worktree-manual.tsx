@@ -33,13 +33,14 @@ const errorText = (reason: unknown) => (reason instanceof Error ? reason.message
 const label = (item: Pick<ManualWorktree, "branch" | "headCommit">) =>
   item.branch ?? t("不在分支上（{0}）", { 0: item.headCommit?.slice(0, 7) ?? "?" });
 
-const blankName = (blank: string) =>
-  blank === " "
+const pathCharacterName = (character: string) =>
+  character === " "
     ? t("空格")
-    : `U+${blank.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
+    : `U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`;
 
-// 浏览器会合并控件名称里的空白，读屏时也要能区分尾空格和连续空格。
-const pathLabel = (path: string) => path.replace(/\s/g, (blank) => `[${blankName(blank)}]`);
+// 读屏名称会合并空白。字面方括号也按码点念，避免路径中的 [space] 和空格重名。
+const pathLabel = (path: string) =>
+  path.replace(/[\s[\]]/g, (character) => `[${pathCharacterName(character)}]`);
 
 /** 标记由 CSS 画出，选中复制时仍是原路径。 */
 function ManualPath({ path }: { path: string }) {
@@ -47,8 +48,8 @@ function ManualPath({ path }: { path: string }) {
     <code className="worktree-path" dir="ltr" aria-label={pathLabel(path)}>
       {path.split(/(\s)/).map((part, i) =>
         i % 2 ? (
-          <Tooltip key={i} content={blankName(part)}>
-            <span data-blank={part === " " ? "␣" : blankName(part)}>{part}</span>
+          <Tooltip key={i} content={pathCharacterName(part)}>
+            <span data-blank={part === " " ? "␣" : pathCharacterName(part)}>{part}</span>
           </Tooltip>
         ) : (
           part

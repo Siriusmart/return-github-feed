@@ -944,6 +944,82 @@ describe("managed worktrees", () => {
     expect(existsSync(worktree.path)).toBe(false);
   });
 
+  it.each([
+    ["active", true],
+    ["archived", true],
+    ["active", false],
+    ["archived", false],
+    ["agent", true],
+    ["agent", false],
+  ] as const)(
+    "preserves a workspace entry during automatic cleanup (%s, missing %s)",
+    async (owner, missing) => {
+      let agentDirectories: string[] = [];
+      manager = new WorktreeManager({
+        database,
+        activeInvocations: () => [],
+        agentDirectories: () => agentDirectories,
+      });
+      const { worktree } = await create();
+      const via = path.join(root, "via");
+      const outside = path.join(root, "outside");
+      const data = path.join(outside, "data");
+      mkdirSync(data, { recursive: true });
+      symlinkSync(path.dirname(worktree.path), via, "junction");
+      symlinkSync(outside, path.join(worktree.path, "exit"), "junction");
+      await git(worktree.path, "add", "exit");
+      await git(worktree.path, "commit", "-qm", "track workspace entry");
+      await git(repo, "merge", "--ff-only", worktree.branch);
+      const head = await git(repo, "rev-parse", worktree.branch);
+      const workspace = path.join(via, path.basename(worktree.path), "exit/data");
+      expect(realpathSync.native(workspace)).toBe(data);
+      if (owner === "agent") agentDirectories = [workspace];
+      else {
+        database.createRoom({ id: "other", workspace });
+        if (owner === "archived") database.updateRoom("other", { archived: true });
+      }
+      if (missing) rmSync(outside, { recursive: true });
+      await manager.scan();
+      expect(existsSync(path.join(worktree.path, ".git"))).toBe(true);
+      expect(await git(repo, "rev-parse", worktree.branch)).toBe(head);
+      if (missing) mkdirSync(data, { recursive: true });
+      expect(realpathSync.native(workspace)).toBe(data);
+      if (owner === "agent") agentDirectories = [data];
+      else database.updateRoom("other", { workspace: data });
+      await manager.scan();
+      expect(existsSync(worktree.path)).toBe(false);
+      expect(existsSync(data)).toBe(true);
+    },
+  );
+
+  it("rejects a registered leaf symlink hidden by .. during automatic cleanup", async () => {
+    const { worktree } = await create();
+    await change(worktree);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    const own = await git(worktree.path, "rev-parse", "--absolute-git-dir");
+    const back = path.join(own, "gitdir");
+    const original = readFileSync(back, "utf8");
+    const via = path.join(path.dirname(worktree.path), "via");
+    const other = path.join(root, "other");
+    mkdirSync(path.join(other, "inner"), { recursive: true });
+    symlinkSync(path.join(other, "inner"), via, "junction");
+    symlinkSync(worktree.path, path.join(other, path.basename(worktree.path)), "junction");
+    const registered = via + "/../" + path.basename(worktree.path);
+    expect(path.resolve(registered)).toBe(worktree.path);
+    expect(realpathSync.native(registered)).toBe(worktree.path);
+    writeFileSync(back, registered + "/.git\n");
+    await manager.scan();
+    expect(readFileSync(path.join(worktree.path, "first.txt"), "utf8")).toBe("changed\n");
+    expect(existsSync(path.join(worktree.path, ".git"))).toBe(true);
+    expect(readFileSync(back, "utf8")).toBe(registered + "/.git\n");
+    expect(await git(repo, "rev-parse", worktree.branch)).toBe(
+      await git(repo, "rev-parse", "HEAD"),
+    );
+    writeFileSync(back, original);
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(false);
+  });
+
   it("rechecks queued automatic cleanup when another room starts using the checkout", async () => {
     manager.setAutoCleanup("general", false);
     const { worktree } = await create();

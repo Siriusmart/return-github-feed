@@ -118,6 +118,29 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
     expect(remove.mock.calls.map(([, item]) => item.path)).toEqual(paths);
   });
 
+  it("keeps literal brackets distinct from whitespace markers in accessible names", async () => {
+    const paths = ["/job ", "/job[space]", "/job[空格]", "/job\t", "/job[U+0009]", "/job[U+005B]"];
+    const remove = await review(
+      paths.map((path) => preview(path)),
+      paths.map(() => ({ branchDeleted: false })),
+    );
+    for (const selector of [
+      ".worktree-entry input",
+      ".worktree-entry button",
+      ".worktree-row .worktree-path",
+      ".worktree-manual-preview .worktree-path",
+    ]) {
+      const names = [...document.querySelectorAll(selector)].map((node) =>
+        node.getAttribute("aria-label")!.trim().replace(/\s+/g, " "),
+      );
+      expect(new Set(names).size).toBe(paths.length);
+      expect(names[0]).toContain(en ? "[space]" : "[空格]");
+      expect(names[3]).toContain("[U+0009]");
+    }
+    await confirm();
+    expect(remove.mock.calls.map(([, item]) => item.path)).toEqual(paths);
+  });
+
   it.each([
     [
       topic,

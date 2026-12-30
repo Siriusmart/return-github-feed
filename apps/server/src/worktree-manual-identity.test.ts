@@ -410,6 +410,91 @@ describe("the identity of a reviewed manual worktree", () => {
       expect(await tip()).toBe(head);
     });
 
+    it.each([
+      ["room", "present", true],
+      ["room", "missing", true],
+      ["agent", "present", true],
+      ["agent", "missing", true],
+      ["room", "present", false],
+      ["agent", "missing", false],
+      ["room", "nested", false],
+      ["agent", "parent", false],
+    ] as const)(
+      "protects workspace routes through a tracked link (%s, %s, registered alias %s)",
+      async (owner, kind, registered) => {
+        const pair = path.join(root, "pair");
+        const via = path.join(root, "via");
+        const outside = path.join(root, "outside");
+        const data = path.join(outside, "data");
+        mkdirSync(pair);
+        mkdirSync(data, { recursive: true });
+        symlinkSync(pair, via, "junction");
+        const moved = path.join(pair, "work");
+        await git(repo, "worktree", "move", directory, moved);
+        directory = moved;
+        symlinkSync(outside, path.join(directory, "exit"), "junction");
+        await git(directory, "add", "exit");
+        await git(directory, "commit", "-qm", "track workspace entry");
+        const current = await tip();
+        const back = path.join(await own(), "gitdir");
+        if (registered) writeFileSync(back, path.join(via, "work", ".git") + "\n");
+        const { confirmation } = await preview();
+        let workspace = path.join(via, "work", "exit", "data");
+        if (kind === "nested" || kind === "parent") {
+          const alias = path.join(root, "alias");
+          // 经过工作树后，既可能从软链走出去，也可能直接经 .. 返回。
+          symlinkSync(
+            kind === "parent" ? via + "/work/../../outside/data" : workspace,
+            alias,
+            "dir",
+          );
+          workspace = alias;
+        }
+        expect(realpathSync.native(workspace)).toBe(data);
+        if (owner === "agent") agentDirectories = [workspace];
+        else database.createRoom({ id: "other", workspace });
+        if (kind === "missing") rmSync(outside, { recursive: true });
+        const [row] = await manager.manual(repo);
+        await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        await expect(preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(row).toMatchObject({ path: directory, removable: false, blocked: "workspace" });
+        expect(existsSync(link())).toBe(true);
+        expect(existsSync(back)).toBe(true);
+        expect(await tip()).toBe(current);
+        if (kind === "missing") mkdirSync(data, { recursive: true });
+        expect(realpathSync.native(workspace)).toBe(data);
+
+        // 直接使用同一个终点，解除对工作树入口的依赖后可以正常删除。
+        if (owner === "agent") agentDirectories = [data];
+        else database.updateRoom("other", { workspace: data });
+        expect((await manager.manual(repo))[0]?.removable).toBe(true);
+        expect(await remove((await preview()).confirmation)).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+        expect(existsSync(data)).toBe(true);
+      },
+    );
+
+    it("keeps an unrelated workspace reached via link/.. distinct from its lexical sibling", async () => {
+      const other = path.join(root, "other");
+      const via = path.join(root, "via");
+      const workspace = path.join(other, "manual");
+      mkdirSync(path.join(other, "inner"), { recursive: true });
+      mkdirSync(workspace);
+      symlinkSync(path.join(other, "inner"), via, "junction");
+      const configured = via + "/../manual";
+      expect(path.resolve(configured)).toBe(directory);
+      expect(realpathSync.native(configured)).toBe(workspace);
+      agentDirectories = [configured];
+      expect((await manager.manual(repo))[0]?.removable).toBe(true);
+      expect(await remove((await preview()).confirmation)).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      expect(realpathSync.native(configured)).toBe(workspace);
+    });
+
     it.each(["nested", "missing parent", "cycle", "unrelated"])(
       "checks manual agent directory links in the list and on confirmation (%s)",
       async (kind) => {

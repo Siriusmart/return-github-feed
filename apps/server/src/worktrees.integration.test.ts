@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -1514,6 +1515,87 @@ describe("worktree MCP permissions and bindings", () => {
         removed: true,
         branchDeleted: true,
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([
+    "absolute",
+    "relative",
+    "via/..",
+    "trailing slash",
+    "trailing dot",
+    "internal",
+    "parent",
+  ] as const)("checks the last registered directory before manual removal (%s)", async (kind) => {
+    const { app, repo, filename, git } = await start();
+    const root = path.dirname(repo);
+    const pair = path.join(root, "pair");
+    const directory = path.join(pair, "work");
+    const branch = "fix/by-hand";
+    await git(repo, ["worktree", "add", "-qb", branch, directory]);
+    if (kind === "internal") {
+      symlinkSync(pair, path.join(directory, "exit"), "junction");
+      await git(directory, ["add", "exit"]);
+      await git(directory, ["commit", "-qm", "track parent link"]);
+    }
+    const own = (await worktreeGit(directory, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+    const back = path.join(own, "gitdir");
+    const dot = path.join(directory, ".git");
+    const original = readFileSync(dot, "utf8");
+    const headers = await ownerSession(app);
+    const post = (suffix: string, payload: object) =>
+      app.inject({
+        method: "POST",
+        url: "/api/local/worktrees/general/manual" + suffix,
+        headers,
+        payload,
+      });
+    const db = new HiveDatabase(filename);
+    try {
+      const list = { workspace: repo, roomCreatedAt: db.getRoom("general")!.createdAt };
+      const { context } = (await post("", list)).json();
+      const before = await post("/preview", { path: directory, context });
+      expect(before.statusCode).toBe(200);
+      const alias = path.join(root, "alias");
+      const via = path.join(root, "via");
+      symlinkSync(directory, alias, "junction");
+      symlinkSync(pair, via, "junction");
+      const registered = {
+        absolute: alias,
+        relative: path.relative(own, alias),
+        "via/..": via + "/../alias",
+        "trailing slash": alias + "/",
+        "trailing dot": alias + "/.",
+        internal: path.join(directory, "exit", "work"),
+        parent: path.join(via, "work"),
+      }[kind];
+      writeFileSync(back, registered + "/.git\n");
+      const cached = (await post("", context)).json();
+      const current = (await post("", { ...context, fresh: true })).json();
+      const preview = await post("/preview", { path: directory, context });
+      // 如果错误地发了凭据，也要查实际删除结果，不能只断言请求失败。
+      const removal = await post("/remove", (preview.statusCode === 200 ? preview : before).json());
+      const safe = kind === "parent";
+      const tip = await worktreeGit(repo, ["branch", "--list", "--format=%(objectname)", branch]);
+      expect([path.join(directory, "test.txt"), dot, back, own].map(existsSync)).toEqual(
+        Array(4).fill(!safe),
+      );
+      expect(tip.stdout.trim()).toBe(safe ? "" : before.json().headCommit);
+      expect(current.worktrees).toMatchObject([{ path: directory, removable: safe }]);
+      expect(cached.worktrees).toMatchObject([{ path: directory, removable: safe }]);
+      expect(preview.statusCode).toBe(safe ? 200 : 409);
+      expect(removal.statusCode).toBe(safe ? 200 : 409);
+      if (safe) expect(removal.json()).toMatchObject({ removed: true, branchDeleted: true });
+      else {
+        expect(readFileSync(path.join(directory, "test.txt"), "utf8")).toBe("initial\n");
+        expect(readFileSync(dot, "utf8")).toBe(original);
+        expect(readFileSync(back, "utf8")).toBe(registered + "/.git\n");
+        expect((await worktreeGit(repo, ["worktree", "list", "--porcelain"])).stdout).toContain(
+          "branch refs/heads/" + branch,
+        );
+      }
     } finally {
       db.close();
     }
