@@ -780,6 +780,250 @@ describe("飞书新版卡片、群名片", () => {
   });
 });
 
+describe("飞书私聊入站和补读的材料归属", () => {
+  const emptyCard = JSON.stringify({ schema: "2.0", body: { elements: [{ tag: "img" }] } });
+  const image = { msg_type: "image", body: { content: '{"image_key":"img_ok"}' } };
+  const forward = { message_id: "om_fw", msg_type: "merge_forward" };
+  const child = { message_id: "om_child", upper_message_id: "om_fw", chat_id: "oc_group" };
+
+  it.each([
+    ["空图片卡", "interactive", emptyCard, []],
+    ["空代码块", "post", '{"content":[[{"tag":"code_block","text":""}]]}', []],
+    ["补读后仍为空的卡片", "interactive", "{}", ["om_empty"]],
+  ] as const)(
+    "收到%s时私聊标记为空，不借父消息的附件变成有效回答",
+    async (_, message_type, content, reads) => {
+      const { received, emit } = await started({
+        contextWanted: () => ({ parent: true, files: true }),
+      });
+      messages.set("om_p", [{ message_id: "om_p", ...image }]);
+      messages.set("om_empty", [
+        { message_id: "om_empty", msg_type: "interactive", body: { content: emptyCard } },
+      ]);
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id: "om_empty",
+          message_type,
+          content,
+          parent_id: "om_p",
+        }),
+      );
+      await vi.waitFor(() => expect(received).toHaveLength(1));
+      expect(received[0]).toMatchObject({ externalId: "om_empty", placeholderOnly: true });
+      expect(received[0]?.files).toBeUndefined();
+      expect(getCalls().map(({ url }) => url.split("/").pop())).toEqual(reads);
+    },
+  );
+
+  it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, files: true }),
+    });
+    messages.set("om_p", [{ message_id: "om_p", ...image }]);
+    const key = "@_user_1";
+    for (const [message_id, open_id] of [
+      ["om_bot", BOT],
+      ["om_user", "ou_a"],
+    ] as const) {
+      messages.set(message_id, [
+        {
+          message_id,
+          msg_type: "interactive",
+          body: { content: JSON.stringify({ elements: [[{ tag: "text", text: key }]] }) },
+          mentions: [{ key }],
+        },
+      ]);
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id,
+          message_type: "interactive",
+          content: "{}",
+          parent_id: "om_p",
+          mentions: [{ key, id: { open_id }, name: open_id === BOT ? "助手" : "小张" }],
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    expect(received[0]).toMatchObject({ unsupportedKind: "card" });
+    expect(received[0]?.files).toBeUndefined();
+    expect(received[1]).toMatchObject({
+      text: expect.stringContaining("@小张"),
+      files: [{ key: "img_ok" }],
+    });
+  });
+
+  it("异聊天转发的附言不能拆出来单独作答", async () => {
+    const { received, emit } = await started();
+    messages.set("om_fw", [
+      { ...forward, chat_id: "oc_other" },
+      { ...child, ...image },
+    ]);
+    vi.useFakeTimers();
+    try {
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id: "om_fw",
+          message_type: "merge_forward",
+          content: "{}",
+        }),
+      );
+      emit(event({ chat_type: "p2p", message_id: "om_note", ...text("A") }));
+      await vi.advanceTimersByTimeAsync(1_501);
+      expect(received).toMatchObject([
+        {
+          mergedForwardId: "om_fw",
+          externalId: "om_note",
+          unsupportedKind: "forward",
+          context: { foreignChat: true },
+        },
+      ]);
+      expect(received[0]?.files).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("私聊入站按完整提及序号判断内容，机器人本身不算回答", async () => {
+    const { received, emit } = await started();
+    const send = (message_id: string, name?: string) =>
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id,
+          ...text("@_user_1 @_user_10"),
+          mentions: [
+            { key: "@_user_1", id: { open_id: BOT }, name: "助手" },
+            { key: "@_user_10", id: { open_id: "ou_a" }, name },
+          ],
+        }),
+      );
+    send("om_empty");
+    send("om_named", "小张");
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    expect(received).toMatchObject([
+      { externalId: "om_empty", mentionsBot: true, placeholderOnly: true },
+      { externalId: "om_named", mentionsBot: true, text: "@小张" },
+    ]);
+    expect(received[1]).not.toMatchObject({ placeholderOnly: true });
+  });
+
+  it("私聊中空卡不并入转发当附言，文字和带资源键的图片仍有效", async () => {
+    const { received, emit } = await started();
+    messages.set("om_fw", [forward, { ...child, ...image }]);
+    vi.useFakeTimers();
+    try {
+      const send = (message_id: string, message_type: string, content: string) =>
+        emit(event({ chat_type: "p2p", message_id, message_type, content }));
+      send("om_fw", "merge_forward", "{}");
+      send("om_blank", "interactive", emptyCard);
+      send("om_t", "text", text("[卡片] [图片]").content);
+      send("om_i", "image", image.body.content);
+      await vi.advanceTimersByTimeAsync(1_501);
+      expect(received).toMatchObject([
+        { externalId: "om_fw", files: [{ key: "img_ok", messageId: "om_fw" }] },
+        { externalId: "om_blank", placeholderOnly: true },
+        { externalId: "om_t", text: "[卡片] [图片]" },
+        { externalId: "om_i", files: [{ key: "img_ok" }] },
+      ]);
+      for (const i of [0, 2, 3]) expect(received[i]).not.toMatchObject({ placeholderOnly: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const foreign = { ...forward, chat_id: "oc_other" };
+  const blank = { ...child, msg_type: "interactive", body: { content: emptyCard } };
+  const card = { ...foreign, msg_type: "interactive", body: { content: '{"title":"异聊天正文"}' } };
+  it.each([
+    ["空转发", "forward", [forward, blank]],
+    ["异聊天转发", "forward", [foreign, { ...child, ...image }]],
+    ["异聊天补卡", "card", [card]],
+  ] as const)("%s不能用作私聊入站材料", async (_, unsupportedKind, items) => {
+    const { received, emit } = await started();
+    messages.set("om_fw", [...items]);
+    vi.useFakeTimers();
+    try {
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id: "om_fw",
+          message_type: items[0].msg_type,
+          content: "{}",
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(1_501);
+      expect(received).toMatchObject([{ unsupported: true, unsupportedKind }]);
+      expect(received[0]?.files).toBeUndefined();
+      expect(received[0]?.text).not.toContain("异聊天正文");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { parent_id: "om_other" },
+    { root_id: "om_other" },
+    { parent_id: "om_here", root_id: "om_other" },
+  ])("补读 %j 时不带入另一私聊的附件或正文，已读到的父消息也不保留", async (ref) => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, root: true, files: true }),
+    });
+    messages.set("om_here", [{ message_id: "om_here", chat_id: "oc_1", ...image }]);
+    messages.set("om_other", [{ message_id: "om_other", chat_id: "oc_other", ...image }]);
+    emit(event({ chat_type: "p2p", message_id: "om_reply", ...ref }));
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(received[0]?.context).toEqual({ items: [], unavailable: "denied", foreignChat: true });
+    expect(received[0]?.files).toBeUndefined();
+  });
+
+  it("私聊引用转发，第二次读取外层属于另一聊天也拒绝", async () => {
+    const { received, emit } = await started({ contextWanted: () => ({ parent: true }) });
+    request.mockResolvedValueOnce({ code: 0, data: { items: [forward] } });
+    messages.set("om_fw", [foreign, { ...child, msg_type: "text", body: text("另一聊天的记录") }]);
+    emit(event({ chat_type: "p2p", message_id: "om_in", parent_id: "om_fw" }));
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(getCalls()).toHaveLength(2);
+    expect(received[0]?.context).toEqual({ items: [], unavailable: "denied", foreignChat: true });
+  });
+
+  it("私聊只核对转发最外层，跨群子记录可读，话题中过滤异聊天保留未标来源的旧消息", async () => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, thread: 2 }),
+    });
+    messages.set("om_fw", [
+      { ...forward, chat_id: "oc_1" },
+      { ...child, msg_type: "merge_forward" },
+    ]);
+    messages.set("om_child", [
+      { ...child, msg_type: "merge_forward" },
+      {
+        message_id: "om_inner",
+        upper_message_id: "om_child",
+        chat_id: "oc_group",
+        msg_type: "text",
+        body: text("群里转发的原文"),
+      },
+    ]);
+    threads.set("omt_1", [
+      { message_id: "om_other", chat_id: "oc_other", msg_type: "text", body: text("另一聊天正文") },
+      { message_id: "om_local", chat_id: "oc_1", msg_type: "text", body: text("同一聊天") },
+      { message_id: "om_old", msg_type: "text", body: text("旧消息") },
+    ]);
+    emit(event({ chat_type: "p2p", message_id: "om_in", parent_id: "om_fw", thread_id: "omt_1" }));
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(received[0]?.context?.items).toMatchObject([
+      { relation: "parent", long: true, text: expect.stringContaining("群里转发的原文") },
+      { relation: "thread", text: "同一聊天" },
+      { relation: "thread", text: "旧消息" },
+    ]);
+    expect(received[0]?.context?.unavailable).toBeUndefined();
+    expect(received[0]?.context?.omitted).toBeUndefined();
+  });
+});
+
 describe("飞书回复和话题的上下文", () => {
   it.each(["parent", "root"] as const)("私聊仅有 %s 时保留补全接口的空结果", async (key) => {
     const { received, emit } = await started({ contextWanted: () => ({ [key]: true }) });

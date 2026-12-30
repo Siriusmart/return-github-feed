@@ -48,6 +48,8 @@ export type ImInbound = {
   threadId?: string;
   /** 随消息发来的图片、文件（需要再下载） */
   files?: ImInboundFile[];
+  /** 私聊输入只有排版生成的占位，不能借用引用里的文字、附件或附言。 */
+  placeholderOnly?: boolean;
   /** 没有能交给 Agent 的内容（语音、表情包、读不出字的卡片等）；unsupportedKind 说明是哪一类 */
   unsupported?: boolean;
   /** 不支持的是哪一类：回复时说清楚，不笼统说「只支持文字」。不填就是笼统的「不支持」 */
@@ -137,6 +139,8 @@ export type ImContextItem = {
 
 export type ImContext = {
   items: ImContextItem[];
+  /** 平台明确返回了另一聊天的外层原件，整条引用失效。 */
+  foreignChat?: boolean;
   /** 话题里更早的、超出条数或字数预算没带上的条数 */
   omitted?: number;
   /** 有一部分读不到的原因：denied 没权限（飞书「获取群组中所有消息」没开通或还没批）、deleted 撤回了、failed 其它失败 */

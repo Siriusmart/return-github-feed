@@ -347,6 +347,10 @@ export const imTexts = {
     zh: "目前只支持文字、图片和文件。",
     en: "Only text, images and files are supported for now.",
   },
+  "im.inbound.noMaterial": {
+    zh: "没读到正文或附件，这条没发出。请重新发送文字、图片或文件。",
+    en: "No text or attachments could be read. Nothing was sent. Please resend the text, image or file.",
+  },
   "im.inbound.unsupportedText": {
     zh: "目前只支持文字消息。",
     en: "Only text messages are supported for now.",

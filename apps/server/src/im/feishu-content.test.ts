@@ -6,6 +6,7 @@ import {
   parseFeishuContent,
   rawCardText,
   renderForward,
+  type FeishuMention,
   type ForwardEntry,
 } from "./feishu-content.js";
 
@@ -342,6 +343,118 @@ describe("飞书消息内容归一", () => {
       itemContent({ ...item, mentions: [{ key, name: "李四" }] }, zh).placeholderOnly,
     ).toBeUndefined();
     expect(itemContent(item, zh).placeholderOnly).toBeUndefined();
+  });
+
+  const keys = Array.from({ length: 10 }, (_, i) => `@_user_${i + 1}`);
+  const keyPair = "@_user_1 @_user_10";
+  const unnamedPair = keyPair.split(" ").map((key) => ({ key }));
+  it.each([
+    ["text", { text: keyPair }],
+    ["post", { content: [[{ tag: "text", text: keyPair }]] }],
+    [
+      "post",
+      {
+        content: [
+          [
+            { tag: "at", user_id: keys[0] },
+            { tag: "at", user_id: keys[9] },
+          ],
+        ],
+      },
+    ],
+    ["interactive", { elements: [[{ tag: "text", text: keyPair }]] }],
+    ["interactive", { elements: [{ tag: "markdown", content: keyPair }] }],
+  ] as const)("提及序号按完整编号匹配，姓名和材料不受表顺序影响：%s %j", (msg_type, body) => {
+    const item = { msg_type, body: { content: JSON.stringify(body) } };
+    const first = { key: "@_user_1" };
+    const tenth = { key: "@_user_10" };
+    for (const mentions of [[first, tenth], [tenth, first], keys.map((key) => ({ key }))]) {
+      const empty = itemContent({ ...item, mentions }, zh);
+      expect(empty.placeholderOnly).toBe(true);
+      expect(empty.text).not.toMatch(/0|undefined/);
+    }
+    const named = itemContent({ ...item, mentions: [first, { ...tenth, name: "小张" }] }, zh);
+    expect(named.text).toContain("@小张");
+    expect(named.text).not.toContain("@0");
+    expect(named.placeholderOnly).toBeUndefined();
+  });
+
+  it.each(["post", "interactive"])("相邻文字节点拆开提及序号仍按整段判断：%s", (type) => {
+    const parse = (parts: string[]) => {
+      const row = parts.map((text) => ({ tag: "text", text }));
+      const body = type === "post" ? { content: [row] } : { elements: [row] };
+      return itemContent(
+        {
+          msg_type: type,
+          body: { content: JSON.stringify(body) },
+          mentions: unnamedPair,
+        },
+        zh,
+      );
+    };
+    const empty = parse(["@_user_1", "0", " ", "@_us", "er_1"]);
+    expect(empty.placeholderOnly).toBe(true);
+    expect(empty.text).not.toMatch(/0|_user/);
+    const literal = parse(["@_user_1", " ", "0"]);
+    expect(literal.placeholderOnly).toBeUndefined();
+    expect(literal.text).toContain(" 0");
+  });
+
+  it("空链接保留非空文字，独立提及节点后输入的零仍是正文", () => {
+    const parse = (row: unknown[]) =>
+      parseFeishuContent("post", JSON.stringify({ content: [row] }), {
+        ...zh,
+        mentions: unnamedPair,
+      });
+    const link = parse([{ tag: "a", href: "", text: "小张" }]);
+    expect(link.text).toBe("小张");
+    expect(link.placeholderOnly).toBeUndefined();
+    const literal = parse([
+      { tag: "at", user_id: keys[0] },
+      { tag: "text", text: "0" },
+    ]);
+    expect(literal.text).toBe("@0");
+    expect(literal.placeholderOnly).toBeUndefined();
+  });
+
+  it("提及序号只替换一次，保留未登记的完整序号、名字里的序号和用户键入的零", () => {
+    const parse = (text: string, mentions: FeishuMention[]) =>
+      parseFeishuContent("text", JSON.stringify({ text }), { ...zh, mentions });
+    const first = { key: "@_user_1", name: "@_user_10" };
+    expect(parse(keyPair, [first]).text).toBe("@@_user_10 @_user_10");
+    expect(parse(keyPair, [first, { key: "@_user_10", name: "李四" }]).text).toBe(
+      "@@_user_10 @李四",
+    );
+    const mentions = [{ ...first, omit: true }, { key: "@_user_10" }];
+    expect(parse(keyPair, mentions).placeholderOnly).toBe(true);
+    expect(parse(`${keyPair} 0`, mentions).placeholderOnly).toBeUndefined();
+    const unnamed = keys.map((key) => ({ key }));
+    expect(parse(keys.join(" "), unnamed).placeholderOnly).toBe(true);
+    const nodes = keys.map((text) => ({ tag: "text", text }));
+    const content = JSON.stringify({ content: [nodes] });
+    const split = parseFeishuContent("post", content, { ...zh, mentions: unnamed });
+    expect(split.placeholderOnly).toBe(true);
+    expect(split.text).toBe("@".repeat(keys.length));
+  });
+
+  it.each([
+    ["post", { content: [[{ tag: "at", user_id: "@_user_1", user_name: "小张" }]] }],
+    ["interactive", { elements: [[{ tag: "at", user_id: "@_user_1", user_name: "小张" }]] }],
+  ] as const)("提及表缺姓名回退到节点人名，移除机器人时不回填：%s", (type, body) => {
+    const key = "@_user_1";
+    const content = JSON.stringify(body);
+    for (const mentions of [[], [{ key }], [{ key, name: " \u200B " }]]) {
+      const inline = itemContent({ msg_type: type, body: { content }, mentions }, zh);
+      expect(inline.placeholderOnly).toBeUndefined();
+      expect(inline.text).toContain("@小张");
+    }
+    const named = parseFeishuContent(type, content, { ...zh, mentions: [{ key, name: "李四" }] });
+    expect(named.text).toContain("@李四");
+    const bot = parseFeishuContent(type, content, {
+      ...zh,
+      mentions: [{ key, name: "bot", omit: true }],
+    });
+    expect(bot.text).not.toMatch(/小张|bot/);
   });
 
   it("卡片：简化结构抽出标题和每行的字，按钮、选择器不要；新版卡片只剩「请升级客户端」时标记要拉原始 JSON", () => {

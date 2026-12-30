@@ -1401,6 +1401,16 @@ export class ImHub {
       )
         return;
       // 记录与留言共用一次投递。两条输入都登记后再拒收，引用其中任何一条都不能补投。
+      if (message.placeholderOnly || message.context?.foreignChat)
+        return this.reply(
+          connection,
+          message.chatId,
+          this.t(
+            connection,
+            message.placeholderOnly ? "im.inbound.noMaterial" : "im.session.quote",
+          ),
+          message.externalId,
+        );
       if (
         message.unsupported &&
         message.unsupportedKind === "forward" &&

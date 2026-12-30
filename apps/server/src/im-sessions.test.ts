@@ -1483,6 +1483,92 @@ describe("飞书私聊里的房间子会话", () => {
     expect((await posted("回到固定会话")).sessionId).toBe(id);
   });
 
+  it("私聊直接发空卡和空富文本不能消耗待答题，随后仍能发 B 作答", async () => {
+    const { db, helper, ask, emit, responseTo, download } = await setup();
+    const sessionId = db.createSession("general", "甲");
+    await responseTo(emit(`/session ${sessionId}`));
+    const { card, message } = await ask(helper, "helper", sessionId, "发到哪里？");
+    const before = db.latestSeq("general");
+    for (const ref of [
+      {},
+      { replyToExternalId: card.externalId },
+      { rootExternalId: card.externalId, threadId: "topic" },
+    ]) {
+      const id = emit("[卡片] [图片]", { ...ref, placeholderOnly: true });
+      expect(db.invocationsForMessage(message.parentMessageId!)).toMatchObject([
+        { status: "waiting_human", questionMessageId: message.id },
+      ]);
+      expect((await responseTo(id)).text).toContain("没读到正文或附件");
+    }
+    // 补读带回的附件属于被引用的消息，不能让本次空输入变成有效投递。
+    await responseTo(
+      emit("```TypeScript\n\n```", {
+        placeholderOnly: true,
+        replyToExternalId: card.externalId,
+        files: [{ kind: "image", key: "from-parent", messageId: card.externalId }],
+      }),
+    );
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    emit("B");
+    expect(await helper.next((event) => event.type === "agent.mentioned")).toMatchObject({
+      message: { sessionId, replyToMessageId: message.id, answer: { selected: ["B"] } },
+    });
+  });
+
+  it("空卡不能成为后续文件的去向，输入相同字样的正文仍能正常追问", async () => {
+    const { db, join, emit, responseTo, deliverOne, download } = await setup();
+    await join("writer");
+    const sessionId = db.createSession("general", "甲");
+    await responseTo(emit(`/session ${sessionId}`));
+    await responseTo(emit("/to helper"));
+    const text = "[卡片] [图片]";
+    const before = db.latestSeq("general");
+    const empty = emit(text, { placeholderOnly: true });
+    expect(db.latestSeq("general")).toBe(before);
+    expect((await responseTo(empty)).text).toContain("没读到正文或附件");
+    const literal = emit(text);
+    await responseTo(literal);
+    await responseTo(emit("/session main"));
+    await responseTo(emit("/to writer"));
+    const files = [{ kind: "file" as const, key: "report" }];
+    const start = db.latestSeq("general");
+    await responseTo(emit("", { replyToExternalId: empty, rootExternalId: literal, files }));
+    expect(db.latestSeq("general")).toBe(start);
+    expect(download).not.toHaveBeenCalled();
+    expect(await deliverOne("", { replyToExternalId: literal, files })).toMatchObject({
+      sessionId,
+      mentions: ["helper"],
+    });
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
+  it("补读发现父消息或根消息来自另一私聊，不能沿本地提问作答或下载附件", async () => {
+    const { db, helper, ask, emit, responseTo, download } = await setup();
+    const sessionId = db.createSession("general", "甲");
+    await responseTo(emit(`/session ${sessionId}`));
+    const { card, message } = await ask(helper, "helper", sessionId, "发到哪里？");
+    const before = db.latestSeq("general");
+    for (const ref of [
+      { replyToExternalId: "om_foreign", rootExternalId: card.externalId },
+      { replyToExternalId: card.externalId, rootExternalId: "om_foreign" },
+    ]) {
+      const input = { ...ref, context: { items: [], foreignChat: true } };
+      expect((await responseTo(emit("A", input))).text).toContain("无法确定原会话");
+      const file = emit("", { ...input, files: [{ kind: "file", key: "private" }] });
+      expect((await responseTo(file)).text).toContain("无法确定原会话");
+    }
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    expect(db.invocationsForMessage(message.parentMessageId!)).toMatchObject([
+      { status: "waiting_human", questionMessageId: message.id },
+    ]);
+    emit("B");
+    expect(await helper.next((event) => event.type === "agent.mentioned")).toMatchObject({
+      message: { sessionId, replyToMessageId: message.id, answer: { selected: ["B"] } },
+    });
+  });
+
   it.each([
     { kind: "未展开的转发", text: "[转发的聊天记录，读不出来]", unavailable: true },
     { kind: "空白原文", text: "  ", unavailable: false },
