@@ -410,7 +410,8 @@ type DiscardReview = {
   unproven?: true;
 };
 
-type RemovalResult = { removed: true; branchDeleted: boolean; branchError?: string };
+type BranchResult = { branchDeleted: boolean; branchError?: string; branchErrorText?: ServerText };
+type RemovalResult = BranchResult & { removed: true };
 
 function successfulRemoval(path: string, result: RemovalResult) {
   return {
@@ -932,14 +933,20 @@ async function deleteVerifiedBranch(
   tip: string,
   targets: MergeTarget[] = [],
   verifyRepository?: (commonDir?: string) => void,
-): Promise<{ branchDeleted: boolean; branchError?: string }> {
+): Promise<BranchResult> {
   const { repo, branch } = record;
-  const busy = zhText(serverText("error.worktree.branchRetained", { branch }));
-  const retained = (text = busy) => ({ branchDeleted: false, branchError: text });
+  const busy = serverText("error.worktree.branchRetained", { branch });
+  // 只有手工目录传入 verifyRepository。保留旧版原文，另外把能翻译的提示带给手工目录面板。
+  const warning = (branchDeleted: boolean, branchError: string, text?: ServerText) => ({
+    branchDeleted,
+    branchError,
+    ...(verifyRepository && text ? { branchErrorText: text } : {}),
+  });
+  const retained = (text = busy) => warning(false, zhText(text), text);
   /** 有没有理由留着它。git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个 */
   const kept = async (commonDir: string) => {
     if (isProtected(await protectedBranches(repo, record.target), branch))
-      return retained(zhText(serverText("error.worktree.branchProtected", { branch })));
+      return retained(serverText("error.worktree.branchProtected", { branch }));
     return (await branchAmbiguous(repo, branch)) ||
       (await branchInUse(repo, branch)) ||
       (await aliased(commonDir, branch))
@@ -985,8 +992,15 @@ async function deleteVerifiedBranch(
     return { branchDeleted: true };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    if (deleted) return { branchDeleted: true, branchError: reason };
-    return retained(error instanceof TargetUnavailable ? busy : `${busy} ${reason}`);
+    const detail = error instanceof HiveError ? error.text : undefined;
+    if (deleted) return warning(true, reason, detail);
+    return error instanceof TargetUnavailable
+      ? retained()
+      : warning(
+          false,
+          `${zhText(busy)} ${reason}`,
+          serverText("error.worktree.branchDeleteFailed", { branch, reason: detail ?? reason }),
+        );
   }
 }
 
@@ -5137,7 +5151,7 @@ export class WorktreeManager {
         throw error instanceof TargetUnavailable ? changed() : error;
       });
       const { branch } = removed;
-      let result: { branchDeleted: boolean; branchError?: string } = removed.result;
+      let result: BranchResult = removed.result;
       // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过
       if (branch && !result.branchDeleted && !repositoryChanged)
         result = await deleteVerifiedBranch(

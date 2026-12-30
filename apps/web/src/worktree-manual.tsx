@@ -31,6 +31,26 @@ const errorText = (reason: unknown) => (reason instanceof Error ? reason.message
 const label = (item: Pick<ManualWorktree, "branch" | "headCommit">) =>
   item.branch ?? t("不在分支上（{0}）", { 0: item.headCommit?.slice(0, 7) ?? "?" });
 
+function branchNotice(
+  preview: ManualWorktreePreview,
+  response: Awaited<ReturnType<ManualApi["removeManualWorktree"]>>,
+) {
+  const text = response.branchErrorText;
+  // 旧网页可能只认得外层文案。嵌套原因无法翻译时，保留服务端完整原文。
+  const detail = text?.params?.reason;
+  const reason =
+    typeof detail === "object" && !serverString(detail)
+      ? response.branchError
+      : serverString(text, response.branchError);
+  // 分支删除后恢复失败也会返回警告，Git 不一定给出具体原因。
+  const branch = response.branch ?? preview.branch;
+  if (response.branchDeleted && branch && reason !== undefined)
+    return t("服务器报告已删除分支 {0}，同时发出警告。{1}", { 0: branch, 1: reason });
+  if (reason?.trim()) return reason;
+  if (response.branchDeleted === false && preview.branch && !preview.branchKept)
+    return t("未能确认分支 {0} 已删除，请核对分支状态。", { 0: preview.branch });
+}
+
 function contextChanged(reason: unknown) {
   return (
     !!reason &&
@@ -246,17 +266,22 @@ export function ManualWorktrees({
     if (!previews || stopped) return;
     const current = request.current;
     setBusy(true);
-    const problems: string[] = [];
-    const retainedBranches: string[] = [];
+    const details: string[] = [];
     let removed = 0;
     for (const preview of previews) {
       if (current !== request.current) break;
       try {
         const response = await removeManualWorktree(roomId, preview);
         removed++;
-        if (response.branchError) retainedBranches.push(response.branchError);
+        const notice = branchNotice(preview, response);
+        if (notice) details.push(t("{0}：{1}", { 0: preview.path, 1: notice }));
       } catch (reason) {
-        problems.push(errorText(reason));
+        const message = errorText(reason);
+        details.push(
+          message.startsWith(`${preview.path} `)
+            ? message
+            : t("{0}：{1}", { 0: preview.path, 1: message }),
+        );
         if (contextChanged(reason)) {
           stop("changed");
           break;
@@ -265,12 +290,11 @@ export function ManualWorktrees({
     }
     clearReview();
     setSelected([]);
-    const refreshed = current === request.current && (await reload(true));
+    if (current === request.current) await reload(true);
     setResult(
       [
         t("已删除 {0} 个目录，保留 {1} 个。", { 0: removed, 1: previews.length - removed }),
-        ...retainedBranches,
-        ...(refreshed ? problems : []),
+        ...details,
       ].join("\n"),
     );
     setBusy(false);
@@ -397,7 +421,7 @@ export function ManualWorktrees({
             <strong>{t("仓库主目录")}</strong>
             <code className="worktree-path">{previews[0].context.repo}</code>
           </div>
-          <p>{t("删除前会重新核对。看过清单之后有任何变化就不删。")}</p>
+          <p>{t("Hive 会逐个核对并删除目录。如果某个目录的情况与预览不一致，就跳过该目录。")}</p>
           {previews.map((preview) => (
             <div className="worktree-manual-preview" key={preview.path}>
               <code>{preview.path}</code>

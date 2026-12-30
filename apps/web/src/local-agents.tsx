@@ -94,6 +94,7 @@ import type {
   ManualWorktreeList,
   ManualWorktreeListRequest,
   ManualWorktreePreview,
+  WireServerText,
   WorktreeDiscardPreview,
   WorktreeLeftoversPreview,
   WorktreeStatus,
@@ -193,7 +194,12 @@ export type LocalAgentsState = {
   removeManualWorktree(
     roomId: string,
     preview: Pick<ManualWorktreePreview, "path" | "confirmation">,
-  ): Promise<{ branchDeleted: boolean; branchError?: string; branch?: string }>;
+  ): Promise<{
+    branchDeleted: boolean;
+    branchError?: string;
+    branchErrorText?: WireServerText;
+    branch?: string;
+  }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
   enabled: boolean | undefined;
   reason?: string | undefined;

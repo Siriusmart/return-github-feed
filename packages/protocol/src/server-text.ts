@@ -317,8 +317,12 @@ export const serverTexts = {
     en: "Not removed: it has uncommitted changes or files, is locked by git, or is the working directory of a room or an agent. {path}",
   },
   "error.worktree.manualChanged": {
-    zh: "没有删除：你看过清单之后，这个目录、分支或主分支有变化。请刷新后重新核对再确认。{path}",
-    en: "Nothing was removed: the directory, its branch or the main branch changed after you reviewed it. Refresh, review it again and confirm. {path}",
+    zh: "{path} 未删除。你看过清单之后，这个目录、它的分支或主分支有变化。请刷新后重新核对再确认。",
+    en: "{path} was not removed. This directory, its branch or the main branch changed after you reviewed it. Refresh the list and review this directory again before confirming.",
+  },
+  "error.worktree.branchDeleteFailed": {
+    zh: "目录已清理，Hive 未能删除分支 {branch}。{reason}",
+    en: "The directory was removed, but Hive couldn't delete branch {branch}. {reason}",
   },
   "worktree.manualRemoved": {
     zh: "{by} 删除了不是 Hive 建的工作树 {path}（分支 {branch}，最后提交 {commit}）",
