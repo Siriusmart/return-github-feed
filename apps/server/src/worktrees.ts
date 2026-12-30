@@ -28,7 +28,7 @@ import { HiveDatabase, HiveError } from "./database.js";
 import { branchName, foldName } from "./git-names.js";
 import { gitOperationName, slowOps } from "./slow-ops.js";
 import { unmatchedOnTarget } from "./worktree-content.js";
-import { hiddenChanges, watchIndex } from "./worktree-hidden.js";
+import { hiddenChanges, withIndexSnapshot } from "./worktree-hidden.js";
 import {
   append,
   assertInPlace,
@@ -312,16 +312,31 @@ export function worktreeGit(
   return recordedGit(cwd, args, input, encoding);
 }
 
+/** 仅供删除前的只读命令使用，不把登记和索引设置传给删除事务。 */
+type IndexRead = { gitDir: string; commonDir: string; indexFile: string };
+
+/** 任一检查失败也要等另一项退出，避免 Git 还没读完就清走临时索引。 */
+async function finishIndexReads<A, B>(first: Promise<A>, second: Promise<B>) {
+  const reads = [first, second] as const;
+  try {
+    return await Promise.all(reads);
+  } catch (error) {
+    await Promise.allSettled(reads);
+    throw error;
+  }
+}
+
 async function recordedGit(
   cwd: string,
   args: string[],
   input?: string,
   encoding?: GitEncoding,
+  index?: IndexRead,
 ): Promise<GitResult> {
   const started = performance.now();
   let failed = false;
   try {
-    return await spawnGit(cwd, args, input, encoding);
+    return await spawnGit(cwd, args, input, encoding, index);
   } catch (error) {
     failed = true;
     throw error;
@@ -361,9 +376,9 @@ const NO_PROMPT_ENV = {
 /** 起都没起来的那些：命令一定没跑过。没装 git、进程或文件句柄用完了都会这样 */
 const neverStarted = new WeakSet<object>();
 
-function gitProcess(cwd: string, args: string[]) {
+function gitProcess(cwd: string, args: string[], index?: IndexRead) {
   try {
-    const child = startGit(cwd, args);
+    const child = startGit(cwd, args, index);
     // 没人听这个事件的话，整个 Server 会跟着退出
     child.on("error", (error) => {
       if (child.pid === undefined) neverStarted.add(error);
@@ -375,7 +390,7 @@ function gitProcess(cwd: string, args: string[]) {
   }
 }
 
-function startGit(cwd: string, args: string[]) {
+function startGit(cwd: string, args: string[], index?: IndexRead) {
   return spawn(
     "git",
     [
@@ -386,6 +401,13 @@ function startGit(cwd: string, args: string[]) {
     {
       env: {
         ...gitEnv(),
+        ...(index && {
+          GIT_DIR: index.gitDir,
+          GIT_COMMON_DIR: index.commonDir,
+          GIT_WORK_TREE: cwd,
+          GIT_INDEX_FILE: index.indexFile,
+          GIT_OPTIONAL_LOCKS: "0",
+        }),
         ...(args.includes("fetch") ? NO_PROMPT_ENV : {}),
         // 重新合一遍时不认系统里配的合并程序，见 MergeHistory.manualEdits。别的命令照常认，换行处理要靠它
         ...(args.includes("--remerge-diff") ? { GIT_ATTR_NOSYSTEM: "1" } : {}),
@@ -404,6 +426,7 @@ function spawnGit(
   args: string[],
   input?: string,
   encoding: GitEncoding = "utf8",
+  index?: IndexRead,
 ): Promise<GitResult> {
   const deadline = lookupDeadline.getStore();
   const limitMs =
@@ -413,7 +436,7 @@ function spawnGit(
   // 这次查询已经到点：不再起新的 git
   if (deadline && limitMs <= 0) return Promise.reject(lookupTimeout(deadline.ms));
   return new Promise((resolve, reject) => {
-    const child = gitProcess(cwd, args);
+    const child = gitProcess(cwd, args, index);
     let stdout = "";
     let stderr = "";
     let bytes = 0;
@@ -2928,11 +2951,15 @@ export class WorktreeManager {
         // 旧登记无法证明升级前的身份。只将房主本次看到的实例绑定到手动请求，
         // 摘要只能核对这一次手动选择，不能代替后台清理所需的原始标记。
         if (!(await pathMissing(marker))) throw unverified();
+        // 改名后原软链还能指回同一个目录，预先建好的硬链接也能让两个指针文件
+        // 原封不动地出现在新目录。选择还要绑定两个目录的实际路径和实例。
+        const registration = pinRegistration(record.path, record.commonDir);
+        if (registration.gitDir !== own) throw unverified();
         const hash = createHash("sha256").update(
-          JSON.stringify([record.id, record.roomId, record.branch, record.path]),
+          JSON.stringify([record.id, record.roomId, record.branch, record.path, registration.key]),
         );
         for (const name of [path.join(record.path, ".git"), path.join(own, "gitdir")]) {
-          const stat = await lstat(name, { bigint: true });
+          const stat = await userFsPromises.stat(name, { bigint: true });
           if (!stat.isFile() || !stat.ino) throw unverified();
           hash.update(`/${stat.dev}/${stat.ino}/${stat.birthtimeNs}/${stat.ctimeNs}`);
         }
@@ -3248,8 +3275,8 @@ export class WorktreeManager {
     const root = pinned ?? identifyCheckout(directory);
     // 暂存删除（D.）仍然挡住清理。
     const missing = (entry: string) => entry.startsWith("1 .D N... ");
-    const listed = async (final = false) => {
-      const status = await git(directory, [
+    const listed = async (final?: typeof git) => {
+      const status = await (final ?? git)(directory, [
         // 末次检查要确认索引没有被改写，别让 status 自己刷新它。
         ...(final ? ["--no-optional-locks"] : []),
         "status",
@@ -3268,11 +3295,9 @@ export class WorktreeManager {
       // git status 一回来就看，不等别的检查：文件夹这时还没动过，刚才列的就还作数
       return { entries, lost, key: lost.length ? missingKey(directory, lost) : undefined };
     };
-    const look = async (versions?: RemainingVersions) => {
-      const [now, hidden] = await Promise.all([
-        listed(!!versions),
-        hiddenChanges(directory, git, versions),
-      ]);
+    const look = async (final?: typeof git, versions?: RemainingVersions) => {
+      const reads = [listed(final), hiddenChanges(directory, final ?? git, versions)] as const;
+      const [now, hidden] = await (final ? finishIndexReads(...reads) : Promise.all(reads));
       return { ...now, hidden };
     };
     const isIgnored = (entry: string) => entry.startsWith("! ");
@@ -3340,12 +3365,23 @@ export class WorktreeManager {
        * 忽略文件删完以后再看一遍：应该一个都不剩，别的和核对时一样。不一样就抛 UnexpectedFile。
        * 要走遍整个目录的先做，离动手最近的只留 ready 和这一次 git status
        */
-      cleared: async (gitDir: string, ready: () => Promise<() => void>) => {
+      cleared: async (
+        { gitDir, commonDir }: ReturnType<typeof pinRegistration>,
+        ready: () => Promise<() => void>,
+      ) => {
         const versions: RemainingVersions = new Map();
         const [nested] = await nestedRepositories(directory, [], versions);
         if (nested) throw new UnexpectedFile(nested);
-        const checkIndex = watchIndex(gitDir);
-        const [confirm, left] = await Promise.all([ready(), look(versions)]);
+        const {
+          value: [confirm, left],
+          checkIndex,
+        } = await withIndexSnapshot(gitDir, (indexFile) => {
+          const run: typeof git = async (cwd, args, input, encoding) =>
+            gitOutput(
+              await recordedGit(cwd, args, input, encoding, { gitDir, commonDir, indexFile }),
+            );
+          return finishIndexReads(ready(), look(run, versions));
+        });
         const kept = entries.filter((entry) => !isIgnored(entry));
         if (isDeepStrictEqual(left, { ...snapshot, entries: kept }))
           return {
@@ -3387,7 +3423,7 @@ export class WorktreeManager {
     try {
       if (!current()) throw removalInterrupted(directory);
       await changes.removeIgnored(reviewed, () => sameDepth() && registration.linked());
-      const { confirm, checkFiles } = await changes.cleared(registration.gitDir, ready);
+      const { confirm, checkFiles } = await changes.cleared(registration, ready);
       confirm();
       changes.assertInPlace();
       if (!current()) throw removalInterrupted(directory);

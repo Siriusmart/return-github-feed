@@ -1,9 +1,15 @@
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { readableName } from "./git-names.js";
 import { userFs, userFsPromises } from "./user-fs.js";
-import { type RemainingVersions, stampOf, UnexpectedFile } from "./worktree-leftovers.js";
+import {
+  type RemainingVersions,
+  matchesOpenedFile,
+  stampOf,
+  UnexpectedFile,
+} from "./worktree-leftovers.js";
 
 type RunGit = (
   cwd: string,
@@ -16,17 +22,59 @@ const STAT_CONCURRENCY = 16;
 /** 一条命令最多带多长的文件名：Windows 的命令行上限是 32K */
 const ARGUMENT_LIMIT = 8_000;
 
-/** ls-files 列完后也有人可能刚给普通文件打上标记。只核对这个工作树自己的索引。 */
-export function watchIndex(gitDir: string): () => void {
+async function copyIndex(index: string, version: string, file: string) {
+  const source = await userFsPromises.open(
+    index,
+    userFs.constants.O_RDONLY | userFs.constants.O_NONBLOCK,
+  );
+  try {
+    const opened = await source.stat({ bigint: true });
+    if (
+      !opened.isFile() ||
+      (process.platform === "win32"
+        ? !matchesOpenedFile(version, opened)
+        : stampOf(opened) !== version)
+    )
+      throw new UnexpectedFile("");
+    await userFsPromises.writeFile(file, source.createReadStream({ autoClose: false }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+  } finally {
+    await source.close();
+  }
+}
+
+/**
+ * 即使核对前后看到的 index 是同一个，运行 ls-files 时也可能碰上临时改向的软链。
+ * 从核实过的文件句柄流式复制一次，末次 status、ls-files 和 hash-object 共用这份只读快照。
+ * 真实索引仍要留到清理进度登记后同步复核，不能漏掉后来才加的标记。
+ */
+export async function withIndexSnapshot<T>(gitDir: string, read: (file: string) => Promise<T>) {
   const index = path.join(gitDir, "index");
   const version = () => {
-    const info = userFs.statSync(index, { bigint: true, throwIfNoEntry: false });
-    return info && stampOf(info);
+    const opts = { bigint: true, throwIfNoEntry: false } as const;
+    const info = userFs.statSync(index, opts);
+    // 空提交的 --no-checkout 工作树可能没有索引。真正缺失和悬空软链要分开处理。
+    if (!info && !userFs.lstatSync(index, opts)) return undefined;
+    if (!info?.isFile() || !info.ino) throw new UnexpectedFile("");
+    return stampOf(info);
   };
   const before = version();
-  return () => {
+  const checkIndex = () => {
     if (version() !== before) throw new UnexpectedFile("");
   };
+  const dir = await userFsPromises.mkdtemp(path.resolve(tmpdir(), "hive-index-"));
+  const file = path.join(dir, "index");
+  try {
+    if (before) await copyIndex(index, before, file);
+    checkIndex();
+    const value = await read(file);
+    return { value, checkIndex };
+  } finally {
+    await userFsPromises.rm(file, { force: true });
+    await userFsPromises.rmdir(dir);
+  }
 }
 
 /**

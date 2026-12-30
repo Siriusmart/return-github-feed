@@ -176,7 +176,7 @@ function isDatabase(file: string, info: BigIntStats): boolean {
   let opened: number | undefined;
   try {
     opened = userFs.openSync(file, "r");
-    if (!isSame(stampOf(info), userFs.fstatSync(opened, { bigint: true }))) return true;
+    if (!matchesOpenedFile(stampOf(info), userFs.fstatSync(opened, { bigint: true }))) return true;
     const head = Buffer.alloc(HEAD_BYTES);
     return userFs.readSync(opened, head, 0, HEAD_BYTES, 0) < HEAD_BYTES || isDatabaseHead(head);
   } catch {
@@ -196,7 +196,8 @@ const versionOf = (info: BigIntStats) =>
 /** 一个文件现在的样子 */
 export const stampOf = (info: BigIntStats) => `${info.mode}/${info.dev}${versionOf(info)}`;
 /** 打开的就是当时看到的那一个。不比 mode 和 dev：Windows 上按路径看和打开以后看，给的不一定一样 */
-const isSame = (stamp: string, opened: BigIntStats) => stamp.endsWith(versionOf(opened));
+export const matchesOpenedFile = (stamp: string, opened: BigIntStats) =>
+  stamp.endsWith(versionOf(opened));
 
 /** 加到后面。一个目录里可能有十几万个文件，写成 push(...more) 会把调用栈撑爆 */
 export function append<T>(list: T[], more: Iterable<T>): void {
@@ -294,7 +295,7 @@ async function databasesAmong(
       userFs.fstat(opened, { bigint: true }, (unknown, info) => {
         const head = Buffer.alloc(HEAD_BYTES);
         userFs.read(opened, head, 0, HEAD_BYTES, 0, (failed, size) => {
-          const same = !unknown && isSame(stamp, info);
+          const same = !unknown && matchesOpenedFile(stamp, info);
           if (!unknown && !same) unsure?.push(relative);
           if (!same || failed || size < HEAD_BYTES || isDatabaseHead(head)) found.add(relative);
           else file.plain = !fresh.has(file);
@@ -322,7 +323,7 @@ export type Main = () => Promise<string>;
 async function readExactly(file: string, info: BigIntStats): Promise<Buffer | undefined> {
   const opened = await userFsPromises.open(file, "r");
   try {
-    if (!isSame(stampOf(info), await opened.stat({ bigint: true }))) return undefined;
+    if (!matchesOpenedFile(stampOf(info), await opened.stat({ bigint: true }))) return undefined;
     return await opened.readFile();
   } finally {
     await opened.close();

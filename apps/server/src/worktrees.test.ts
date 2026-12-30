@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -1350,6 +1352,78 @@ describe("managed worktrees", () => {
         expect(existsSync(w.path)).toBe(false);
       },
     );
+
+    it
+      .skipIf(process.platform === "win32")
+      .each(
+        ["cleanup", "discard"].flatMap((action) =>
+          ["rename", "rename with NBSP", "new checkout", "new registration"].map(
+            (replacement) => [action, replacement] as const,
+          ),
+        ),
+      )("requires a new legacy selection for %s after %s (#5727)", async (action, replacement) => {
+      const { worktree: w } = await create();
+      await change(w);
+      if (action === "cleanup") await git(repo, "merge", "--ff-only", w.branch);
+      await legacyRegistration(w);
+      const own = await git(w.path, "rev-parse", "--absolute-git-dir");
+      const relay = path.join(root, "relay");
+      const prepared = path.join(root, "prepared");
+      const checkout = replacement === "new checkout";
+      const directory = checkout ? w.path : own;
+      const pointer = checkout ? ".git" : "gitdir";
+      // 先建好硬链接再选目录，让两个指针文件的身份和 ctime 始终不变。
+      if (replacement.startsWith("rename")) {
+        symlinkSync(own, relay, "dir");
+        writeFileSync(path.join(w.path, ".git"), `gitdir: ${relay}\n`);
+      } else {
+        mkdirSync(prepared);
+        linkSync(path.join(directory, pointer), path.join(prepared, pointer));
+      }
+      const first = await manager.status(w);
+      expect(first.legacyCheckout).toBeTruthy();
+      let current = own;
+      if (replacement.startsWith("rename")) {
+        current += replacement === "rename" ? "-renamed" : "\u00a0";
+        renameSync(own, current);
+        symlinkSync(current, prepared, "dir");
+        renameSync(prepared, relay);
+      } else {
+        const saved = path.join(root, "saved");
+        renameSync(directory, saved);
+        renameSync(prepared, directory);
+        for (const name of readdirSync(saved))
+          if (name !== pointer) renameSync(path.join(saved, name), path.join(directory, name));
+      }
+      const remove = async (legacyCheckout: string) => {
+        const selection = {
+          path: w.path,
+          expected: w,
+          expectedCommit: first.headCommit!,
+          legacyCheckout,
+        };
+        if (action === "cleanup") return manager.remove(repo, selection);
+        // 即使用最新的预览，也不能代替重新选择。
+        const { confirmation } = await manager.discardPreview(repo, w.path);
+        return manager.discard(repo, { ...selection, confirmation, by: "Alice" });
+      };
+      await expect(remove(first.legacyCheckout!)).rejects.toMatchObject({
+        code: "WORKTREE_UNSAFE",
+      });
+      expect(readFileSync(path.join(w.path, "first.txt"), "utf8")).toBe("changed\n");
+      expect(existsSync(path.join(w.path, ".git"))).toBe(true);
+      expect(existsSync(path.join(current, "gitdir"))).toBe(true);
+      expect(await git(repo, "rev-parse", w.branch)).toBe(first.headCommit);
+      const fresh = await manager.status(w);
+      expect(fresh.legacyCheckout).toBeTruthy();
+      expect(fresh.legacyCheckout).not.toBe(first.legacyCheckout);
+      await expect(remove(fresh.legacyCheckout!)).resolves.toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      expect(existsSync(w.path)).toBe(false);
+      expect(existsSync(current)).toBe(false);
+    });
 
     it("keeps a failed legacy cleanup manual and lets the owner retry it", async () => {
       const w = await merged();
