@@ -185,9 +185,9 @@ export const worktreeDiscardPreviewSchema = z.object({
   equivalent: z.number().int().positive().optional(),
   /** 本次预览的凭据，绑定全部将丢弃的提交（含没列出的）和当时的丢弃次数。确认时原样带回 */
   confirmation: z.string(),
-  /** 提交太多，或者有认不出来的文件名：没能逐个核对是不是已经在主分支上，commits 按全部会丢列 */
+  /** 提交太多、历史不全，或者有认不出来的文件名：没能逐个核对是不是已经在主分支上，commits 按全部会丢列 */
   unverified: z.literal(true).optional(),
-  /** 每个提交在主分支上都找得到，却证明不了最后的样子也合进去了：没有哪个提交要列，但还不能当成已合入 */
+  /** 没发现缺哪个提交，却证明不了整条分支都合进去了：没有哪个提交要列，但还不能当成已合入 */
   unproven: z.literal(true).optional(),
   /** 改动太多、或含有比不了的二进制文件时没有这一项 */
   unmatched: worktreeUnmatchedSchema.optional(),

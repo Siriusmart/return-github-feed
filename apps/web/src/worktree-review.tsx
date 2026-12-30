@@ -87,7 +87,7 @@ export function LeftoverReview({
     <div className="worktree-leftovers">
       {leftovers.sensitive.length > 0 && (
         <div className="worktree-sensitive">
-          <strong>{t("里面有本地配置、密钥或数据库，删了找不回来：")}</strong>
+          <strong>{t("请单独确认这些本地配置、密钥、数据库或日志。")}</strong>
           <ul>
             {leftovers.sensitive.map((file) => (
               <li key={file}>
@@ -105,7 +105,7 @@ export function LeftoverReview({
         </div>
       )}
       <span>
-        {t("会一起删掉 {0} 个没提交的文件，共 {1}：", {
+        {t("以下 {0} 个文件会随目录一起删除，共 {1}。", {
           0: leftovers.files,
           1: formatBytes(leftovers.bytes),
         })}
@@ -128,7 +128,7 @@ export function LeftoverReview({
 }
 
 function UnmatchedNote({ unmatched }: { unmatched: WorktreeUnmatched | undefined }) {
-  if (!unmatched) return <p>{t("改动太多，没能逐行核对，请自己确认内容已经在主分支上。")}</p>;
+  if (!unmatched) return <p>{t("没能逐行核对，请自己确认内容已经在主分支上。")}</p>;
   if (!unmatched.total)
     return (
       <p className="worktree-matched">
@@ -172,16 +172,18 @@ export function DiscardReview({
   const omitted = preview.total - equivalent - preview.commits.length;
   return (
     <>
-      <UnmatchedNote unmatched={preview.unmatched} />
+      {(!preview.unproven || !!preview.unmatched?.total) && (
+        <UnmatchedNote unmatched={preview.unmatched} />
+      )}
       {preview.unverified && (
         <p className="worktree-caution">
-          {t("没能逐个核对这些提交是不是已经在主分支上，下面按全部会丢来列。删之前请自己确认。")}
+          {t("没能逐个核对这些提交。下方列出可见历史中可能丢失的提交，删除前请先确认历史完整。")}
         </p>
       )}
       {preview.unproven && (
         <p className="worktree-caution">
           {t(
-            "每个提交在主分支上都找得到，但证明不了最后的样子也合进去了：可能从来没有一起出现过，也可能后来又变了。",
+            "没发现缺哪个提交，但证明不了整条分支都合进去了。改动可能从未同时出现过，后来又变了，或因交叉合并而无法区分。",
           )}
         </p>
       )}
@@ -193,7 +195,7 @@ export function DiscardReview({
         ))}
       </ul>
       {omitted > 0 && <small>{t("还有 {0} 个提交没列出。", { 0: omitted })}</small>}
-      {equivalent > 0 && (
+      {equivalent > 0 && !preview.unproven && (
         <small>
           {t("另有 {0} 个提交没列：它们的改动在主分支上有一模一样的。", { 0: equivalent })}
         </small>

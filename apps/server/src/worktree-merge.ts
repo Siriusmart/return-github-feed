@@ -340,10 +340,14 @@ type Decided = {
   edited: boolean;
 };
 
+/** 见 MergeHistory.missing */
+type Missing = { commits: Map<string, string[]>; unproven: boolean };
+
 /**
  * 判断一条分支的改动是不是已经在目标分支上。判成已合入的会被自动删掉，所以只认两种：
  * - 是目标分支的祖先；
  * - 分支碰过的每个文件（改了又撤回的、合并时没要的也算），目标分支现在都和分支最后的样子逐字节相同。
+ *   说不清分支自己改了什么的不算：历史不全，或者两边有几个共同祖先。
  *
  * 以前一样过、后来又变了的不算，哪怕每个提交都找得到：从历史里证明不了它当时真的整个合进来了，也说不清后来是不是又
  * 把分支撤掉的东西带了回来。代价是目标分支先改过、或者后来又改了同一个文件的认不出来，那种交给房主看过再丢弃。
@@ -357,13 +361,70 @@ export class MergeHistory {
   private readonly manual = new Map<string, ReadonlySet<string>>();
   /** 每个合并定下来的文件，按提交号缓存 */
   private readonly decided = new Map<string, Decided>();
+  /** 作废缓存时，较早启动的并行查询也不能再写回去 */
+  private generation = 0;
 
   constructor(
     private readonly git: RunGit,
     private readonly tryGit: TryGit,
   ) {}
 
-  async check(repository: Repository, tip: string, target: string): Promise<MergeCheck> {
+  /** 浅克隆看不到更早的改动，断开处的提交也算不对。加深克隆不一定改变分支，列表还要认这份边界文件 */
+  async shallowBoundary({ commonDir }: Repository): Promise<string | undefined> {
+    try {
+      const info = await userFsPromises.lstat(path.join(commonDir, "shallow"), { bigint: true });
+      return `${info.dev}/${info.ino}/${info.ctimeNs}/${info.size}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  /** 一次核对开始和结束时比对。中途截短再补全时，shallow 已经消失，但所在目录变过。
+   * 其他 Git 操作碰到这个目录时本轮也保守处理，不影响已经完整核实过的提交。 */
+  async fullHistoryVersion(repository: Repository): Promise<string | undefined> {
+    const info = await userFsPromises.stat(repository.commonDir, { bigint: true });
+    if (await this.shallowBoundary(repository)) return undefined;
+    return `${info.dev}/${info.ino}/${info.ctimeNs}/${info.mtimeNs}`;
+  }
+
+  /** 历史不全时不去算，给 otherwise。算到一半才变成不全的，结果和记下的都不能要 */
+  private async whole<T, U>(
+    repository: Repository,
+    work: () => Promise<T>,
+    otherwise: () => Promise<U> | U,
+  ): Promise<T | U> {
+    const before = await this.fullHistoryVersion(repository);
+    if (!before) return otherwise();
+    let complete = false;
+    try {
+      const result = await work();
+      complete = before === (await this.fullHistoryVersion(repository));
+      if (complete) return result;
+    } finally {
+      // 中途截短历史也可能直接让 Git 报错，不能留下已经算了一半的改动。
+      if (!complete) {
+        this.generation++;
+        for (const known of [this.edits, this.manual, this.decided, this.inflight]) known.clear();
+      }
+    }
+    return otherwise();
+  }
+
+  check(repository: Repository, tip: string, target: string): Promise<MergeCheck> {
+    return this.whole(
+      repository,
+      () => this.judge(repository, tip, target),
+      // 看得见的这一段里就是祖先的，补全了也还是
+      async () =>
+        (await this.revisions(repository.repo, tip, target)).length
+          ? { merged: false }
+          : { merged: true, mergeMethod: "ancestor" },
+    );
+  }
+
+  private async judge(repository: Repository, tip: string, target: string): Promise<MergeCheck> {
+    const { repo } = repository;
     const scope = await this.scope(repository, tip, target);
     const { own, history, graph } = scope;
     if (!own.length) return { merged: true, mergeMethod: "ancestor" };
@@ -380,33 +441,40 @@ export class MergeHistory {
     const edited = own.some(({ hash }) => merges.get(hash)?.edited);
     const patches = changed && !(await landing.unmatched(plain, changes)).length;
     if (patches && !edited) return { merged: true, mergeMethod: "patches" };
-    // 全改回去的，最后什么都没剩下，光看最后的样子等于没看：每个提交都得找得到，合并时也没有另外改过什么
-    if (!net.size || ((changed || edited) && (await this.undone(scope, tip, target))))
+    // 每个提交都对得上的，到上面为止。剩下的只看最后的样子，得先说得清分支自己改了什么：
+    // - 共同祖先不止一个的（两边来回合并过，或者都合过别的线），和哪个比都会漏，撤回过的看不出来；
+    // - 最后和共同祖先、或者和 fork 一样的，全撤回了，或者本来就是空的，和目标分支一样也说明不了什么
+    const [base, ...others] = await this.bases(repo, tip, target);
+    if (!net.size || !base || others.length) return { merged: false };
+    // 只有自动合并、没有单独提交的分支，本来就可能和它合进来的那一条完全相同。
+    if (
+      (plain.length || edited) &&
+      base !== scope.fork &&
+      !(await this.between(repo, base, tip)).size
+    )
       return { merged: false };
     return { merged: true, mergeMethod: patches ? "patches" : "squash" };
   }
 
-  /** 最后和共同祖先一样。分支建在别的分支上的，净改动里有那条分支的，看不出自己的已经全撤回了 */
-  private async undone(
-    { repository: { repo }, fork }: Awaited<ReturnType<MergeHistory["scope"]>>,
-    tip: string,
-    target: string,
-  ): Promise<boolean> {
-    const bases = (await this.bases(repo, tip, target)).filter((base) => base !== fork);
-    const nets = await Promise.all(bases.map((base) => this.between(repo, base, tip)));
-    return nets.some((net) => !net.size);
-  }
-
   /**
    * 分支上有哪些提交的改动没进过目标分支，以及是哪些文件。空提交不算。
-   * 提交太多、或者有写不出来的文件名时返回 undefined：核对不全，不能说剩下的都有。
-   * unproven：没有哪个提交缺，却还是没判成已合入：这些改动从来没有一起出现过，或者出现以后又变了
+   * 历史不全、提交太多、或者有写不出来的文件名时返回 undefined：核对不全，不能说剩下的都有。
+   * unproven：没有哪个提交缺，却还是没判成已合入：这些改动从来没有一起出现过，出现以后又变了，
+   * 或者说不清哪些是分支自己改的
    */
-  async missing(
+  missing(repository: Repository, tip: string, target: string): Promise<Missing | undefined> {
+    return this.whole(
+      repository,
+      () => this.search(repository, tip, target),
+      () => undefined,
+    );
+  }
+
+  private async search(
     repository: Repository,
     tip: string,
     target: string,
-  ): Promise<{ commits: Map<string, string[]>; unproven: boolean } | undefined> {
+  ): Promise<Missing | undefined> {
     const scope = await this.scope(repository, tip, target);
     if (scope.tooMany) return undefined;
     const { own, history, graph } = scope;
@@ -451,7 +519,7 @@ export class MergeHistory {
       missing.set(hash, new Set(changes.get(hash)!.map((change) => change.path)));
     const commits = readable(missing);
     if (!commits) return undefined;
-    const unproven = !commits.size && !(await this.check(repository, tip, target)).merged;
+    const unproven = !commits.size && !(await this.judge(repository, tip, target)).merged;
     return { commits, unproven };
   }
 
@@ -480,6 +548,7 @@ export class MergeHistory {
     changes: ReadonlyMap<string, Change[]>,
   ): Promise<ReadonlyMap<string, Decided>> {
     const result = new Map<string, Decided>();
+    const generation = this.generation;
     const decide = async ({ hash, parents }: Revision): Promise<Decided> => {
       const own = parents[0]!;
       const made = new Map((changes.get(hash) ?? []).map(({ path, after }) => [path, after]));
@@ -520,6 +589,7 @@ export class MergeHistory {
           const id = `${commonDir}\0${merge.hash}`;
           const decided = this.decided.get(id) ?? (await decide(merge));
           result.set(merge.hash, decided);
+          if (generation !== this.generation) return;
           if (this.decided.size >= CACHE_LIMIT)
             this.decided.delete(this.decided.keys().next().value!);
           this.decided.set(id, decided);
@@ -529,18 +599,18 @@ export class MergeHistory {
   }
 
   /** without 里没有的合并提交中，自己带着改动的，以及改了哪些文件。认不出来时返回 undefined */
-  async mergeEdits(
+  mergeEdits(
     repository: Repository,
     tip: string,
     without: string[],
   ): Promise<Map<string, string[]> | undefined> {
-    const revisions = await this.revisions(repository.repo, tip, ...without);
-    if (revisions.length > HISTORY_LIMIT) return undefined;
-    const edits = await this.manualEdits(
-      repository,
-      revisions.filter(({ parents }) => parents.length > 1),
-    );
-    return edits && readable([...edits].filter(([, paths]) => paths.size > 0));
+    const work = async () => {
+      const revisions = await this.revisions(repository.repo, tip, ...without);
+      if (revisions.length > HISTORY_LIMIT) return undefined;
+      const edits = await this.manualEdits(repository, revisions.filter(isMerge));
+      return edits && readable([...edits].filter(([, paths]) => paths.size > 0));
+    };
+    return this.whole(repository, work, () => undefined);
   }
 
   /**
@@ -603,8 +673,10 @@ export class MergeHistory {
     merges: Revision[],
   ): Promise<Map<string, ReadonlySet<string>> | undefined> {
     const result = new Map<string, ReadonlySet<string>>();
+    const generation = this.generation;
     const learn = (hash: string, paths: ReadonlySet<string>) => {
       result.set(hash, paths);
+      if (generation !== this.generation) return;
       if (this.manual.size >= CACHE_LIMIT) this.manual.delete(this.manual.keys().next().value!);
       this.manual.set(`${commonDir}\0${hash}`, paths);
     };
@@ -735,7 +807,7 @@ export class MergeHistory {
             key: changeKey(changes),
             changes: new Map(changes.map(({ path, before, after }) => [path, { before, after }])),
           };
-          this.remember(id(hash), edit);
+          if (this.inflight.get(id(hash)) === pending) this.remember(id(hash), edit);
           return edit;
         });
         this.inflight.set(id(hash), pending);

@@ -2204,6 +2204,322 @@ describe("what cleaning up worktrees must never delete", () => {
         unmatched: { total: 0 },
       });
     });
+
+    describe("lines that merged each other (rd-codex #5464)", () => {
+      /** main 从 O 加了 a 再合进 below（加了 b）：和建在 below 上、又合过 a 的分支有两个共同祖先 */
+      const crossed = async (record: ManagedWorktree) => {
+        const below = await manualWorktree("below", "-b", "below");
+        await commitFile(below, "b.txt", "b\n");
+        const other = await commitFile(repo, "a.txt", "a\n");
+        await git(repo, "merge", "--no-ff", "--no-edit", "below");
+        await git(record.path, "reset", "--quiet", "--hard", "below");
+        return () => git(record.path, "merge", "--no-ff", "--no-edit", other);
+      };
+      const bases = async (record: ManagedWorktree) =>
+        (await git(repo, "merge-base", "--all", "main", record.branch)).split("\n");
+      /** 加上又撤回 */
+      const thereAndBack = async (record: ManagedWorktree) => {
+        const made = await commitFile(record.path, "x.txt", "x\n");
+        await git(record.path, "revert", "--no-edit", made);
+        return [made, await git(record.path, "rev-parse", "HEAD")];
+      };
+
+      it.each(
+        [
+          "before merging the other line",
+          "after merging the other line",
+          "on another merge",
+        ].flatMap((when) =>
+          (["never had", "had every step of"] as const).map((how) => [how, when] as const),
+        ),
+      )("asks the owner when main %s what the branch took back %s", async (how, when) => {
+        const record = await create();
+        const merge = await crossed(record);
+        let own: string[] = [];
+        if (when.startsWith("before")) own = await thereAndBack(record);
+        await merge();
+        if (when.startsWith("on")) {
+          // 从那个合并上另开的任务，自己只有这两个提交
+          await git(repo, "branch", "crossed", record.branch);
+          await commitFile(repo, "later.txt", "later\n");
+        }
+        if (!own.length) own = await thereAndBack(record);
+        expect(await bases(record)).toHaveLength(2);
+        const tip = await git(record.path, "rev-parse", "HEAD");
+        if (how === "never had") {
+          await survivesCleanup(record, tip);
+          expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+            commits: own.map((hash) => ({ hash })).reverse(),
+          });
+          return;
+        }
+        await git(repo, "cherry-pick", ...own);
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "patches" });
+      });
+
+      it.each(["nothing of its own", "work main squashed"])(
+        "asks the owner about a branch with %s, because nobody can tell what it changed",
+        async (what) => {
+          const record = await create();
+          await (
+            await crossed(record)
+          )();
+          if (what.startsWith("work")) {
+            await commitFile(record.path, "x.txt", "1\n");
+            await commitFile(record.path, "x.txt", "2\n");
+            await commitFile(repo, "x.txt", "2\n");
+          }
+          expect(await bases(record)).toHaveLength(2);
+          expect(await git(repo, "diff", "--stat", "main", record.branch)).toBe("");
+          await survivesCleanup(record, await git(record.path, "rev-parse", "HEAD"));
+          const preview = await manager.discardPreview(repo, record.path);
+          expect(preview.commits.length > 0 || preview.unproven).toBe(true);
+        },
+      );
+
+      it.each(["the main line", "a line main merged"])(
+        "asks the owner about empty commits on top of %s alike",
+        async (where) => {
+          const record = await create();
+          if (where !== "the main line") await crossed(record);
+          await git(record.path, "commit", "--allow-empty", "-m", "a note");
+          expect(await bases(record)).toHaveLength(1);
+          await survivesCleanup(record, await git(record.path, "rev-parse", "HEAD"));
+        },
+      );
+
+      it("does not trust history that was shortened and restored inside one check", async () => {
+        const record = await create();
+        const merge = await crossed(record);
+        const [, reverted] = await thereAndBack(record);
+        await merge();
+        expect(await bases(record)).toHaveLength(2);
+        const boundary = path.join(repo, ".git", "shallow");
+        const history = internals<{
+          history: { judge: (...args: unknown[]) => Promise<unknown> };
+        }>().history;
+        const judge = history.judge.bind(history);
+        const changed = vi.spyOn(history, "judge").mockImplementationOnce(async (...args) => {
+          writeFileSync(boundary, reverted + "\n");
+          try {
+            expect(await bases(record)).toHaveLength(1);
+            return await judge(...args);
+          } finally {
+            rmSync(boundary);
+          }
+        });
+        expect(await status(record)).toMatchObject({ merged: false });
+        expect(changed).toHaveBeenCalled();
+        expect(await bases(record)).toHaveLength(2);
+        await survivesCleanup(record, await git(record.path, "rev-parse", "HEAD"));
+      });
+
+      it("recognizes a pure merge with one common base and no separate edits", async () => {
+        const record = await create();
+        const side = await manualWorktree("side", "-b", "side");
+        const base = await commitFile(side, "a.txt", "a\n");
+        await moveMain();
+        for (const at of [repo, record.path])
+          await git(at, "merge", "--no-ff", "--no-edit", "side");
+        expect(await bases(record)).toEqual([base]);
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+      });
+
+      it("asks the owner when the branch ends up just like main was before the line they share", async () => {
+        const record = await create();
+        const below = await manualWorktree("below", "-b", "below");
+        const made = await commitFile(below, "a.txt", "a\n");
+        await git(repo, "merge", "--no-ff", "--no-edit", "below");
+        // 两边各自撤掉了 below 加的东西，分支还做过又撤掉了 x，main 从来没有过
+        await git(repo, "revert", "--no-edit", made);
+        await commitFile(repo, "later.txt", "later\n");
+        await git(record.path, "reset", "--quiet", "--hard", "below");
+        const [added] = await thereAndBack(record);
+        await git(record.path, "rm", "--quiet", "a.txt");
+        await git(record.path, "commit", "-m", "not needed");
+        expect(await bases(record)).toEqual([made]);
+        await survivesCleanup(record, await git(record.path, "rev-parse", "HEAD"));
+        const { commits } = await manager.discardPreview(repo, record.path);
+        expect(commits.map((commit) => commit.hash)).toContain(added);
+      });
+
+      it.each(["merged", "squashed"])(
+        "still recognizes a branch that merged main halfway, %s",
+        async (how) => {
+          const record = await create();
+          await commitFile(record.path, "x.txt", "1\n");
+          await moveMain();
+          await git(record.path, "merge", "--no-edit", "main");
+          await commitFile(record.path, "x.txt", "2\n");
+          if (how === "merged") await git(repo, "merge", "--no-ff", "--no-edit", record.branch);
+          else {
+            await git(repo, "merge", "--squash", record.branch);
+            await git(repo, "commit", "-m", "all of it");
+          }
+          expect(await status(record)).toMatchObject({
+            merged: true,
+            mergeMethod: how === "merged" ? "ancestor" : "squash",
+          });
+        },
+      );
+    });
+
+    describe("a clone without all of the history (rd-codex #5464)", () => {
+      /** 只取了最近几个提交的仓库。branch 是在完整的仓库里做好的那条线 */
+      const shallow = async (branch: string, depth: number) => {
+        const full = repo;
+        repo = path.join(root, "shallow");
+        await git(
+          root,
+          "clone",
+          "--quiet",
+          `--depth=${depth}`,
+          "--no-single-branch",
+          `file://${full}`,
+          repo,
+        );
+        for (const [key, value] of [
+          ["user.email", "test@example.invalid"],
+          ["user.name", "Test"],
+        ])
+          await git(repo, "config", key!, value!);
+        const record = await create();
+        await git(record.path, "reset", "--quiet", "--hard", `origin/${branch}`);
+        return record;
+      };
+      const complete = () => git(repo, "fetch", "--quiet", "--unshallow");
+      /** side 加了 x 又撤回，任务合了它；main 把几样一起收下，x 也留着 */
+      const cutOff = async () => {
+        const side = await manualWorktree("side", "-b", "side");
+        await commitFile(side, "x.txt", "x\n");
+        await git(side, "revert", "--no-edit", "HEAD");
+        await commitFile(side, "w.txt", "w\n");
+        await commitFile(repo, "r.txt", "r\n");
+        const task = await manualWorktree("task", "-b", "task");
+        await commitFile(task, "y.txt", "y\n");
+        await git(task, "merge", "--no-edit", "side");
+        for (const name of ["w.txt", "x.txt", "y.txt"])
+          writeFileSync(path.join(repo, name), `${name[0]}\n`);
+        await git(repo, "add", "-A");
+        await git(repo, "commit", "-m", "all of it");
+        return shallow("task", 3);
+      };
+
+      it.each(["never looked before", "looked before the history was there"])(
+        "keeps a branch whose undone work is out of sight, and after fetching the rest (%s)",
+        async (when) => {
+          const record = await cutOff();
+          const tip = await git(record.path, "rev-parse", "HEAD");
+          expect(await git(repo, "rev-parse", "--is-shallow-repository")).toBe("true");
+          if (when.startsWith("looked")) {
+            await survivesCleanup(record, tip);
+            expect(await manager.discardPreview(repo, record.path)).toMatchObject({
+              unverified: true,
+            });
+          }
+          await complete();
+          await survivesCleanup(record, tip);
+          expect(await manager.discardPreview(repo, record.path)).not.toHaveProperty("unverified");
+        },
+      );
+
+      it("recognizes work once the history is there, without a restart", async () => {
+        await commitFile(repo, "r.txt", "r\n");
+        const task = await manualWorktree("task", "-b", "task");
+        await commitFile(task, "y.txt", "1\n");
+        await commitFile(task, "y.txt", "2\n");
+        await moveMain();
+        await git(repo, "merge", "--squash", "task");
+        await git(repo, "commit", "-m", "all of it");
+        const record = await shallow("task", 2);
+        expect(await status(record)).toMatchObject({ merged: false });
+        await complete();
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+      });
+
+      it("drops cached merge verdicts in both lists when the history gets shorter", async () => {
+        const task = await manualWorktree("task", "-b", "task");
+        await commitFile(task, "y.txt", "1\n");
+        await commitFile(task, "y.txt", "2\n");
+        await moveMain();
+        await git(repo, "merge", "--squash", "task");
+        await git(repo, "commit", "-m", "all of it");
+        const record = await shallow("task", 1);
+        const other = await manualWorktree("other", "-b", "other", "--no-track");
+        await git(other, "reset", "--quiet", "--hard", record.branch);
+        internals<{ options: { statusCacheMs: number } }>().options.statusCacheMs = 60_000;
+        const check = async (merged: boolean) => {
+          expect(await status(record)).toMatchObject({ merged });
+          expect(await manager.manual(repo)).toMatchObject([{ path: other, merged }]);
+        };
+        await check(false);
+        await complete();
+        await check(true);
+        await git(repo, "fetch", "--quiet", "--depth=1");
+        await check(false);
+        await survivesCleanup(record, await git(record.path, "rev-parse", "HEAD"));
+        await complete();
+        await check(true);
+      });
+
+      it("does not reuse a verified preview when only the history depth changes", async () => {
+        await moveMain();
+        const task = await manualWorktree("task", "-b", "task");
+        // 路径里有替换字符，完整历史也不给逐行比较，确保凭据只因 unverified 而变化。
+        const hash = await commitFile(task, "y\ufffd.bin", "y\n");
+        await commitFile(repo, "z.txt", "z\n");
+        const record = await shallow("task", 2);
+        await complete();
+        const preview = () => manager.discardPreview(repo, record.path);
+        const full = await preview();
+        expect(full.commits).toMatchObject([{ hash }]);
+        expect(full.unverified).toBeUndefined();
+        expect(full.unmatched).toBeUndefined();
+        await git(repo, "fetch", "--quiet", "--depth=2");
+        expect(await preview()).toMatchObject({
+          commits: full.commits,
+          unverified: true,
+          confirmation: expect.not.stringMatching(full.confirmation),
+        });
+        await complete();
+        expect(await preview()).toEqual(full);
+      });
+
+      it("does not use what it worked out while the history was cut short", async () => {
+        await commitFile(repo, "r.txt", "r\n");
+        const task = await manualWorktree("task", "-b", "task");
+        for (const text of ["1\n", "2\n", "3\n"]) await commitFile(task, "y.txt", text);
+        await moveMain();
+        await git(repo, "merge", "--squash", "task");
+        await git(repo, "commit", "-m", "all of it");
+        const record = await shallow("task", 1);
+        await complete();
+        // 正在看的时候，别处又把历史截短了
+        const history = internals<{ history: { work: (...args: unknown[]) => Promise<unknown> } }>()
+          .history;
+        const work = history.work.bind(history);
+        const again = vi.spyOn(history, "work").mockImplementationOnce(async (...args) => {
+          await git(repo, "fetch", "--quiet", "--depth=1");
+          return work(...args);
+        });
+        expect(await status(record)).toMatchObject({ merged: false });
+        expect(again).toHaveBeenCalled();
+        await complete();
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "squash" });
+      });
+
+      it("still recognizes an ordinary merge", async () => {
+        const task = await manualWorktree("task", "-b", "task");
+        await commitFile(task, "y.txt", "y\n");
+        await moveMain();
+        await git(repo, "merge", "--no-ff", "--no-edit", "task");
+        const record = await shallow("task", 2);
+        expect(await status(record)).toMatchObject({ merged: true, mergeMethod: "ancestor" });
+        manager.setAutoCleanup("general", true);
+        await manager.scan();
+        expect(existsSync(record.path)).toBe(false);
+      });
+    });
   });
 
   it("refreshing only moves origin/main, whatever else the remote is configured to map", async () => {
@@ -4261,6 +4577,481 @@ esac`,
         },
       );
 
+      describe("one database, whatever its files are called (rd-codex #5464)", () => {
+        type Kind = "managed" | "manual";
+        const kinds: Kind[] = ["managed", "manual"];
+        /** 已合入的任务目录，或者手工建的；review 看清单，remove 照着刚看的清单删 */
+        async function reviewing(kind: Kind, ...patterns: string[]) {
+          ignore(...patterns);
+          const record = kind === "managed" ? await create() : undefined;
+          const directory = record?.path ?? (await manualWorktree("by-hand", "-b", "fix/by-hand"));
+          let tip = "";
+          if (record) {
+            tip = await commitFile(directory, "feature.txt", "done\n");
+            await git(repo, "merge", "--ff-only", record.branch);
+          }
+          const at = (name: string) => path.join(directory, name);
+          const put = (name: string, content: string | Buffer = "x\n") => {
+            mkdirSync(path.dirname(at(name)), { recursive: true });
+            writeFileSync(at(name), content);
+          };
+          let remove = (): Promise<unknown> => Promise.reject(new Error("看过清单才能删"));
+          const review = async () => {
+            if (record) {
+              const { headCommit, leftovers } = await manager.leftoversPreview(repo, directory);
+              remove = () =>
+                manager.remove(repo, {
+                  path: directory,
+                  expectedCommit: headCommit,
+                  ...(leftovers.files ? { leftovers: leftovers.confirmation } : {}),
+                });
+              return leftovers.sensitive;
+            }
+            const { confirmation, leftovers } = await manager.manualPreview(repo, directory);
+            remove = () => removeManual(directory, confirmation);
+            return leftovers?.sensitive ?? [];
+          };
+          return { record, directory, tip, at, put, review, remove: () => remove() };
+        }
+        /** 都核对完了，动手删之前 */
+        function rightBeforeDeleting(change: () => unknown) {
+          const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
+          const original = target.removeCheckout.bind(manager);
+          vi.spyOn(target, "removeCheckout").mockImplementation((...args) => {
+            change();
+            return original(...args);
+          });
+        }
+        const away = (file: string) => {
+          mkdirSync(path.join(root, "away"), { recursive: true });
+          renameSync(file, path.join(root, "away", path.basename(file)));
+        };
+        const mixed = ["Cache", "cache-shm", "cache-wal"] as const;
+        /** 一个还有内容在日志里的数据库，三个文件按 mixed 的名字放好 */
+        function scattered(directory: string) {
+          const source = path.join(mkdtempSync(path.join(root, "db-")), "Cache");
+          const live = new Database(source);
+          live.pragma("journal_mode = WAL");
+          live.exec("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('one')");
+          mkdirSync(directory, { recursive: true });
+          ["", "-shm", "-wal"].forEach((suffix, index) =>
+            copyFileSync(source + suffix, path.join(directory, mixed[index]!)),
+          );
+          live.close();
+        }
+
+        const folders = ["node_modules/p", "dist", "vendor"];
+        const changes = {
+          "the database is moved away": ["Cache"],
+          "the logs are moved away": ["cache-wal", "cache-shm"],
+          "all of it is moved away": [...mixed],
+          "a log is written to": [],
+        };
+        it.each(
+          folders.flatMap((folder) =>
+            kinds.flatMap((kind) =>
+              (Object.keys(changes) as (keyof typeof changes)[]).map(
+                (what) => [folder, kind, what] as const,
+              ),
+            ),
+          ),
+        )(
+          "keeps the rest of a database whose log is spelled differently in %s (%s) when %s",
+          async (folder, kind, what) => {
+            const { directory, at, put, review, remove } = await reviewing(
+              kind,
+              "node_modules/",
+              "dist/",
+              "vendor/",
+            );
+            scattered(at(folder));
+            put(`${folder}/000.js`);
+            expect(await review()).toEqual(mixed.map((name) => `${folder}/${name}`));
+            rightBeforeDeleting(() => {
+              for (const name of changes[what]) away(at(`${folder}/${name}`));
+              if (!changes[what].length) appendFileSync(at(`${folder}/cache-wal`), "more");
+            });
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            vi.restoreAllMocks();
+            expect(existsSync(directory)).toBe(true);
+            for (const name of mixed)
+              expect(existsSync(at(`${folder}/${name}`))).toBe(
+                !(changes[what] as string[]).includes(name),
+              );
+          },
+        );
+
+        it.each(folders.flatMap((folder) => kinds.map((kind) => [folder, kind] as const)))(
+          "deletes a database whose log is spelled differently in %s once the owner agreed (%s)",
+          async (folder, kind) => {
+            const { directory, at, review, remove } = await reviewing(
+              kind,
+              "node_modules/",
+              "dist/",
+              "vendor/",
+            );
+            scattered(at(folder));
+            await review();
+            await remove();
+            expect(existsSync(directory)).toBe(false);
+          },
+        );
+
+        it.each(["Cache-WAL", "Cache-Journal", "Cache.WAL", "cache.WAL-wal", "Cache.wal"])(
+          "lists both a file nobody can recognise and %s beside it, and never deletes only one",
+          async (log) => {
+            const { directory, at, put, review, remove } = await reviewing("manual", "dist/");
+            put("dist/Cache", "nobody knows\n");
+            put(`dist/${log}`, "written just now\n");
+            const both = ["dist/Cache", `dist/${log}`].sort();
+            expect(await review()).toEqual(both);
+            rightBeforeDeleting(() => away(at(`dist/${log}`)));
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            vi.restoreAllMocks();
+            expect(existsSync(at("dist/Cache"))).toBe(true);
+            renameSync(path.join(root, "away", log), at(`dist/${log}`));
+            expect(await review()).toEqual(both);
+            await remove();
+            expect(existsSync(directory)).toBe(false);
+          },
+        );
+
+        it.each(
+          ["vendor", "output", "node_modules/p", "dist"].flatMap((folder) =>
+            (["NFC", "NFD"] as const).map((form) => [folder, form] as const),
+          ),
+        )(
+          "deletes names macOS can spell in two ways once the owner agreed, in %s (%s)",
+          async (folder, form) => {
+            const { directory, put, review, remove } = await reviewing(
+              "manual",
+              "vendor/",
+              "output/",
+              "node_modules/",
+              "dist/",
+              "*.db*",
+            );
+            const name = "caf\u00e9".normalize(form);
+            const all = [`${folder}/${name}/${name}.db`, `${name}.db`, `${name}.db-WAL`];
+            for (const each of all) put(each);
+            const composed = (names: string[]) => names.map((each) => each.normalize("NFC")).sort();
+            expect(composed(await review())).toEqual(composed(all));
+            await remove();
+            expect(existsSync(directory)).toBe(false);
+          },
+        );
+
+        it("does not mix up files of the same name in different folders", async () => {
+          const { directory, at, put, review, remove } = await reviewing("manual", "dist/");
+          put("dist/a/Cache", "built\n");
+          put("dist/b/cache-wal", "left over\n");
+          put("dist/b/foo.js");
+          put("dist/b/foo.js-wal/index.js");
+          expect(await review()).toEqual(["dist/b/cache-wal"]);
+          rightBeforeDeleting(() => writeFileSync(at("dist/a/Cache"), "built again\n"));
+          await remove();
+          expect(existsSync(directory)).toBe(false);
+        });
+
+        it("does not take two files that only differ in case for a database", async () => {
+          const { directory, put, review, remove } = await reviewing("manual", "dist/", "vendor/");
+          for (const folder of ["dist", "vendor"]) {
+            put(`${folder}/README.md`, "one\n");
+            put(`${folder}/readme.md`, "two\n");
+          }
+          expect(await review()).toEqual([]);
+          await remove();
+          expect(existsSync(directory)).toBe(false);
+        });
+
+        const alone = [
+          "dist/Cache.wal",
+          "dist/Cache.WAL",
+          "dist/Cache.wal.wal",
+          "node_modules/p/Cache.wal",
+          "node_modules/p/cache-WAL",
+        ];
+        it.each(alone)("asks about %s even when the database itself is gone", async (name) => {
+          const { record, tip, directory, put, review, remove } = await reviewing(
+            "managed",
+            "node_modules/",
+            "dist/",
+          );
+          put(name, "only here\n");
+          put(path.join(path.dirname(name), "index.js"));
+          expect(await status(record!)).toMatchObject({ removable: false, ignoredFiles: [name] });
+          await survivesCleanup(record!, tip);
+          expect(await review()).toEqual([name]);
+          await remove();
+          expect(existsSync(directory)).toBe(false);
+        });
+
+        it.each(alone)("asks about %s in a worktree made by hand too", async (name) => {
+          const { directory, at, put, review, remove } = await reviewing(
+            "manual",
+            "node_modules/",
+            "dist/",
+          );
+          put(name, "only here\n");
+          expect(await review()).toEqual([name]);
+          rightBeforeDeleting(() => writeFileSync(at(name), "changed\n"));
+          await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          vi.restoreAllMocks();
+          expect(readFileSync(at(name), "utf8")).toBe("changed\n");
+          await review();
+          await remove();
+          expect(existsSync(directory)).toBe(false);
+        });
+
+        it.each(alone.flatMap((name) => kinds.map((kind) => [name, kind] as const)))(
+          "stops when %s shows up while it is deleting (%s)",
+          async (name, kind) => {
+            const { directory, at, put, review, remove } = await reviewing(
+              kind,
+              "node_modules/",
+              "dist/",
+            );
+            put(path.join(path.dirname(name), "000.js"));
+            put(path.join(path.dirname(name), "index.js"));
+            expect(await review()).toEqual([]);
+            const fired = whenDeleting(() => writeFileSync(at(name), "only here\n"));
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            expect(fired()).toBe(true);
+            vi.restoreAllMocks();
+            expect(existsSync(directory)).toBe(true);
+            expect(readFileSync(at(name), "utf8")).toBe("only here\n");
+          },
+        );
+
+        const halves = [
+          ["x.tsbuildinfo", "x.tsbuildinfo-wal"],
+          ["packages/a/x.tsbuildinfo", "packages/a/X.tsbuildinfo-journal"],
+          ["output/shot.png", "output/shot.png-wal"],
+          ["output/shot.png", "output/shot.png.wal"],
+        ] as const;
+        it.each(
+          halves.flatMap((names) => kinds.map((kind) => [names[0], names[1], kind] as const)),
+        )("lists %s together with %s, and deletes them together (%s)", async (main, log, kind) => {
+          const { record, directory, at, put, review, remove } = await reviewing(
+            kind,
+            "*.tsbuildinfo*",
+            "output/",
+          );
+          put(main, "nobody knows\n");
+          put(log, "written just now\n");
+          if (record) expect(await status(record)).toMatchObject({ removable: false });
+          expect(await review()).toEqual([main, log].sort());
+          rightBeforeDeleting(() => writeFileSync(at(main), "changed\n"));
+          await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          vi.restoreAllMocks();
+          expect([main, log].every((name) => existsSync(at(name)))).toBe(true);
+          await review();
+          await remove();
+          expect(existsSync(directory)).toBe(false);
+        });
+
+        it.each(
+          (
+            [
+              ["data.bin", "data.bin-wal", "data.bin?*"],
+              ["dist/Cache", "dist/cache-wal", "dist/cache-*"],
+              ["dist/Cache-wal", "dist/Cache", "dist/Cache"],
+              ["output/shot.png.wal", "output/shot.png", "output/*.png"],
+              ["vendor/data-journal", "vendor/data", "vendor/data"],
+            ] as const
+          ).flatMap((names) => kinds.map((kind) => [...names, kind] as const)),
+        )(
+          "lists %s from Git together with %s, which it ignores",
+          async (tracked, name, pattern, kind) => {
+            // 主工作区先有了，任务目录从它建出来就带着
+            mkdirSync(path.join(repo, path.dirname(tracked)), { recursive: true });
+            await commitFile(repo, tracked, "committed\n");
+            const { record, directory, at, put, review, remove } = await reviewing(kind, pattern);
+            put(name, "written just now\n");
+            if (record) expect(await status(record)).toMatchObject({ removable: false });
+            expect(await review()).toEqual([tracked, name].sort());
+            rightBeforeDeleting(() => away(at(name)));
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            vi.restoreAllMocks();
+            expect(readFileSync(at(tracked), "utf8")).toBe("committed\n");
+            renameSync(path.join(root, "away", path.basename(name)), at(name));
+            await review();
+            await remove();
+            expect(existsSync(directory)).toBe(false);
+          },
+        );
+
+        it.each(kinds)(
+          "keeps a dependency's config when the main checkout's copy changes at the very end (%s)",
+          async (kind) => {
+            const name = "node_modules/p/.env";
+            const own = path.join(repo, name);
+            mkdirSync(path.dirname(own), { recursive: true });
+            writeFileSync(own, "KEY=shipped\n");
+            const { at, put, review, remove } = await reviewing(kind, "node_modules/");
+            put(name, "KEY=shipped\n");
+            expect(await review()).toEqual([]);
+            let compared = false;
+            let changed = 0;
+            const { lstatSync } = userFs;
+            const { lstat, open } = userFs.promises;
+            const isFolder = (file: unknown) => compared && String(file) === path.dirname(own);
+            const change = () => {
+              writeFileSync(own, "KEY=changed\n");
+              changed++;
+            };
+            rightBeforeDeleting(() => {
+              vi.spyOn(userFs.promises, "open").mockImplementation((async (
+                file: string,
+                flags: string,
+              ) => {
+                const opened = await open(file, flags);
+                if (file === own) compared = true;
+                return opened;
+              }) as typeof open);
+              // 看它所在的文件夹时，两边的内容早就比完了
+              vi.spyOn(userFs.promises, "lstat").mockImplementation((async (
+                file: string,
+                options: object,
+              ) => {
+                const info = await lstat(file, options);
+                if (!isFolder(file)) return info;
+                await new Promise((done) => setTimeout(done, 50));
+                change();
+                return info;
+              }) as unknown as typeof lstat);
+              vi.spyOn(userFs, "lstatSync").mockImplementation(((file: string, options: object) => {
+                const info = lstatSync(file, options);
+                if (isFolder(file)) change();
+                return info;
+              }) as typeof lstatSync);
+            });
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            expect(changed).toBeGreaterThan(0);
+            vi.restoreAllMocks();
+            expect(readFileSync(at(name), "utf8")).toBe("KEY=shipped\n");
+          },
+        );
+
+        it.each(["Cache.db", "x.tsbuildinfo"])(
+          "keeps %s when a nested log appears outside the original Git listing",
+          async (name) => {
+            const { at, put, review, remove } = await reviewing(
+              "manual",
+              "*.db*",
+              "*.tsbuildinfo*",
+            );
+            put(name);
+            expect(await review()).toEqual(name.endsWith(".db") ? [name] : []);
+            const log = name + ".wal.WAL";
+            rightBeforeDeleting(() => put(log));
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            expect(existsSync(at(name))).toBe(true);
+            expect(existsSync(at(log))).toBe(true);
+          },
+        );
+
+        it.each(["x.tsbuildinfo", "dist/Cache", "vendor/Cache"])(
+          "keeps %s when another file is deleted before a nested log appears",
+          async (name) => {
+            const { at, put, review, remove } = await reviewing(
+              "manual",
+              "*.tsbuildinfo*",
+              "dist/",
+              "vendor/",
+            );
+            put(name);
+            put(path.join(path.dirname(name), "000-long-name.tsbuildinfo"));
+            expect(await review()).toEqual([]);
+            const log = name + ".wal.WAL";
+            const fired = whenDeleting(() => put(log));
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            expect(fired()).toBe(true);
+            expect(existsSync(at(name))).toBe(true);
+            expect(existsSync(at(log))).toBe(true);
+          },
+        );
+
+        it("keeps the whole group when folding the final letter depends on a log suffix", async () => {
+          const { at, put, review, remove } = await reviewing("manual", "dist/");
+          put("dist/ΟΣ");
+          put("dist/ΟΣ.wal");
+          expect(await review()).toEqual(["dist/ΟΣ", "dist/ΟΣ.wal"]);
+          rightBeforeDeleting(() => away(at("dist/ΟΣ.wal")));
+          await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          expect(existsSync(at("dist/ΟΣ"))).toBe(true);
+        });
+
+        it("does not exempt Finder metadata in a sensitive directory after confirmation", async () => {
+          const { at, put, review, remove } = await reviewing("manual", "dist/");
+          const name = "dist/.ssh/.DS_Store";
+          put(name);
+          expect(await review()).toEqual([name]);
+          rightBeforeDeleting(() => put(name, "changed\n"));
+          await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          expect(readFileSync(at(name), "utf8")).toBe("changed\n");
+        });
+
+        it("checks the DuckDB marker at its own offset even if it occurs earlier too", async () => {
+          const { put, review } = await reviewing("manual", "dist/");
+          const head = Buffer.alloc(4096);
+          head.write("DUCK1234DUCK", 0);
+          put("dist/data", head);
+          expect(await review()).toEqual(["dist/data"]);
+        });
+
+        const finder = ["dist", "node_modules/p", "output", "vendor"];
+        it.each(finder.flatMap((folder) => kinds.map((kind) => [folder, kind] as const)))(
+          "asks again when a database called .DS_Store in %s turned into something else (%s)",
+          async (folder, kind) => {
+            const { directory, at, put, review, remove } = await reviewing(
+              kind,
+              "node_modules/",
+              "dist/",
+              "output/",
+              "vendor/",
+            );
+            const name = `${folder}/.DS_Store`;
+            put(`${folder}/000.png`);
+            makeDatabase(at(name));
+            expect(await review()).toEqual([name]);
+            rightBeforeDeleting(() => {
+              away(at(name));
+              writeFileSync(at(name), "something else\n");
+            });
+            await expect(remove()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+            vi.restoreAllMocks();
+            expect(readFileSync(at(name), "utf8")).toBe("something else\n");
+            rmSync(at(name));
+            renameSync(path.join(root, "away/.DS_Store"), at(name));
+            expect(await review()).toEqual([name]);
+            await remove();
+            expect(existsSync(directory)).toBe(false);
+          },
+        );
+
+        it.each(finder)(
+          "still deletes Finder's own .DS_Store in %s when it changed",
+          async (folder) => {
+            const { directory, at, put, review, remove } = await reviewing(
+              "manual",
+              "node_modules/",
+              "dist/",
+              "output/",
+              "vendor/",
+            );
+            put(`${folder}/.DS_Store`, "window position\n");
+            put(`${folder}/000.png`);
+            expect(await review()).toEqual([]);
+            rightBeforeDeleting(() =>
+              writeFileSync(at(`${folder}/.DS_Store`), "another position\n"),
+            );
+            await remove();
+            expect(existsSync(directory)).toBe(false);
+          },
+        );
+      });
+
       describe("a folder that is swapped for a moment while two copies are compared (rd-codex #5352)", () => {
         const name = "node_modules/p/.env.local";
         /** main 和任务目录里各有一份，内容不同；比的时候把其中一边的文件夹换成指向另一边的软链，看完再换回来 */
@@ -4279,26 +5070,34 @@ esac`,
               : [path.dirname(own), path.dirname(other)];
           const away = path.join(root, "away");
           let count = 0;
-          const swapped = async <T>(action: () => Promise<T>) => {
-            // 两边同时在看，换来换去也只有一个
-            if (existsSync(away)) return action();
+          const swap = () => {
             renameSync(here, away);
             symlinkSync(there, here);
             count++;
-            try {
-              return await action();
-            } finally {
-              rmSync(here);
-              renameSync(away, here);
-            }
+          };
+          const restore = () => {
+            rmSync(here);
+            renameSync(away, here);
+          };
+          const swapped = async <T>(action: () => Promise<T>) => {
+            // 两边同时在看，换来换去也只有一个
+            if (existsSync(away)) return action();
+            swap();
+            return action().finally(restore);
           };
           const isIt = (at: unknown) => String(at) === path.join(here, ".env.local");
-          const { lstat, open, readFile } = userFs.promises;
+          const { lstatSync } = userFs;
+          const { open, readFile } = userFs.promises;
           if (moment.includes("looked"))
-            vi.spyOn(userFs.promises, "lstat").mockImplementation(((at: string, options: object) =>
-              isIt(at)
-                ? swapped(() => lstat(at, options))
-                : lstat(at, options)) as unknown as typeof lstat);
+            vi.spyOn(userFs, "lstatSync").mockImplementation(((at: string, options: object) => {
+              if (!isIt(at) || existsSync(away)) return lstatSync(at, options);
+              swap();
+              try {
+                return lstatSync(at, options);
+              } finally {
+                restore();
+              }
+            }) as typeof lstatSync);
           if (moment.includes("read")) {
             vi.spyOn(userFs.promises, "readFile").mockImplementation(((
               at: string,

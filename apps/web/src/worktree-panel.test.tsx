@@ -12,6 +12,8 @@ import type {
 } from "@superhive/protocol";
 import { WorktreePanel } from "./worktree-panel";
 import { RoomWorktreeCleanup } from "./worktree-auto-cleanup";
+import { DiscardReview, LeftoverReview } from "./worktree-review";
+import { setLocalePreference } from "./i18n";
 
 afterEach(cleanup);
 const row = (id: string, removable: boolean): WorktreeStatus => ({
@@ -123,6 +125,54 @@ const api = (canManage = true) => {
 };
 
 describe("WorktreePanel", () => {
+  it.each(["zh-CN", "en"] as const)(
+    "explains incomplete history and database groups in %s",
+    (locale) => {
+      setLocalePreference(locale);
+      try {
+        const english = locale === "en";
+        const { rerender } = render(
+          <DiscardReview
+            preview={{
+              total: 1,
+              commits: [{ hash: "a".repeat(40), subject: "work" }],
+              unverified: true,
+            }}
+          />,
+        );
+        expect(screen.getByText(english ? /visible history/ : /可见历史/)).toBeTruthy();
+        expect(screen.queryByText(/改动太多|Too many changes/)).toBeNull();
+        rerender(
+          <DiscardReview
+            preview={{
+              total: 1,
+              commits: [],
+              equivalent: 1,
+              unproven: true,
+              unmatched: { target: "main", total: 0, files: [], omitted: 0 },
+            }}
+          />,
+        );
+        expect(screen.getByText(english ? /entire branch/ : /交叉合并/)).toBeTruthy();
+        expect(
+          screen.queryByText(/一模一样|都能找到|identical changes|everything this branch/),
+        ).toBeNull();
+        rerender(
+          <LeftoverReview
+            leftovers={leftovers({ sensitive: ["Cache", "cache.wal"] })}
+            confirmed={false}
+            onConfirm={() => undefined}
+          />,
+        );
+        expect(screen.getByText(english ? /databases or logs/ : /数据库或日志/)).toBeTruthy();
+        expect(screen.getByText("cache.wal")).toBeTruthy();
+        expect(screen.queryByText(/没提交的文件|uncommitted files/)).toBeNull();
+      } finally {
+        setLocalePreference("zh-CN");
+      }
+    },
+  );
+
   it("synchronizes both entry points and ignores a stale list in the other panel", async () => {
     const client = api();
     const screenView = (editing: string) => (
@@ -239,7 +289,7 @@ describe("WorktreePanel", () => {
     });
     render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
     fireEvent.click(await screen.findByRole("button", { name: "查看文件并清理" }));
-    await screen.findByText("会一起删掉 341 个没提交的文件，共 5.0 MB：");
+    await screen.findByText("以下 341 个文件会随目录一起删除，共 5.0 MB。");
     expect(client.worktreeLeftovers.mock.calls).toEqual([["general", "logs"]]);
     expect(screen.getByText("out/")).toBeTruthy();
     expect(screen.getByText("340 个文件，5.0 MB")).toBeTruthy();
@@ -414,7 +464,7 @@ describe("WorktreePanel", () => {
     client.worktreeDiscardPreview.mockResolvedValueOnce({ ...preview, unverified: true });
     fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
     await screen.findByText(/没能逐个核对这些提交/);
-    expect(screen.queryByText(/证明不了最后的样子也合进去了/)).toBeNull();
+    expect(screen.queryByText(/证明不了整条分支都合进去了/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     client.worktreeDiscardPreview.mockResolvedValueOnce({
       ...preview,
@@ -422,7 +472,7 @@ describe("WorktreePanel", () => {
       unproven: true,
     });
     fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
-    await screen.findByText(/证明不了最后的样子也合进去了/);
+    await screen.findByText(/证明不了整条分支都合进去了/);
   });
 
   describe("directories Hive did not create", () => {

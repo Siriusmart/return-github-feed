@@ -34,6 +34,7 @@ import {
   assertInPlace,
   identify,
   ignoredBlockers,
+  NOTHING_REVIEWED,
   nestedRepositories,
   preciousDependencies,
   type PlainFiles,
@@ -237,7 +238,7 @@ export type WorktreeCleanupBatch = {
 type DiscardReview = {
   remaining: string[];
   unmatched?: WorktreeUnmatched;
-  /** 提交太多，或者有认不出来的文件名：没能逐个核对，remaining 就是全部 */
+  /** 提交太多、历史不全，或者有认不出来的文件名：没能逐个核对，remaining 就是全部 */
   unverified?: true;
   /** 没有哪个提交缺，却证明不了合入过：见 MergeHistory.missing */
   unproven?: true;
@@ -3062,11 +3063,14 @@ export class WorktreeManager {
     target: string,
   ): Promise<MergeCheck> {
     const key = `${record.repo}\0${tip}\0${target}`;
+    const before = await this.history.fullHistoryVersion(record);
     const cached = this.mergeCache.get(key);
-    if (cached) return cached;
+    if (cached && before) return cached;
     const result = await slowOps.track("worktrees.merged", { repo: record.path }, () =>
       this.history.check(record, tip, target),
     );
+    // 历史补全以后，同样两个提交算出来的会不一样
+    if (!before || before !== (await this.history.fullHistoryVersion(record))) return result;
     if (this.mergeCache.size >= MERGE_CACHE_LIMIT)
       this.mergeCache.delete(this.mergeCache.keys().next().value!);
     this.mergeCache.set(key, result);
@@ -3321,7 +3325,7 @@ export class WorktreeManager {
     repo: string,
     directory: string,
     changes: Awaited<ReturnType<WorktreeManager["changes"]>>,
-    reviewed: ReviewedFiles = new Map(),
+    reviewed = NOTHING_REVIEWED,
     ready: () => Promise<() => void>,
     started: () => void = () => undefined,
   ): Promise<void> {
@@ -3441,6 +3445,7 @@ export class WorktreeManager {
     });
     const snapshot = await this.buildSnapshot(repository);
     const { tips } = snapshot;
+    const shallow = await this.history.shallowBoundary(repository);
     const statuses: Array<WorktreeStatus | undefined> = Array.from({ length: records.length });
     let next = 0;
     const worker = async () => {
@@ -3449,6 +3454,7 @@ export class WorktreeManager {
         const record = records[index]!;
         const fingerprint = [
           repository.target,
+          shallow ?? "",
           tips.get(`refs/heads/${record.branch}`) ?? "",
           ...targetsFrom(tips, repository.target).map(
             (target) => `${target.name}=${target.commit}`,
@@ -4024,6 +4030,9 @@ export class WorktreeManager {
     const key = createHash("sha256")
       .update(JSON.stringify([record.repo, tip, targets, hashes]))
       .digest("hex");
+    // 只取了最近一段历史的，核对不了。补全以后重新算，所以也不记住
+    const before = await this.history.fullHistoryVersion(record);
+    if (!before) return { remaining: hashes, unverified: true };
     const known = this.discardReviews.get(key);
     if (known) return known;
     let remaining = hashes;
@@ -4057,6 +4066,8 @@ export class WorktreeManager {
       // git 太慢或对象缺失：照旧列出全部提交，由房主自己判断。不记住，下次重新算
       return { remaining: hashes, unverified: true };
     }
+    if (before !== (await this.history.fullHistoryVersion(record)))
+      return { remaining: hashes, unverified: true };
     const review: DiscardReview = {
       remaining,
       ...(unmatched ? { unmatched } : {}),
@@ -4228,6 +4239,7 @@ export class WorktreeManager {
           hashes,
           review.remaining,
           review.unmatched ?? null,
+          review.unverified ?? null,
           review.unproven ?? null,
         ]),
       )
@@ -4432,10 +4444,11 @@ export class WorktreeManager {
   /** 仓库里不是 Hive 建的工作树。只读，不登记、不接管；目录已经不在的不列 */
   async manual(workspace: string, options: { fresh?: boolean } = {}): Promise<ManualWorktree[]> {
     const repository = await worktreeRepository(workspace);
-    const [items, targets, occupied] = await Promise.all([
+    const [items, targets, occupied, shallow] = await Promise.all([
       this.manualCheckouts(repository),
       mergeTargets(repository.repo, repository.target),
       this.occupiedDirectories(),
+      this.history.shallowBoundary(repository),
     ]);
     const statuses: ManualWorktree[] = [];
     let next = 0;
@@ -4443,7 +4456,7 @@ export class WorktreeManager {
       while (next < items.length) {
         const index = next++;
         const item = items[index]!;
-        const status = await this.manualStatus(repository, item, targets, options.fresh);
+        const status = await this.manualStatus(repository, item, targets, shallow, options.fresh);
         const inUse = occupied.some((directory) => containsWorkspace(item.path, directory));
         statuses[index] = inUse ? { ...status, blocked: "workspace", removable: false } : status;
       }
@@ -4460,9 +4473,10 @@ export class WorktreeManager {
     repository: Repository,
     item: Checkout & { otherHive?: true },
     targets: MergeTarget[],
+    shallow: string | undefined,
     fresh = false,
   ): Promise<ManualWorktree> {
-    const fingerprint = JSON.stringify([item, targets]);
+    const fingerprint = JSON.stringify([item, targets, shallow]);
     if (!fresh) {
       // 正在刷新的话，等新的，不拿之前的
       const pending = this.manualInflight.get(item.path);
@@ -4692,6 +4706,7 @@ export class WorktreeManager {
           hashes,
           review.remaining,
           review.unmatched ?? null,
+          review.unverified ?? null,
           review.unproven ?? null,
           kept?.leftovers.confirmation ?? null,
         ]),
