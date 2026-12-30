@@ -146,6 +146,7 @@ export async function checkoutConfig(
   root: string,
   git: Git,
   configured: string[],
+  registered: string[],
 ) {
   const readLinks = (directories: string[]) =>
     workspaceLinks(commonDir, [repo, root, ...directories]);
@@ -211,6 +212,8 @@ export async function checkoutConfig(
   // 其他房间的占用随刷新更新，不改变打开面板的房间及主仓库身份。
   const origin: string[] = [];
   const peers: string[] = [];
+  // 未配置为房间的工作树也可能有独立入口。按登记分开保存，删除时才能只排除它自己。
+  const privateEntries = new Map<string, { before: string | undefined; entry?: string }>();
   for (const link of links) {
     if (binding && link.root === primaryRoot) continue;
     const paths = link.root === root || link.root === repo ? origin : peers;
@@ -231,18 +234,30 @@ export async function checkoutConfig(
         origin.push(entry);
       } else peers.push(entry);
     }
+    for (const dir of registered) {
+      if (others.includes(dir)) continue;
+      const file = local(dir);
+      const before = stamp(file);
+      const value =
+        (before && (await config(git, repo, file, "--path", "core.worktree"))) ?? sharedPath;
+      privateEntries.set(dir, { before, ...(value ? { entry: gitPath(dir, value) } : {}) });
+    }
   }
   // 只看生效的值，但配置文件本身也不能因清理变成断链。stat 跟随软链，单看终点版本无法区分入口。
   const linkedFile = (file: string) =>
     userFs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink();
   return {
+    privateEntry: (dir: string) => privateEntries.get(dir)?.entry,
     entries: () => ({
       uncertain: uncertain || binding === null,
       origin: [...origin, ...originFiles.filter(linkedFile)],
       peers: [...peers, ...peerFiles.filter(linkedFile)],
     }),
-    unchanged: (directories: string[]) =>
+    unchanged: (directories: string[], removed?: string) =>
       files.every((file, i) => stamp(file) === before[i]) &&
+      [...privateEntries].every(
+        ([dir, value]) => dir === removed || stamp(local(dir)) === value.before,
+      ) &&
       isDeepStrictEqual(binding, readPrimary()) &&
       isDeepStrictEqual(observed, readLinks(directories)),
     matches: (own: string, main: string) =>

@@ -614,6 +614,182 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
     },
   );
 
+  // 未挂到房间或 Agent 的工作树也必须仍可访问，主仓的登记路径必须能走到它。
+  async function unassignedPeer(pointer: "gitdir" | "commondir" | "forward" | "config") {
+    await git(repo, "worktree", "add", "-qb", "sibling", peer);
+    const head = await git(peer, "rev-parse", "HEAD");
+    const own = await git(peer, "rev-parse", "--absolute-git-dir");
+    const common = path.join(repo, ".git");
+    const file =
+      pointer === "forward"
+        ? path.join(peer, ".git")
+        : path.join(own, pointer === "config" ? "config.worktree" : pointer);
+    const destination = pointer === "commondir" ? common : pointer === "forward" ? own : peer;
+    const write = async (entry: string) => {
+      if (pointer === "config") await set(peer, entry);
+      else {
+        const value =
+          pointer === "gitdir"
+            ? entry + "/.git"
+            : pointer === "forward"
+              ? "gitdir: " + entry
+              : entry;
+        writeFileSync(file, value + "\n");
+      }
+    };
+    const check = async () => {
+      expect(await status(peer)).toBe("");
+      expect(await status(repo)).toBe("");
+      expect(await git(peer, "rev-parse", "--absolute-git-dir")).toBe(own);
+      expect(await git(peer, "rev-parse", "HEAD")).toBe(head);
+      const listing = await git(repo, "worktree", "list", "--porcelain", "-z");
+      expect(listing).not.toContain("prunable");
+      const used = await git(repo, "branch", "--list", "--format=%(worktreepath)", "sibling");
+      expect(used).not.toBe("");
+      expect(realpathSync.native(used)).toBe(peer);
+      expect(listing).toContain(`worktree ${used}\0HEAD ${head}\0branch refs/heads/sibling\0`);
+    };
+    return { own, file, destination, write, check };
+  }
+
+  it.each([
+    ["manual", "commondir", false],
+    ["manual", "commondir", true],
+    ["remove", "commondir", false],
+    ["remove", "commondir", true],
+    ["discard", "commondir", false],
+    ["discard", "commondir", true],
+    ["auto", "commondir", false],
+    ["auto", "commondir", true],
+    ["manual", "gitdir", false],
+    ["remove", "gitdir", true],
+    ["discard", "gitdir", false],
+    ["auto", "gitdir", true],
+    ["manual", "forward", false],
+    ["remove", "forward", true],
+    ["manual", "config", true],
+    ["auto", "config", false],
+  ] as const)(
+    "#5738 protects an unassigned peer on %s (%s, private %s)",
+    async (action, pointer, privateDir) => {
+      const { file, destination, write, check } = await unassignedPeer(pointer);
+      const task = await candidate(action, destination, privateDir);
+      const via = path.join(root, "middle");
+      symlinkSync(destination, via, "dir");
+      await write(privateDir ? path.relative(path.dirname(file), via) : via);
+      const point = async (to: string) => {
+        rmSync(via);
+        symlinkSync(to, via, "dir");
+      };
+      await rejectionAndRecovery(
+        action,
+        task,
+        check,
+        () => point(task.via),
+        () => point(destination),
+      );
+    },
+  );
+
+  it.each([
+    ["manual", "gitdir", "refs/heads", false],
+    ["manual", "gitdir", "logs/refs/heads", false],
+    ["discard", "commondir", "refs/heads", false],
+    ["remove", "gitdir", "logs/refs/heads", false],
+    ["auto", "forward", "refs/heads", false],
+    ["manual", "gitdir", "refs/heads", true],
+    ["manual", "commondir", "logs/refs/heads", true],
+  ] as const)(
+    "#5738 protects the path inside a peer pointer on %s (%s, %s, sibling %s)",
+    async (action, pointer, prefix, sibling) => {
+      const { destination, write, check } = await unassignedPeer(pointer);
+      const task = await candidate(action);
+      const parent = path.dirname(path.join(repo, ".git", prefix, task.branch));
+      if (sibling) await git(repo, "branch", path.posix.dirname(task.branch) + "/other");
+      await write(parent + "/" + path.relative(parent, destination));
+      await check();
+      const result = await task.apply(await task.preview());
+      await check();
+      expect(existsSync(task.work)).toBe(false);
+      expect(existsSync(task.own)).toBe(false);
+      if (action !== "auto") {
+        expect(result).toMatchObject({ removed: true, branchDeleted: sibling });
+        if (!sibling) expect(result?.branchError).toContain(task.branch);
+      }
+      expect(await git(repo, "branch", "--list", "--format=%(objectname)", task.branch)).toBe(
+        sibling ? "" : task.head,
+      );
+    },
+  );
+
+  it.each([
+    ["manual", "gitdir"],
+    ["manual", "commondir"],
+    ["remove", "gitdir"],
+    ["remove", "commondir"],
+    ["auto", "gitdir"],
+    ["auto", "commondir"],
+    ["discard", "gitdir"],
+    ["discard", "commondir"],
+  ] as const)("#5738 accepts a stable external pointer file on %s (%s)", async (action, name) => {
+    const task = await candidate(action);
+    const file = path.join(task.own, name);
+    const original = readFileSync(file);
+    const outside = path.join(root, name);
+    renameSync(file, outside);
+    symlinkSync(outside, file, "file");
+    expect(await status(task.work)).toBe("");
+    expect(await task.listing()).toMatchObject(
+      action === "discard" ? { discardable: true } : { removable: true },
+    );
+    if (action === "manual" || action === "discard") {
+      const old = await task.preview();
+      renameSync(outside, outside + ".saved");
+      writeFileSync(outside, original);
+      await expect(task.apply(old)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await task.intact();
+    }
+    const result = await task.apply(await task.preview());
+    if (action !== "auto") expect(result).toMatchObject({ removed: true, branchDeleted: true });
+    expect(existsSync(task.work)).toBe(false);
+    expect(existsSync(task.own)).toBe(false);
+    expect(await git(repo, "branch", "--list", task.branch)).toBe("");
+    expect(readFileSync(outside)).toEqual(original);
+  });
+
+  it.each([
+    ["manual", "commondir"],
+    ["remove", "gitdir"],
+    ["auto", "commondir"],
+    ["discard", "gitdir"],
+  ] as const)(
+    "#5738 does not exempt a pointer reached through the task contents on %s (%s)",
+    async (action, name) => {
+      const outside = path.join(root, "outside");
+      mkdirSync(outside);
+      const task = await candidate(action, outside);
+      const file = path.join(task.own, name);
+      const saved = path.join(outside, name);
+      const original = readFileSync(file);
+      renameSync(file, saved);
+      symlinkSync(saved, file, "file");
+      const redirect = async (dir: string) => {
+        rmSync(file);
+        symlinkSync(path.join(dir, name), file, "file");
+      };
+      await rejectionAndRecovery(
+        action,
+        task,
+        async () => {
+          expect(await status(repo)).toBe("");
+          expect(readFileSync(saved)).toEqual(original);
+        },
+        () => redirect(task.via),
+        () => redirect(outside),
+      );
+    },
+  );
+
   it.each(["worktree", "bare"])("stops at a real nested repository (%s)", async (kind) => {
     await git(repo, "worktree", "add", "-q", "--detach", peer);
     const sub = path.join(peer, "sub");
@@ -624,8 +800,30 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
     expect(await git(sub, "rev-parse", "--absolute-git-dir")).toBe(
       kind === "bare" ? sub : path.join(sub, ".git"),
     );
+    // 外层工作树自己仍有登记，不能因为房间在内层仓库，就切断外层的 core.worktree。
+    expect(await git(repo, "worktree", "list", "--porcelain")).toContain(`worktree ${peer}\n`);
+    expect(await task.listing()).toMatchObject({ removable: false, blocked: "workspace" });
+    await expect(task.preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+    await task.intact();
+
+    // 只移出主仓的列举目录。外层的 Git 入口和配置依旧生效，此时只考察房间寻根。
+    const own = await git(peer, "rev-parse", "--absolute-git-dir");
+    const moved = path.join(repo, ".git/store/peer");
+    mkdirSync(path.dirname(moved));
+    renameSync(own, moved);
+    writeFileSync(path.join(peer, ".git"), "gitdir: " + moved + "\n");
+    expect(await git(repo, "worktree", "list", "--porcelain")).not.toContain(`worktree ${peer}\n`);
+    expect(await git(peer, "rev-parse", "--show-toplevel")).toBe(peer);
+    expect(await git(peer, "config", "--worktree", "--get", "core.worktree")).toBe(task.via);
+    expect(await git(sub, "rev-parse", "--absolute-git-dir")).toBe(
+      kind === "bare" ? sub : path.join(sub, ".git"),
+    );
     expect(await task.listing()).toMatchObject({ removable: true });
     expect(await task.preview()).toBeTruthy();
+    await task.intact();
+    db.createRoom({ id: "outer", workspace: peer });
+    expect(await task.listing()).toMatchObject({ removable: false, blocked: "workspace" });
+    await expect(task.preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
     await task.intact();
   });
 
