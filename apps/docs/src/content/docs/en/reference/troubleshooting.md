@@ -186,10 +186,29 @@ Screenshot of the demo environment: names, rooms and repos are sample data, and 
 - Look at the path, branch, base and `runtimeHandoff` returned on creation. The preparing turn must end normally; then a supported Bridge starts a new session in the exact cwd. The old session doesn't just `cd`.
 - Ordinary messages, questions, delegation, file edits or unknown tools can block automatic handoff. Check the old workspace first; side effects that already happened can't be replayed.
 - Whether the same task line reuses the same slug, whether the current invocation's binding is still valid, and whether the directory or repo identity changed or was deleted by hand.
-- Cleanup requires not only that the branch is merged, but also no changes, no untracked files, no ignored files blocking cleanup and no task claim. `node_modules` and build output don't block cleanup; other ignored files such as `.env` do, and `ignoredFiles` lists which ones.
 - Protected whiteboard items are also tied to registered worktrees and can't be released by archiving or clearing the room. Plain old in-progress/blocked items are different from protected workspaces.
 
-**Safe action**: Use the web "Task directories" panel, batch reminders or an authorized `hive_worktree_remove`. When refused, leave things as they are and accept "try again later". Don't delete the directory by hand, force-delete the branch, remove the registration or delete credentials or local config to make the check pass. A `403`/`404` doesn't prove the directory was cleaned up safely, and Git keeping the branch doesn't mean the cleanup tool failed. See the [Worktree guide](/en/guides/worktrees/).
+On the computer running the server, open the room as the owner. In the chat header, open the **⎇ branch** dropdown and choose **Manage task directories**.
+
+- **Still marked “Not merged” after a merge?** Click **Refresh** at the top right to try to update the remote-tracking branch on this computer (for example, `origin/main`). If the remote is unreachable, Hive uses the last copy. Hive checks that copy first, then the local main branch. Either can prove the merge. If both are available and only the local branch matches, you'll see **Merged into the local main branch, not pushed yet**.
+
+  If the main branch history includes the task's last commit, later edits to the same file do not affect the merge check. After a squash, rebase or cherry-pick, later edits to that file or a conflict resolution can make the merge hard to verify. **Not merged** can mean Hive lacks enough evidence even when the code landed. As the owner, open **Discard and delete** to preview commits at risk and review the differences before deciding. Cancel if unsure.
+
+- **Merged but still blocked?** Check for edits, untracked files and active tasks. A locked worktree or a rebase, `git am` or bisect in progress also blocks cleanup. Refresh after tasks and dependency installation finish. Automatic cleanup also skips branches still at their starting commit and directories containing a room workspace. For older registrations made without a worktree marker, the owner must check the path and branch and confirm cleanup in the panel.
+- **Local files left?** Keep valuable data out of `node_modules` and build output, which usually go with the checkout. The panel's **Files left** summary (`ignoredFiles`) shows up to 20 blocking ignored paths. Automatic cleanup, batch reminders and agents cannot approve these files. If they are the only obstacle, choose **Review files and clean up**, or select directories individually and choose **Clean up selected**. The confirmation shows up to 50 entries in each list, one for files and one for sensitive items.
+
+  Check paths, counts and sizes. If any entries are omitted, inspect them in the directory first. Save anything you need elsewhere. For each directory listing sensitive items such as `.env`, keys or local databases, tick **I don't need these files anymore** only if all can be deleted. A changed list needs a fresh review. A nested Git repository blocks removal.
+
+  Review a local database together with its logs. The latest writes may exist only in a write-ahead log. A matching database file in the primary checkout alone does not establish that automatic cleanup is safe.
+
+- **Want to keep the branch?** Cleanup deletes the local task branch by default after a verified merge, including a squash or rebase. Tick **Keep branches** before confirming. An authorized agent can pass `deleteBranch: false` to `hive_worktree_remove`. Once the server saves that choice, later cleanups honor it even if this attempt fails. A new commit or another checkout using the branch can also leave the branch in place after the directory is removed.
+- **Directories not created by Hive** appear at the bottom of the panel. Automatic cleanup, batch reminders and agents skip these manual worktrees. Check that nobody is using them, then choose **Review and delete** to inspect the files, commits and whether the branch will be deleted. The main branch stays. Review unmerged directories and those marked **Possibly created by another Hive** one at a time.
+
+  **Manual worktree actions disabled?** If the room uses a linked worktree and Git doesn't explicitly specify the main checkout path, Hive can't verify the repository. Only manual worktree actions are disabled. Open a room that uses the repository's main checkout and choose **Manage task directories** from the branch menu in the chat header.
+
+  Check that **Repository main directory** in the confirmation dialog points to the intended repository. If the workspace has changed, reload the page, verify the workspace, then reopen the panel and preview the directories again. Batch totals show how many directories Hive deleted or kept. A branch can remain after its directory is deleted, so check the branch notices separately.
+
+**If cleanup is refused**, leave the directory in place and try again later. Never delete it by hand, force-delete the branch, remove the registration or delete credentials or local settings to pass the checks. A `403` or `404` does not prove safe removal. See the [Worktree guide](/en/guides/worktrees/).
 
 ## Attachments won't open, images can't be seen or copying a command does nothing
 
