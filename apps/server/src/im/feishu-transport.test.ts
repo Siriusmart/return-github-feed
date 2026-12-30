@@ -2,7 +2,7 @@ import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FeishuItem } from "./feishu-content.js";
 import { buildBotMenu } from "./im-bot-menu.js";
-import type { ImInbound, ImRich, ImTransport, ImTransportEvents } from "./types.js";
+import type { ImInbound, ImQuoteStamp, ImRich, ImTransport, ImTransportEvents } from "./types.js";
 
 type RequestOptions = { method?: string; url: string; params?: Record<string, unknown> };
 
@@ -92,7 +92,13 @@ async function started(
   events: Partial<
     Pick<
       ImTransportEvents,
-      "contextWanted" | "nameOf" | "onAction" | "onMessage" | "sessionVersion" | "quoteStamp"
+      | "contextWanted"
+      | "nameOf"
+      | "onAction"
+      | "onMessage"
+      | "sessionVersion"
+      | "quoteStamp"
+      | "watchMentions"
     >
   > = {},
   config: Record<string, string> = {},
@@ -301,13 +307,58 @@ describe("飞书转发的聊天记录", () => {
   const privateText = (id: string, value: string) =>
     event({ chat_type: "p2p", message_id: id, ...text(value) });
 
+  it("按附言和后续点名各自到达时的成员核对，不按转发记录到达时或解包完成时的名单", async () => {
+    let member = "first";
+    const checked: Array<[string, boolean | undefined]> = [];
+    const { emit } = await started({
+      watchMentions: (input) => {
+        if (!input.text.startsWith("@hel")) return undefined;
+        expect(input.replyToExternalId).toBe("om_card");
+        const original = member;
+        return () => member === original;
+      },
+      onMessage: (input, _version, _quote, check) => {
+        checked.push([input.externalId, check?.()]);
+      },
+    });
+    messages.set("om_records", [
+      {
+        message_id: "om_child",
+        upper_message_id: "om_records",
+        msg_type: "text",
+        body: text("材料"),
+      },
+    ]);
+    vi.useFakeTimers();
+    try {
+      emit(privateForward({ parent_id: "om_card" }));
+      emit(privateText("om_note", "@hel 请复核"));
+      member = "second";
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id: "om_next",
+          parent_id: "om_card",
+          ...text("@helper 查看附件"),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(1501);
+      expect(checked).toEqual([
+        ["om_note", false],
+        ["om_next", true],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("转发和排队消息保留各自到达时的原件，直接父消息可以是前一条待补全的转发", async () => {
     const stamps = new Map<string, string | null>([
       ["om_card", "original"],
       ["om_root", "root"],
       ["om_lost", null],
     ]);
-    const received: Array<[string, string | null | undefined]> = [];
+    const received: Array<[string, ImQuoteStamp | undefined]> = [];
     const { emit } = await started({
       quoteStamp: (id) => stamps.get(id),
       onMessage: (message, _version, quote) => {
@@ -744,6 +795,116 @@ describe("飞书回复和话题的上下文", () => {
     emit(event({ chat_type: "p2p", message_id: "om_reply", parent_id: "om_gone" }));
     await vi.waitFor(() => expect(received).toHaveLength(1));
     expect(received[0]?.context).toEqual({ items: [], unavailable: "deleted" });
+  });
+
+  it.each([
+    ["没有子消息", { code: 0, data: { items: [] } }],
+    ["拒绝读取", { code: 230002 }],
+    [
+      "转发已撤回但仍返回子消息",
+      {
+        code: 0,
+        data: {
+          items: [
+            { message_id: "om_fw", deleted: true },
+            {
+              message_id: "om_child",
+              upper_message_id: "om_fw",
+              msg_type: "text",
+              body: text("原话"),
+            },
+          ],
+        },
+      },
+    ],
+  ] as const)("私聊引用转发只读到外壳，展开时%s，根消息仍单独标记", async (_, result) => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, root: true }),
+    });
+    const shell = { message_id: "om_fw", msg_type: "merge_forward" };
+    request
+      .mockResolvedValueOnce({ code: 0, data: { items: [shell] } })
+      .mockResolvedValueOnce(result);
+    messages.set("om_root", [{ message_id: "om_root", msg_type: "text", body: text("问题") }]);
+    emit(
+      event({ chat_type: "p2p", message_id: "om_reply", parent_id: "om_fw", root_id: "om_root" }),
+    );
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(getCalls().map(({ url }) => url.split("/").pop())).toEqual([
+      "om_fw",
+      "om_fw",
+      "om_root",
+    ]);
+    const items = received[0]!.context!.items;
+    expect(items[0]).toMatchObject({ relation: "parent", externalId: "om_fw", unavailable: true });
+    expect(items[1]).toMatchObject({ relation: "root", text: "问题" });
+    expect(items[1]!.unavailable).toBeUndefined();
+  });
+
+  it("私聊根引用按实际材料判断，空白、缺正文、损坏和只有显示占位的内容都不可用", async () => {
+    const { received, emit } = await started({ contextWanted: () => ({ root: true }) });
+    const missing: FeishuItem[] = [
+      { msg_type: "text", body: text("  ") },
+      { msg_type: "text" },
+      { msg_type: "text", body: { content: "{" } },
+      { msg_type: "image", body: { content: "{}" } },
+      { msg_type: "file", body: { content: '{"file_name":"a.txt"}' } },
+      { msg_type: "post", body: { content: '{"content":[[{"tag":"img"}]]}' } },
+      { msg_type: "interactive", body: { content: "{}" } },
+      { msg_type: "location", body: { content: "{}" } },
+      { msg_type: "location", body: { content: '{"name":"","extra":123}' } },
+      { msg_type: "calendar", body: { content: '{"summary":""}' } },
+    ];
+    const valid: FeishuItem[] = [
+      { msg_type: "text", body: text("[转发的聊天记录，读不出来]") },
+      { msg_type: "location", body: { content: '{"name":"展览中心"}' } },
+      { msg_type: "calendar", body: { content: '{"summary":"评审会"}' } },
+      { msg_type: "image", body: { content: '{"image_key":"img_ok"}' } },
+      { msg_type: "file", body: { content: '{"file_key":"file_ok"}' } },
+      { msg_type: "post", body: { content: '{"content":[[{"tag":"img","image_key":"img_ok"}]]}' } },
+    ];
+    for (const [i, source] of [...missing, ...valid].entries()) {
+      const id = `om_${i}`;
+      messages.set(id, [{ message_id: id, ...source }]);
+      emit(event({ chat_type: "p2p", message_id: `om_reply_${i}`, root_id: id }));
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(missing.length + valid.length));
+    for (const [i, inbound] of received.entries()) {
+      const item = inbound.context!.items[0]!;
+      expect(item).toMatchObject({ externalId: `om_${i}`, relation: "root" });
+      expect(item.unavailable ?? false).toBe(i < missing.length);
+      if (i >= missing.length) expect(item.text.trim()).not.toBe("");
+    }
+  });
+
+  it("私聊展开转发只剩撤回、空白和不可读嵌套时失效，读到嵌套文件时有效，群聊不变", async () => {
+    const { received, emit } = await started(
+      { contextWanted: () => ({ parent: true }) },
+      { locale: "en" },
+    );
+    messages.set("om_fw", [
+      { message_id: "om_fw", msg_type: "merge_forward" },
+      { message_id: "om_deleted", upper_message_id: "om_fw", deleted: true },
+      { message_id: "om_blank", upper_message_id: "om_fw", msg_type: "text", body: text("") },
+      { message_id: "om_nested", upper_message_id: "om_fw", msg_type: "merge_forward" },
+    ]);
+    emit(event({ chat_type: "p2p", message_id: "om_private", parent_id: "om_fw" }));
+    emit(event({ message_id: "om_group", parent_id: "om_fw" }));
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    expect(received[0]!.context!.items[0]!.unavailable).toBe(true);
+    expect(received[1]!.context!.items[0]!.unavailable).toBeUndefined();
+    messages.set("om_nested", [
+      {
+        message_id: "om_inner",
+        upper_message_id: "om_nested",
+        msg_type: "file",
+        body: { content: '{"file_key":"file_ok"}' },
+      },
+    ]);
+    emit(event({ chat_type: "p2p", message_id: "om_valid", parent_id: "om_fw" }));
+    await vi.waitFor(() => expect(received).toHaveLength(3));
+    expect(received[2]!.context!.items[0]!.unavailable).toBeUndefined();
+    expect(received[2]!.context!.items[0]!.long).toBe(true);
   });
 
   it("中枢不要上下文时不调接口，直接交出", async () => {

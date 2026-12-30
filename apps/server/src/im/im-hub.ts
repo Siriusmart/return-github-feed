@@ -117,6 +117,7 @@ import {
   type ImChannelDriver,
   type ImContextRequest,
   type ImInbound,
+  type ImQuoteStamp,
   type ImAction,
   type ImActionResult,
   BOT_MENU_CONFIG,
@@ -454,6 +455,11 @@ function plain(text: string): string {
   return text.replace(/@/g, "＠");
 }
 
+/** 房间指令接受开头的全角 ＠，私聊实际选人也要认同一个名字。不转换引用和正文里的全角示例。 */
+function privateText(text: string): string {
+  return text.trim().replace(/^＠(?=[\p{L}\p{N}_.-])/u, "@");
+}
+
 /**
  * IM 中枢：管理房间的 IM 连接，把房主在 IM 里发的消息以房主本人身份送进房间，
  * 再把由此发起的任务结果、@ 房主的消息和需要房主回答的提问送回原来的 IM 会话。
@@ -476,6 +482,8 @@ export class ImHub {
   private answeringFromCard: { connectionId: string; externalId: string } | undefined;
   /** 每个私聊会话里正在等小模型判断的消息：后面来的排在它后面，按到达顺序进房间 */
   private readonly routeChains = new Map<string, Promise<void>>();
+  /** 只跟踪还在自动选房队列中的原输入。等待人工选择或附件下载的输入仍按未投递处理。 */
+  private readonly queuedInputs = new Map<string, { chatId: string; posted: string | null }>();
   /** 同一张私聊卡片上的进度和改投结果按顺序写回飞书。 */
   private readonly routeUpdates = new Map<string, Promise<void>>();
   /** 这条 IM 消息是怎么定的房间（发进房间之后 afterInbound 取走：记粘性、给提示、留改投） */
@@ -1050,17 +1058,26 @@ export class ImHub {
     try {
       await transport.start({
         sessionVersion: () => this.sessionVersion(connection.id),
-        quoteStamp: (externalId) => {
+        quoteStamp: (externalId, chatId) => {
           try {
-            return this.cardStamp(connection, externalId);
+            return this.receivedStamp(connection, externalId, chatId);
           } catch (error) {
             this.deps.log("im quote lookup failed", error);
             return null;
           }
         },
-        onMessage: (message, version, quote) => {
+        watchMentions: (message) => {
           try {
-            this.handleInbound(connection.id, message, version, quote);
+            const current = this.deps.store.getConnection(connection.id);
+            return current && this.watchMentions(current, message);
+          } catch (error) {
+            this.deps.log("im mention lookup failed", error);
+            return () => false;
+          }
+        },
+        onMessage: (message, version, quote, checkMentions) => {
+          try {
+            this.handleInbound(connection.id, message, version, quote, checkMentions);
           } catch (error) {
             this.deps.log("im inbound failed", error);
           }
@@ -1336,7 +1353,8 @@ export class ImHub {
     connectionId: string,
     received: ImInbound,
     version?: number,
-    quote?: string | null,
+    quote?: ImQuoteStamp,
+    checkMentions?: () => boolean,
   ): void {
     const message = withoutHiveTickets(received);
     const connection = this.deps.store.getConnection(connectionId);
@@ -1415,7 +1433,7 @@ export class ImHub {
     if (this.heldSince(connection)) void this.release(connection, message.chatId);
     // 记下会话是私聊还是群：带房主登录票的链接只发到私聊
     this.deps.store.kvSet(connection.id, `chatType:${message.chatId}`, message.chatType);
-    const text = message.text.trim();
+    const text = connection.channel === "feishu" ? privateText(message.text) : message.text.trim();
     if (text.startsWith("/") && !files.length) {
       if (message.externalId.startsWith("menu:") && isBotMenuChoice(text.slice(1))) {
         this.chooseFromBotMenu(connection, message, text.slice(1));
@@ -1439,7 +1457,7 @@ export class ImHub {
       return;
     }
     // 进哪个房间：开头写的 #房间、@Agent → 引用了哪条推送 → 智能分配（连接上可关）→ 当前房间
-    this.routeOwnerInbound(connection, message, text, files, quote);
+    this.routeOwnerInbound(connection, message, text, files, quote, checkMentions);
   }
 
   /**
@@ -2046,6 +2064,10 @@ export class ImHub {
       externalId: message.externalId,
       direction: "in",
     });
+    // 只在第一次实际入库时确认。后续改投不能改写已排队追问指向的原件。
+    const pending = this.queuedInputs.get(`${connection.id}\u0000${message.externalId}`);
+    if (pending && pending.chatId === message.chatId && pending.posted === null)
+      pending.posted = this.cardStamp(connection, message.externalId) ?? null;
     // 私聊里定房间的那条：记下在和哪个房间说话，自动分过去的留「改投」
     const route = this.settleRoute(connection, message, posted, notAnswer);
     const tasks = this.deps.invocationsFor(posted.id);
@@ -4532,6 +4554,54 @@ export class ImHub {
     );
   }
 
+  /** 补读、拼接附言和排队都发生在选出房间之前。按收到的原文核对可选房间里的点名，
+   * 后来读到的转发正文和引用内容不参与判断。 */
+  private watchMentions(connection: StoredConnection, message: ImInbound) {
+    if (
+      connection.channel !== "feishu" ||
+      message.chatType !== "p2p" ||
+      message.senderId !== connection.ownerActorId ||
+      message.fromBot
+    )
+      return undefined;
+    // 附言后会拼上换行和转发正文，单独一个名字也可能因此成为行首点名。
+    const text =
+      privateText(stripHiveTickets(message.text)) + (message.mergedForwardId ? "\n" : "");
+    if (!/^[A-Za-z#＃]/u.test(text) && !parseMentions(text).length) return undefined;
+    // 直接引用的消息仍在排队时，不能用话题根的房间缩小候选范围。
+    const ref = message.replyToExternalId ?? message.rootExternalId;
+    const source = ref
+      ? this.sessionOfCard(connection, this.deps.store.inboundId(connection.id, ref) ?? ref)
+      : undefined;
+    const original = source && source !== "ambiguous" ? source.roomId : undefined;
+    const snapshot = () => {
+      // 去处已明确时，只比较目标房间，别处出现同名成员不影响这次追问。
+      const directive = /^[#＃@]/u.test(text) ? this.directive(connection, text) : undefined;
+      const body = directive && "content" in directive ? directive.content : text;
+      const room =
+        directive?.kind === "agent" || directive?.kind === "room" ? directive.roomId : original;
+      if (room && directive?.kind !== "ambiguous")
+        return JSON.stringify([room, this.mentionStamp(room, body)]);
+      const rooms =
+        directive?.kind === "ambiguous" && directive.roomIds.length
+          ? directive.roomIds
+          : this.memberRooms(connection).map(({ id }) => id);
+      return JSON.stringify(
+        rooms
+          .flatMap((id) => {
+            const stamp = this.mentionStamp(
+              id,
+              directive?.kind === "ambiguous" && directive.agents ? text : body,
+            );
+            return stamp ? [[id, stamp]] : [];
+          })
+          .sort(),
+      );
+    };
+    const initial = snapshot();
+    return () => initial === snapshot();
+  }
+
   /** 按成员 ID 记住打开选房或改投卡时的对象。没选人时也锁住房间默认设置。 */
   private pickerRecipient(connection: StoredConnection, roomId: string, text: string) {
     const agents = this.targetAgents(roomId);
@@ -6763,6 +6833,18 @@ export class ImHub {
       : direct;
   }
 
+  /** 只有同一连接、同一私聊里尚在排队的输入可以等它的入库结果。 */
+  private receivedStamp(
+    connection: StoredConnection,
+    externalId: string,
+    chatId?: string,
+  ): ImQuoteStamp | undefined {
+    const id = this.deps.store.inboundId(connection.id, externalId) ?? externalId;
+    const pending = this.queuedInputs.get(`${connection.id}\u0000${id}`);
+    if (pending && pending.chatId === chatId) return pending;
+    return this.cardStamp(connection, id);
+  }
+
   private cardStamp(connection: StoredConnection, externalId: string): string | null | undefined {
     // 补全前还没有经过 handleInbound 的转发 ID 归一化。
     const id = this.deps.store.inboundId(connection.id, externalId) ?? externalId;
@@ -6918,31 +7000,42 @@ export class ImHub {
     message: ImInbound,
     text: string,
     files: NonNullable<ImInbound["files"]>,
-    receivedQuote?: string | null,
+    receivedQuote?: ImQuoteStamp,
+    receivedMentions?: () => boolean,
   ): void {
     const key = `${connection.id}\u0000${message.chatId}`;
     const previous = this.routeChains.get(key);
     const version = this.sessionVersion(connection.id);
     // 选房队列与飞书补全队列相互独立。保留第一次看到的原件，不能用出队时的去处覆盖它。
-    const quote =
-      receivedQuote === undefined && previous && connection.channel === "feishu"
-        ? this.quoteStamp(connection, message)
-        : receivedQuote;
+    let quote = receivedQuote;
+    let checkMentions = receivedMentions;
+    if (previous && connection.channel === "feishu") {
+      const { replyToExternalId: parent, rootExternalId: root, chatId } = message;
+      if (quote === undefined && parent) quote = this.receivedStamp(connection, parent, chatId);
+      if (quote === undefined && root && root !== parent)
+        quote = this.receivedStamp(connection, root, chatId);
+      checkMentions ??= this.watchMentions(connection, message);
+    }
     const run = () => {
-      if (version !== this.sessionVersion(connection.id))
+      if (version !== this.sessionVersion(connection.id) || (checkMentions && !checkMentions()))
         return this.reply(
           connection,
           message.chatId,
           this.t(connection, "im.session.changed"),
           message.externalId,
         );
-      return this.routeAndDeliver(connection.id, message, text, files, quote);
+      const expected = quote && typeof quote === "object" ? quote.posted : quote;
+      return this.routeAndDeliver(connection.id, message, text, files, expected);
     };
     const next = previous ? previous.then(run) : run();
     if (!next) return;
+    const input = `${connection.id}\u0000${message.externalId}`;
+    if (connection.channel === "feishu")
+      this.queuedInputs.set(input, { chatId: message.chatId, posted: null });
     const tracked: Promise<void> = next
       .catch((error: unknown) => this.deps.log("im route failed", describe(error)))
       .finally(() => {
+        this.queuedInputs.delete(input);
         if (this.routeChains.get(key) === tracked) this.routeChains.delete(key);
       });
     this.routeChains.set(key, tracked);
@@ -6973,8 +7066,9 @@ export class ImHub {
     if (!decided) return undefined;
     if (decided instanceof Promise) {
       const version = this.sessionVersion(connection.id);
+      const checkMentions = this.watchMentions(connection, message);
       return decided.then((decision) => {
-        if (version !== this.sessionVersion(connection.id))
+        if (version !== this.sessionVersion(connection.id) || (checkMentions && !checkMentions()))
           return this.reply(
             connection,
             message.chatId,
@@ -6986,6 +7080,18 @@ export class ImHub {
     }
     this.deliverRouted(connectionId, message, files, decided);
     return undefined;
+  }
+
+  private directive(connection: StoredConnection, text: string) {
+    return parseDirective(
+      text,
+      this.routeRooms(connection),
+      connection.roomId,
+      this.deps
+        .participants(connection.roomId)
+        .filter((participant) => participant.type === "human")
+        .map((participant) => participant.username),
+    );
   }
 
   /**
@@ -7021,7 +7127,12 @@ export class ImHub {
           (!message.context ||
             message.context.unavailable ||
             !message.context.items.some(
-              (item) => item.externalId === unknown && item.relation !== "thread" && !item.fromSelf,
+              (item) =>
+                item.externalId === unknown &&
+                item.relation !== "thread" &&
+                !item.fromSelf &&
+                !item.unavailable &&
+                item.text.trim(),
             ))));
     if (
       unknownPush ||
@@ -7052,15 +7163,7 @@ export class ImHub {
       return undefined;
     }
     if (text && /^[#＃@＠]/u.test(text.trimStart())) {
-      const directive = parseDirective(
-        text,
-        this.routeRooms(connection),
-        current,
-        this.deps
-          .participants(current)
-          .filter((participant) => participant.type === "human")
-          .map((participant) => participant.username),
-      );
+      const directive = this.directive(connection, text);
       if (directive.kind === "room" || directive.kind === "agent") {
         // 只写了「#房间」、没有内容：就是要切过去
         if (directive.kind === "room" && !directive.content && !files.length) {

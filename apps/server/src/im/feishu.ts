@@ -259,10 +259,11 @@ export type FeishuNormalizeOptions = {
 /** 归一后的消息，连同还要调接口补全的标记（合并转发、新版卡片、群名片） */
 type Normalized = { inbound: ImInbound; content: FeishuContent };
 type ForwardWindow = {
-  senderId: string;
+  original: ImInbound;
   until: number;
   quoted: boolean;
   comment?: ImInbound;
+  checkComment?: (() => boolean) | undefined;
   version: number | undefined;
 };
 
@@ -635,7 +636,7 @@ class FeishuTransport implements ImTransport {
     if (
       open &&
       !open.comment &&
-      open.senderId === inbound.senderId &&
+      open.original.senderId === inbound.senderId &&
       // 引用转发和附言之间切换了会话或对象，仍以原版本一起交给中枢拒收。
       (open.quoted || open.version === version) &&
       Date.now() <= open.until &&
@@ -651,10 +652,16 @@ class FeishuTransport implements ImTransport {
     ) {
       // 转发聊天记录时附的留言：和记录并成一条交出（留言在前，记录在后）
       open.comment = inbound;
+      open.checkComment = events.watchMentions?.({
+        ...open.original,
+        ...inbound,
+        mergedForwardId: open.original.externalId,
+      });
       return;
     }
     // 附言只能紧跟引用转发。命令、另一条引用等已经独立处理，后续文字不能再并回去。
-    if (open?.quoted && open.senderId === inbound.senderId) this.openForwards.delete(chatId);
+    if (open?.quoted && open.original.senderId === inbound.senderId)
+      this.openForwards.delete(chatId);
     const previous = this.chains.get(chatId);
     const hasRef =
       inbound.replyToExternalId ||
@@ -672,14 +679,15 @@ class FeishuTransport implements ImTransport {
     }
     // 前一条还在补全时已经认出的原件不能被替换。若原件就是前一条，等它登记后再认一次。
     const capture = (id?: string) =>
-      id && inbound.chatType === "p2p" ? events.quoteStamp?.(id) : undefined;
+      id && inbound.chatType === "p2p" ? events.quoteStamp?.(id, chatId) : undefined;
+    const checkText = inbound.chatType === "p2p" ? events.watchMentions?.(inbound) : undefined;
     const { replyToExternalId: parent, rootExternalId: root } = inbound;
     let direct = capture(parent);
     let fallback = direct === undefined && root !== parent ? capture(root) : undefined;
     const forwardWindow: ForwardWindow | undefined =
       content.mergeForward && inbound.chatType === "p2p"
         ? {
-            senderId: inbound.senderId,
+            original: inbound,
             until: Date.now() + FORWARD_COMMENT_WINDOW_MS,
             quoted: Boolean(hasRef),
             version,
@@ -721,7 +729,9 @@ class FeishuTransport implements ImTransport {
         }
         // null 表示直接引用已经失效，不能沿根消息派发。
         const quote = direct === undefined ? fallback : direct;
-        if (quote === undefined) events.onMessage(complete, version);
+        const checkMentions = forwardWindow?.comment ? forwardWindow.checkComment : checkText;
+        if (checkMentions) events.onMessage(complete, version, quote, checkMentions);
+        else if (quote === undefined) events.onMessage(complete, version);
         else events.onMessage(complete, version, quote);
       })
       .catch((error: unknown) => {
@@ -762,7 +772,9 @@ class FeishuTransport implements ImTransport {
     /** 拉卡片原文时顺带拿到的这条消息（带发送人名字） */
     let fetched: FeishuItem | undefined;
     if (content.mergeForward) {
-      const forward = await this.readForward(inbound.externalId).catch(() => undefined);
+      const forward = await this.readForward(inbound.externalId, inbound.chatType === "p2p").catch(
+        () => undefined,
+      );
       result = forward
         ? {
             ...result,
@@ -838,15 +850,50 @@ class FeishuTransport implements ImTransport {
     return new SenderNames(this.locale(), (id) => nameOf?.(id));
   }
 
+  /** 私聊引用要能读到原件。图片等即使没有资源键也会生成显示用的占位，不能仅凭显示文本判断。 */
+  private hasQuoteMaterial(item: FeishuItem, parsed: FeishuContent): boolean {
+    if (parsed.unsupportedKind || parsed.rawCard || parsed.skip || parsed.mergeForward)
+      return false;
+    if (parsed.files.some((file) => typeof file.key === "string" && file.key.trim())) return true;
+    if (!item.body?.content?.trim() || !parsed.text.trim()) return false;
+    switch (item.msg_type) {
+      case "image":
+      case "file":
+      case "media":
+        return false;
+      case "post":
+        // 不带资源键的图片节点也可能是富文本的全部内容。去掉占位后还要有正文。
+        return Boolean(
+          parseFeishuContent("post", item.body.content, { locale: this.locale() }).text.trim(),
+        );
+      case "share_chat":
+        return Boolean(parsed.shareChatId?.trim());
+      case "share_user":
+        return Boolean(parsed.shareUserId?.trim());
+      case "text":
+      case "interactive":
+        return true;
+      default: {
+        // 位置、日程等即使只有元数据也会显示类型名称。按同一格式化规则排除空模板。
+        const empty = parseFeishuContent(item.msg_type ?? "", "{}", { locale: this.locale() });
+        return parsed.text.trim() !== empty.text.trim();
+      }
+    }
+  }
+
   /**
    * 合并转发：拉出里面的每一条（接口一次返回合并转发本身和它的子消息，子消息带 upper_message_id），
    * 套着的转发记录在没一起返回时再拉一次；超过层数、条数上限的不再拉。图片、文件随子消息一起收下
    */
-  private async readForward(messageId: string): Promise<{ text: string; files: ImInboundFile[] }> {
+  private async readForward(
+    messageId: string,
+    requireMaterial = false,
+  ): Promise<{ text: string; files: ImInboundFile[] }> {
     const locale = this.locale();
     const names = this.names();
     const files: ImInboundFile[] = [];
     let fetched = 0;
+    let readable = !requireMaterial;
     const build = async (
       id: string,
       depth: number,
@@ -855,6 +902,8 @@ class FeishuTransport implements ImTransport {
       const items = preset ?? (await this.getMessage(id));
       const children = new Map<string, FeishuItem[]>();
       for (const item of items) {
+        if (requireMaterial && item.message_id === id && item.deleted)
+          throw new Error("deleted forward");
         if (!item.message_id || item.message_id === id || !item.upper_message_id) continue;
         children.set(item.upper_message_id, [...(children.get(item.upper_message_id) ?? []), item]);
       }
@@ -886,6 +935,8 @@ class FeishuTransport implements ImTransport {
         } else {
           // 套几层都按最外层那条（收到的、或被回复的那段记录）下载
           const parsed = itemContent(item, { locale, fileMessageId: messageId });
+          // 必须有实际的子消息，转发标题、已撤回提示和嵌套读取失败提示都不算。
+          readable ||= fetched <= FORWARD_LIMITS.items && this.hasQuoteMaterial(item, parsed);
           entry.text = parsed.text;
           for (const file of parsed.files) if (files.length < 10) files.push(file);
         }
@@ -894,7 +945,7 @@ class FeishuTransport implements ImTransport {
       return entries;
     };
     const entries = await build(messageId, 1);
-    if (!entries.length) throw new Error("empty forward");
+    if (!entries.length || !readable) throw new Error("empty forward");
     return {
       text: renderForward(entries, locale, { filesSkipped: files.length > 0 && !FORWARD_FILES }),
       files: FORWARD_FILES ? files : [],
@@ -922,15 +973,19 @@ class FeishuTransport implements ImTransport {
       const sentAt = Number(item.create_time);
       let text: string;
       let long = false;
+      const quoted = inbound.chatType === "p2p" && relation !== "thread";
+      let missing = false;
       if (item.deleted) text = imText(locale, "im.context.deleted");
       else if (item.msg_type === "merge_forward" && relation !== "thread") {
         // 回复的是一段转发的聊天记录（「@机器人 总结一下」）：整段展开
-        const forward = await this.readForward(item.message_id!).catch(() => undefined);
+        const forward = await this.readForward(item.message_id!, quoted).catch(() => undefined);
         text = forward?.text ?? imText(locale, "im.content.forwardUnreadable");
         long = Boolean(forward);
+        missing = quoted && !forward;
       } else {
         const parsed = itemContent(item, { locale });
         text = parsed.text;
+        missing = quoted && !this.hasQuoteMaterial(item, parsed);
         if (relation === "parent" && request.files) files.push(...parsed.files);
       }
       return {
@@ -947,6 +1002,7 @@ class FeishuTransport implements ImTransport {
           ? { sentAt: new Date(sentAt).toISOString() }
           : {}),
         text,
+        ...(missing ? { unavailable: true } : {}),
         ...(long ? { long } : {}),
       };
     };

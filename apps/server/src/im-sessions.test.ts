@@ -50,6 +50,17 @@ function replaceHelper(db: HiveDatabase) {
   expect(rename.run("helper", "helper", "helper2").changes).toBe(1);
 }
 
+function renameHelper(db: HiveDatabase) {
+  const agent = db.createLocalAgent({
+    provider: "codex",
+    name: "helper",
+    access: "read-only",
+    cwd: null,
+    model: null,
+  });
+  db.renameLocalAgent(agent.id, "renamed");
+}
+
 // 真正的消息入库、Agent 派发、提问和推送队列。只有飞书一端用内存记录代替网络。
 async function setup(options: { local?: boolean } = {}) {
   const sent: Sent[] = [];
@@ -505,24 +516,123 @@ describe("飞书私聊里的房间子会话", () => {
   function beginRead(
     transport: ImTransportEvents,
     input: Omit<ImInbound, "chatId" | "chatType" | "senderId">,
+    comment?: Pick<ImInbound, "externalId" | "text">,
   ) {
-    const message: ImInbound = { chatId: "dm", chatType: "p2p", senderId: "owner", ...input };
+    const sender = { chatId: "dm", chatType: "p2p", senderId: "owner" } as const;
+    const message: ImInbound = { ...sender, ...input };
     const version = transport.sessionVersion!();
     const request = transport.contextWanted?.(message);
     const direct = message.replyToExternalId
-      ? transport.quoteStamp?.(message.replyToExternalId)
+      ? transport.quoteStamp?.(message.replyToExternalId, message.chatId)
       : undefined;
     const quote =
       direct === undefined && message.rootExternalId
-        ? transport.quoteStamp?.(message.rootExternalId)
+        ? transport.quoteStamp?.(message.rootExternalId, message.chatId)
         : direct;
+    const check = transport.watchMentions?.(
+      comment ? { ...message, ...comment, mergedForwardId: message.externalId } : message,
+    );
     return {
       version,
       request,
       finish: (completion: Partial<ImInbound> = {}) =>
-        transport.onMessage({ ...message, ...completion }, version, quote),
+        transport.onMessage({ ...message, ...completion }, version, quote, check),
     };
   }
+
+  it("补读时别的房间新增同名成员，不影响引用已明确的收件人", async () => {
+    const { db, join, push, responseTo, transport, download, api } = await setup();
+    const sessionId = db.createSession("general", "原话题");
+    const { externalId } = await push(sessionId);
+    const { finish } = beginRead(transport, {
+      externalId: "fixed",
+      replyToExternalId: externalId,
+      threadId: "topic",
+      text: "@helper 请复核",
+      files: [{ kind: "file", key: "report" }],
+    });
+    await api("/api/rooms", { id: "side", name: "侧房" });
+    await join("rd", "side");
+    await join("helper", "side");
+    const before = db.latestSeq("general");
+    finish();
+    await responseTo("fixed");
+    expect(download).toHaveBeenCalledOnce();
+    const [message] = db.getMessages("general", before);
+    expect(message?.sessionId).toBe(sessionId);
+    expect(db.invocationsForMessage(message!.id).map((task) => task.agentId)).toEqual([
+      db.findParticipant("general", "helper")!.id,
+    ]);
+    expect(db.getMessages("side")).toEqual([]);
+  });
+
+  it.each([
+    ["话题", "@helper"],
+    ["话题", "@hel"],
+    ["转发附言", "@helper"],
+    ["转发附言", "@hel"],
+    ["转发附言", "helper"],
+  ])("补读%s期间 %s 换人，旧附件不下载，换人后主动点名仍可发送", async (kind, mention) => {
+    const { db, helper, join, push, emit, responseTo, transport, download } = await setup();
+    const sessionId = db.createSession("general", "甲");
+    const { externalId: replyToExternalId } = await push(sessionId);
+    await join("writer");
+    await responseTo(emit("/session new 乙"));
+    await responseTo(emit("/to writer"));
+    const start = (externalId: string) => {
+      const text = mention === "helper" ? mention : `${mention} 请复核这份资料`;
+      if (kind === "话题") {
+        const { request, finish } = beginRead(transport, {
+          externalId,
+          replyToExternalId,
+          text,
+          threadId: "topic",
+          files: [{ kind: "image", key: "image" }],
+        });
+        expect(request?.thread).toBeGreaterThan(0);
+        return () => finish();
+      }
+      const mergedForwardId = `forward-${externalId}`;
+      const { finish } = beginRead(
+        transport,
+        { externalId: mergedForwardId, replyToExternalId, text: "" },
+        { externalId, text },
+      );
+      return () =>
+        finish({
+          externalId,
+          mergedForwardId,
+          text: `${text}\n\n转发记录`,
+          files: [{ kind: "file", key: "file", messageId: "child" }],
+        });
+    };
+    const original = db.findParticipant("general", "helper")!;
+    const finish = start("stale");
+    helper.socket.close();
+    await vi.waitUntil(() => db.getParticipant(original.id)?.status === "offline");
+    renameHelper(db);
+    await join("renamed");
+    const newcomer = await join("helper");
+    const id = db.findParticipant("general", "helper")!.id;
+    expect(id).not.toBe(original.id);
+    const before = db.latestSeq("general");
+    finish();
+    const result = await responseTo("stale");
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    expect(result.text).toMatch(/没发出|重新引用/);
+
+    start("fresh")();
+    await responseTo("fresh");
+    expect(download).toHaveBeenCalledOnce();
+    const [message] = db.getMessages("general", before);
+    expect(message).toMatchObject({ sessionId, mentions: ["helper"] });
+    expect(message!.attachments).toHaveLength(1);
+    expect(db.invocationsForMessage(message!.id).map((task) => task.agentId)).toEqual([id]);
+    expect(await newcomer.next((event) => event.type === "agent.mentioned")).toMatchObject({
+      message: { id: message!.id },
+    });
+  });
 
   it.each(["保留", "删除"])(
     "补全合并转发和附言期间%s被引用的房间，不交给当前对象",
@@ -1265,6 +1375,47 @@ describe("飞书私聊里的房间子会话", () => {
     await responseTo(emit("/room general"));
     emit("回到固定会话");
     expect((await posted("回到固定会话")).sessionId).toBe(id);
+  });
+
+  it.each([
+    { kind: "未展开的转发", text: "[转发的聊天记录，读不出来]", unavailable: true },
+    { kind: "空白原文", text: "  ", unavailable: false },
+  ])("直接引用$kind，不能代答话题根的提问或下载附件", async ({ text, unavailable }) => {
+    const { db, helper, ask, emit, responseTo, download } = await setup();
+    const sessionId = db.createSession("general", "甲");
+    await responseTo(emit(`/session ${sessionId}`));
+    const { card, message } = await ask(helper, "helper", sessionId, "发到哪里？");
+    const before = db.latestSeq("general");
+    const replyToExternalId = "om_external";
+    const ref = {
+      replyToExternalId,
+      rootExternalId: card.externalId,
+      context: {
+        items: [
+          {
+            relation: "parent" as const,
+            externalId: replyToExternalId,
+            sender: "rd",
+            text,
+            unavailable,
+          },
+          { relation: "thread" as const, externalId: "om_other", sender: "rd", text: "这条能读到" },
+        ],
+      },
+    };
+    const id = emit("A", ref);
+    expect(db.invocationsForMessage(message.parentMessageId!)).toMatchObject([
+      { status: "waiting_human", questionMessageId: message.id },
+    ]);
+    expect((await responseTo(id)).text).toContain("无法确定");
+    const file = emit("", { ...ref, threadId: "topic", files: [{ kind: "file", key: "private" }] });
+    expect((await responseTo(file)).text).toContain("无法确定");
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    emit("B");
+    expect(await helper.next((event) => event.type === "agent.mentioned")).toMatchObject({
+      message: { sessionId, replyToMessageId: message.id, answer: { selected: ["B"] } },
+    });
   });
 
   it("两个会话都有待答时不猜，引用和卡片分别作答，在主对话直接发不替子会话作答", async () => {
@@ -2161,14 +2312,7 @@ describe("飞书私聊里的房间子会话", () => {
       helper.socket.close();
       await vi.waitUntil(() => db.getParticipant(original.id)?.status === "offline");
       if (change !== "移出") {
-        const agent = db.createLocalAgent({
-          provider: "codex",
-          name: "helper",
-          access: "read-only",
-          cwd: null,
-          model: null,
-        });
-        db.renameLocalAgent(agent.id, "renamed");
+        renameHelper(db);
         await join("helper");
         expect(db.findParticipant("general", "helper")!.id).not.toBe(original.id);
       }

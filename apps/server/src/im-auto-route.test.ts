@@ -1610,6 +1610,227 @@ describe("飞书私聊免切房间", () => {
     expect(first.seq).toBeLessThan(second.seq);
   });
 
+  async function pauseGuess({ command, fake, clock, guesser }: Awaited<ReturnType<typeof setup>>) {
+    await command("/auto on");
+    clock.offset += 17 * 60_000;
+    let release!: () => void;
+    guesser.answer = () =>
+      new Promise((resolve) => {
+        release = () => resolve({ roomId: "zwork", confidence: 0.9, by: "model" });
+      });
+    const input = fake.emit({ text: "请整理一份阶段性报告" });
+    await until(() => release);
+    return { input, release };
+  }
+
+  it.each(["正在分房的原件", "排队的普通文字", "排队的合并转发", "仍待手动选房的原件"])(
+    "自动分房时立即追问%s，只有原件成功入库才按原收件人派发",
+    async (stage) => {
+      const ctx = await setup({ cards: true, sessions: true });
+      const { fake, api, id, db, command } = ctx;
+      const store = new ImStore(db.connection(), SecretBox.open(undefined));
+      await api("PATCH", "/api/rooms/zwork", { leadAgent: "rd-codex" });
+      await command("/to helper");
+      const { input, release } = await pauseGuess(ctx);
+      const pending = stage === "仍待手动选房的原件";
+      const queued = stage.startsWith("排队");
+      const mergedForwardId = stage === "排队的合并转发" ? "om_record" : undefined;
+      let original = input;
+      if (pending) original = fake.emit({ text: "#z 请核对数据" });
+      if (queued)
+        original = fake.emit({
+          text: "#proj @rd-omp 归纳一下" + (mergedForwardId ? "\n\n转发记录" : ""),
+          ...(mergedForwardId ? { mergedForwardId } : {}),
+        });
+      const parent = mergedForwardId ?? original;
+      const follow = fake.emit({ replyToExternalId: parent, text: "请再加一项" });
+      const file = fake.emit({
+        rootExternalId: original,
+        threadId: "topic",
+        text: "",
+        files: [{ kind: "file", key: "report" }],
+      });
+      try {
+        await until(() => store.inboundId(id, file));
+        expect(store.messageForExternal(id, original)).toBeUndefined();
+        expect(fake.download).not.toHaveBeenCalled();
+      } finally {
+        release();
+      }
+      await until(() =>
+        [original, follow, file].every((ext) => fake.sent.some((item) => item.replyTo === ext)),
+      );
+      expect(db.getMessages("general")).toEqual([]);
+      if (pending) {
+        expect(fake.download).not.toHaveBeenCalled();
+        expect(db.getMessages("zwork")).toHaveLength(1);
+        for (const ext of [original, follow, file])
+          expect(store.messageForExternal(id, ext)).toBeUndefined();
+        return;
+      }
+      const room = queued ? "proj" : "zwork";
+      const recipient = db.findParticipant(room, queued ? "rd-omp" : "rd-codex")!;
+      const first = store.messageForExternal(id, original);
+      expect(first).toBeDefined();
+      expect(fake.download).toHaveBeenCalledTimes(1);
+      const messages = db.getMessages(room);
+      expect(messages).toHaveLength(3);
+      expect(messages[0]!.id).toBe(first);
+      expect(messages[1]!.content).toContain("请再加一项");
+      expect(messages[2]!.attachments).toMatchObject([{ name: "report.txt" }]);
+      for (const message of messages) {
+        if (message.id !== first) expect(message.quote?.messageId).toBe(first);
+        expect(db.invocationsForMessage(message.id).map((task) => task.agentId)).toEqual([
+          recipient.id,
+        ]);
+      }
+    },
+  );
+
+  it("话题补读跨过自动选房完成，只认本私聊排队原件，不能借另一聊天的登记放行", async () => {
+    const ctx = await setup({ cards: true, sessions: true });
+    const { fake, api, db, command } = ctx;
+    await api("PATCH", "/api/rooms/zwork", { leadAgent: "rd-codex" });
+    await command("/to helper");
+    const { input, release } = await pauseGuess(ctx);
+    const events = fake.events!;
+    const local = events.quoteStamp!(input, "chat-1");
+    const outside = events.quoteStamp!(input, "chat-2");
+    release();
+    await until(() => fake.sent.some((item) => item.replyTo === input));
+    for (const [chatId, stamp] of [
+      ["chat-1", local],
+      ["chat-2", outside],
+    ] as const) {
+      events.onMessage(
+        {
+          chatId,
+          chatType: "p2p",
+          senderId: "owner-open-id",
+          externalId: "reply-" + chatId,
+          replyToExternalId: input,
+          threadId: "topic",
+          text: "",
+          files: [{ kind: "file", key: chatId }],
+        },
+        undefined,
+        stamp,
+      );
+      await until(() => fake.sent.some((item) => item.replyTo === "reply-" + chatId));
+    }
+    expect(fake.download).toHaveBeenCalledOnce();
+    expect(fake.download).toHaveBeenCalledWith(
+      "reply-chat-1",
+      expect.objectContaining({ key: "chat-1" }),
+    );
+    const [original, reply] = db.getMessages("zwork");
+    expect(reply?.quote?.messageId).toBe(original?.id);
+    expect(db.invocationsForMessage(reply!.id).map((task) => task.agentName)).toEqual(["rd-codex"]);
+    expect(db.getMessages("general")).toEqual([]);
+  });
+
+  it.each([
+    ["@helper", false],
+    ["＠helper", false],
+    ["@hel", false],
+    ["请 @rd-omp", true],
+  ] as const)(
+    "引用推送点名 %s，排队换人后仅重新点名才发送文件（上一条排队发往另一房间 %s）",
+    async (mention, pendingParent) => {
+      const ctx = await setup({ cards: true, sessions: true });
+      const { fake, db, id, command, agents, sentText, join } = ctx;
+      const store = new ImStore(db.connection(), SecretBox.open(undefined));
+      const room = pendingParent ? "proj" : "general";
+      const name = pendingParent ? "rd-omp" : "helper";
+      const original = db.findParticipant(room, name)!;
+      agents.helper.send({ type: "message.send", clientMessageId: "origin", content: "@rd 初稿" });
+      const push = await sentText("初稿");
+      await join("writer", "agent", "general");
+      await command(`/session ${db.createSession("general", "另一会话")}`);
+      await command("/to writer");
+      const before = db.latestSeq(room);
+      const { release } = await pauseGuess(ctx);
+      // 直接引用的上一条还在队列里，最终会投到 proj，不能只按已知根所在的 general 核对点名。
+      const ref = pendingParent
+        ? {
+            replyToExternalId: fake.emit({
+              text: "#proj 记录一项",
+              replyToExternalId: push.externalId,
+            }),
+            rootExternalId: push.externalId,
+          }
+        : { replyToExternalId: push.externalId };
+      const send = () =>
+        fake.emit({
+          ...ref,
+          text: `${mention} 请复核这份资料`,
+          files: [{ kind: "file", key: "private" }],
+        });
+      const stale = send();
+      let retry: string;
+      let recipient: Peer;
+      try {
+        await until(() => store.inboundId(id, stale));
+        if (pendingParent)
+          expect(store.messageForExternal(id, ref.replyToExternalId)).toBeUndefined();
+        const agentPeer = pendingParent ? agents.omp : agents.helper;
+        agentPeer.socket.close();
+        await until(() => db.getParticipant(original.id)?.status === "offline");
+        const agent = db.createLocalAgent({
+          provider: "codex",
+          name,
+          access: "read-only",
+          cwd: null,
+          model: null,
+        });
+        db.renameLocalAgent(agent.id, "renamed");
+        await join("renamed", "agent", room);
+        recipient = await join(name, "agent", room);
+        // 同一队列里，第二次点名已经是新成员。
+        retry = send();
+        await until(() => store.inboundId(id, retry));
+        expect(fake.download).not.toHaveBeenCalled();
+      } finally {
+        release();
+      }
+      const replacement = db.findParticipant(room, name)!;
+      expect(replacement.id).not.toBe(original.id);
+      await until(() =>
+        [stale, retry].every((ext) => fake.sent.some((item) => item.replyTo === ext)),
+      );
+      expect(store.messageForExternal(id, stale)).toBeUndefined();
+      expect(fake.download).toHaveBeenCalledTimes(1);
+      expect(fake.download).toHaveBeenCalledWith(
+        retry,
+        expect.objectContaining({ key: "private" }),
+      );
+      const messages = db.getMessages(room, before);
+      if (pendingParent) {
+        expect(messages.shift()).toMatchObject({
+          id: store.messageForExternal(id, ref.replyToExternalId),
+          content: "记录一项",
+        });
+      }
+      expect(messages).toMatchObject([
+        {
+          id: store.messageForExternal(id, retry),
+          quote: { senderName: pendingParent ? "rd" : "renamed" },
+          attachments: [{ name: "report.txt" }],
+        },
+      ]);
+      expect(messages[0]!.sessionId).toBeUndefined();
+      expect(db.invocationsForMessage(messages[0]!.id).map((task) => task.agentId)).toEqual([
+        replacement.id,
+      ]);
+      const received = await recipient.next(
+        (event) => event.type === "agent.mentioned" && event.message.id === messages[0]!.id,
+      );
+      expect(received).toMatchObject({
+        message: { id: messages[0]!.id, attachments: messages[0]!.attachments },
+      });
+    },
+  );
+
   it.each(["保留消息卡", "删除原房间", "保留失败提醒", "失败提醒过期"])(
     "等待上一条消息自动分房时%s，追问只认收到时的引用",
     async (change) => {
