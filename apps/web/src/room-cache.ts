@@ -1,7 +1,17 @@
+/** 固定住的阅读窗口：从哪条开始、往下挂多少条，不随新消息移动（见 useMessageWindow） */
+export type ReadingWindow = {
+  id: string;
+  limit: number;
+  size: number;
+  /** 跳到远处的消息时固定的：不受话题折叠限制，离开时把渲染条数还原 */
+  jumped?: boolean;
+};
+
 export type RoomScrollPosition = {
   scrollTop: number;
   nearBottom: boolean;
   visibleLimit: number;
+  reading?: ReadingWindow | undefined;
 };
 
 export class RoomCache<Value> {

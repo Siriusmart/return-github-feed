@@ -164,6 +164,16 @@ export function useMessageScroll({
       list.scrollTo({ top: Math.max(0, list.scrollHeight - distance), behavior: "instant" });
   }, [timeline]);
 
+  // 从跳转去的旧消息回到最新，列表换成了另一段内容。等它挂上后、绘制前直接落底，不从旧位置滚过去。
+  const settleAtBottomRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!settleAtBottomRef.current) return;
+    settleAtBottomRef.current = false;
+    const list = messageListRef.current;
+    if (list && nearBottomRef.current && typeof list.scrollTo === "function")
+      list.scrollTo({ top: list.scrollHeight, behavior: "instant" });
+  }, [timeline]);
+
   // 自绘滚动动画：每帧重读底部目标位置，消息异步变高（Markdown 渲染、content-visibility
   // 惰性布局）也能追踪并精确落底；原生 scrollIntoView({behavior:"smooth"}) 的目标在调用
   // 瞬间就固定了，内容随后变高会导致停在半路
@@ -222,6 +232,12 @@ export function useMessageScroll({
     bottomAnimationRef.current = requestAnimationFrame(step);
   }, []);
 
+  const returnToLatest = useCallback(() => {
+    settleAtBottomRef.current = true;
+    releaseWindow?.();
+    scrollToBottom(false);
+  }, [releaseWindow, scrollToBottom]);
+
   useLayoutEffect(() => {
     const previousCount = messageCountRef.current;
     const previousLastSeq = lastSeqRef.current;
@@ -247,6 +263,10 @@ export function useMessageScroll({
     const own = last.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
     if (nearBottomRef.current || own) {
       setPendingNewMessages(0);
+      if (loadNewer) {
+        returnToLatest();
+        return;
+      }
       releaseWindow?.();
       // 首屏（刷新、切换房间）：在首帧绘制前直接定位到底部，和 Slack / ChatGPT 打开会话一样，
       // 不从顶部播动画——那段动画正好落在启动渲染高峰里，任何长任务都会让它冻住再跳。
@@ -263,7 +283,7 @@ export function useMessageScroll({
       if (fresh > 0) setPendingNewMessages((current) => current + fresh);
     }
     return undefined;
-  }, [messages, username, scrollToBottom, scrollContentElement, releaseWindow]);
+  }, [messages, username, scrollToBottom, scrollContentElement, releaseWindow, returnToLatest]);
 
   const handleMessageListScroll = useCallback(() => {
     // 动画进行中的 scroll 事件是程序驱动的，不代表用户离开了底部
@@ -272,6 +292,7 @@ export function useMessageScroll({
     if (!list) return;
     const distance = list.scrollHeight - list.scrollTop - list.clientHeight;
     if (loadNewer && distance < EARLIER_AUTO_LOAD_PX) {
+      nearBottomRef.current = false;
       loadNewer();
       return;
     }
@@ -378,9 +399,13 @@ export function useMessageScroll({
 
   const jumpToLatest = useCallback(() => {
     setPendingNewMessages(0);
+    if (loadNewer) {
+      returnToLatest();
+      return;
+    }
     releaseWindow?.();
     scrollToBottom(true);
-  }, [scrollToBottom, releaseWindow]);
+  }, [scrollToBottom, releaseWindow, loadNewer, returnToLatest]);
 
   // 消息内容异步变高（懒加载的 Markdown 渲染、图片等）时，若用户本就在底部附近则保持贴底。
   // 列表自己变矮也一样：输入框上方的胶囊冒出来、换行，输入框打字变高，最后一条不能被压到下面看不见。
@@ -415,7 +440,8 @@ export function useMessageScroll({
   return {
     pendingNewMessages,
     setPendingNewMessages,
-    showJumpToBottom,
+    // 下面还有没挂上的消息时，滚到这一段的底也不算到了最新
+    showJumpToBottom: showJumpToBottom || Boolean(loadNewer),
     setShowJumpToBottom,
     shadowHost,
     setShadowHost,

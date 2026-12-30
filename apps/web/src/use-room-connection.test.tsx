@@ -690,6 +690,66 @@ describe("single connection room navigation", () => {
     expect(result.current.room.messages.map((item) => item.seq)).toEqual([4]);
   });
 
+  it("跳去看过旧消息后重连：旧段只核对已有的，从最近那段补到最新，断档里的不插进来", async () => {
+    const { result, socket } = start(
+      ["room.switch"],
+      [message("general", 91), message("general", 92)],
+    );
+    act(() =>
+      result.current.room.addHistory({
+        kind: "around",
+        sessionId: undefined,
+        messages: [20, 21, 22].map((seq) => message("general", seq)),
+        reachesLatest: false,
+      }),
+    );
+    // 断档里的撤回通知、清理提示都不放进列表
+    const recalled = (seq: number) => ({
+      ...message("general", seq),
+      content: "",
+      deletedAt: "2026-11-26T01:00:00Z",
+    });
+    act(() => {
+      socket.receive({ type: "message.deleted", message: recalled(50) });
+      socket.receive({
+        type: "messages.pruned",
+        roomId: "general",
+        seqs: [40, 41],
+        notice: message("general", 41),
+        firstSeq: 1,
+      });
+    });
+    const seqs = () => result.current.room.messages.map((item) => item.seq);
+    expect(seqs()).toEqual([20, 21, 22, 91, 92]);
+    act(() => result.current.switchRoom("second"));
+    act(() => socket.receive(snapshot("second")));
+    act(() => result.current.switchRoom("general"));
+    expect(seqs()).toEqual([20, 21, 22, 91, 92]);
+    expect([...result.current.room.gaps]).toEqual([["main", 22]]);
+    // 离开时第 21 条被撤回；断档里还有 23 到 90 条
+    const server = Array.from({ length: 95 }, (_, index) =>
+      index + 1 === 21 ? recalled(21) : message("general", index + 1),
+    );
+    const queries: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const query = new URL(String(input), "http://hive.test").searchParams;
+      queries.push(`${query.get("afterSeq")}/${query.get("limit")}`);
+      const after = Number(query.get("afterSeq"));
+      const rows = server.filter((item) => item.seq > after).slice(0, Number(query.get("limit")));
+      return new Response(JSON.stringify({ messages: rows, latestSeq: 95 }));
+    });
+    await act(async () =>
+      socket.receive({
+        ...(snapshot("general", server.slice(-2)) as Record<string, unknown>),
+        firstSeq: 1,
+      }),
+    );
+    expect(seqs()).toEqual([20, 21, 22, 91, 92, 93, 94, 95]);
+    expect(result.current.room.messages[1]?.deletedAt).toBeTruthy();
+    expect([...result.current.room.gaps]).toEqual([["main", 22]]);
+    expect(queries).toEqual(["92/500", "19/100", "90/500"]);
+  });
+
   it("does not undo a recall with an older in-flight HTTP response", async () => {
     const { result, socket } = start();
     act(() => result.current.switchRoom("second"));

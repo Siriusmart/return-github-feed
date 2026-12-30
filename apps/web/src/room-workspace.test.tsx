@@ -1356,7 +1356,7 @@ describe("RoomWorkspace", () => {
         expect.arrayContaining([
           `${base}/api/rooms/general/plugins`,
           `${base}/api/rooms/general/whiteboard?view=all`,
-          `${base}/api/rooms/general/messages?afterSeq=1&limit=500`,
+          `${base}/api/rooms/general/messages?afterSeq=1&limit=100`,
           `${base}/api/rooms/general/todos`,
         ]),
       );
@@ -1398,6 +1398,68 @@ describe("RoomWorkspace", () => {
     view.enter(REMOTE, "general");
     expect(view.out.current!.room.messagesLoaded).toBe(true);
     expect(contents()).toEqual(["别人的 general"]);
+  });
+
+  it("跳到很久以前后切去别的房间再回来，还停在那一段；回到最新只挂最近几十条", async () => {
+    Element.prototype.scrollIntoView = noOp;
+    try {
+      const view = mount(LOCAL);
+      const history = Array.from({ length: 1000 }, (_, index) =>
+        message("general", index + 1, `第 ${index + 1} 条`),
+      );
+      fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://hive.test");
+        if (!url.pathname.endsWith("/general/messages"))
+          return Response.json({ error: "not found" }, { status: 404 });
+        const limit = Number(url.searchParams.get("limit"));
+        const before = url.searchParams.get("beforeSeq");
+        const rows = before
+          ? history.filter((item) => item.seq < Number(before)).slice(-limit)
+          : history
+              .filter((item) => item.seq > Number(url.searchParams.get("afterSeq")))
+              .slice(0, limit);
+        return Response.json({ messages: rows, latestSeq: 1000, firstSeq: 1 });
+      });
+      const recent = { ...snapshot("general", history.slice(-100)), firstSeq: 1 };
+      const socket = FakeSocket.instances.at(-1)!;
+      act(() => {
+        socket.open();
+        socket.receive(recent);
+      });
+      const shown = () =>
+        view.out.current!.workspace.messageWindow.timeline.map((entry) => entry.message.seq);
+      const usual = shown();
+      expect(usual.at(-1)).toBe(1000);
+      await act(async () =>
+        view.out.current!.workspace.locateMessage({
+          messageId: history[299]!.id,
+          messageSeq: 300,
+        }),
+      );
+      await vi.waitFor(() => expect(timeline().getByText("第 300 条")).toBeTruthy());
+      const reading = shown();
+      expect(reading).toHaveLength(70);
+      expect(view.out.current!.room.messages).toHaveLength(250);
+      expect(reading).toContain(300);
+
+      view.enter(LOCAL, "design");
+      act(() => socket.receive(snapshot("design", [message("design", 1, "别的房间")])));
+      expect(timeline().queryByText("第 300 条")).toBeNull();
+      expect(timeline().getByText("别的房间")).toBeTruthy();
+
+      view.enter(LOCAL, "general");
+      expect(shown()).toEqual(reading);
+      await act(async () => socket.receive(recent));
+      expect(shown()).toEqual(reading);
+      expect(timeline().getByText("第 300 条")).toBeTruthy();
+      // 重连核对旧段时没有把断档一路补满
+      expect(view.out.current!.room.messages).toHaveLength(250);
+
+      act(() => view.out.current!.workspace.scroll.jumpToLatest());
+      expect(shown()).toEqual(usual);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
   });
 
   it("只换 props、没先 enterRoom 也一样：换来源时按来源取缓存", () => {

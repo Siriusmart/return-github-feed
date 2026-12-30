@@ -14,6 +14,7 @@ import type { ChatMessage, Invocation } from "@superhive/protocol";
 import { MessageList } from "./message-list";
 import { RunningChips } from "./running-chips";
 import { useMessageJump } from "./use-message-timeline";
+import { NO_GAPS } from "./history-gap";
 
 vi.mock("./shadow-content", () => ({
   ShadowContent: ({ children }: { children: ReactNode }) => children,
@@ -595,8 +596,10 @@ describe("jumpToProcess", () => {
         base: "",
         currentRoomId: "general",
         currentRoomIdRef: { current: "general" },
-        currentTopic: undefined,
-        visibleLimit: 25,
+        gaps: NO_GAPS,
+        addHistory: vi.fn(),
+        firstSeq: undefined,
+        readAround: () => ({ placed: false, instant: false }),
         setVisibleLimit: vi.fn(),
         setExpandedTopicId: vi.fn(),
         setOpenMachineIds: vi.fn(),

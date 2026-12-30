@@ -43,6 +43,7 @@ import { type JumpDialog, useMessageJump, useMessageWindow } from "./use-message
 import { buildProgress, type ProgressPage } from "./progress";
 import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
+import { gapKey, recentMessages } from "./history-gap";
 import {
   PluginSidePanel,
   pluginLayout,
@@ -464,9 +465,13 @@ export function useRoomWorkspace({
     currentRoom?.leadAgent?.toLocaleLowerCase() === participant.username.toLocaleLowerCase();
   // 主 Agent 被删掉后服务端不再派给它：输入框不再这么提示
   const currentLeadAgent = participants.find(isLeadAgent)?.username;
-  const messageWindow = useMessageWindow({ messages, invocations, participants });
-  const { visibleLimit, setVisibleLimit, setExpandedTopicId, currentTopic, timeline } =
-    messageWindow;
+  const messageWindow = useMessageWindow({
+    messages,
+    gap: room.gaps.get(gapKey(sessionId)),
+    invocations,
+    participants,
+  });
+  const { visibleLimit, setVisibleLimit, setExpandedTopicId, timeline } = messageWindow;
   // 「在做」超过 1 天没更新要标灰：房间整天没动静时也得重算，每 10 分钟走一次
   const [progressNow, setProgressNow] = useState(() => Date.now());
   useEffect(() => {
@@ -485,12 +490,16 @@ export function useRoomWorkspace({
       }),
     [currentRoomId, whiteboard, room.invocations, room.messages, username, isOwner, progressNow],
   );
+  // 往下翻：先放出已载入的，再接着向服务器取。上次没取到时等人点重试，不自动反复取。
+  const loadNewerRef = useRef<() => void>(() => undefined);
+  const loadNewerFromServer = useCallback(() => loadNewerRef.current(), []);
   const scroll = useMessageScroll({
     messages,
     username,
     timeline,
     releaseWindow: messageWindow.releaseWindow,
-    loadNewer: messageWindow.loadNewer,
+    loadNewer:
+      messageWindow.loadNewer ?? (messageWindow.detached ? loadNewerFromServer : undefined),
   });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
   const closeStudioMessageRef = useRef<(() => void) | undefined>(undefined);
@@ -507,9 +516,11 @@ export function useRoomWorkspace({
     roomId: currentRoomId,
     base,
     authToken,
-    messages,
+    messages: messageWindow.loaded,
     messagesLoaded: room.messagesLoaded,
-    setMessages,
+    addHistory: room.addHistory,
+    detachedAt: messageWindow.detached ? room.gaps.get(gapKey(sessionId)) : undefined,
+    extendWindow: messageWindow.extendWindow,
     firstSeq: session?.firstSeq ?? room.firstSeq,
     setFirstSeq: room.setFirstSeq,
     roomEpochRef: room.roomEpochRef,
@@ -518,6 +529,9 @@ export function useRoomWorkspace({
     setVisibleLimit,
     captureScrollAnchor: scroll.captureScrollAnchor,
   });
+  loadNewerRef.current = () => {
+    if (earlierMessages.newer?.status === "idle") earlierMessages.newer.load();
+  };
 
   // 插件：当前房间能用的面板和 / 命令；批准、撤销后 Server 推 plugins.changed，重新取并卸掉失效的面板
   const [pluginsVersion, setPluginsVersion] = useState(0);
@@ -671,6 +685,7 @@ export function useRoomWorkspace({
       scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
       nearBottom: nearBottomRef.current,
       visibleLimit,
+      reading: messageWindow.reading,
     });
   function switchSession(id?: string, nextRoom = currentRoomId) {
     beginNavigation(nextRoom);
@@ -681,6 +696,7 @@ export function useRoomWorkspace({
     if (nextRoom === currentRoomId) rememberScroll();
     const saved = positions.current.get(sessionReadKey(nextRoom, id));
     scroll.restoreRoomScroll(saved);
+    messageWindow.restoreReading(saved?.reading);
     setVisibleLimit(saved?.visibleLimit ?? 25);
     setExpandedTopicId(undefined);
     sessionNav.select(id);
@@ -701,15 +717,17 @@ export function useRoomWorkspace({
       ? { switchSession: selectSession }
       : {}),
     messages: room.messages,
+    gaps: room.gaps,
     messagesLoaded: room.messagesLoaded,
     setMessages,
+    addHistory: room.addHistory,
+    firstSeq: room.firstSeq,
     meta,
     authToken,
     base,
     currentRoomId,
     currentRoomIdRef,
-    currentTopic,
-    visibleLimit,
+    readAround: messageWindow.readAround,
     setVisibleLimit,
     setExpandedTopicId,
     setOpenMachineIds,
@@ -973,8 +991,9 @@ export function useRoomWorkspace({
     currentRoom?.sessions?.length || sessionId || room.messages.some((item) => !!item.sessionId),
   );
   const latestAgentMessages = useMemo(
-    () => indexLatestAgentMessages(room.messages, currentRoomId, sessionId),
-    [room.messages, currentRoomId, sessionId],
+    () =>
+      indexLatestAgentMessages(recentMessages(room.messages, room.gaps), currentRoomId, sessionId),
+    [room.messages, room.gaps, currentRoomId, sessionId],
   );
   function latestAgentMessageSeq(name: string): number | undefined {
     return latestAgentMessages.get(name.toLocaleLowerCase())?.seq;
@@ -1015,11 +1034,15 @@ export function useRoomWorkspace({
           scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
           nearBottom: nearBottomRef.current,
           visibleLimit,
+          reading: messageWindow.reading,
         },
         nextSourceId,
       );
-      const mainScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
+      const savedScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
+      // 房间的缓存已经腾掉时，当时在看的旧消息也不在了，从最新的看起
+      const mainScroll = savedScroll?.reading && !cachedScroll ? undefined : savedScroll;
       scroll.restoreRoomScroll(mainScroll);
+      messageWindow.restoreReading(mainScroll?.reading);
       setProgressPage("summary");
       setHighlightedMessageId(undefined);
       enteringRoom(roomId);
@@ -1032,6 +1055,8 @@ export function useRoomWorkspace({
       room.activateRoom,
       enteringRoom,
       scroll.restoreRoomScroll,
+      messageWindow.reading,
+      messageWindow.restoreReading,
       visibleLimit,
       sourceRoomKey,
       sessionId,
@@ -1473,7 +1498,7 @@ export function RoomWorkspace({
       }}
       api={{
         messages: (limit) =>
-          messages
+          recentMessages(messages, room.gaps)
             .filter((message) => !message.deletedAt)
             .slice(-limit)
             .map((message) => ({
@@ -1722,7 +1747,8 @@ export function RoomWorkspace({
             </div>
             <SharePanel
               share={share}
-              messages={messages}
+              messages={roomViewOpen ? messages : messageWindow.loaded}
+              partial={messageWindow.loaded.length < messages.length}
               currentRoomName={currentRoomName}
               agentAvatarByName={agentAvatarByName}
             />

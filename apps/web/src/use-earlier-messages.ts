@@ -8,7 +8,7 @@ import {
 } from "react";
 import type { ChatMessage, MessagesResponse } from "@superhive/protocol";
 import { localizeServerPayload } from "./server-text";
-import { mergeMessages } from "./timeline";
+import type { HistoryPage } from "./history-gap";
 import { t } from "./i18n";
 
 /** 往上翻一次加载多少条：本地展开和向服务器取都按这个数，和快照的 100 条一致 */
@@ -29,12 +29,14 @@ export type EarlierMessages = {
    * 取回来的插到前面，阅读位置不动（captureScrollAnchor）
    */
   loadEarlier: () => void;
+  /** 跳到很久以前后往下翻：接着取后面的，直到和最近的消息接上。没有断档时不给 */
+  newer?: { status: "idle" | "loading" | "failed"; load: () => void } | undefined;
 };
 
 /**
  * 对话流往上翻：进房间只拿最近 100 条快照，更早的按 beforeSeq 一页页向服务器要。
- * 已载入的消息从最早一条到最新是连续的（跳转定位补拉时也补成连续，见 useMessageJump），
- * 所以游标就是已载入的最早一条；房间第一条的 seq 来自快照和每次响应里的 firstSeq
+ * messages 只给正在看的那一段（最近的，或跳转取回的旧段），段内从最早一条到最后一条是连续的，
+ * 所以游标就是它的首尾；房间第一条的 seq 来自快照和每次响应里的 firstSeq
  */
 export function useEarlierMessages({
   sessionId,
@@ -43,7 +45,9 @@ export function useEarlierMessages({
   authToken,
   messages,
   messagesLoaded,
-  setMessages,
+  addHistory,
+  detachedAt,
+  extendWindow,
   firstSeq,
   setFirstSeq,
   roomEpochRef,
@@ -58,7 +62,11 @@ export function useEarlierMessages({
   authToken: string | undefined;
   messages: ChatMessage[];
   messagesLoaded: boolean;
-  setMessages: Dispatch<SetStateAction<ChatMessage[]>>;
+  addHistory: (page: HistoryPage) => void;
+  /** 正在看跳转取回的旧段时，它最后一条的 seq：后面还有没载入的 */
+  detachedAt?: number | undefined;
+  /** 往下接了一页后，把渲染窗口也往下放一页 */
+  extendWindow?: () => void;
   firstSeq: number | undefined;
   setFirstSeq: (seq: number) => void;
   roomEpochRef: RefObject<number>;
@@ -123,7 +131,7 @@ export function useEarlierMessages({
       if (page.length) {
         // 插到上方：记下视口到底部的距离，渲染后按它恢复，正在读的那条不动
         if (messages.length) captureScrollAnchor();
-        setMessages((current) => mergeMessages(current, page));
+        addHistory({ kind: "earlier", sessionId, before: earliest, messages: page });
         // 取回来的都放进渲染窗口：点一次就看得到这一页，不用再点「加载更早」展开
         setVisibleLimit((current) => current + page.length);
       }
@@ -135,6 +143,43 @@ export function useEarlierMessages({
       else settle(undefined);
     } finally {
       if (inflightRef.current?.token === token) inflightRef.current = undefined;
+    }
+  }
+
+  const [newerRequest, setNewerRequest] = useState<{
+    after: number;
+    status: "loading" | "failed";
+  }>();
+  const newerStatus = newerRequest?.after === detachedAt ? newerRequest?.status : undefined;
+  const newerInflight = useRef<number | undefined>(undefined);
+  async function loadNewer() {
+    if (detachedAt === undefined || !authToken || newerInflight.current === detachedAt) return;
+    const after = detachedAt;
+    const epoch = roomEpochRef.current;
+    const stale = () => roomEpochRef.current !== epoch || scopeRef.current !== scope;
+    newerInflight.current = after;
+    setNewerRequest({ after, status: "loading" });
+    try {
+      const response = await fetch(
+        `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${after}&limit=${EARLIER_PAGE_SIZE}${sessionId ? "&sessionId=" + sessionId : ""}`,
+        { headers: { Authorization: `Bearer ${authToken}` } },
+      );
+      if (!response.ok) throw new Error(t("消息加载失败 ({0})", { 0: response.status }));
+      const payload = localizeServerPayload((await response.json()) as MessagesResponse);
+      if (stale()) return;
+      addHistory({
+        kind: "newer",
+        sessionId,
+        after,
+        messages: payload.messages,
+        reachesLatest: payload.messages.length < EARLIER_PAGE_SIZE,
+      });
+      extendWindow?.();
+      setNewerRequest(undefined);
+    } catch {
+      if (!stale()) setNewerRequest({ after, status: "failed" });
+    } finally {
+      if (newerInflight.current === after) newerInflight.current = undefined;
     }
   }
 
@@ -159,5 +204,9 @@ export function useEarlierMessages({
       earliest !== undefined &&
       reached.seq === earliest,
     loadEarlier: () => void loadEarlier(),
+    newer:
+      detachedAt === undefined
+        ? undefined
+        : { status: newerStatus ?? "idle", load: () => void loadNewer() },
   };
 }

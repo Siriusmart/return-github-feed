@@ -36,6 +36,8 @@ import { announceOpenRoom } from "./desktop-rooms-report";
 import { pageLooking, showMessageNotice } from "./system-notify";
 import { agentProviderLabel } from "./agent-setup";
 import { mergeMessages } from "./timeline";
+import { gapKey, insideGap, recentMessages } from "./history-gap";
+import { EARLIER_PAGE_SIZE } from "./use-earlier-messages";
 import { countsAsNewMessage } from "./read-state";
 import type { RoomData } from "./use-room-data";
 import type { WhiteboardChange } from "./use-whiteboard-overview";
@@ -231,6 +233,8 @@ export function useRoomConnection({
   messagesLoadedRef.current = room.messagesLoaded;
   const messagesRef = useRef(room.messages);
   messagesRef.current = room.messages;
+  const gapsRef = useRef(room.gaps);
+  gapsRef.current = room.gaps;
   const messageChangesRef = useRef(new Map<string, number>());
   const changesEpochRef = useRef(roomEpochRef.current);
   if (changesEpochRef.current !== roomEpochRef.current) {
@@ -249,13 +253,16 @@ export function useRoomConnection({
       if (!meta || !authToken) return;
       let cursor = afterSeq;
       const changes = new Map(messageChangesRef.current);
-      const mergeCaughtUp = (incoming: typeof room.messages) => {
+      const mergeCaughtUp = (incoming: typeof room.messages, loadedOnly = false) => {
         setMessages((current) => {
           if (activeRoomIdRef.current !== roomId || roomEpochRef.current !== epoch) return current;
+          const loaded = loadedOnly && new Set(current.map((message) => message.id));
           return mergeMessages(
             current,
             incoming.filter(
-              (message) => changes.get(message.id) === messageChangesRef.current.get(message.id),
+              (message) =>
+                changes.get(message.id) === messageChangesRef.current.get(message.id) &&
+                (!loaded || loaded.has(message.id)),
             ),
           );
         });
@@ -274,8 +281,38 @@ export function useRoomConnection({
         if (next <= cursor || next >= payload.latestSeq) break;
         cursor = next;
       }
-      if (!cachedMessages.length) return;
-      cursor = Math.max(0, cachedMessages[0]!.seq - 1);
+      // 跳转取回的旧段单独核对，不能从它开始一路补到最新。只更新还在列表里的，不往断档里放新的。
+      const gaps = gapsRef.current;
+      const earlier = new Map<string, { from: number; to: number }>();
+      for (const message of cachedMessages) {
+        const key = gapKey(message.sessionId);
+        const to = gaps.get(key);
+        if (to !== undefined && message.seq <= to && !earlier.has(key))
+          earlier.set(key, { from: message.seq, to });
+      }
+      for (const [key, { from, to }] of earlier) {
+        cursor = Math.max(0, from - 1);
+        while (
+          cursor < to &&
+          activeRoomIdRef.current === roomId &&
+          roomEpochRef.current === epoch
+        ) {
+          const response = await fetch(
+            `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=${EARLIER_PAGE_SIZE}${allSessions ? "&sessionId=" + key : ""}`,
+            { headers: { Authorization: `Bearer ${authToken}` } },
+          );
+          if (!response.ok) throw new Error(t("增量消息拉取失败 ({0})", { 0: response.status }));
+          const payload = localizeServerPayload((await response.json()) as MessagesResponse);
+          if (activeRoomIdRef.current !== roomId || roomEpochRef.current !== epoch) return;
+          mergeCaughtUp(payload.messages, true);
+          const next = payload.messages.at(-1)?.seq ?? cursor;
+          if (next <= cursor) break;
+          cursor = next;
+        }
+      }
+      const recent = recentMessages(cachedMessages, gaps);
+      if (!recent.length) return;
+      cursor = Math.max(0, recent[0]!.seq - 1);
       while (
         cursor < afterSeq &&
         activeRoomIdRef.current === roomId &&
@@ -500,7 +537,10 @@ export function useRoomConnection({
           setMessages((current) => {
             const kept = current.filter((message) => !removed.has(message.seq));
             const loadedFrom = current[0]?.seq;
-            return notice && loadedFrom !== undefined && loadedFrom <= notice.seq
+            return notice &&
+              loadedFrom !== undefined &&
+              loadedFrom <= notice.seq &&
+              !insideGap(notice, { messages: kept, gaps: gapsRef.current })
               ? mergeMessages(kept, [notice])
               : kept;
           });
@@ -516,7 +556,11 @@ export function useRoomConnection({
             event.message.id,
             (messageChangesRef.current.get(event.message.id) ?? 0) + 1,
           );
-          setMessages((current) => mergeMessages(current, [event.message]));
+          setMessages((current) =>
+            insideGap(event.message, { messages: current, gaps: gapsRef.current })
+              ? current
+              : mergeMessages(current, [event.message]),
+          );
           setArtifactsEpoch((current) => current + 1);
           setRecallCandidateId((current) => (current === event.message.id ? undefined : current));
         } else if (event.type === "message.updated") {

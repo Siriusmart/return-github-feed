@@ -33,6 +33,7 @@ import {
 } from "./turn-fold";
 import { useMessageScroll, type MessageScroll } from "./use-message-scroll";
 import { useMessageJump, useMessageWindow } from "./use-message-timeline";
+import { NO_GAPS } from "./history-gap";
 
 vi.mock("./shadow-content", () => ({
   ShadowContent: ({ children }: { children: ReactNode }) => children,
@@ -525,6 +526,12 @@ function makeListProps(
       holdWindow: vi.fn(),
       releaseWindow: vi.fn(),
       loadNewer: undefined,
+      loaded: messages,
+      detached: false,
+      readAround: vi.fn(),
+      reading: undefined,
+      restoreReading: vi.fn(),
+      extendWindow: vi.fn(),
       currentTopic: undefined,
       expandedTopicId: undefined,
       setExpandedTopicId: vi.fn(),
@@ -1159,6 +1166,9 @@ describe("跳到折叠的同轮消息与并入回执自动展开并高亮", () =
         releaseBottomPin: vi.fn(),
       } as unknown as MessageScroll;
       jumpApi = useMessageJump({
+        gaps: NO_GAPS,
+        addHistory: vi.fn(),
+        firstSeq: undefined,
         messages: list,
         messagesLoaded: true,
         setMessages: setList,
@@ -1262,6 +1272,9 @@ describe("跳到折叠的同轮消息与并入回执自动展开并高亮", () =
         releaseBottomPin: vi.fn(),
       } as unknown as MessageScroll;
       jumpApi = useMessageJump({
+        gaps: NO_GAPS,
+        addHistory: vi.fn(),
+        firstSeq: undefined,
         messages: list,
         messagesLoaded: true,
         setMessages: setList,

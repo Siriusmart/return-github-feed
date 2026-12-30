@@ -12,10 +12,12 @@ import { upsertWhiteboardEntry } from "./whiteboard";
 import { t } from "./i18n";
 import type { LoadingPhase } from "./loading-status";
 import { RoomCache, type RoomScrollPosition } from "./room-cache";
+import { addHistoryPage, NO_GAPS, type HistoryGaps, type HistoryPage } from "./history-gap";
 
 type CachedRoom = {
   participants: Participant[];
   messages: ChatMessage[];
+  gaps: HistoryGaps;
   invocations: ReadonlyMap<string, Invocation>;
   whiteboard: ReadonlyMap<string, WhiteboardEntry>;
   todos: ReadonlyMap<string, Todo>;
@@ -35,6 +37,7 @@ function cacheKey(sourceId: string, roomId: string) {
 
 type RoomMessages = {
   messages: ChatMessage[];
+  gaps: HistoryGaps;
   clearedAttachments?: ReadonlySet<number>;
 };
 
@@ -79,10 +82,13 @@ export function useRoomData({
   // 子话题 ID 不复用。删除前发起的补拉、跳转或切房缓存都不能把旧消息写回来。
   const removedSessions = useRef(new Set<string>());
   // 清理事件和消息写入共用一个更新队列。换房、换身份或清空时旧请求已作废，序号也一起丢掉。
-  const [{ messages }, setHistory] = useState<RoomMessages>({ messages: [] });
+  const [{ messages, gaps }, setHistory] = useState<RoomMessages>({ messages: [], gaps: NO_GAPS });
   const resetMessages = useCallback(
-    (rows: ChatMessage[]) =>
-      setHistory({ messages: filterRemovedSessions(rows, removedSessions.current) }),
+    (rows: ChatMessage[], nextGaps: HistoryGaps = NO_GAPS) =>
+      setHistory({
+        messages: filterRemovedSessions(rows, removedSessions.current),
+        gaps: nextGaps,
+      }),
     [],
   );
   const setMessages = useCallback((change: SetStateAction<ChatMessage[]>) => {
@@ -95,11 +101,25 @@ export function useRoomData({
       return { ...current, messages: applyAttachmentRemovals(next, current.clearedAttachments) };
     });
   }, []);
+  /** 跳转、翻页取回的一页：消息和断档位置一起更新（见 history-gap.ts） */
+  const addHistory = useCallback((page: HistoryPage) => {
+    setHistory((current) => {
+      const next = addHistoryPage(current, page);
+      if (next === current) return current;
+      const kept = filterRemovedSessions(next.messages, removedSessions.current);
+      return {
+        ...current,
+        gaps: next.gaps,
+        messages: applyAttachmentRemovals(kept, current.clearedAttachments),
+      };
+    });
+  }, []);
   const clearAttachments = useCallback((seqs: number[]) => {
     setHistory((current) => {
       const clearedAttachments = new Set(current.clearedAttachments);
       for (const seq of seqs) clearedAttachments.add(seq);
       return {
+        ...current,
         clearedAttachments,
         messages: applyAttachmentRemovals(current.messages, clearedAttachments),
       };
@@ -225,6 +245,7 @@ export function useRoomData({
     ? {
         participants,
         messages,
+        gaps,
         invocations,
         whiteboard,
         todos,
@@ -256,7 +277,7 @@ export function useRoomData({
       roomEpochRef.current += 1;
       socketRef.current = undefined;
       setParticipants(cached?.participants ?? []);
-      resetMessages(cached?.messages ?? []);
+      resetMessages(cached?.messages ?? [], cached?.gaps);
       setFirstSeq(cached?.firstSeq);
       setPrunedThrough(cached?.prunedThrough);
       setMessagesLoaded(Boolean(cached));
@@ -356,7 +377,9 @@ export function useRoomData({
     participants,
     setParticipants,
     messages,
+    gaps,
     setMessages,
+    addHistory,
     dropSessions,
     sessionRemoved: (id: string) => removedSessions.current.has(id),
     resetMessages,

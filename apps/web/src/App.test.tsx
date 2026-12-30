@@ -184,9 +184,10 @@ const whiteboardApi: {
 /** 房间产物接口与按 afterSeq 补拉的历史消息 */
 /** 读这些附件时回 410：撤回或过期 */
 const goneAttachments = new Set<string>();
-/** 往前翻页（beforeSeq）：failBefore 次先回 500；gate 没放行前一直挂着，用来看加载中的样子 */
-const messagesApi: { failBefore: number; gate: Promise<void> } = {
+/** 翻页：往前（beforeSeq）failBefore 次、往后（afterSeq）failAfter 次先回 500；gate 没放行前往前翻一直挂着 */
+const messagesApi: { failBefore: number; failAfter: number; gate: Promise<void> } = {
   failBefore: 0,
+  failAfter: 0,
   gate: Promise.resolve(),
 };
 const artifactsApi: { artifacts: Artifact[]; history: ChatMessage[]; requests: string[] } = {
@@ -377,6 +378,7 @@ describe("App mention autocomplete", () => {
     artifactsApi.artifacts = [];
     artifactsApi.history = [];
     messagesApi.failBefore = 0;
+    messagesApi.failAfter = 0;
     messagesApi.gate = Promise.resolve();
     artifactsApi.requests = [];
     FakeNotification.permission = "default";
@@ -687,9 +689,15 @@ describe("App mention autocomplete", () => {
               firstSeq: history[0]?.seq ?? 0,
             });
           }
+          if (messagesApi.failAfter > 0) {
+            messagesApi.failAfter -= 1;
+            return jsonResponse({ error: "boom" }, 500);
+          }
           const afterSeq = Number(params.get("afterSeq") ?? 0);
-          const messages = artifactsApi.history.filter((message) => message.seq > afterSeq);
-          return jsonResponse({ messages, latestSeq: messages.at(-1)?.seq ?? 0 });
+          const messages = artifactsApi.history
+            .filter((message) => message.seq > afterSeq)
+            .slice(0, Number(params.get("limit") ?? 500));
+          return jsonResponse({ messages, latestSeq: artifactsApi.history.at(-1)?.seq ?? 0 });
         }
         if (/\/api\/rooms\/[^/]+\/attachments\?/.test(url)) {
           artifactsApi.requests.push(url);
@@ -4418,7 +4426,7 @@ describe("App mention autocomplete", () => {
     act(resizeList);
     const source = message(1, "原始需求");
     fireEvent.click(row("设计稿"));
-    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ messages: [source], latestSeq: 1 }));
+    artifactsApi.history = [source];
     fireEvent.click(screen.getByRole("button", { name: "原消息 #1" }));
     await waitFor(() =>
       expect(list().querySelector(".highlighted")?.textContent).toContain(source.content),
@@ -6710,8 +6718,7 @@ describe("App mention autocomplete", () => {
     expect(seqs).toEqual(Array.from({ length: 230 }, (_, index) => index + 1));
   });
 
-  it("jumps from search to an old message in the same room and keeps paging up from there", async () => {
-    const user = userEvent.setup();
+  it("从搜索跳到很久以前的消息：只挂附近一段，往两头滚接着取，一键回到最新", async () => {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");
     render(<App />);
@@ -6719,63 +6726,148 @@ describe("App mention autocomplete", () => {
     const socket = FakeWebSocket.instances[0]!;
     act(() => socket.open());
     const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
-    const message = (seq: number): ChatMessage => ({
+    const other = participant("00000000-0000-4000-8000-000000000002", "Bob", "human");
+    const message = (seq: number, sender = self): ChatMessage => ({
       id: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
       roomId: "general",
       seq,
-      senderId: self.id,
-      senderName: "Alice",
+      senderId: sender.id,
+      senderName: sender.username,
       senderType: "human",
-      content: seq === 5 ? "第 5 条 旧方案" : `第 ${seq} 条`,
+      content: seq === 200 ? "第 200 条 旧方案" : `第 ${seq} 条`,
       mentions: [],
       traceId: "00000000-0000-4000-8000-000000000011",
       hopCount: 0,
       createdAt: new Date().toISOString(),
     });
-    artifactsApi.history = Array.from({ length: 200 }, (_, index) => message(index + 1));
-    crossRoom.searchable = [artifactsApi.history[4]!];
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => from + index);
+    artifactsApi.history = range(1, 600).map((seq) => message(seq));
+    crossRoom.searchable = [artifactsApi.history[199]!];
     act(() =>
       socket.serverEvent({
         type: "room.snapshot",
         self,
-        participants: [self],
+        participants: [self, other],
         messages: artifactsApi.history.slice(-100),
-        latestSeq: 200,
+        latestSeq: 600,
         firstSeq: 1,
       }),
     );
     const container = document.querySelector(".message-list")! as HTMLElement;
     const shadow = container.shadowRoot!;
     const list = () => within(shadow as unknown as HTMLElement);
-    await waitFor(() => expect(list().getByText("第 200 条")).toBeTruthy());
-
-    // 同房间里搜到一条没载入的旧消息：从它补拉到已载入的最早一条再跳过去（以前点了没反应）
-    await user.keyboard("{Meta>}k{/Meta}");
-    await user.type(await screen.findByRole("searchbox", { name: "搜索消息" }), "旧方案");
-    const searchDialog = screen.getByRole("dialog", { name: "搜索消息" });
-    await user.click(await within(searchDialog).findByRole("option", { name: /旧方案/ }));
-    await waitFor(() => expect(list().getByText("第 5 条 旧方案")).toBeTruthy());
-    expect(
+    await waitFor(() => expect(list().getByText("第 600 条")).toBeTruthy());
+    const seqs = () =>
+      [...shadow.querySelectorAll("[data-message-id]")].map((element) =>
+        Number(element.getAttribute("data-message-id")!.slice(-12)),
+      );
+    const latest = seqs();
+    // jsdom 没有布局：每条算 40 高
+    const height = () => seqs().length * 40;
+    let scrollTop = 0;
+    Object.defineProperties(container, {
+      scrollHeight: { configurable: true, get: height },
+      clientHeight: { configurable: true, get: () => 600 },
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = value;
+        },
+      },
+    });
+    container.scrollTo = ((options: ScrollToOptions) => {
+      scrollTop = options.top ?? 0;
+    }) as typeof container.scrollTo;
+    const scrollTo = (top: number) => {
+      scrollTop = top;
+      fireEvent.scroll(container);
+    };
+    const requests = () =>
       vi
         .mocked(fetch)
         .mock.calls.map(([input]) => String(input))
-        .filter((url) => url.includes("/messages?")),
-    ).toEqual(["http://localhost:8787/api/rooms/general/messages?afterSeq=4&limit=500"]);
+        .filter((url) => url.includes("/messages?"))
+        .map((url) => url.split("?")[1]);
+    const jumpBack = async () => {
+      // 列表里消息多时按角色在整页里找很慢，直接按选择器取
+      fireEvent.keyDown(document.body, { key: "k", metaKey: true });
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+      await waitFor(() => expect(dialog()).toBeTruthy());
+      fireEvent.change(dialog().querySelector("input")!, { target: { value: "旧方案" } });
+      await waitFor(() => expect(dialog().querySelector('[role="option"]')).toBeTruthy());
+      fireEvent.click(dialog().querySelector('[role="option"]')!);
+      await waitFor(() => expect(list().getByText("第 200 条 旧方案")).toBeTruthy());
+    };
 
-    // 再往上翻：从第 5 条往前取，列表从第 1 条到第 200 条连着、不重复
-    await user.click(list().getByRole("button", { name: "加载更早的消息" }));
-    await waitFor(() => expect(list().getByText("第 1 条")).toBeTruthy());
-    expect(
-      vi
-        .mocked(fetch)
-        .mock.calls.map(([input]) => String(input))
-        .filter((url) => url.includes("beforeSeq")),
-    ).toEqual(["http://localhost:8787/api/rooms/general/messages?beforeSeq=5&limit=100"]);
-    const seqs = [...shadow.querySelectorAll("[data-message-id]")].map((element) =>
-      Number(element.getAttribute("data-message-id")!.slice(-12)),
-    );
-    expect(seqs).toEqual(Array.from({ length: 200 }, (_, index) => index + 1));
-    expect(list().getByText("已经是最早的消息了")).toBeTruthy();
+    // 目标离最新 400 条：只取它前后两小页，也只挂它附近几十条；直接定位，不一路滚过去
+    const scrolled = vi.mocked(Element.prototype.scrollIntoView);
+    scrolled.mockClear();
+    await jumpBack();
+    expect(requests()).toEqual(["beforeSeq=200&limit=50", "afterSeq=199&limit=100"]);
+    expect(seqs()).toEqual(range(181, 250));
+    expect(scrolled).toHaveBeenCalledWith({ block: "center", behavior: "instant" });
+    expect(shadow.querySelector(".highlighted")?.textContent).toContain("第 200 条 旧方案");
+
+    // 别人这时发了新消息：不把人拉走，也不插到这一段后面
+    const fresh = message(601, other);
+    artifactsApi.history.push(fresh);
+    scrollTo(800);
+    act(() => socket.serverEvent({ type: "message.created", message: fresh }));
+    expect(seqs()).toEqual(range(181, 250));
+    expect(document.querySelector(".jump-pill")?.textContent).toBe("↓ 1 条新消息");
+
+    // 分享里的「全选」只选正在看的这一段，不会连同没载入的断档后面一起选上
+    fireEvent.click(document.querySelector(".share-fab")!);
+    const bar = within(document.querySelector<HTMLElement>(".share-bar")!);
+    fireEvent.click(bar.getByText("全选"));
+    expect(bar.getByText("已选 150 条")).toBeTruthy();
+    fireEvent.click(bar.getByText("清空"));
+    fireEvent.click(bar.getByText("退出"));
+
+    // 往上滚：先放出已取回的，再向服务器取（目标还亮着的那两秒里不自动取）
+    await waitFor(() => expect(shadow.querySelector(".highlighted")).toBeNull(), {
+      timeout: 3000,
+    });
+    scrollTo(100);
+    await waitFor(() => expect(seqs()[0]).toBe(150));
+    expect(requests()).toHaveLength(2);
+    // 浏览器恢复位置时自己会触发 scroll，jsdom 不会，这里补一次
+    scrollTo(scrollTop);
+    scrollTo(100);
+    await waitFor(() => expect(seqs()[0]).toBe(50));
+    expect(requests().at(-1)).toBe("beforeSeq=150&limit=100");
+
+    // 往下滚：也是先放出已取回的，再接着取；没取到时写明，点了才重试
+    const bottom = () => scrollTo(height() - 600);
+    bottom();
+    await waitFor(() => expect(seqs()).toEqual(range(50, 299)));
+    messagesApi.failAfter = 1;
+    bottom();
+    const retry = await list().findByText("没加载出来，点这里重试");
+    const failed = requests().length;
+    bottom();
+    expect(requests()).toHaveLength(failed);
+    fireEvent.click(retry);
+    await waitFor(() => expect(seqs()).toEqual(range(50, 399)));
+    expect(requests().slice(-2)).toEqual(["afterSeq=299&limit=100", "afterSeq=299&limit=100"]);
+    bottom();
+    await waitFor(() => expect(seqs().at(-1)).toBe(499));
+    // 接上最近的消息：中间不缺、不重复，之后不再请求
+    bottom();
+    await waitFor(() => expect(seqs()).toEqual(range(50, 601)));
+    const connected = requests().length;
+    bottom();
+    expect(requests()).toHaveLength(connected);
+
+    // 再跳一次，点「回到最新」：直接回到跳转前那样，只挂最近几十条
+    scrollTo(4000);
+    await jumpBack();
+    fireEvent.click(document.querySelector(".jump-to-bottom")!);
+    await waitFor(() => expect(seqs().at(-1)).toBe(601));
+    expect(seqs()).toHaveLength(latest.length);
+    expect(scrollTop).toBe(height());
   });
 
   it("opens an old message listed by the member filter (no keyword) by loading it first", async () => {
@@ -6830,7 +6922,10 @@ describe("App mention autocomplete", () => {
         .mocked(fetch)
         .mock.calls.map(([input]) => String(input))
         .filter((url) => url.includes("/messages?")),
-    ).toEqual(["http://localhost:8787/api/rooms/general/messages?afterSeq=4&limit=500"]);
+    ).toEqual([
+      "http://localhost:8787/api/rooms/general/messages?beforeSeq=5&limit=50",
+      "http://localhost:8787/api/rooms/general/messages?afterSeq=4&limit=100",
+    ]);
   });
 
   it("compact receipt links expand their result while long human messages stay open", async () => {

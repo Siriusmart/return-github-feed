@@ -180,8 +180,11 @@ export function ShareBar({
   currentRoomName,
   agentAvatarByName,
   studio = false,
+  partial = false,
 }: {
   studio?: boolean;
+  /** messages 只是正在看的那一段（和已载入的另一段之间有断档）：全选只选这一段 */
+  partial?: boolean;
   share: ShareSelection;
   messages: ChatMessage[];
   currentRoomName: string;
@@ -201,6 +204,7 @@ export function ShareBar({
     downloadShareMarkdown,
     exportShareImage,
   } = share;
+  const scoped = studio || partial;
   return (
     <>
       {shareMode && (
@@ -209,11 +213,11 @@ export function ShareBar({
             {t("已选 {0} 条", { 0: selectedMessages.length })}
           </span>
           <Button
-            onClick={() => toggleSelectAllMessages(studio ? messages : undefined)}
+            onClick={() => toggleSelectAllMessages(scoped ? messages : undefined)}
             disabled={studio && !messages.length}
           >
             {messages.length > 0 &&
-            (studio
+            (scoped
               ? messages.every(({ id }) => selectedMessageIds.has(id))
               : selectedMessageIds.size === messages.length)
               ? t("清空")

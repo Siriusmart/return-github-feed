@@ -847,6 +847,7 @@
   "显示成员与白板": "Show members and whiteboard",
   "加载更早的消息": "Load earlier messages",
   "正在加载更早的消息…": "Loading earlier messages…",
+  "正在加载后面的消息…": "Loading later messages…",
   "没加载出来，点这里重试": "Couldn't load them. Click to retry",
   "已经是最早的消息了": "This is the beginning of the room",
   "显示更早的话题（{0} 条消息）": "Show earlier topics ({0} {0|message|messages})",
