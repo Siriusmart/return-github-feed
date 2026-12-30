@@ -83,16 +83,23 @@ describe("工作区最小尺寸", () => {
     expect(views).toContain("padding-bottom: var(--studio-composer-space);");
   });
 
-  it("选着工位说话时只露一行字，名单末尾按输入栏多出的高度留空、不挤动名单", () => {
+  it("选着工位说话时只露一行字，状态条在输入框上面，工位按输入栏多出的高度避让、不撑大场景", () => {
     const css = lines(room);
     const focused = '.composer[data-studio="editing"][data-floor-focus]';
     expect(rule(css, `${focused} .voice-strip-text.partial`)).toContain("white-space: nowrap;");
+    expect(css).toMatch(
+      /\[data-floor-focus\]\s+\.composer-box:has\(> \.voice-strip\)\s+> \.composer-input \{\s+order: 2;/,
+    );
     const clearance = rule(css, ".office-clearance");
     expect(clearance).toContain("position: absolute;");
-    expect(clearance).toContain("top: 100%;");
-    expect(css).toMatch(
-      /:has\(~ \.composer\[data-floor-focus\]\)\s+\.agent-room\[data-directory="true"\]\s+\.office-clearance \{\s+height: max\(0px, calc\(var\(--studio-composer-height, 0px\) - var\(--studio-composer-space\)\)\);/,
+    expect(clearance).toContain("top: 0;");
+    expect(rule(css, '.agent-room[data-directory="true"] .office-clearance')).toContain(
+      "top: 100%;",
     );
+    // 名单、场景、大厅都要让
+    expect(
+      rule(css, ".chat-views.in-room:has(~ .composer[data-floor-focus]) .office-clearance"),
+    ).toContain("var(--studio-composer-height, 0px) - var(--studio-composer-space)");
   });
 
   it("工作室保留结果行原位，向上避开长稿，并给右侧房间对话留出整列", () => {

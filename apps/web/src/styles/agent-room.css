@@ -105,6 +105,15 @@
   :is(.composer-answering, .composer-uploads, .composer-footer) {
   display: none;
 }
+/* 状态条放在输入框上面：和正常编辑时差不多高，焦点回到输入框时按钮不会挪走，原处也不会换成「发送」。 */
+.composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip)
+  > .composer-input {
+  order: 2;
+}
+.composer[data-studio="editing"][data-floor-focus] .voice-strip {
+  margin-block: 8px 2px;
+}
 /* 说话时麦克风按钮要一直看得见：只留它，和状态条并成一行，输入栏不变高。 */
 .composer[data-studio="editing"][data-floor-focus] .composer-box:has(> .voice-strip.speaking) {
   display: grid;
@@ -124,7 +133,7 @@
   > .voice-strip.speaking
   + .composer-footer {
   display: flex;
-  padding: 0 6px 2px 12px;
+  padding: 6px 6px 0 12px;
 }
 .composer[data-studio="editing"][data-floor-focus] .composer-footer > :not(.composer-mic) {
   display: none;
@@ -835,17 +844,19 @@
     color: var(--accent);
   }
 }
-/* 选着工位时输入栏比预留的一行高（说话、出错提示），名单末尾多留同样高，最后几个工位也能滚出来。
-   不占位置，名单短时不会跟着挪。 */
+/* 选着工位时输入栏比预留的一行高出多少（说话、出错提示），工位就要让出多少。
+   名单放在末尾，最后几个工位也能滚出来；不占位置，名单短时不会跟着挪。
+   场景本来就能滚够，放在开头只用来量，不撑大场景。 */
 .office-clearance {
   position: absolute;
-  top: 100%;
+  top: 0;
   width: 1px;
   pointer-events: none;
 }
-.chat-views.in-room:has(~ .composer[data-floor-focus])
-  .agent-room[data-directory="true"]
-  .office-clearance {
+.agent-room[data-directory="true"] .office-clearance {
+  top: 100%;
+}
+.chat-views.in-room:has(~ .composer[data-floor-focus]) .office-clearance {
   height: max(0px, calc(var(--studio-composer-height, 0px) - var(--studio-composer-space)));
 }
 .agent-room[data-scenery="error"] {

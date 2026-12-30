@@ -17,6 +17,7 @@ import { customPersona } from "./persona";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { TextArea } from "./input";
+import { startPressSeries } from "./press-series";
 import { Pressable } from "./pressable";
 import { VoiceButton, VoiceStrip, useVoicePhase } from "./voice/voice-ui";
 
@@ -301,6 +302,13 @@ export function Composer({
       onKeyDownCapture={(event) => {
         if (event.key === "Enter" && event.repeat && (event.target as Element).closest("button"))
           event.preventDefault();
+      }}
+      // 点这几处输入栏会换布局：在原处连点，后面几下不能落到挪过来的「发送」上
+      onPointerDownCapture={(event) => {
+        const control = (event.target as Element).closest(
+          ".voice-strip button, .composer-mic, .composer[data-floor-focus] .composer-input",
+        );
+        if (control) startPressSeries(control, event);
       }}
     >
       {showJumpToBottom && !mentionContext && (

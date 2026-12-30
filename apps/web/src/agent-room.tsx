@@ -937,7 +937,7 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   const station = control.closest(".office-station");
   const frame = roomFrame(area);
   const view = frame.getBoundingClientRect();
-  // 名单末尾留出的高度，就是输入栏长高后盖住的高度。
+  // 输入栏长高后盖住的高度。
   const height =
     frame.clientHeight - (area.querySelector<HTMLElement>(".office-clearance")?.offsetHeight ?? 0);
   // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。

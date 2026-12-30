@@ -98,7 +98,14 @@ const press = (key: string, more: KeyboardEventInit = {}) =>
 
 beforeEach(() => {
   send.mockClear();
-  for (const call of [voice.finish, voice.cancel, voice.toggle, voice.escape, voice.flush])
+  for (const call of [
+    voice.finish,
+    voice.cancel,
+    voice.toggle,
+    voice.escape,
+    voice.flush,
+    voice.abandon,
+  ])
     call.mockReset();
   voice.become({ phase: "idle" });
 });
@@ -247,6 +254,47 @@ describe("语音输入接到输入框", () => {
     expect(press("Enter")).toBe(true);
     expect(press("Enter", { repeat: true })).toBe(true);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("状态条上的按钮都不抢焦点；点完原处换成「发送」，接着连点也不会发出去", () => {
+    render(<Room />);
+    type("帮我看一下");
+    const tap = (target: Element, timeStamp: number) => {
+      for (const type of ["pointerdown", "mousedown", "click"]) {
+        const event = new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 });
+        Object.defineProperty(event, "timeStamp", { value: timeStamp });
+        fireEvent(target, event);
+        if (type === "mousedown" && target.closest(".voice-strip"))
+          expect(event.defaultPrevented).toBe(true);
+      }
+    };
+    const states: [VoiceState, string][] = [
+      [{ phase: "listening", partial: "", silent: false }, "完成"],
+      [{ phase: "finishing", partial: "", slow: true }, "不等了"],
+      [{ phase: "notice", notice: "interrupted" }, "关闭"],
+      [{ phase: "notice", notice: "failed" }, "重试"],
+      [{ phase: "downloading", received: 1, total: 2 }, "关闭"],
+    ];
+    let now = 100_000;
+    for (const [state, name] of states) {
+      become(state);
+      tap(screen.getByRole("button", { name }), (now += 10_000));
+      become({ phase: "idle" });
+      tap(screen.getByRole("button", { name: "发送" }), (now += 360));
+      expect(send, name).not.toHaveBeenCalled();
+    }
+    // 停一下再点就是要发送
+    tap(screen.getByRole("button", { name: "发送" }), now + 1_000);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("连点「重试」：第二下不会点到换上来的「完成」", () => {
+    render(<Room />);
+    become({ phase: "notice", notice: "failed" });
+    const retry = screen.getByRole("button", { name: "重试" });
+    become({ phase: "listening", partial: "", silent: false });
+    expect(retry.isConnected).toBe(false);
+    expect(screen.getByRole("button", { name: "完成" })).not.toBe(retry);
   });
 
   it.each([{}, { metaKey: true }])(

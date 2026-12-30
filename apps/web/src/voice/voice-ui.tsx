@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore, type MouseEvent } from "react";
 import { Icon } from "../app-icons";
 import { Button, IconButton } from "../button";
 import { desktopBridge } from "../desktop-bridge";
@@ -118,6 +118,11 @@ export function VoiceButton({
 /** 多久看一次麦克风按钮还在不在 */
 const LOOK_MS = 500;
 
+/** 按状态条上的按钮不抢焦点：在 3D 房间里焦点一挪，输入栏会换布局，按下和松开就不在同一个按钮上了 */
+function keepFocus(event: MouseEvent) {
+  if ((event.target as Element).closest("button")) event.preventDefault();
+}
+
 const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(0);
 
 /** 输入框里、工具条上面的一条：下载进度、正在听到的话、出错的原因 */
@@ -132,13 +137,14 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
   if (state.phase === "notice") {
     const calm = CALM.has(state.notice);
     return (
-      <div className={`voice-strip${calm ? "" : " failed"}`}>
+      <div className={`voice-strip${calm ? "" : " failed"}`} onMouseDown={keepFocus}>
         <Icon name={calm ? "mic" : "alert"} size={15} />
         <span className="voice-strip-text" role="status">
           {noticeText(state.notice)}
         </span>
         {RETRYABLE.has(state.notice) && (
-          <Button size="sm" variant="ghost" onClick={act(() => voice.toggle())}>
+          // 和「完成」用不同的 key：换成另一个按钮，连点「重试」不会接着点到「完成」
+          <Button key="retry" size="sm" variant="ghost" onClick={act(() => voice.toggle())}>
             {t("重试")}
           </Button>
         )}
@@ -151,7 +157,7 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
   if (state.phase === "downloading") {
     const done = state.total ? state.received / state.total : 0;
     return (
-      <div className="voice-strip">
+      <div className="voice-strip" onMouseDown={keepFocus}>
         <Icon name="download" size={15} />
         <span className="voice-strip-text">
           {t("第一次用，正在下载语音模型 {0} / {1} MB", {
@@ -190,7 +196,7 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
           ? t("一直没有声音，检查一下麦克风有没有静音、选对了没有")
           : t("请说话，说完点「完成」");
   return (
-    <div className="voice-strip speaking">
+    <div className="voice-strip speaking" onMouseDown={keepFocus}>
       <VoiceLevel voice={voice} />
       {/* 还没定下来的字一直在变，不让读屏跟着念；定下来的进了输入框再听 */}
       {partial ? (
@@ -203,23 +209,13 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
         </span>
       )}
       {state.phase === "listening" && (
-        <Button
-          size="sm"
-          variant="ghost"
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={act(() => voice.finish())}
-        >
+        <Button key="done" size="sm" variant="ghost" onClick={act(() => voice.finish())}>
           {t("完成")}
         </Button>
       )}
       {state.phase === "finishing" && state.slow && (
         <Tooltip content={t("没写完的几句不要了")}>
-          <Button
-            size="sm"
-            variant="ghost"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={act(() => voice.abandon())}
-          >
+          <Button size="sm" variant="ghost" onClick={act(() => voice.abandon())}>
             {t("不等了")}
           </Button>
         </Tooltip>
