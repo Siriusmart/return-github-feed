@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1691,6 +1692,48 @@ describe("worktree MCP permissions and bindings", () => {
     ).toBe(409);
   }, 15_000);
 
+  it("does not let a discard that was already open delete a branch somebody chose to keep since", async () => {
+    const { app, join, mcp, run, finish, git } = await start();
+    const owner = await join("Alice", "human");
+    const helper = await join("helper", "agent");
+    const task = await run(owner, helper, "helper");
+    const worktree = (await (await mcp("helper"))("hive_worktree_create", { slug: "kept" }))
+      .structuredContent!.worktree as ManagedWorktree;
+    const change = async (name: string) => {
+      writeFileSync(path.join(worktree.path, name), `${name}\n`);
+      await git(worktree.path, ["add", "."]);
+      await git(worktree.path, ["commit", "-m", name]);
+    };
+    await change("first.txt");
+    await finish(owner, helper, task);
+    const headers = await useManualCleanup(app);
+    const base = "/api/local/worktrees/general";
+    const discard = `${base}/items/${worktree.id}/discard`;
+    const post = (url: string, payload: object) =>
+      app.inject({ method: "POST", url, headers, payload });
+    // 乙窗口先打开了清理，甲窗口后来打开丢弃，看到的提交更新
+    const seen = (await app.inject({ url: `${base}?fresh=1`, headers })).json().worktrees[0];
+    await change("second.txt");
+    const preview = (await app.inject({ url: discard, headers })).json();
+    expect(preview.total).toBe(2);
+    const kept = await post(`${base}/cleanup`, {
+      items: [{ id: worktree.id, headCommit: seen.headCommit }],
+      deleteBranch: false,
+    });
+    expect(kept.json().results).toMatchObject([{ removed: false }]);
+    const { headCommit, confirmation } = preview;
+    const old = await post(discard, { headCommit, confirmation });
+    expect(old.statusCode).toBe(409);
+    expect(old.json().error).toContain("重新点「丢弃并删除」");
+    expect(existsSync(worktree.path)).toBe(true);
+    expect((await worktreeGit(worktree.path, ["rev-parse", worktree.branch])).stdout.trim()).toBe(
+      headCommit,
+    );
+    const again = (await app.inject({ url: discard, headers })).json();
+    const done = await post(discard, { headCommit, confirmation: again.confirmation });
+    expect(done.json()).toMatchObject({ removed: true, branchDeleted: true });
+  }, 15_000);
+
   it("lets only the owner discard an unmerged task line after confirming its commits", async () => {
     const { app, repo, git, join, mcp, run, finish } = await start();
     const owner = await join("Alice", "human");
@@ -1794,6 +1837,91 @@ describe("worktree MCP permissions and bindings", () => {
       (await app.inject({ url: "/api/local/worktrees/general", headers: ownerHeaders })).json()
         .worktrees,
     ).toEqual([]);
+  }, 15_000);
+
+  it("lets only the owner review leftovers and worktrees Hive did not create, then remove them", async () => {
+    const { app, repo, git, join, mcp, run, finish } = await start();
+    const owner = await join("Alice", "human");
+    const helper = await join("helper", "agent");
+    const task = await run(owner, helper, "helper");
+    const call = await mcp("helper");
+    const worktree = (await call("hive_worktree_create", { slug: "logs" })).structuredContent!
+      .worktree as ManagedWorktree;
+    writeFileSync(path.join(repo, ".git/info/exclude"), "*.log\n");
+    writeFileSync(path.join(worktree.path, "dev.log"), "log\n");
+    await finish(owner, helper, task);
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
+    const headers = { "x-hive-owner": session.ownerToken };
+    const base = "/api/local/worktrees/general";
+    const post = (url: string, payload: object, auth: Record<string, string> = headers) =>
+      app.inject({ method: "POST", url: `${base}${url}`, headers: auth, payload });
+
+    const inventory = (await app.inject({ url: `${base}?fresh=1`, headers })).json();
+    expect(inventory).not.toHaveProperty("remote");
+    expect(inventory.worktrees[0]).toMatchObject({ removable: false, clearable: true });
+    const review = await app.inject({ url: `${base}/items/${worktree.id}/leftovers`, headers });
+    expect(review.json()).toMatchObject({ leftovers: { files: 1, items: [{ path: "dev.log" }] } });
+    const item = { id: worktree.id, headCommit: review.json().headCommit };
+    const refused = await post("/cleanup", { items: [item], deleteBranch: false });
+    expect(refused.json().results).toMatchObject([{ removed: false }]);
+    // 没清成，但「保留分支」记下了。看到了这次选择再确认连分支一起删，才算改主意
+    const { keepBranch } = (await app.inject({ url: `${base}?fresh=1`, headers })).json()
+      .worktrees[0].worktree;
+    expect(keepBranch).toEqual(expect.any(String));
+    expect(
+      (
+        await post("/cleanup", {
+          items: [{ ...item, leftovers: review.json().leftovers.confirmation, keepBranch }],
+        })
+      ).json().results,
+    ).toMatchObject([{ removed: true, branchDeleted: true }]);
+    expect(existsSync(worktree.path)).toBe(false);
+
+    const manual = path.join(path.dirname(repo), "by-hand");
+    await git(repo, ["worktree", "add", "-q", "-b", "fix/by-hand", manual]);
+    expect((await app.inject({ url: `${base}/manual`, headers })).json().worktrees).toMatchObject([
+      { path: manual, branch: "fix/by-hand", merged: true, removable: true },
+    ]);
+    const preview = (await post("/manual/preview", { path: manual })).json();
+    // 房间令牌、访客都看不到也删不了
+    for (const auth of [{ authorization: "Bearer test-token" }, {}] as Record<string, string>[]) {
+      for (const url of ["/manual", `/items/${worktree.id}/leftovers`])
+        expect((await app.inject({ url: `${base}${url}`, headers: auth })).statusCode).toBe(401);
+      expect((await post("/manual/preview", { path: manual }, auth)).statusCode).toBe(401);
+      expect((await post("/manual/remove", preview, auth)).statusCode).toBe(401);
+    }
+    expect((await post("/manual/remove", { path: manual })).statusCode).toBe(400);
+    expect((await post("/manual/preview", { path: repo })).statusCode).toBe(404);
+    const stale = await post("/manual/remove", { path: manual, confirmation: "0".repeat(64) });
+    expect(stale.statusCode).toBe(409);
+    expect(existsSync(manual)).toBe(true);
+    // git 删到一半停下：说清楚原因，不能当成 Server 自己出错
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const bin = path.join(path.dirname(repo), "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh\ncase "$*" in *" worktree remove "*) rm '${manual}/test.txt'; echo killed >&2; exit 1; esac\nexec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH ?? ""}`);
+    const halfway = await post("/manual/remove", preview);
+    vi.unstubAllEnvs();
+    expect(halfway.statusCode).toBe(409);
+    expect(halfway.json()).toMatchObject({
+      code: "WORKTREE_GIT_FAILED",
+      error: expect.stringContaining("killed"),
+    });
+    await git(manual, ["restore", "test.txt"]);
+    const removed = await post("/manual/remove", preview);
+    expect(removed.json()).toMatchObject({ removed: true, branchDeleted: true });
+    expect(existsSync(manual)).toBe(false);
   }, 15_000);
 
   it("creates, reuses, reports occupancy and removes only after the original task finishes", async () => {
