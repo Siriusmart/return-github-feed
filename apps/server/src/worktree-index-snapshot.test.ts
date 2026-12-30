@@ -7,13 +7,14 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { userFsPromises } from "./user-fs.js";
+import { userFs, userFsPromises } from "./user-fs.js";
 import { withIndexSnapshot } from "./worktree-hidden.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 
@@ -41,7 +42,11 @@ describe("private index lifetime (#5753)", () => {
   let root: string;
   let directory: string;
   let gitDir: string;
-  const busy = Object.assign(new Error("busy"), { code: "EBUSY" });
+  const fail =
+    (code = "EBUSY") =>
+    () => {
+      throw Object.assign(new Error("busy"), { code });
+    };
   beforeEach(() => {
     root = realpathSync(mkdtempSync(path.join(tmpdir(), "hive-reader-")));
     directory = path.join(root, "checkout");
@@ -49,14 +54,13 @@ describe("private index lifetime (#5753)", () => {
     mkdirSync(directory);
     mkdirSync(gitDir);
     writeFileSync(path.join(gitDir, "index"), "original");
-    vi.spyOn(userFsPromises, "mkdtemp").mockImplementation(async () =>
-      mkdtempSync(path.join(root, "snapshot-")),
-    );
+    for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, root);
   });
 
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     spawn.mockReset();
     rmSync(root, { recursive: true, force: true });
   });
@@ -129,7 +133,7 @@ describe("private index lifetime (#5753)", () => {
     "disposes after both close and before removal (%s first)",
     async (first) => {
       const run = await begin();
-      const cleanup = vi.spyOn(userFsPromises, "rm");
+      const cleanup = vi.spyOn(userFs, "unlinkSync");
       run[first].close();
       await new Promise((resolve) => setImmediate(resolve));
       expect(cleanup).not.toHaveBeenCalled();
@@ -159,7 +163,7 @@ describe("private index lifetime (#5753)", () => {
     async (cause) => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const run = await begin();
-      const cleanup = vi.spyOn(userFsPromises, "rm");
+      const cleanup = vi.spyOn(userFs, "unlinkSync");
       run.files.close();
       if (cause === "timeout") await vi.advanceTimersByTimeAsync(20_000);
       else run.status[cause].emit("data", overflow);
@@ -252,12 +256,12 @@ describe("private index lifetime (#5753)", () => {
     run.stopped();
   });
 
-  it.each(["rm", "rmdir"] as const)(
+  it.each(["unlinkSync", "rmdirSync"] as const)(
     "retries %s only after the timed-out reader closes",
     async (method) => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const run = await begin();
-      const cleanup = vi.spyOn(userFsPromises, method).mockRejectedValueOnce(busy);
+      const cleanup = vi.spyOn(userFs, method).mockImplementationOnce(fail());
       run.status.close();
       await vi.advanceTimersByTimeAsync(20_000);
       vi.useRealTimers();
@@ -285,16 +289,14 @@ describe("private index lifetime (#5753)", () => {
   });
 
   it.each([
-    ["rm", "EBUSY"],
-    ["rm", "EPERM"],
-    ["rmdir", "EBUSY"],
-    ["rmdir", "EACCES"],
-    ["rmdir", "ENOTEMPTY"],
+    ["unlinkSync", "EBUSY"],
+    ["unlinkSync", "EPERM"],
+    ["rmdirSync", "EBUSY"],
+    ["rmdirSync", "EACCES"],
+    ["rmdirSync", "ENOTEMPTY"],
   ] as const)("retries temporary contention at %s (%s) before continuing", async (method, code) => {
     const run = await begin();
-    const cleanup = vi
-      .spyOn(userFsPromises, method)
-      .mockRejectedValueOnce(Object.assign(new Error("busy"), { code }));
+    const cleanup = vi.spyOn(userFs, method).mockImplementationOnce(fail(code));
     run.status.close();
     run.files.close();
     expect(await run.result).toBeUndefined();
@@ -302,11 +304,39 @@ describe("private index lifetime (#5753)", () => {
     expect(run.remove).toHaveBeenCalledWith(false);
   });
 
-  it.each(["rm", "rmdir"] as const)(
+  it.each(["unlinkSync", "rmdirSync"] as const)(
+    "rechecks identity after contention before trying %s again",
+    async (method) => {
+      const run = await begin();
+      const cleanup = vi.spyOn(userFs, method).mockImplementationOnce(() => {
+        queueMicrotask(() => {
+          // 换成同名的文件或空目录，漏掉身份核对的话下一次就会误删。
+          if (method === "unlinkSync") replaceIndex(run.file, "file");
+          else {
+            renameSync(run.dir, path.join(root, "moved"));
+            mkdirSync(run.dir);
+          }
+        });
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      });
+      run.status.close();
+      run.files.close();
+      expect(await run.result).toMatchObject({
+        code: "WORKTREE_GIT_FAILED",
+        message: expect.stringContaining("path changed"),
+      });
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(existsSync(run.dir)).toBe(true);
+      if (method === "unlinkSync") expect(readFileSync(run.file, "utf8")).toBe("unrelated");
+      run.stopped();
+    },
+  );
+
+  it.each(["unlinkSync", "rmdirSync"] as const)(
     "bounds retries at %s and refuses to continue on persistent contention",
     async (method) => {
       const run = await begin();
-      const cleanup = vi.spyOn(userFsPromises, method).mockRejectedValue(busy);
+      const cleanup = vi.spyOn(userFs, method).mockImplementation(fail());
       run.status.close();
       run.files.close();
       expect(await run.result).toMatchObject({
@@ -318,12 +348,12 @@ describe("private index lifetime (#5753)", () => {
     },
   );
 
-  it.each(["rm", "rmdir"] as const)(
+  it.each(["unlinkSync", "rmdirSync"] as const)(
     "keeps the first error when %s keeps failing after close",
     async (method) => {
       const run = await begin();
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const cleanup = vi.spyOn(userFsPromises, method).mockRejectedValue(busy);
+      const cleanup = vi.spyOn(userFs, method).mockImplementation(fail());
       run.files.stderr.emit("data", overflow);
       run.files.close();
       run.status.close();
@@ -337,7 +367,7 @@ describe("private index lifetime (#5753)", () => {
   it("reports background failure without masking an earlier readiness error", async () => {
     const run = await begin("ready");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const cleanup = vi.spyOn(userFsPromises, "rm").mockRejectedValue(busy);
+    const cleanup = vi.spyOn(userFs, "unlinkSync").mockImplementation(fail());
     run.files.stdout.emit("data", overflow);
     run.status.close();
     expect(await run.result).toMatchObject({ message: expect.stringContaining("check failed") });
@@ -361,6 +391,77 @@ describe("private index lifetime (#5753)", () => {
       writeFileSync(run.file, "unrelated");
       run.status.close();
       await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
+      expect(readFileSync(run.file, "utf8")).toBe("unrelated");
+      run.stopped();
+    },
+  );
+
+  // 让同进程的另一个任务在回收途中写入同名文件。原件若已经删完，就在原处重新创建。
+  const replacements = ["file", "directory", "symlink"] as const;
+  function replaceIndex(file: string, kind: (typeof replacements)[number]) {
+    const dir = path.dirname(file);
+    const entry = kind === "file" ? file : dir;
+    if (existsSync(entry)) renameSync(entry, path.join(root, "moved"));
+    if (kind === "symlink") {
+      const other = path.join(root, "other");
+      mkdirSync(other);
+      symlinkSync(other, dir, "junction");
+    } else mkdirSync(dir, { recursive: true });
+    writeFileSync(file, "unrelated", { flag: "wx" });
+  }
+
+  it.each(replacements.flatMap((kind) => [4, 8, 32].map((ticks) => [kind, ticks] as const)))(
+    "preserves a new index after %s substitution at microtask %i (#5770)",
+    async (kind, ticks) => {
+      // 直接走文件系统，既不拦截身份核对，也不替换删除函数。
+      let change!: Promise<{ file: string; during: boolean }>;
+      const result = await withIndexSnapshot(gitDir, async (file) => {
+        change = (async () => {
+          for (let i = 0; i < ticks; i++) await Promise.resolve();
+          const during = existsSync(path.dirname(file));
+          replaceIndex(file, kind);
+          return { file, during };
+        })();
+      }).then(
+        () => true,
+        () => false,
+      );
+      const { file, during } = await change;
+      expect(readFileSync(file, "utf8")).toBe("unrelated");
+      // 如果新目录项出现得早，回收必须停；已完整回收后创建的同名路径不影响结果。
+      expect(result).toBe(!during);
+    },
+  );
+
+  it.each(
+    replacements.flatMap((kind) => ["normal", "late close"].map((state) => [kind, state] as const)),
+  )(
+    "protects a %s swapped immediately after the identity check (%s, #5770)",
+    async (kind, state) => {
+      const run = await begin();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      run.files.close();
+      if (state === "late close") {
+        run.status.stdout.emit("data", overflow);
+        expect(await run.result).toMatchObject({ code: "WORKTREE_GIT_LIMIT" });
+      }
+      // 快照身份刚查完就排入微任务。此时副本应已同步移除，目录仍需复核后才可删。
+      const lstat = userFs.lstatSync;
+      let change: Promise<boolean> | undefined;
+      vi.spyOn(userFs, "lstatSync").mockImplementation((file, options) => {
+        const info = lstat(file, options);
+        if (file === run.file)
+          change ??= Promise.resolve().then(() => {
+            const unlinked = !existsSync(run.file);
+            replaceIndex(run.file, kind);
+            return unlinked;
+          });
+        return info;
+      });
+      run.status.close();
+      if (state === "late close") await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
+      else expect(await run.result).toMatchObject({ code: "WORKTREE_GIT_FAILED" });
+      expect(await change).toBe(true);
       expect(readFileSync(run.file, "utf8")).toBe("unrelated");
       run.stopped();
     },
@@ -394,9 +495,7 @@ describe("private index lifetime (#5753)", () => {
 
   it("does not retry an unrelated I/O error", async () => {
     const run = await begin();
-    const cleanup = vi
-      .spyOn(userFsPromises, "rm")
-      .mockRejectedValue(Object.assign(new Error("disk"), { code: "EIO" }));
+    const cleanup = vi.spyOn(userFs, "unlinkSync").mockImplementation(fail("EIO"));
     run.status.close();
     run.files.close();
     expect(await run.result).toMatchObject({ code: "WORKTREE_GIT_FAILED" });

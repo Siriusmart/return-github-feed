@@ -57,10 +57,12 @@ function assertSnapshotEntry(file: string, before: BigIntStats) {
     throw new Error("Temporary Git index path changed");
 }
 
-async function retryBusy(remove: () => Promise<void>) {
+/** 身份核对和删除之间不能让出事件循环。只在占用时异步退避，下次再从核对开始。 */
+async function retryBusy(remove: () => undefined) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await remove();
+      remove();
+      return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (attempt >= 3 || !["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(code ?? ""))
@@ -112,11 +114,11 @@ export async function withIndexSnapshot<T>(
     if (created)
       await retryBusy(() => {
         checkSnapshot();
-        return userFsPromises.rm(file, { force: true });
+        userFs.unlinkSync(file);
       });
     await retryBusy(() => {
       assertSnapshotEntry(dir, folder);
-      return userFsPromises.rmdir(dir);
+      userFs.rmdirSync(dir);
     });
   };
   let value: T;
