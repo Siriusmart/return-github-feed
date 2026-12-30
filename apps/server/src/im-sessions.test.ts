@@ -51,7 +51,7 @@ function replaceHelper(db: HiveDatabase) {
 }
 
 // 真正的消息入库、Agent 派发、提问和推送队列。只有飞书一端用内存记录代替网络。
-async function setup() {
+async function setup(options: { local?: boolean } = {}) {
   const sent: Sent[] = [];
   let events: ImTransportEvents | undefined;
   let sequence = 0;
@@ -97,6 +97,15 @@ async function setup() {
     now: () => Date.now() + clock.offset,
     imDrivers: { feishu },
     imRoomGuesser: false,
+    ...(options.local
+      ? {
+          localAgents: {
+            cli: { command: process.execPath, args: [] },
+            serverUrl: "http://127.0.0.1:0",
+            probe: async () => ({ installed: false, version: null }),
+          },
+        }
+      : {}),
   });
   await app.listen({ host: "127.0.0.1", port: 0 });
   closers.push(() => app.close());
@@ -118,7 +127,11 @@ async function setup() {
   };
   const owner = await join("rd");
   const helper = await join("helper");
-  const api = async (url: string, payload: object, method: "POST" | "DELETE" = "POST") => {
+  const api = async (
+    url: string,
+    payload: object,
+    method: "POST" | "DELETE" | "PATCH" = "POST",
+  ) => {
     const response = await app.inject({ method, url, headers, payload });
     expect(response.statusCode, response.body).toBeLessThan(300);
   };
@@ -269,7 +282,7 @@ describe("飞书私聊里的房间子会话", () => {
   });
 
   it("引用和话题只影响这一条，切到此会话保留对象，继续问它同时切换会话和对象", async () => {
-    const { db, join, push, emit, click, responseTo, posted } = await setup();
+    const { db, join, push, emit, click, responseTo, posted, deliverOne } = await setup();
     const a = db.createSession("general", "编译");
     const b = db.createSession("general", "文档");
     await join("writer");
@@ -284,11 +297,21 @@ describe("飞书私聊里的房间子会话", () => {
       ["仅根话题", { rootExternalId: card.externalId, threadId: "thread" }],
       [
         "话题",
-        { replyToExternalId: "not-in-hive", rootExternalId: card.externalId, threadId: "thread" },
+        {
+          replyToExternalId: "not-in-hive",
+          rootExternalId: card.externalId,
+          threadId: "thread",
+          context: {
+            items: [
+              { relation: "parent", externalId: "not-in-hive", sender: "rd", text: "外部原文" },
+            ],
+          },
+        },
       ],
-    ] as const) {
-      emit(suffix, input);
-      expect(await posted(suffix)).toMatchObject({
+    ] satisfies Array<[string, Partial<ImInbound>]>) {
+      const reply = await deliverOne(suffix, input);
+      expect(reply.content).toContain(suffix);
+      expect(reply).toMatchObject({
         sessionId: a,
         mentions: ["helper"],
         quote: { senderName: "helper" },
@@ -476,6 +499,220 @@ describe("飞书私聊里的房间子会话", () => {
     }
     expect(db.latestSeq("general")).toBe(before);
     expect(download).not.toHaveBeenCalled();
+  });
+
+  // 模拟飞书先询问上下文，等转发记录或话题读完后才连同最初的引用一起交出。
+  function beginRead(
+    transport: ImTransportEvents,
+    input: Omit<ImInbound, "chatId" | "chatType" | "senderId">,
+  ) {
+    const message: ImInbound = { chatId: "dm", chatType: "p2p", senderId: "owner", ...input };
+    const version = transport.sessionVersion!();
+    const request = transport.contextWanted?.(message);
+    const direct = message.replyToExternalId
+      ? transport.quoteStamp?.(message.replyToExternalId)
+      : undefined;
+    const quote =
+      direct === undefined && message.rootExternalId
+        ? transport.quoteStamp?.(message.rootExternalId)
+        : direct;
+    return {
+      version,
+      request,
+      finish: (completion: Partial<ImInbound> = {}) =>
+        transport.onMessage({ ...message, ...completion }, version, quote),
+    };
+  }
+
+  it.each(["保留", "删除"])(
+    "补全合并转发和附言期间%s被引用的房间，不交给当前对象",
+    async (change) => {
+      const { app, db, api, join, emit, send, find, transport, responseTo, download } = await setup(
+        {
+          local: true,
+        },
+      );
+      await api("/api/rooms", { id: "side", name: "侧房" });
+      await join("rd", "side");
+      const runner = await join("runner", "side");
+      const sessionId = db.createSession("side", "原会话");
+      await responseTo(emit("/room side"));
+      send(runner, sessionId, "侧房资料 @rd");
+      const card = await find((item) => item.rich?.body?.includes("侧房资料") === true);
+      await join("writer");
+      await responseTo(emit("/room general"));
+      await responseTo(emit("/session new 当前会话"));
+      await responseTo(emit("/to writer"));
+
+      const mergedForwardId = "om_forward";
+      const { request, finish } = beginRead(transport, {
+        externalId: mergedForwardId,
+        text: "",
+        replyToExternalId: card.externalId,
+      });
+      expect(request?.parent).not.toBe(true);
+      const before = db.latestSeq("general");
+      if (change === "删除") {
+        await api("/api/rooms/side", { archived: true }, "PATCH");
+        const local = await app.inject({
+          url: "/api/local/session",
+          headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+        });
+        const deleted = await app.inject({
+          method: "POST",
+          url: "/api/local/rooms/side/delete",
+          headers: { "x-hive-owner": local.json<{ ownerToken: string }>().ownerToken },
+          payload: { username: "rd", confirmName: "侧房" },
+        });
+        expect(deleted.statusCode, deleted.body).toBe(200);
+      }
+      // 补全完成后以附言 ID 交出，原引用来自转发记录。
+      const comment = "om_comment";
+      finish({
+        externalId: comment,
+        mergedForwardId,
+        text: "请归纳\n\n转发记录",
+        files: [{ kind: "file", key: "private", messageId: "om_child" }],
+      });
+      const result = await responseTo(comment);
+      if (change === "删除") {
+        expect(download).not.toHaveBeenCalled();
+        expect(result.text).toContain("无法确定");
+        for (const replyToExternalId of [mergedForwardId, comment])
+          expect((await responseTo(emit("追问", { replyToExternalId }))).text).toContain(
+            "无法确定",
+          );
+      } else {
+        expect(download).toHaveBeenCalledTimes(1);
+        const message = db.getMessages("side").find((item) => item.senderName === "rd")!;
+        expect(message).toMatchObject({
+          sessionId,
+          content: expect.stringContaining("请归纳\n\n转发记录"),
+          attachments: [{ name: "report.txt" }],
+        });
+        expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+          "runner",
+        ]);
+      }
+      expect(db.latestSeq("general")).toBe(before);
+    },
+  );
+
+  it.each(["保留提醒", "提醒过期", "外部材料"])(
+    "补全话题时直接父引用为%s，只有原引用仍有效才沿用话题根",
+    async (kind) => {
+      const { db, helper, join, emit, find, transport, responseTo, download } = await setup();
+      const sessionId = db.createSession("general", "原会话");
+      await responseTo(emit(`/session ${sessionId}`));
+      const rootExternalId = emit("@helper 检查");
+      const task = await helper.next((event) => event.type === "agent.mentioned");
+      if (task.type !== "agent.mentioned") throw new Error("Expected agent.mentioned");
+      helper.send({
+        type: "invocation.report",
+        messageId: task.message.id,
+        status: "failed",
+        detail: "失败",
+      });
+      const notice = await find((card) => card.rich?.tone === "danger");
+      await join("writer");
+      await responseTo(emit("/session new 当前会话"));
+      await responseTo(emit("/to writer"));
+      // 让提醒不再是最后一条投递，才能按保留期清掉。
+      await responseTo(emit("/menu"));
+      const external = kind === "外部材料";
+      const replyToExternalId = external ? "om_external" : notice.externalId;
+      const externalId = "om_follow";
+      const { request, finish } = beginRead(transport, {
+        externalId,
+        threadId: "thread",
+        text: "核对文件",
+        replyToExternalId,
+        rootExternalId,
+        files: [{ kind: "file", key: "private" }],
+      });
+      expect(request?.thread).toBeGreaterThan(0);
+      expect(Boolean(request?.parent)).toBe(external);
+      if (kind === "提醒过期") {
+        const store = new ImStore(db.connection(), SecretBox.open(undefined));
+        const { id } = store.listConnections()[0]!;
+        db.connection()
+          .prepare("UPDATE im_deliveries SET updated_at=? WHERE external_id=?")
+          .run("2000-01-01T00:00:00.000Z", replyToExternalId);
+        db.connection()
+          .prepare("UPDATE im_external_rooms SET created_at=? WHERE external_id=?")
+          .run("2000-01-01T00:00:00.000Z", replyToExternalId);
+        store.pruneDeliveries("2000-02-01T00:00:00.000Z");
+        store.noteExternalRoom(id, "new-ack", "general");
+        expect(store.deliveryByExternal(id, replyToExternalId)).toBeUndefined();
+        expect(store.externalRoute(id, replyToExternalId)).toBeUndefined();
+      }
+      // 空话题不会附带上下文。确实读到外部的父消息时仍允许带入材料。
+      const before = db.latestSeq("general");
+      if (external)
+        finish({
+          context: {
+            items: [
+              { relation: "parent", externalId: replyToExternalId, sender: "rd", text: "外部原文" },
+            ],
+          },
+        });
+      else finish();
+      const result = await responseTo(externalId);
+      if (kind === "提醒过期") {
+        expect(download).not.toHaveBeenCalled();
+        expect(result.text).toContain("无法确定");
+        expect(db.latestSeq("general")).toBe(before);
+      } else {
+        const [message] = db.getMessages("general", before);
+        expect(message).toMatchObject({ sessionId, attachments: [{ name: "report.txt" }] });
+        expect(db.invocationsForMessage(message!.id).map((task) => task.agentName)).toEqual([
+          "helper",
+        ]);
+        if (external) expect(message!.content).toContain("外部原文");
+      }
+    },
+  );
+
+  it("话题补全中进度卡已改投，先前的文件不跟着改投，新追问仍可送达", async () => {
+    const { db, api, join, emit, find, click, transport, responseTo, clock, download } =
+      await setup();
+    await api("/api/rooms", { id: "side", name: "侧房" });
+    await join("rd", "side");
+    await join("runner", "side");
+    db.updateRoom("side", { leadAgent: "runner", leadMode: "manual" });
+    await responseTo(emit("/to helper"));
+    await responseTo(emit("/auto on"));
+    clock.offset += 16 * 60_000;
+    const rootExternalId = emit("帮我检查一下侧房的资料");
+    const card = await find(
+      (item) => !!item.rich?.menu?.some(({ value }) => value.do === "reroute"),
+    );
+    click(card, action(card, "reroute"));
+    const picker = await find(
+      (item) => !!item.rich?.actions?.some(({ value }) => value.do === "reroute_to"),
+    );
+    const externalId = "om_follow";
+    const { request, finish, version } = beginRead(transport, {
+      externalId,
+      text: "原任务的附件",
+      replyToExternalId: card.externalId,
+      rootExternalId,
+      threadId: "thread",
+      files: [{ kind: "file", key: "private" }],
+    });
+    expect(request?.thread).toBeGreaterThan(0);
+    expect(click(picker, action(picker, "reroute_to"))?.rich?.resolved?.ok).toBe(true);
+    expect(transport.sessionVersion!()).toBe(version);
+    finish();
+    const result = await responseTo(externalId);
+    expect(download).not.toHaveBeenCalled();
+    expect(result.text).toContain("无法确定");
+    expect(db.getMessages("general")).toHaveLength(1);
+    await responseTo(emit("重新追问", { replyToExternalId: card.externalId }));
+    expect(db.getMessages("general")).toMatchObject([
+      { mentions: ["helper"] },
+      { mentions: ["helper"] },
+    ]);
   });
 
   it("进度卡和自己发出的原消息都能定位原会话，直接消息仍进主对话", async () => {

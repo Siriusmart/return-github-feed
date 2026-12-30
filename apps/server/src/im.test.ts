@@ -7226,7 +7226,7 @@ describe("IM 推送档位", () => {
     },
   );
 
-  it("引用普通消息或找不到的消息照常聊天，只有没引用时才按最近提问作答", async () => {
+  it("引用普通消息或外部材料照常聊天，失效引用不投递，只有没引用时才按最近提问作答", async () => {
     const env = await setup({ richCards: true });
     const { fake, rd, helper } = env;
     const first = fake.emit({ text: "这是普通消息" });
@@ -7236,16 +7236,36 @@ describe("IM 推送档位", () => {
     const current = await askFromFeishu(env);
     try {
       const waiting = await finishQuestion(env, current.trigger.id);
-      for (const replyToExternalId of [first, "unknown-message"]) {
+      for (const replyToExternalId of [first, "external-message"]) {
         const text = `普通回复 ${replyToExternalId}`;
-        fake.emit({ text, replyToExternalId });
+        const context: ImInbound["context"] =
+          replyToExternalId === first
+            ? undefined
+            : {
+                items: [
+                  {
+                    relation: "parent",
+                    externalId: replyToExternalId,
+                    text: "外部原文",
+                    sender: "rd",
+                  },
+                ],
+              };
+        fake.emit({ text, replyToExternalId, ...(context && { context }) });
         const event = await rd.next(
-          (item) => item.type === "message.created" && item.message.content.endsWith(text),
+          (item) => item.type === "message.created" && item.message.content.includes(text),
         );
         if (event.type !== "message.created") throw new Error("Missing ordinary reply");
+        if (context) expect(event.message.content).toContain("外部原文");
         expect(event.message.replyToMessageId).toBeUndefined();
         expect(event.message.answer).toBeUndefined();
       }
+      const db = (env.app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+      const before = db.latestSeq("general");
+      const id = fake.emit({ text: "A", replyToExternalId: "unknown-message" });
+      const refused = await until(() => fake.sent.find((item) => item.replyTo === id));
+      expect(refused.text).toContain("无法确定原会话");
+      expect(db.latestSeq("general")).toBe(before);
       fake.emit({ text: "B" });
       expect(await helper.next((event) => event.type === "agent.mentioned")).toMatchObject({
         message: { replyToMessageId: waiting.questionMessageId, answer: { selected: ["B"] } },

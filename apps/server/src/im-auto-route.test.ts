@@ -12,6 +12,8 @@ import { buildApp } from "./app.js";
 import type { HiveDatabase } from "./database.js";
 import type { RoomGuess } from "./im/im-auto-route.js";
 import type { RoomGuessInput } from "./im/im-room-guess.js";
+import { ImStore } from "./im/im-store.js";
+import { SecretBox } from "./im/secret-box.js";
 import type {
   ImChannelDriver,
   ImGroupEvent,
@@ -455,7 +457,7 @@ describe("飞书私聊免切房间", () => {
   });
 
   it("回复哪条就进哪个房间：推送、话题、回执文字都算；写在开头的去处比引用优先；引用的不去问小模型", async () => {
-    const { fake, api, id, guesser, agents, posted, sentText } = await setup({
+    const { fake, api, id, guesser, agents, posted, sentText, db } = await setup({
       answer: async () => ({ roomId: "zwork", confidence: 0.95, by: "model" }),
     });
     // 关掉智能分配，确认是靠引用定的房间
@@ -470,13 +472,22 @@ describe("飞书私聊免切房间", () => {
     await posted("proj", "@rd-omp 再检查一遍");
 
     // 在这条推送开出的话题里接着说：回复的是话题里 Hive 不认得的一条，按话题最开始那条
+    const before = db.latestSeq("proj");
     fake.emit({
       text: "话题里接着问",
       replyToExternalId: "someone-else",
       rootExternalId: push.externalId,
       threadId: "omt_1",
+      context: {
+        items: [{ relation: "parent", externalId: "someone-else", sender: "rd", text: "部署材料" }],
+      },
     });
-    await posted("proj", "@rd-omp 话题里接着问");
+    const follow = await until(() =>
+      db.getMessages("proj", before).find((item) => item.senderName === "rd"),
+    );
+    expect(follow.content).toContain("@rd-omp 话题里接着问");
+    expect(follow.content).toContain("部署材料");
+    expect(db.invocationsForMessage(follow.id).map((task) => task.agentName)).toEqual(["rd-omp"]);
 
     // 「已发到房间」这类回执文字也认得
     fake.emit({ text: "#zwork 先记一下" });
@@ -1599,6 +1610,108 @@ describe("飞书私聊免切房间", () => {
     expect(first.seq).toBeLessThan(second.seq);
   });
 
+  it.each(["保留消息卡", "删除原房间", "保留失败提醒", "失败提醒过期"])(
+    "等待上一条消息自动分房时%s，追问只认收到时的引用",
+    async (change) => {
+      const { fake, api, local, agents, command, join, db, clock, id, guesser, sentText } =
+        await setup({ cards: true, sessions: true, local: true });
+      const store = new ImStore(db.connection(), SecretBox.open(undefined));
+      const failed = change.includes("失败提醒");
+      let source: Sent;
+      let root: string | undefined;
+      if (failed) {
+        root = fake.emit({ text: "@rd-omp 检查项目" });
+        const task = await agents.omp.next((event) => event.type === "agent.mentioned");
+        if (task.type !== "agent.mentioned") throw new Error("Expected agent.mentioned");
+        agents.omp.send({
+          type: "invocation.report",
+          messageId: task.message.id,
+          status: "failed",
+          detail: "异常",
+        });
+        source = await until(() => fake.sent.find((item) => item.rich?.tone === "danger"));
+      } else {
+        agents.omp.send({ type: "message.send", clientMessageId: "p-1", content: "@rd 检查完了" });
+        source = await sentText("检查完了");
+      }
+      const ref = source.externalId;
+      await join("writer", "agent", "general");
+      await command(`/session ${db.createSession("general", "当前会话")}`);
+      await command("/to writer");
+      await command("/auto on");
+      // 保留每个连接最后一次投递。再推一张卡，旧提醒才会实际被回收。
+      await command("/menu");
+      clock.offset += 17 * 60_000;
+      const before = db.latestSeq("proj");
+      let release!: () => void;
+      guesser.answer = () =>
+        new Promise((resolve) => {
+          release = () => resolve("unsure");
+        });
+      const blocker = fake.emit({ text: "先把下一步计划整理一下" });
+      await until(() => release);
+      const replies: string[] = [];
+      try {
+        expect(store.deliveryByExternal(id, ref)).toBeDefined();
+        for (const quote of [
+          { replyToExternalId: ref },
+          { rootExternalId: ref },
+          { replyToExternalId: ref, rootExternalId: ref },
+          ...(root ? [{ replyToExternalId: ref, rootExternalId: root, threadId: "topic" }] : []),
+        ]) {
+          replies.push(fake.emit({ ...quote, text: "继续检查" }));
+          replies.push(
+            fake.emit({ ...quote, text: "", files: [{ kind: "file", key: "private" }] }),
+          );
+        }
+        await until(() => replies.every((reply) => store.inboundId(id, reply)));
+        expect(fake.download).not.toHaveBeenCalled();
+        if (change === "删除原房间") {
+          expect((await api("PATCH", "/api/rooms/proj", { archived: true })).status).toBe(200);
+          const result = await local("POST", "/api/local/rooms/proj/delete", {
+            username: "rd",
+            confirmName: "项目",
+          });
+          expect(result.status).toBe(200);
+        } else if (change === "失败提醒过期") {
+          const expired = "2000-01-01T00:00:00.000Z";
+          db.connection()
+            .prepare("UPDATE im_deliveries SET updated_at=? WHERE external_id=?")
+            .run(expired, ref);
+          db.connection()
+            .prepare("UPDATE im_external_rooms SET created_at=? WHERE external_id=?")
+            .run(expired, ref);
+          store.pruneDeliveries("2000-02-01T00:00:00.000Z");
+          store.noteExternalRoom(id, "new-ack", "general");
+        }
+      } finally {
+        release();
+      }
+      const keep = change.startsWith("保留");
+      expect(Boolean(store.deliveryByExternal(id, ref))).toBe(keep);
+      if (!keep) expect(store.externalRoute(id, ref)).toBeUndefined();
+      if (root) expect(store.messageForExternal(id, root)).toBeDefined();
+      await until(() =>
+        [blocker, ...replies].every((reply) => fake.sent.some((item) => item.replyTo === reply)),
+      );
+      expect.soft(fake.download).toHaveBeenCalledTimes(keep ? replies.length / 2 : 0);
+      expect
+        .soft(db.getMessages("general"))
+        .toMatchObject([
+          { mentions: ["writer"], content: expect.stringContaining("先把下一步计划整理一下") },
+        ]);
+      const received = db.getMessages("proj", before);
+      expect.soft(received).toHaveLength(keep ? replies.length : 0);
+      expect
+        .soft(received.filter((m) => m.attachments?.length))
+        .toHaveLength(keep ? replies.length / 2 : 0);
+      for (const message of received)
+        expect(db.invocationsForMessage(message.id).map((item) => item.agentName)).toEqual([
+          "rd-omp",
+        ]);
+    },
+  );
+
   it("关掉智能分配：网页开关、/auto off；没写去处的都进当前房间，不问小模型", async () => {
     const { fake, api, id, guesser, posted, sentText } = await setup({
       answer: async () => ({ roomId: "zwork", confidence: 0.9, by: "model" }),
@@ -1636,7 +1749,7 @@ describe("飞书私聊免切房间", () => {
     expect(guesser.calls).toHaveLength(0);
   });
   it("房间被彻底删除：默认房间、粘住的房间、旧推送、改投都不再把消息投进去", async () => {
-    const { fake, api, local, join, posted, currentRoom, sentText } = await setup({
+    const { fake, api, local, join, posted, currentRoom, sentText, db } = await setup({
       cards: true,
       local: true,
       // 小模型一直说 zdocs：删了以后也不能按它投进去
@@ -1675,9 +1788,11 @@ describe("飞书私聊免切房间", () => {
     // 没写去处：不再粘在 zdocs，小模型说 zdocs 也进当前房间
     fake.emit({ text: "接着说首页的事" });
     await posted("proj", "接着说首页的事");
-    // 回复 zdocs 推来的旧消息：对应关系已删，进当前房间
-    fake.emit({ text: "收到", replyToExternalId: push.externalId });
-    await posted("proj", "收到");
+    // 原房间已删除，渠道也没有读到外部材料。不能把旧推送的回复当成当前房间的新消息。
+    const before = db.latestSeq("proj");
+    const reply = fake.emit({ text: "收到", replyToExternalId: push.externalId });
+    expect((await sentText("无法确定原会话")).replyTo).toBe(reply);
+    expect(db.latestSeq("proj")).toBe(before);
     // 写明 #zdocs：没这个房间了
     fake.emit({ text: "#zdocs 再看看" });
     await posted("proj", "#zdocs 再看看");

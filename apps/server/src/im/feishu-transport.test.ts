@@ -92,7 +92,7 @@ async function started(
   events: Partial<
     Pick<
       ImTransportEvents,
-      "contextWanted" | "nameOf" | "onAction" | "onMessage" | "sessionVersion"
+      "contextWanted" | "nameOf" | "onAction" | "onMessage" | "sessionVersion" | "quoteStamp"
     >
   > = {},
   config: Record<string, string> = {},
@@ -300,6 +300,56 @@ describe("飞书转发的聊天记录", () => {
     });
   const privateText = (id: string, value: string) =>
     event({ chat_type: "p2p", message_id: id, ...text(value) });
+
+  it("转发和排队消息保留各自到达时的原件，直接父消息可以是前一条待补全的转发", async () => {
+    const stamps = new Map<string, string | null>([
+      ["om_card", "original"],
+      ["om_root", "root"],
+      ["om_lost", null],
+    ]);
+    const received: Array<[string, string | null | undefined]> = [];
+    const { emit } = await started({
+      quoteStamp: (id) => stamps.get(id),
+      onMessage: (message, _version, quote) => {
+        received.push([message.externalId, quote]);
+        if (message.mergedForwardId) stamps.set(message.mergedForwardId, "merged");
+      },
+    });
+    messages.set("om_records", [
+      { message_id: "om_records", msg_type: "merge_forward" },
+      {
+        message_id: "om_piece",
+        upper_message_id: "om_records",
+        msg_type: "text",
+        sender: user("ou_a", "甲"),
+        body: text("资料"),
+      },
+    ]);
+    vi.useFakeTimers();
+    try {
+      emit(privateForward({ parent_id: "om_card" }));
+      emit(privateText("om_note", "请整理"));
+      const reply = (id: string, parent_id?: string) =>
+        emit(event({ chat_type: "p2p", message_id: id, parent_id, root_id: "om_root" }));
+      reply("follow", "om_records");
+      reply("queued", "om_card");
+      reply("root");
+      reply("lost", "om_lost");
+      stamps.set("om_card", "moved");
+      stamps.set("om_lost", "restored");
+      stamps.delete("om_root");
+      await vi.advanceTimersByTimeAsync(1501);
+      expect(received).toEqual([
+        ["om_note", "original"],
+        ["follow", "merged"],
+        ["queued", "original"],
+        ["root", "root"],
+        ["lost", null],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each([
     ["空记录", { parent_id: "om_original" }, { replyToExternalId: "om_original" }],

@@ -1050,9 +1050,17 @@ export class ImHub {
     try {
       await transport.start({
         sessionVersion: () => this.sessionVersion(connection.id),
-        onMessage: (message, version) => {
+        quoteStamp: (externalId) => {
           try {
-            this.handleInbound(connection.id, message, version);
+            return this.cardStamp(connection, externalId);
+          } catch (error) {
+            this.deps.log("im quote lookup failed", error);
+            return null;
+          }
+        },
+        onMessage: (message, version, quote) => {
+          try {
+            this.handleInbound(connection.id, message, version, quote);
           } catch (error) {
             this.deps.log("im inbound failed", error);
           }
@@ -1324,7 +1332,12 @@ export class ImHub {
     );
   }
 
-  handleInbound(connectionId: string, received: ImInbound, version?: number): void {
+  handleInbound(
+    connectionId: string,
+    received: ImInbound,
+    version?: number,
+    quote?: string | null,
+  ): void {
     const message = withoutHiveTickets(received);
     const connection = this.deps.store.getConnection(connectionId);
     if (!connection || connection.status === "paused") return;
@@ -1426,7 +1439,7 @@ export class ImHub {
       return;
     }
     // 进哪个房间：开头写的 #房间、@Agent → 引用了哪条推送 → 智能分配（连接上可关）→ 当前房间
-    this.routeOwnerInbound(connection, message, text, files);
+    this.routeOwnerInbound(connection, message, text, files, quote);
   }
 
   /**
@@ -6737,18 +6750,22 @@ export class ImHub {
     return undefined;
   }
 
-  /** 选房、选人和传文件时记住引用对应的原件。改投后新旧会话可能都有效，不能只看是否还在。
+  /** 从第一次等待开始记住引用对应的原件。改投后新旧会话可能都有效，不能只看是否还在。
    * 外部材料没有本地来源，返回 undefined。null 表示已知失效。 */
   private quoteStamp(
     connection: StoredConnection,
     message: Pick<ImInbound, "replyToExternalId" | "rootExternalId">,
   ): string | null | undefined {
-    const id =
-      message.rootExternalId &&
-      (!message.replyToExternalId || !this.knownExternal(connection, message.replyToExternalId))
-        ? message.rootExternalId
-        : message.replyToExternalId;
-    if (!id) return undefined;
+    const { replyToExternalId: parent, rootExternalId: root } = message;
+    const direct = parent ? this.cardStamp(connection, parent) : undefined;
+    return direct === undefined && root && root !== parent
+      ? this.cardStamp(connection, root)
+      : direct;
+  }
+
+  private cardStamp(connection: StoredConnection, externalId: string): string | null | undefined {
+    // 补全前还没有经过 handleInbound 的转发 ID 归一化。
+    const id = this.deps.store.inboundId(connection.id, externalId) ?? externalId;
     const refs = this.cardReferences(connection, id);
     const source = this.sessionOfCard(connection, id, refs);
     if (!source) return undefined;
@@ -6901,10 +6918,16 @@ export class ImHub {
     message: ImInbound,
     text: string,
     files: NonNullable<ImInbound["files"]>,
+    receivedQuote?: string | null,
   ): void {
     const key = `${connection.id}\u0000${message.chatId}`;
     const previous = this.routeChains.get(key);
     const version = this.sessionVersion(connection.id);
+    // 选房队列与飞书补全队列相互独立。保留第一次看到的原件，不能用出队时的去处覆盖它。
+    const quote =
+      receivedQuote === undefined && previous && connection.channel === "feishu"
+        ? this.quoteStamp(connection, message)
+        : receivedQuote;
     const run = () => {
       if (version !== this.sessionVersion(connection.id))
         return this.reply(
@@ -6913,7 +6936,7 @@ export class ImHub {
           this.t(connection, "im.session.changed"),
           message.externalId,
         );
-      return this.routeAndDeliver(connection.id, message, text, files);
+      return this.routeAndDeliver(connection.id, message, text, files, quote);
     };
     const next = previous ? previous.then(run) : run();
     if (!next) return;
@@ -6930,6 +6953,7 @@ export class ImHub {
     message: ImInbound,
     text: string,
     files: NonNullable<ImInbound["files"]>,
+    quote?: string | null,
   ): Promise<void> | undefined {
     const connection = this.deps.store.getConnection(connectionId);
     if (!connection || connection.status === "paused") return undefined;
@@ -6945,7 +6969,7 @@ export class ImHub {
       if (owner && this.pickFromTextMenu(connection, owner, message, Number(text)))
         return undefined;
     }
-    const decided = this.decideRoom(connection, message, text, files);
+    const decided = this.decideRoom(connection, message, text, files, quote);
     if (!decided) return undefined;
     if (decided instanceof Promise) {
       const version = this.sessionVersion(connection.id);
@@ -6973,6 +6997,7 @@ export class ImHub {
     message: ImInbound,
     text: string,
     files: NonNullable<ImInbound["files"]>,
+    quote?: string | null,
   ): RouteDecision | Promise<RouteDecision> | undefined {
     const current = connection.roomId;
     let missing: RouteDecision["missing"];
@@ -6993,8 +7018,8 @@ export class ImHub {
       ((message.threadId && !source) ||
         (unknown &&
           !(message.replyToExternalId ? parent : source) &&
-          message.context &&
-          (message.context.unavailable ||
+          (!message.context ||
+            message.context.unavailable ||
             !message.context.items.some(
               (item) => item.externalId === unknown && item.relation !== "thread" && !item.fromSelf,
             ))));
@@ -7013,6 +7038,15 @@ export class ImHub {
           connection,
           unknownPush || source === "ambiguous" ? "im.session.quote" : "im.session.missing",
         ),
+        message.externalId,
+      );
+      return undefined;
+    }
+    if (quote !== undefined && this.quoteExpired(connection, message, quote)) {
+      this.reply(
+        connection,
+        message.chatId,
+        this.t(connection, "im.session.quote"),
         message.externalId,
       );
       return undefined;

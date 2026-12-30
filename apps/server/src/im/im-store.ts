@@ -246,6 +246,12 @@ const LATEST_SENT_SQL = `SELECT id FROM im_deliveries latest
   WHERE latest.sent_seq IS NOT NULL AND latest.sent_seq = (
     SELECT MAX(other.sent_seq) FROM im_deliveries other WHERE other.connection_id = latest.connection_id)`;
 
+// d 为出站链接或投递。飞书私聊可以用用户 ID 或聊天 ID；群在入库前已登记，解绑后仍有记录。
+const FEISHU_PRIVATE_SQL = `EXISTS (
+    SELECT 1 FROM im_connections c WHERE c.id = d.connection_id AND c.channel = 'feishu')
+  AND NOT EXISTS (
+    SELECT 1 FROM im_groups g WHERE g.connection_id = d.connection_id AND g.chat_id = d.chat_id)`;
+
 export class ImStore {
   constructor(
     private readonly db: Database.Database,
@@ -1291,18 +1297,14 @@ export class ImStore {
     const list = messageIds.map(() => "?").join(", ");
     // 清理整卡或其中一段都要标记。只写失效状态和去处，不保存原文、作者或已删段落的 ID。
     // 最后一段清理时重新计算保留时间。飞书私聊的主对话也可能有合并卡。
-    // 群消息入库前都已登记 im_groups，解绑后登记仍在。私聊推送可以用用户 ID 或聊天 ID。
     for (const table of ["im_links", "im_deliveries"]) {
       this.db
         .prepare(
           `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, source_kind, created_at)
          SELECT d.connection_id, d.external_id, m.room_id, m.session_id, 'pruned', ?
            FROM messages m JOIN ${table} d ON d.message_id = m.id
-          WHERE m.id IN (${list}) AND d.external_id IS NOT NULL AND (
-            m.session_id IS NOT NULL OR (
-              EXISTS (SELECT 1 FROM im_connections c WHERE c.id = d.connection_id AND c.channel = 'feishu')
-              AND NOT EXISTS (SELECT 1 FROM im_groups g WHERE g.connection_id = d.connection_id
-                AND g.chat_id = d.chat_id)))
+          WHERE m.id IN (${list}) AND d.external_id IS NOT NULL
+            AND (m.session_id IS NOT NULL OR (${FEISHU_PRIVATE_SQL}))
          ON CONFLICT(connection_id, external_id) DO UPDATE SET source_kind = 'pruned', created_at = excluded.created_at`,
         )
         .run(new Date().toISOString(), ...messageIds);
@@ -1334,10 +1336,10 @@ export class ImStore {
    */
   pruneDeliveries(before: string, limit = 1000): number {
     const unfinished = "('queued', 'running', 'cancelling', 'waiting_human')";
-    return this.db
-      .prepare(
-        `DELETE FROM im_deliveries WHERE rowid IN (
-           SELECT d.rowid FROM im_deliveries d
+    return this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT d.rowid FROM im_deliveries d
             WHERE d.status <> 'pending' AND d.updated_at < ?
               AND d.id NOT IN (${LATEST_SENT_SQL})
               AND (d.message_id IS NULL OR NOT EXISTS (
@@ -1352,9 +1354,32 @@ export class ImStore {
                     ON i.message_id = q.parent_message_id AND i.agent_id = q.sender_id
                   WHERE q.id = json_extract(d.check_json, '$.messageId')
                     AND i.status = 'waiting_human'))))
-            LIMIT ?)`,
-      )
-      .run(before, limit).changes;
+            LIMIT ?`,
+        )
+        .pluck()
+        .all(before, limit);
+      if (!rows.length) return 0;
+      const batch = JSON.stringify(rows);
+      // 旧库清理历史时未标记缺段。仅检查本批即将丢失的证据，按同卡存留段补记，
+      // 避免升级后第一次清掉老投递时把存留段的作者误当成整卡唯一收件人。
+      // CROSS JOIN 让 SQLite 先取本批 rowid，避免每批按 status 索引查遍所有已发投递。
+      this.db
+        .prepare(
+          `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, source_kind, created_at)
+           SELECT d.connection_id, d.external_id, m.room_id, m.session_id, 'pruned', ?
+             FROM json_each(?) batch CROSS JOIN im_deliveries d ON d.rowid = batch.value
+             JOIN im_links l ON l.connection_id = d.connection_id AND l.external_id = d.external_id AND l.direction = 'out'
+             JOIN messages m ON m.id = l.message_id
+            WHERE d.status = 'sent' AND d.message_id IS NOT NULL AND d.external_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM messages original WHERE original.id = d.message_id)
+              AND ${FEISHU_PRIVATE_SQL}
+           ON CONFLICT(connection_id, external_id) DO UPDATE SET source_kind = 'pruned'`,
+        )
+        .run(new Date().toISOString(), batch);
+      return this.db
+        .prepare("DELETE FROM im_deliveries WHERE rowid IN (SELECT value FROM json_each(?))")
+        .run(batch).changes;
+    })();
   }
 
   /** 绑定在这个房间上的群（所有连接） */

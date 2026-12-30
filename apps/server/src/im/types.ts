@@ -186,7 +186,9 @@ export type ImBotMenuItem = {
 export type ImTransportEvents = {
   /** 私聊补全转发内容期间如果用户已切换会话，不能把旧输入送到新会话。 */
   sessionVersion?(): number;
-  onMessage(message: ImInbound, sessionVersion?: number): void;
+  /** 私聊在等前一条消息或补全前记录已认出的原件。只在本次处理期间传递，不发给平台。 */
+  quoteStamp?(externalId: string): string | null | undefined;
+  onMessage(message: ImInbound, sessionVersion?: number, quote?: string | null): void;
   /**
    * 这条消息（回复了别的消息、或在话题里）要读哪些上下文；返回 undefined 不读。
    * 渠道在交出消息前同步问一次，读完连同 context 一起交出（同一会话按到达顺序）

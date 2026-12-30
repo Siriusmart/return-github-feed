@@ -670,6 +670,12 @@ class FeishuTransport implements ImTransport {
       events.onMessage(inbound);
       return;
     }
+    // 前一条还在补全时已经认出的原件不能被替换。若原件就是前一条，等它登记后再认一次。
+    const capture = (id?: string) =>
+      id && inbound.chatType === "p2p" ? events.quoteStamp?.(id) : undefined;
+    const { replyToExternalId: parent, rootExternalId: root } = inbound;
+    let direct = capture(parent);
+    let fallback = direct === undefined && root !== parent ? capture(root) : undefined;
     const forwardWindow: ForwardWindow | undefined =
       content.mergeForward && inbound.chatType === "p2p"
         ? {
@@ -682,7 +688,12 @@ class FeishuTransport implements ImTransport {
     if (forwardWindow) this.openForwards.set(chatId, forwardWindow);
     const next = (previous ?? Promise.resolve())
       .then(async () => {
-        if (deferContext) request = events.contextWanted?.(inbound);
+        if (deferContext) {
+          if (direct === undefined) direct = capture(parent);
+          if (direct === undefined && fallback === undefined && root !== parent)
+            fallback = capture(root);
+          request = events.contextWanted?.(inbound);
+        }
         let complete =
           pending || request
             ? await timeout(this.complete(inbound, content, request), COMPLETE_TIMEOUT_MS, () =>
@@ -708,7 +719,10 @@ class FeishuTransport implements ImTransport {
             complete = comment;
           }
         }
-        events.onMessage(complete, version);
+        // null 表示直接引用已经失效，不能沿根消息派发。
+        const quote = direct === undefined ? fallback : direct;
+        if (quote === undefined) events.onMessage(complete, version);
+        else events.onMessage(complete, version, quote);
       })
       .catch((error: unknown) => {
         console.warn(
