@@ -694,6 +694,110 @@ describe("飞书私聊里的房间子会话", () => {
     }
   });
 
+  it.each([
+    ["主对话", "卡片"],
+    ["子会话", "卡片"],
+    ["主对话", "文字"],
+    ["子会话", "文字"],
+  ])("%s、%s模式下可沿未派活的文字和回执连续回复", async (kind, mode) => {
+    const { db, emit, responseTo } = await setup();
+    const child = db.createSession("general", "随手记录");
+    const sessionId = kind === "主对话" ? "main" : child;
+    if (mode === "文字") await responseTo(emit("/cards off"));
+    await responseTo(emit(`/session ${sessionId}`));
+    const rootExternalId = emit("原始记录");
+    const receipt = await responseTo(rootExternalId);
+    expect(receipt.text).toContain("已发到房间");
+    await responseTo(emit(`/session ${sessionId === "main" ? child : "main"}`));
+    const append = async (replyToExternalId: string, text: string, threadId?: string) => {
+      const before = db.latestSeq("general");
+      const id = emit(text, { replyToExternalId, rootExternalId, ...(threadId && { threadId }) });
+      await responseTo(id);
+      const messages = db.getMessages("general", before);
+      expect.soft(messages, text).toHaveLength(1);
+      for (const message of messages) {
+        expect(message.sessionId ?? "main").toBe(sessionId);
+        expect(message.content.endsWith(text)).toBe(true);
+        expect(db.invocationsForMessage(message.id)).toEqual([]);
+      }
+      return id;
+    };
+    const direct = await append(rootExternalId, "直接补充");
+    await append(direct, "继续补充");
+    const note = await append(receipt.externalId, "回复文字回执");
+    await append(receipt.externalId, "话题内回复文字回执", "topic");
+    const next = await append(note, "补充回执下的记录");
+    await append(next, "再补充一次");
+  });
+
+  it("回复无调用文字时，选房前后切换对象都不能让开卡时的对象收到追问", async () => {
+    const { db, api, join, emit, responseTo, click } = await setup();
+    await api("/api/rooms", { id: "gen2", name: "gen2" });
+    await join("rd", "gen2");
+    await join("writer");
+    const rootExternalId = emit("不用派活的记录");
+    const receipt = await responseTo(rootExternalId);
+    const before = db.latestSeq("general");
+    for (const ref of [{}, { rootExternalId }]) {
+      await responseTo(emit("/to writer"));
+      const choice = await responseTo(
+        emit("#gen 补充记录", { replyToExternalId: receipt.externalId, ...ref }),
+      );
+      const room = choice.rich!.actions!.find((item) => item.value.room === "general")!;
+      await responseTo(emit("/to off"));
+      expect(click(choice, room.value)?.toast?.type).not.toBe("success");
+      expect(db.latestSeq("general")).toBe(before);
+    }
+  });
+
+  it("无调用文字回复链拒绝无关的根消息、附件和后来指定的收件人", async () => {
+    const { db, join, emit, responseTo, push, download } = await setup();
+    await join("writer");
+    const sessionId = db.createSession("general", "备忘");
+    await responseTo(emit(`/session ${sessionId}`));
+    const rootExternalId = emit("第一条记录");
+    const receipt = await responseTo(rootExternalId);
+    const follow = emit("补充记录", { replyToExternalId: rootExternalId });
+    await responseTo(follow);
+    const unrelated = emit("同会话的另一条记录");
+    await responseTo(unrelated);
+    const task = emit("@helper 整理");
+    await responseTo(task);
+    const file = emit("", { files: [{ kind: "file", key: "archive" }] });
+    await responseTo(file);
+    const author = await push(sessionId);
+    await responseTo(emit("/session main"));
+    const other = emit("另一会话的记录");
+    await responseTo(other);
+    const records = db.getMessages("general").filter((item) => item.senderName === "rd");
+    expect(records).toHaveLength(6);
+    expect(records[1]?.quote?.messageId).toBe(records[0]?.id);
+    expect(db.invocationsForMessage(records[3]!.id)).toHaveLength(1);
+    expect(records[4]?.attachments).toHaveLength(1);
+    expect(records[5]?.sessionId).toBeUndefined();
+    const before = db.latestSeq("general");
+    const reject = async (ref: Partial<ImInbound>) => {
+      await responseTo(emit("不能追加", ref));
+      expect(db.latestSeq("general"), JSON.stringify(ref)).toBe(before);
+    };
+    for (const replyToExternalId of [receipt.externalId, follow]) {
+      for (const root of [unrelated, task, file, author.externalId, other, "unknown"]) {
+        await reject({ replyToExternalId, rootExternalId: root });
+      }
+      await reject({ replyToExternalId, rootExternalId, files: [{ kind: "file", key: "next" }] });
+    }
+    expect(download).toHaveBeenCalledTimes(1);
+    await responseTo(emit("/to writer"));
+    for (const replyToExternalId of [receipt.externalId, follow]) {
+      await reject({ replyToExternalId, rootExternalId });
+    }
+    await responseTo(emit("/to off"));
+    db.updateRoom("general", { leadAgent: "writer", leadMode: "manual" });
+    for (const replyToExternalId of [receipt.externalId, follow]) {
+      await reject({ replyToExternalId, rootExternalId });
+    }
+  });
+
   it("同名会话各自合并推送，引用和单节追问都能回到原会话", async () => {
     const { db, clock, emit, send, helper, find, posted, click, responseTo } = await setup();
     const a = db.createSession("general", "讨论");
@@ -1537,5 +1641,205 @@ describe("飞书私聊里的房间子会话", () => {
     expect(message.mentions).not.toContain("writer");
     emit("私聊派活");
     expect(await posted("私聊派活")).toMatchObject({ sessionId: id, mentions: ["writer"] });
+  });
+
+  it("移出原成员后，引用失败提醒也不能把附件交给主 Agent", async () => {
+    const { db, helper, join, emit, responseTo, find, download, sent } = await setup();
+    await join("writer");
+    const session = db.createSession("general", "异常提醒");
+    await responseTo(emit(`/session ${session}`));
+    emit("@helper 检查一下");
+    const task = await helper.next((event) => event.type === "agent.mentioned");
+    if (task.type !== "agent.mentioned") throw new Error("Expected agent.mentioned");
+    helper.send({
+      type: "invocation.report",
+      messageId: task.message.id,
+      status: "failed",
+      detail: "失败",
+    });
+    const notice = await find((card) => card.rich?.tone === "danger");
+    helper.socket.close();
+    await vi.waitUntil(() => db.findParticipant("general", "helper")?.status === "offline");
+    db.setRoomBlocked(db.findParticipant("general", "helper")!, true);
+    db.updateRoom("general", { leadAgent: "writer", leadMode: "manual" });
+    const before = db.latestSeq("general");
+    const id = emit("", {
+      replyToExternalId: notice.externalId,
+      files: [{ kind: "file", key: "private" }],
+    });
+    await vi.waitUntil(
+      () => db.latestSeq("general") > before || sent.some((item) => item.replyTo === id),
+    );
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it("引用后等待选人时原文被撤回，不下载文件也不派活", async () => {
+    const { db, join, emit, responseTo, push, click, download } = await setup();
+    await join("helper2");
+    const session = db.createSession("general", "选人");
+    const card = await push(session);
+    const picker = await responseTo(
+      emit("@hel 看下文件", {
+        replyToExternalId: card.externalId,
+        files: [{ kind: "file", key: "private" }],
+      }),
+    );
+    const value = picker.rich!.actions!.find((item) => item.value.agent === "helper")!.value;
+    const original = db.getMessages("general", 0, undefined, session)[0]!;
+    db.deleteMessage(db.findParticipant("general", "helper")!, original.id);
+    expect(click(picker, value)?.rich?.resolved?.ok).toBe(false);
+    expect(download).not.toHaveBeenCalled();
+    expect(db.listInvocations("general")).toEqual([]);
+  });
+
+  async function digestFixture(multiple = false) {
+    const state = await setup();
+    const { db, join, helper, push, emit, responseTo, send, clock, find } = state;
+    const writer = await join("writer");
+    const source = db.createSession("general", "甲");
+    const current = db.createSession("general", "乙");
+    const single = await push(source);
+    await responseTo(emit("/level agents"));
+    send(helper, source, "第一段");
+    await vi.waitUntil(() => db.getMessages("general").some((m) => m.content === "第一段"));
+    send(multiple ? writer : helper, source, "第二段");
+    await vi.waitUntil(() => db.getMessages("general").some((m) => m.content === "第二段"));
+    clock.offset += DIGEST_WINDOW_MS + 1_000;
+    emit("/menu");
+    const digest = await find((item) => item.rich?.sections?.length === 2);
+    const follow = (body: string) =>
+      digest
+        .rich!.sections!.find((section) => section.body === body)!
+        .menu!.find(({ value }) => value.do === "follow")!.value;
+    await responseTo(emit(`/session ${current}`));
+    db.updateRoom("general", { leadAgent: "writer", leadMode: "manual" });
+    const original = db.findParticipant("general", "helper")!;
+    return { ...state, source, single, digest, follow, original };
+  }
+
+  it.each(["移出", "改名后移出", "改名后仍在房间"])(
+    "同一人连续发言后%s，直接引用合并卡按原成员身份核对文字和文件",
+    async (change) => {
+      const { db, source, digest, helper, original, join, emit, sent, download } =
+        await digestFixture();
+      helper.socket.close();
+      await vi.waitUntil(() => db.getParticipant(original.id)?.status === "offline");
+      if (change !== "移出") {
+        const agent = db.createLocalAgent({
+          provider: "codex",
+          name: "helper",
+          access: "read-only",
+          cwd: null,
+          model: null,
+        });
+        db.renameLocalAgent(agent.id, "renamed");
+        await join("helper");
+        expect(db.findParticipant("general", "helper")!.id).not.toBe(original.id);
+      }
+      const stays = change === "改名后仍在房间";
+      if (stays) await join("renamed");
+      else db.setRoomBlocked(db.getParticipant(original.id)!, true);
+      const rootExternalId = digest.externalId;
+      const replyToExternalId = rootExternalId;
+      const reply = async (text: string, ref: Partial<ImInbound>) => {
+        const last = db.latestSeq("general");
+        const id = emit(text, ref);
+        await vi.waitUntil(
+          () => db.latestSeq("general") > last || sent.some((item) => item.replyTo === id),
+          { interval: 10 },
+        );
+      };
+      for (const away of stays ? [false] : [false, true]) {
+        // 离线超过两分钟后，房间会把没人接的消息交给主 Agent。
+        if (away)
+          db.connection()
+            .prepare("UPDATE participants SET last_seen_at = ? WHERE id = ?")
+            .run(new Date(Date.now() - 160_000).toISOString(), original.id);
+        const before = db.latestSeq("general");
+        for (const ref of [
+          { replyToExternalId },
+          { rootExternalId },
+          { replyToExternalId, rootExternalId },
+        ]) {
+          await reply("继续核对", ref);
+          await reply("", { ...ref, files: [{ kind: "file", key: "private" }] });
+        }
+        const messages = db.getMessages("general", before);
+        expect.soft(download).toHaveBeenCalledTimes(stays ? 3 : 0);
+        expect.soft(messages).toHaveLength(stays ? 6 : 0);
+        expect.soft(messages.filter((m) => m.attachments?.length)).toHaveLength(stays ? 3 : 0);
+        for (const message of messages) expect(message.sessionId).toBe(source);
+        const recipients = messages.flatMap((m) =>
+          db.invocationsForMessage(m.id).map((task) => task.agentId),
+        );
+        expect.soft(recipients).toEqual(stays ? Array(6).fill(original.id) : []);
+      }
+    },
+  );
+
+  it("单条及同人合并推送的原文全部撤回后，不能引用、发文件或继续问它", async () => {
+    const { db, single, digest, original, source, follow, click, emit, responseTo, download } =
+      await digestFixture();
+    const messages = db.getMessages("general", 0, undefined, source);
+    expect(messages).toHaveLength(3);
+    for (const message of messages) db.deleteMessage(original, message.id);
+    const before = db.latestSeq("general");
+    for (const card of [single, digest]) {
+      const value = card === single ? action(single, "follow") : follow("第一段");
+      expect.soft(click(card, value)?.toast?.type).toBe("error");
+      await responseTo(emit("继续核对", { replyToExternalId: card.externalId }));
+      await responseTo(
+        emit("", { rootExternalId: card.externalId, files: [{ kind: "file", key: "private" }] }),
+      );
+    }
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    expect(db.listInvocations("general")).toEqual([]);
+  });
+
+  it.each(["同人", "多人"])("%s合并卡只撤回一段时，仅存留的段落可以继续问它", async (kind) => {
+    const { db, source, digest, original, follow, click, emit, posted } = await digestFixture(
+      kind === "多人",
+    );
+    const first = db.getMessages("general").find((m) => m.content === "第一段")!;
+    db.deleteMessage(original, first.id);
+    expect.soft(click(digest, follow("第一段"))?.toast?.type).toBe("error");
+    expect(click(digest, follow("第二段"))?.toast?.type).toBe("success");
+    emit("只问第二段");
+    const message = await posted("只问第二段");
+    expect(message.sessionId).toBe(source);
+    expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+      kind === "多人" ? "writer" : "helper",
+    ]);
+  });
+
+  it.each(["单卡", "合并卡"])("引用%s后，文件下载期间撤回全部原文，不能继续投递", async (kind) => {
+    const { db, source, single, digest, original, emit, responseTo, download } =
+      await digestFixture();
+    const before = db.latestSeq("general");
+    let resume!: () => void;
+    download.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      return { name: "report.txt", data: Buffer.from("report") };
+    });
+    const input = emit("补充材料", {
+      ...(kind === "单卡"
+        ? { replyToExternalId: single.externalId }
+        : { rootExternalId: digest.externalId }),
+      files: [{ kind: "file", key: "private" }],
+    });
+    await vi.waitUntil(() => !!resume);
+    try {
+      for (const m of db.getMessages("general", 0, undefined, source))
+        db.deleteMessage(original, m.id);
+    } finally {
+      resume();
+    }
+    await responseTo(input);
+    expect(db.latestSeq("general")).toBe(before);
+    expect(db.listInvocations("general")).toEqual([]);
   });
 });

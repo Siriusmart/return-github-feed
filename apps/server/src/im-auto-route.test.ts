@@ -1076,6 +1076,76 @@ describe("飞书私聊免切房间", () => {
     },
   );
 
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    "主 Agent 接手时，选人回执和重复点击都显示实际收件人（先选房 %s，带附件 %s）",
+    async (pickRoom, withFile) => {
+      const { fake, api, db, agents, join, posted, command } = await setup({
+        cards: true,
+        sessions: true,
+      });
+      const writer = await join("writer", "agent", "general");
+      await join("helper2", "agent", "general");
+      if (pickRoom) {
+        await api("POST", "/api/rooms", { id: "gen2", name: "gen2" });
+        await join("rd", "human", "gen2");
+      }
+      const session = db.createSession("general", "交接");
+      await command(`/session ${session}`);
+      const input = fake.emit({
+        text: pickRoom ? "#gen @hel 复核" : "@hel 复核",
+        ...(withFile ? { files: [{ kind: "file", key: "report" }] } : {}),
+      });
+      const roomCard = pickRoom
+        ? await until(() => fake.sent.find((item) => item.replyTo === input))
+        : undefined;
+      if (roomCard) {
+        const general = roomCard.rich!.actions!.find((entry) => entry.value.room === "general")!;
+        expect(fake.click(roomCard, general.value)?.toast?.type).toBe("info");
+      }
+      const picker = await until(() =>
+        fake.sent.find(
+          (item) =>
+            item.replyTo === input &&
+            item.rich?.actions?.some((entry) => entry.value.do === "pick"),
+        ),
+      );
+      agents.helper.socket.close();
+      await until(() => db.findParticipant("general", "helper")?.status === "offline");
+      await api("PATCH", "/api/rooms/general", { leadAgent: "writer" });
+      // 让离线超过两分钟，只有此房间的模拟成员使用过去的时间。
+      db.connection()
+        .prepare("UPDATE participants SET last_seen_at = ? WHERE id = ?")
+        .run(
+          new Date(Date.now() - 150_000).toISOString(),
+          db.findParticipant("general", "helper")!.id,
+        );
+      const select = picker.rich!.actions!.find((entry) => entry.value.agent === "helper")!;
+      const click = () => fake.click(picker, select.value);
+      const result = click();
+      const message = await posted("general", "@helper 复核");
+      expect(message.sessionId).toBe(session);
+      expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+        "writer",
+      ]);
+      await writer.next(
+        (event) => event.type === "agent.mentioned" && event.message.id === message.id,
+      );
+      expect(message.attachments?.length ?? 0).toBe(withFile ? 1 : 0);
+      const receipt = { resolved: { ok: true, text: "已发给 writer" } };
+      await vi.waitFor(() => {
+        expect(result?.rich ?? fake.updates.get(picker.externalId)).toMatchObject(receipt);
+        if (roomCard) expect(fake.updates.get(roomCard.externalId)).toMatchObject(receipt);
+      });
+      expect(click()?.toast).toEqual({ type: "info", text: receipt.resolved.text });
+      expect(fake.download).toHaveBeenCalledTimes(withFile ? 1 : 0);
+    },
+  );
+
   it("选好房间后子会话被归档，选人失败同时更新两张卡片，原输入不能被追问补投", async () => {
     const { ctx, command, session, input, choice, move } = await prepareRoomPick({
       withFile: true,
