@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -8,12 +9,15 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HiveDatabase } from "./database.js";
+import { userFsPromises } from "./user-fs.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -181,9 +185,7 @@ describe("the identity of a reviewed manual worktree", () => {
     },
   );
 
-  it.each([1, 2])("checks the private git directory again after async check %i", async (at) => {
-    const { confirmation } = await preview();
-    const gitDir = await own();
+  function atCheck(number: number, change: () => void) {
     const target = manager as unknown as {
       manualUnchanged: (...args: unknown[]) => Promise<() => boolean>;
     };
@@ -192,12 +194,19 @@ describe("the identity of a reviewed manual worktree", () => {
     vi.spyOn(target, "manualUnchanged").mockImplementation(async (...args) => {
       const done = await check(...args);
       return () => {
-        if (++calls === at) replace(gitDir);
+        if (++calls === number) change();
         return done();
       };
     });
+  }
+
+  it.each([1, 2])("checks the private git directory again after async check %i", async (at) => {
+    const { confirmation } = await preview();
+    const gitDir = await own();
+    const change = vi.fn(() => replace(gitDir));
+    atCheck(at, change);
     await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
-    expect(calls).toBe(at);
+    expect(change).toHaveBeenCalledOnce();
     expect(existsSync(directory)).toBe(true);
     expect(await tip()).toBe(head);
   });
@@ -236,5 +245,180 @@ describe("the identity of a reviewed manual worktree", () => {
     expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: true });
     expect(existsSync(directory)).toBe(false);
     expect(await git(repo, "branch", "--list", branch)).toBe("");
+  });
+
+  describe("reference storage and the final check", () => {
+    const redirect = (relative: string, other: string) => {
+      const at = path.join(repo, ".git", relative);
+      const saved = path.join(root, "saved");
+      renameSync(at, saved);
+      symlinkSync(path.join(other, ".git", relative), at, "junction");
+      return () => {
+        unlinkSync(at);
+        renameSync(saved, at);
+      };
+    };
+
+    it.each(["another repo", "a subdirectory"])(
+      "rejects a review after switching to %s and back",
+      async (kind) => {
+        const room = database.createRoom({ id: "dev", workspace: repo });
+        const source = { roomId: room.id, roomCreatedAt: room.createdAt, workspace: repo };
+        const { confirmation } = await manager.manualPreview(source, directory);
+        const workspace = kind === "another repo" ? await clone() : path.join(repo, "subdir");
+        if (kind === "a subdirectory") mkdirSync(workspace);
+        database.updateRoom(room.id, { workspace });
+        database.updateRoom(room.id, { workspace: repo });
+        const apply = (key: string) =>
+          manager.removeManual(source, {
+            roomId: room.id,
+            by: "Alice",
+            path: directory,
+            confirmation: key,
+          });
+        await expect(apply(confirmation)).rejects.toThrow("重新核对");
+        expect(existsSync(directory)).toBe(true);
+        expect(await tip()).toBe(head);
+        const current = await manager.manualPreview(source, directory);
+        database.updateRoom(room.id, { workspace: repo, name: "Renamed" });
+        expect(await apply(current.confirmation)).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+      },
+    );
+
+    it.each(["refs", "refs/heads", "refs/heads/fix", "logs/refs/heads/fix"])(
+      "never follows a replacement of %s into another repository",
+      async (relative) => {
+        const other = await clone();
+        await git(other, "switch", "-qc", branch);
+        const { confirmation } = await preview();
+        const restore = redirect(relative, other);
+        await expect(remove(confirmation)).rejects.toThrow("重新核对");
+        await expect(preview()).rejects.toMatchObject({ code: "WORKTREE_IDENTITY" });
+        expect(existsSync(directory)).toBe(true);
+        expect(await git(other, "rev-parse", "HEAD")).toBe(head);
+        restore();
+        expect(await tip()).toBe(head);
+      },
+    );
+
+    it("refuses a replacement of the branch namespace even if neither path is a link", async () => {
+      const { confirmation } = await preview();
+      replace(path.join(repo, ".git/refs/heads/fix"));
+      await expect(remove(confirmation)).rejects.toThrow("重新核对");
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it("checks storage again before deleting the branch after the checkout is gone", async () => {
+      const other = await clone();
+      await git(other, "switch", "-qc", branch);
+      const { confirmation } = await preview();
+      const target = manager as unknown as {
+        removeCheckout: (...args: unknown[]) => Promise<void>;
+      };
+      const run = target.removeCheckout.bind(target);
+      let restore!: () => void;
+      vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
+        await run(...args);
+        restore = redirect("refs/heads/fix", other);
+      });
+      expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: false });
+      expect(await git(other, "rev-parse", "HEAD")).toBe(head);
+      restore();
+      expect(await tip()).toBe(head);
+    });
+
+    it("aborts the prepared branch transaction if the ref directory now points elsewhere", async () => {
+      const other = await clone();
+      await git(other, "switch", "-qc", branch);
+      const { confirmation } = await preview();
+      const lock = path.join(repo, ".git/refs/heads", branch + ".lock");
+      let restore: (() => void) | undefined;
+      const { readdir } = userFsPromises;
+      vi.spyOn(userFsPromises, "readdir").mockImplementation((async (
+        ...args: Parameters<typeof readdir>
+      ) => {
+        const entries = await readdir(...args);
+        if (!restore && !existsSync(directory) && existsSync(lock))
+          restore = redirect("refs/heads/fix", other);
+        return entries;
+      }) as typeof readdir);
+      expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: false });
+      expect(restore).toBeDefined();
+      expect(await git(other, "rev-parse", "HEAD")).toBe(head);
+      restore!();
+      expect(await tip()).toBe(head);
+    });
+
+    it.each([1, 2])("resolves occupied paths again after async check %i", async (at) => {
+      const alias = path.join(root, "room");
+      symlinkSync(repo, alias, "junction");
+      database.createRoom({ id: "alias", workspace: path.join(alias, "subdir") });
+      const { confirmation } = await preview();
+      atCheck(at, () => {
+        unlinkSync(alias);
+        symlinkSync(directory, alias, "junction");
+      });
+      await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it.each(
+      ["files", "reftable"].flatMap((format) =>
+        ["detached", "branch"].map((kind) => [format, kind] as const),
+      ),
+    )("locks the reviewed HEAD until removal (%s, %s)", async (format, kind) => {
+      if (format === "reftable") {
+        if ((await worktreeGit(root, ["init", "--ref-format=reftable", "probe"])).code) return;
+        await git(repo, "worktree", "remove", directory);
+        await git(repo, "refs", "migrate", "--ref-format=reftable");
+        await git(repo, "worktree", "add", "-q", directory, branch);
+      }
+      if (kind === "detached") await git(directory, "switch", "--detach", "-q");
+      const { confirmation } = await preview();
+      let committed = false;
+      atCheck(2, () => {
+        writeFileSync(path.join(directory, "late.txt"), "new work\n");
+        const run = (...args: string[]) =>
+          execFileSync(
+            "git",
+            ["-c", "core.hooksPath=" + path.join(root, "no-hooks"), "-C", directory, ...args],
+            { stdio: "pipe" },
+          );
+        run("add", "late.txt");
+        try {
+          run("commit", "-qm", "late");
+          committed = true;
+        } catch {
+          // HEAD 锁住时提交不成，暂存的文件还在，git worktree remove 也得拒绝。
+        }
+      });
+      await expect(remove(confirmation)).rejects.toThrow();
+      expect(committed).toBe(false);
+      expect(readFileSync(path.join(directory, "late.txt"), "utf8")).toBe("new work\n");
+      expect(await git(directory, "rev-parse", "HEAD")).toBe(head);
+      await git(directory, "commit", "-qm", "after unlock");
+    });
+
+    it("keeps a detached HEAD rewritten directly despite the Git lock", async () => {
+      await git(directory, "switch", "--detach", "-q");
+      const next = await git(repo, "commit-tree", "HEAD^{tree}", "-p", head, "-m", "late");
+      const current = path.join(await own(), "HEAD");
+      const { confirmation } = await preview();
+      atCheck(2, () => writeFileSync(current, next + "\n"));
+      await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(await git(directory, "rev-parse", "HEAD")).toBe(next);
+    });
+
+    it("allows an ordinary packed branch with no loose parent directory", async () => {
+      await git(repo, "pack-refs", "--all", "--prune");
+      const { confirmation } = await preview();
+      expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: true });
+      expect(await git(repo, "branch", "--list", branch)).toBe("");
+    });
   });
 });
