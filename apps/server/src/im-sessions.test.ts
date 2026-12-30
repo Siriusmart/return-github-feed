@@ -2,7 +2,7 @@ import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { AGENT_FEATURES, type ChatMessage } from "@superhive/protocol";
+import { AGENT_FEATURES, RETENTION_KEEP_RECENT, type ChatMessage } from "@superhive/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
 import type { HiveDatabase } from "./database.js";
@@ -162,7 +162,12 @@ async function setup() {
         .find((item) => item.senderName === "rd" && item.content.endsWith(suffix)),
     );
   const send = (peer: Peer, sessionId: string, content: string) =>
-    peer.send({ type: "message.send", clientMessageId: `web-${++sequence}`, sessionId, content });
+    peer.send({
+      type: "message.send",
+      clientMessageId: `web-${++sequence}`,
+      ...(sessionId === "main" ? {} : { sessionId }),
+      content,
+    });
   const push = (sessionId: string) => {
     send(helper, sessionId, "处理完了 @rd");
     return find((item) => item.rich?.body?.includes("处理完了") === true);
@@ -208,6 +213,7 @@ async function setup() {
     return { card, message };
   };
   return {
+    app,
     db,
     api,
     host,
@@ -1674,30 +1680,37 @@ describe("飞书私聊里的房间子会话", () => {
     expect(db.latestSeq("general")).toBe(before);
   });
 
-  it("引用后等待选人时原文被撤回，不下载文件也不派活", async () => {
-    const { db, join, emit, responseTo, push, click, download } = await setup();
-    await join("helper2");
-    const session = db.createSession("general", "选人");
-    const card = await push(session);
-    const picker = await responseTo(
-      emit("@hel 看下文件", {
-        replyToExternalId: card.externalId,
-        files: [{ kind: "file", key: "private" }],
-      }),
-    );
-    const value = picker.rich!.actions!.find((item) => item.value.agent === "helper")!.value;
-    const original = db.getMessages("general", 0, undefined, session)[0]!;
-    db.deleteMessage(db.findParticipant("general", "helper")!, original.id);
-    expect(click(picker, value)?.rich?.resolved?.ok).toBe(false);
-    expect(download).not.toHaveBeenCalled();
-    expect(db.listInvocations("general")).toEqual([]);
-  });
+  it.each(["原文撤回", "会话归档"])(
+    "引用后等待选人时%s，说明原因且不下载文件也不派活",
+    async (change) => {
+      const { db, api, join, emit, responseTo, push, click, download } = await setup();
+      await join("helper2");
+      const session = db.createSession("general", "选人");
+      const card = await push(session);
+      const picker = await responseTo(
+        emit("@hel 看下文件", {
+          replyToExternalId: card.externalId,
+          files: [{ kind: "file", key: "private" }],
+        }),
+      );
+      const value = picker.rich!.actions!.find((item) => item.value.agent === "helper")!.value;
+      const original = db.getMessages("general", 0, undefined, session)[0]!;
+      if (change === "会话归档")
+        await api("/api/rooms/general/sessions", { id: session, archived: true });
+      else db.deleteMessage(db.findParticipant("general", "helper")!, original.id);
+      const failed = click(picker, value);
+      expect(failed?.rich?.resolved?.ok).toBe(false);
+      expect(failed?.toast?.text).toContain(change === "会话归档" ? "已归档" : "无法确定");
+      expect(download).not.toHaveBeenCalled();
+      expect(db.listInvocations("general")).toEqual([]);
+    },
+  );
 
-  async function digestFixture(multiple = false) {
+  async function digestFixture(multiple = false, main = false) {
     const state = await setup();
     const { db, join, helper, push, emit, responseTo, send, clock, find } = state;
     const writer = await join("writer");
-    const source = db.createSession("general", "甲");
+    const source = main ? "main" : db.createSession("general", "甲");
     const current = db.createSession("general", "乙");
     const single = await push(source);
     await responseTo(emit("/level agents"));
@@ -1717,6 +1730,191 @@ describe("飞书私聊里的房间子会话", () => {
     const original = db.findParticipant("general", "helper")!;
     return { ...state, source, single, digest, follow, original };
   }
+
+  type DigestFixture = Awaited<ReturnType<typeof digestFixture>>;
+
+  // 保留子会话本身。后面补足最近消息窗口，少补一条就会留下合并卡的最后一段。
+  async function pruneCards({ app, db, clock, source }: DigestFixture, keepLast = false) {
+    const originals = db.getMessages("general", 0, undefined, source);
+    expect(originals).toHaveLength(3);
+    const owner = db.findParticipant("general", "rd")!;
+    const count = keepLast ? RETENTION_KEEP_RECENT - 1 : RETENTION_KEEP_RECENT;
+    for (let i = 0; i < count; i++) {
+      db.createMessage(owner, { content: "近期消息", clientMessageId: `keep-${i}` });
+    }
+    const offset = clock.offset;
+    try {
+      clock.offset += 8 * 86_400_000;
+      const session = await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      });
+      const result = await app.inject({
+        method: "POST",
+        url: "/api/local/rooms/general/prune",
+        headers: { "x-hive-owner": session.json().owner.ownerToken },
+        payload: { username: "rd", days: 7, scope: "all" },
+      });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json().messages).toBe(keepLast ? 2 : 3);
+    } finally {
+      clock.offset = offset;
+    }
+    if (source !== "main") expect(db.session("general", source)?.archived).toBe(0);
+    expect(originals.filter((m) => db.getMessage(m.id))).toEqual(
+      keepLast ? originals.slice(-1) : [],
+    );
+  }
+
+  async function checkPrunedReplies(
+    { db, emit, sent, download }: DigestFixture,
+    { externalId }: Sent,
+  ) {
+    const before = db.latestSeq("general");
+    for (const ref of [
+      { replyToExternalId: externalId },
+      { rootExternalId: externalId },
+      { replyToExternalId: externalId, rootExternalId: externalId },
+    ]) {
+      for (const file of [false, true]) {
+        const last = db.latestSeq("general");
+        const id = file
+          ? emit("", { ...ref, files: [{ kind: "file", key: "private" }] })
+          : emit("请再检查", ref);
+        await vi.waitUntil(
+          () => db.latestSeq("general") > last || sent.some((item) => item.replyTo === id),
+          { interval: 10 },
+        );
+      }
+    }
+    expect.soft(download).not.toHaveBeenCalled();
+    expect.soft(db.latestSeq("general")).toBe(before);
+    expect.soft(db.listInvocations("general")).toHaveLength(0);
+  }
+
+  it.each(["清理前移出", "清理后移出", "撤回全部原文", "另选对象"])(
+    "清理历史（%s），子会话单卡与合并卡都不能派给其他人",
+    async (change) => {
+      const state = await digestFixture();
+      const { db, original, source, single, digest, emit, responseTo } = state;
+      if (change === "清理前移出") db.setRoomBlocked(original, true);
+      if (change === "撤回全部原文") {
+        for (const m of db.getMessages("general", 0, undefined, source))
+          db.deleteMessage(original, m.id);
+      }
+      if (change === "另选对象") {
+        db.updateRoom("general", { leadAgent: null, leadMode: "manual" });
+        await responseTo(emit("/to writer"));
+      }
+      // 保证旧卡不是连接最后一次投递，否则清理时它的投递记录会留下。
+      await responseTo(emit("/menu"));
+      await pruneCards(state);
+      if (change === "清理后移出") db.setRoomBlocked(original, true);
+      await checkPrunedReplies(state, single);
+      await checkPrunedReplies(state, digest);
+    },
+  );
+
+  it.each(["同人", "多人"])("%s合并卡只清理第一段，仍可继续问第二段", async (kind) => {
+    const state = await digestFixture(kind === "多人");
+    const { db, digest, follow, original, click, posted, source, emit, responseTo } = state;
+    if (kind === "同人") {
+      const first = db.getMessages("general").find((m) => m.content === "第一段")!;
+      db.deleteMessage(original, first.id);
+    }
+    await responseTo(emit("/menu"));
+    await pruneCards(state, true);
+    if (kind === "多人") await checkPrunedReplies(state, digest);
+    const legacy = { ...follow("第一段") };
+    delete legacy.message;
+    expect(click(digest, legacy)?.toast?.type).toBe("error");
+    expect(click(digest, follow("第一段"))?.toast?.type).toBe("error");
+    expect(click(digest, follow("第二段"))?.toast?.type).toBe("success");
+    emit("确认存留段");
+    const message = await posted("确认存留段");
+    expect(message.sessionId).toBe(source);
+    expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+      kind === "多人" ? "writer" : "helper",
+    ]);
+  });
+
+  it("等待选人时清理历史，点选后不能下载或投递", async () => {
+    const state = await digestFixture();
+    const { db, join, digest, click, emit, responseTo, download } = state;
+    await join("helper2");
+    const picker = await responseTo(
+      emit("@hel 核对", {
+        replyToExternalId: digest.externalId,
+        files: [{ kind: "file", key: "private" }],
+      }),
+    );
+    const value = picker.rich!.actions!.find((item) => item.value.agent === "helper")!.value;
+    await pruneCards(state);
+    const before = db.latestSeq("general");
+    expect.soft(click(picker, value)?.rich?.resolved?.ok).toBe(false);
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+  });
+
+  it.each(["主对话", "主对话（聊天 ID）", "子会话"])(
+    "%s合并卡缺段，投递记录过期也不猜剩余的发言人",
+    async (location) => {
+      const state = await digestFixture(true, location !== "子会话");
+      const { db, digest, emit, responseTo } = state;
+      await responseTo(emit("/menu"));
+      if (location === "主对话（聊天 ID）") {
+        // 任务来自飞书时，私聊推送可以回到已有聊天，而非按用户 ID 新发。
+        for (const table of ["im_links", "im_deliveries"]) {
+          const result = db
+            .connection()
+            .prepare(`UPDATE ${table} SET chat_id = 'dm' WHERE external_id = ?`)
+            .run(digest.externalId);
+          expect(result.changes).toBe(2);
+        }
+      }
+      await pruneCards(state, true);
+      const store = new ImStore(db.connection(), SecretBox.open(undefined));
+      const { id } = store.listConnections()[0]!;
+      const expired = "2000-01-01T00:00:00.000Z";
+      db.connection()
+        .prepare("UPDATE im_deliveries SET updated_at=? WHERE external_id=?")
+        .run(expired, digest.externalId);
+      db.connection()
+        .prepare("UPDATE im_external_rooms SET created_at=? WHERE external_id=?")
+        .run(expired, digest.externalId);
+      store.pruneDeliveries("2000-02-01T00:00:00.000Z");
+      store.noteExternalRoom(id, "new-ack", "general");
+      expect(store.deliveryByExternal(id, digest.externalId)).toBeUndefined();
+      expect(store.linkedMessageIds(id, digest.externalId)).toHaveLength(1);
+      await checkPrunedReplies(state, digest);
+    },
+  );
+
+  it("下载附件时清理历史，回复旧卡不再入库", async () => {
+    const state = await digestFixture();
+    const { db, single, emit, responseTo, download } = state;
+    let resume!: () => void;
+    download.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      return { name: "report.txt", data: Buffer.from("report") };
+    });
+    const id = emit("", {
+      rootExternalId: single.externalId,
+      files: [{ kind: "file", key: "private" }],
+    });
+    await vi.waitUntil(() => !!resume);
+    try {
+      await pruneCards(state);
+    } finally {
+      resume();
+    }
+    await responseTo(id);
+    expect(db.getMessages("general", 0, undefined, state.source)).toEqual([]);
+    expect(db.listInvocations("general")).toEqual([]);
+  });
 
   it.each(["移出", "改名后移出", "改名后仍在房间"])(
     "同一人连续发言后%s，直接引用合并卡按原成员身份核对文字和文件",

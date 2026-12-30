@@ -385,6 +385,8 @@ export class ImStore {
       db.exec("ALTER TABLE im_external_rooms ADD COLUMN input_id TEXT");
     if (!externalColumns.some((column) => column.name === "message_id"))
       db.exec("ALTER TABLE im_external_rooms ADD COLUMN message_id TEXT");
+    if (!externalColumns.some((column) => column.name === "source_kind"))
+      db.exec("ALTER TABLE im_external_rooms ADD COLUMN source_kind TEXT");
     const deliveryColumns = db.pragma("table_info(im_deliveries)") as Array<{ name: string }>;
     if (!deliveryColumns.some((column) => column.name === "rich_json")) {
       db.exec("ALTER TABLE im_deliveries ADD COLUMN rich_json TEXT");
@@ -680,21 +682,21 @@ export class ImStore {
   }
 
   /**
-   * 不经推送队列发出去的消息属于哪个房间（随卡片转发的图片和文件、「已发到 #房间」这类回话）：
-   * 引用回复它们时进那个房间。只留 30 天
+   * 记录文字回执、随卡转发的文件和没有消息链接的推送。只有回执可以单凭房间和会话定位。
+   * 一般保留 30 天。合并卡还有原件时保留缺段标记，避免把剩下的段落误认成整张卡。
    */
   noteExternalRoom(
     connectionId: string,
     externalId: string,
     roomId: string,
     sessionId?: string,
-    source?: { inputId: string } | { messageId: string },
+    source?: { inputId: string } | { messageId: string } | { delivery: true },
   ): void {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, input_id, message_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(connection_id, external_id) DO UPDATE SET room_id = excluded.room_id, session_id = excluded.session_id, input_id = excluded.input_id, message_id = excluded.message_id, created_at = excluded.created_at`,
+        `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, input_id, message_id, source_kind, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, external_id) DO UPDATE SET room_id = excluded.room_id, session_id = excluded.session_id, input_id = excluded.input_id, message_id = excluded.message_id, source_kind = excluded.source_kind, created_at = excluded.created_at`,
       )
       .run(
         connectionId,
@@ -703,10 +705,16 @@ export class ImStore {
         sessionId ?? null,
         source && "inputId" in source ? source.inputId : null,
         source && "messageId" in source ? source.messageId : null,
+        source && "delivery" in source ? "delivery" : "receipt",
         new Date(now).toISOString(),
       );
     this.db
-      .prepare("DELETE FROM im_external_rooms WHERE created_at < ?")
+      .prepare(
+        `DELETE FROM im_external_rooms WHERE created_at < ? AND (
+           source_kind IN ('receipt', 'delivery') OR NOT EXISTS (
+             SELECT 1 FROM im_links l WHERE l.connection_id = im_external_rooms.connection_id
+               AND l.external_id = im_external_rooms.external_id AND l.direction = 'out'))`,
+      )
       .run(new Date(now - 30 * 24 * 60 * 60_000).toISOString());
   }
 
@@ -717,7 +725,7 @@ export class ImStore {
   externalRoute(connectionId: string, externalId: string) {
     const row = this.db
       .prepare(
-        "SELECT room_id, session_id, input_id, message_id FROM im_external_rooms WHERE connection_id = ? AND external_id = ?",
+        "SELECT room_id, session_id, input_id, message_id, source_kind FROM im_external_rooms WHERE connection_id = ? AND external_id = ?",
       )
       .get(connectionId, externalId) as
       | {
@@ -725,6 +733,7 @@ export class ImStore {
           session_id: string | null;
           input_id: string | null;
           message_id: string | null;
+          source_kind: string | null;
         }
       | undefined;
     return (
@@ -733,18 +742,26 @@ export class ImStore {
         sessionId: row.session_id ?? "main",
         ...(row.input_id ? { inputId: row.input_id } : {}),
         ...(row.message_id ? { messageId: row.message_id } : {}),
+        ...(row.source_kind === "pruned" ? { pruned: true } : {}),
+        // 旧版清理后的子会话记录也只剩去处，无法和旧切换回执区分。需要投递记录佐证。
+        ...(row.source_kind === "delivery" ||
+        (!row.source_kind && row.session_id && !row.input_id && !row.message_id)
+          ? { needsDelivery: true }
+          : {}),
       }
     );
   }
 
-  /** 老版同一张合并卡可能横跨多条会话，不能任取一条作追问目标。 */
+  /** 一张合并卡可能横跨多条会话。旧库清理过部分链接时，末次投递仍可能留有缺失的段落。 */
   linkedMessageIds(connectionId: string, externalId: string): string[] {
     return this.db
       .prepare(
-        "SELECT message_id FROM im_links WHERE connection_id = ? AND external_id = ? AND direction != 'passive'",
+        `SELECT message_id FROM im_links WHERE connection_id = ? AND external_id = ? AND direction != 'passive'
+         UNION
+         SELECT message_id FROM im_deliveries WHERE connection_id = ? AND external_id = ? AND message_id IS NOT NULL`,
       )
       .pluck()
-      .all(connectionId, externalId) as string[];
+      .all(connectionId, externalId, connectionId, externalId) as string[];
   }
 
   /** 最近发到这些会话的推送（新的在前）：智能分配看「接着哪条推送在说」 */
@@ -1272,15 +1289,21 @@ export class ImStore {
   forgetMessages(messageIds: string[]): void {
     if (!messageIds.length) return;
     const list = messageIds.map(() => "?").join(", ");
-    // 删除子会话会连同卡片和原消息一起删。给旧版已发卡片和入站消息保留与附件一样的
-    // 短期路由记录，不含标题或正文，避免引用时把原子会话当成当前主对话。
+    // 清理整卡或其中一段都要标记。只写失效状态和去处，不保存原文、作者或已删段落的 ID。
+    // 最后一段清理时重新计算保留时间。飞书私聊的主对话也可能有合并卡。
+    // 群消息入库前都已登记 im_groups，解绑后登记仍在。私聊推送可以用用户 ID 或聊天 ID。
     for (const table of ["im_links", "im_deliveries"]) {
       this.db
         .prepare(
-          `INSERT OR IGNORE INTO im_external_rooms(connection_id, external_id, room_id, session_id, created_at)
-         SELECT d.connection_id, d.external_id, m.room_id, m.session_id, ?
+          `INSERT INTO im_external_rooms(connection_id, external_id, room_id, session_id, source_kind, created_at)
+         SELECT d.connection_id, d.external_id, m.room_id, m.session_id, 'pruned', ?
            FROM messages m JOIN ${table} d ON d.message_id = m.id
-          WHERE m.id IN (${list}) AND m.session_id IS NOT NULL AND d.external_id IS NOT NULL`,
+          WHERE m.id IN (${list}) AND d.external_id IS NOT NULL AND (
+            m.session_id IS NOT NULL OR (
+              EXISTS (SELECT 1 FROM im_connections c WHERE c.id = d.connection_id AND c.channel = 'feishu')
+              AND NOT EXISTS (SELECT 1 FROM im_groups g WHERE g.connection_id = d.connection_id
+                AND g.chat_id = d.chat_id)))
+         ON CONFLICT(connection_id, external_id) DO UPDATE SET source_kind = 'pruned', created_at = excluded.created_at`,
         )
         .run(new Date().toISOString(), ...messageIds);
     }

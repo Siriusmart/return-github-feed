@@ -1249,6 +1249,175 @@ describe("飞书私聊免切房间", () => {
     }
   });
 
+  async function failedMove() {
+    const task = await prepareMove({});
+    const { fake, agents, db, rd } = task.ctx;
+    const messageId = task.original.id;
+    agents.codex.send({ type: "invocation.report", messageId, status: "failed", detail: "异常" });
+    const alert = await until(() => fake.sent.find((item) => item.rich?.tone === "danger"));
+    expect(alert.externalId).not.toBe(task.notice.externalId);
+    const recall = async () => {
+      rd.zwork!.send({ type: "message.delete", messageId });
+      await until(() => db.getMessage(messageId)?.deletedAt);
+    };
+    return { ...task, alertId: alert.externalId, recall };
+  }
+
+  it.each(["回复进度卡下载附件", "引用原输入等待选人"])(
+    "失败任务在%s期间改投，原先的追问不再送到旧房间",
+    async (stage) => {
+      const { ctx, move, original, session, input, notice } = await failedMove();
+      const { db, fake, join } = ctx;
+      if (stage === "回复进度卡下载附件") {
+        let resume!: () => void;
+        fake.download.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+          return { name: "report.txt", data: Buffer.from("test") };
+        });
+        const id = fake.emit({
+          text: "补充文件",
+          replyToExternalId: notice.externalId,
+          files: [{ kind: "file", key: "report" }],
+        });
+        await until(() => !!resume);
+        try {
+          expect(move()?.rich?.resolved?.ok).toBe(true);
+        } finally {
+          resume();
+        }
+        await until(() => fake.sent.find((item) => item.replyTo === id));
+      } else {
+        await join("rd-coder", "agent", "zwork");
+        const id = fake.emit({ text: "请 @rd-cod 跟进", replyToExternalId: input });
+        const picker = await until(() => fake.sent.find((item) => item.replyTo === id));
+        const choice = picker.rich!.actions!.find((item) => item.value.agent === "rd-codex")!;
+        expect(move()?.rich?.resolved?.ok).toBe(true);
+        expect.soft(fake.click(picker, choice.value)?.rich?.resolved?.ok).toBe(false);
+      }
+      expect(db.getMessage(original.id)?.deletedAt).toBeTruthy();
+      expect(db.getMessages("zwork", original.seq)).toEqual([]);
+      expect(db.getMessages("general")).toMatchObject([
+        { sessionId: session, mentions: ["helper"] },
+      ]);
+    },
+  );
+
+  it.each(["撤回", "改投", "改投后归档", "改投后删除"])(
+    "失败任务%s，不能从独立的失败提醒把文字和文件派回旧房间",
+    async (state) => {
+      const { ctx, move, original, session, refs, input, alertId, recall, deleteSession } =
+        await failedMove();
+      const { db, fake, api, command, agents } = ctx;
+      if (state === "撤回") await recall();
+      else {
+        expect(move()?.rich?.resolved?.ok).toBe(true);
+        const target = db.getMessages("general", 0, 1, session)[0]!;
+        await agents.helper.next(
+          (event) => event.type === "agent.mentioned" && event.message.id === target.id,
+        );
+        agents.helper.send({
+          type: "invocation.report",
+          messageId: target.id,
+          status: "completed",
+        });
+        await until(() => db.invocationsForMessage(target.id)[0]?.status === "completed");
+        if (state === "改投后归档") {
+          const result = await api("POST", "/api/rooms/general/sessions", {
+            id: session,
+            archived: true,
+          });
+          expect(result.status).toBe(200);
+        } else if (state === "改投后删除") await deleteSession();
+      }
+      expect(db.getMessage(original.id)?.deletedAt).toBeTruthy();
+      await command("/session main");
+      await command("/to writer");
+      // 进度卡、改投结果和原始输入都能指向新任务。失败提醒属于旧调用。
+      if (state === "改投") {
+        for (const [index, replyToExternalId] of refs.entries()) {
+          const text = `改投后继续处理${index}`;
+          fake.emit({ text, replyToExternalId });
+          const message = await until(() =>
+            db.getMessages("general").find((item) => item.content.endsWith(text)),
+          );
+          expect(message.sessionId).toBe(session);
+          expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([
+            "helper",
+          ]);
+        }
+      }
+      const latest = () => [db.latestSeq("general"), db.latestSeq("zwork")];
+      const before = latest();
+      for (const ref of [
+        { replyToExternalId: alertId },
+        { rootExternalId: alertId },
+        { replyToExternalId: alertId, rootExternalId: input, threadId: "topic" },
+      ]) {
+        for (const file of [false, true]) {
+          const id = fake.emit({
+            ...ref,
+            text: file ? "" : "旧提醒追问",
+            ...(file ? { files: [{ kind: "file", key: "private" }] } : {}),
+          });
+          await until(() => fake.sent.find((item) => item.replyTo === id));
+        }
+      }
+      expect(fake.download).not.toHaveBeenCalled();
+      expect(latest()).toEqual(before);
+    },
+  );
+
+  it("回复失败提醒后等待选人，原任务撤回则不再下载或派发", async () => {
+    const { ctx, alertId, recall } = await failedMove();
+    const { db, fake, join } = ctx;
+    await join("rd-coder", "agent", "zwork");
+    const before = db.latestSeq("zwork");
+    const id = fake.emit({
+      text: "请 @rd-cod 跟进",
+      replyToExternalId: alertId,
+      files: [{ kind: "file", key: "report" }],
+    });
+    const picker = await until(() => fake.sent.find((item) => item.replyTo === id));
+    expect(picker.rich?.picker, picker.text).toBe(true);
+    const choice = picker.rich!.actions!.find((item) => item.value.agent === "rd-codex")!;
+    await recall();
+    expect(fake.click(picker, choice.value)?.rich?.resolved?.ok).toBe(false);
+    expect(fake.download).not.toHaveBeenCalled();
+    expect(db.latestSeq("zwork")).toBe(before);
+  });
+
+  it.each([false, true])("回复失败提醒，下载附件时核对原件（途中撤回 %s）", async (withdraw) => {
+    const { ctx, alertId, recall, original } = await failedMove();
+    const { db, fake, agents } = ctx;
+    const before = db.latestSeq("zwork");
+    if (withdraw) {
+      fake.download.mockImplementationOnce(async () => {
+        await recall();
+        return { name: "report.txt", data: Buffer.from("test") };
+      });
+    }
+    const id = fake.emit({
+      text: "跟进失败任务",
+      replyToExternalId: alertId,
+      files: [{ kind: "file", key: "report" }],
+    });
+    await until(() => fake.sent.find((item) => item.replyTo === id));
+    expect(Boolean(db.getMessage(original.id)?.deletedAt)).toBe(withdraw);
+    expect(fake.download).toHaveBeenCalledTimes(1);
+    expect(db.getMessages("general")).toHaveLength(0);
+    const messages = db.getMessages("zwork", before);
+    expect(messages).toHaveLength(withdraw ? 0 : 1);
+    if (!withdraw) {
+      const message = messages[0]!;
+      expect(message.attachments).toHaveLength(1);
+      await agents.codex.next(
+        (event) => event.type === "agent.mentioned" && event.message.id === message.id,
+      );
+    }
+  });
+
   it("旧任务进度更新迟到也不会盖掉改投结果，引用仍进目标子会话并允许点名换人", async () => {
     const { ctx, move, command, session, original, notice } = await prepareMove({});
     const { fake, agents, db } = ctx;
