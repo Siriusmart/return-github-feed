@@ -515,7 +515,13 @@ describe("飞书私聊里的房间子会话", () => {
   // 模拟飞书先询问上下文，等转发记录或话题读完后才连同最初的引用一起交出。
   function beginRead(
     transport: ImTransportEvents,
-    input: Omit<ImInbound, "chatId" | "chatType" | "senderId"> & { chatId?: string },
+    {
+      pendingCard,
+      ...input
+    }: Omit<ImInbound, "chatId" | "chatType" | "senderId"> & {
+      chatId?: string;
+      pendingCard?: boolean;
+    },
     comment?: Pick<ImInbound, "externalId" | "text">,
   ) {
     const sender = { chatId: "dm", chatType: "p2p", senderId: "owner" } as const;
@@ -531,6 +537,7 @@ describe("飞书私聊里的房间子会话", () => {
         : direct;
     const check = transport.watchMentions?.(
       comment ? { ...message, ...comment, mergedForwardId: message.externalId } : message,
+      pendingCard,
     );
     return {
       version,
@@ -737,6 +744,54 @@ describe("飞书私聊里的房间子会话", () => {
     expect(db.invocationsForMessage(message!.id).map((task) => task.agentId)).toEqual([id]);
     expect(await newcomer.next((event) => event.type === "agent.mentioned")).toMatchObject({
       message: { id: message!.id },
+    });
+  });
+
+  it.each(["@helper", "@hel"])("补读原卡才出现 %s 时按入队前的成员核对", async (mention) => {
+    const { db, helper, join, emit, responseTo, transport, download } = await setup();
+    const writer = await join("writer");
+    await responseTo(emit("/to writer"));
+    const start = (externalId: string, title = "") =>
+      beginRead(transport, {
+        externalId,
+        text: `[卡片] ${title}`,
+        pendingCard: true,
+        replyToExternalId: "file",
+      });
+    const content = {
+      text: `[卡片] ${mention} 整理附件`,
+      files: [{ kind: "file" as const, key: "report", messageId: "file" }],
+      context: {
+        items: [{ relation: "parent" as const, externalId: "file", sender: "rd", text: "资料" }],
+      },
+    };
+    const stale = start("old");
+    const plain = start("plain", "@helper");
+    const original = db.findParticipant("general", "helper")!;
+    helper.socket.close();
+    await vi.waitUntil(() => db.getParticipant(original.id)?.status === "offline");
+    renameHelper(db);
+    const newcomer = await join("helper");
+    const id = db.findParticipant("general", "helper")!.id;
+    expect(id).not.toBe(original.id);
+    const before = db.latestSeq("general");
+    stale.finish(content);
+    expect((await responseTo("old")).text).toContain("没发出");
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    // 升级提示里的旧标题不能替代原卡正文。正文没点名时仍送给已选的 writer。
+    plain.finish({ ...content, text: "[卡片] 整理附件" });
+    await responseTo("plain");
+    await writer.next((event) => event.type === "agent.mentioned");
+    start("retry").finish(content);
+    await responseTo("retry");
+    const messages = db.getMessages("general", before);
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(
+      messages.map((message) => db.invocationsForMessage(message.id).map((task) => task.agentId)),
+    ).toEqual([[db.findParticipant("general", "writer")!.id], [id]]);
+    expect(await newcomer.next((event) => event.type === "agent.mentioned")).toMatchObject({
+      message: { id: messages[1]!.id },
     });
   });
 

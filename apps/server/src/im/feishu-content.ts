@@ -13,7 +13,10 @@ import type { ImInboundFile, ImUnsupportedKind } from "./types.js";
 export type FeishuMention = {
   key: string;
   name?: string;
+  /** 提及表里的 open_id。同一人的节点也可能只写 user_id。 */
   id?: string;
+  userId?: string;
+  unionId?: string;
   /** 入站消息提到当前机器人时，移除这个提及，节点上的人名也不回填。 */
   omit?: boolean;
 };
@@ -57,7 +60,7 @@ function str(value: unknown): string {
 
 /** 只在读取原始节点值时记下材料，不能把拼接时加的分隔符算作正文。 */
 type ReadValue = (value: unknown, separate?: boolean) => string;
-type ReadMention = (id: unknown, name: unknown, separate?: boolean) => string;
+type ReadMention = (node: Node, separate?: boolean) => string;
 
 const NAME_CONTINUATION = /^[\p{L}\p{N}_.-]/u;
 
@@ -83,12 +86,18 @@ function markdownNodes(value: string, rawCard = false): Node[] {
   const nodes: Node[] = [];
   let start = 0;
   for (const tag of visible.matchAll(/<at\b([^>]*?)(?:\/>|>([^<]*)<\/at\s*>)/gi)) {
-    const id = /(?:^|\s)(?:id|user_id|open_id)\s*=\s*["']?([^\s"'/>]+)/i.exec(tag[1]!)?.[1];
+    // 属性顺序不代表身份优先级。保留同一标签给出的全部标识，与结构化 at 共用解析。
+    const ids: Node = {};
+    for (const attr of tag[1]!.matchAll(
+      /(?:^|\s)(id|user_id|open_id|union_id)\s*=\s*["']?([^\s"'/>]+)/gi,
+    )) {
+      ids[attr[1]!.toLowerCase()] = attr[2];
+    }
     if (tag.index > start) nodes.push({ tag: "text", text: visible.slice(start, tag.index) });
     nodes.push({
       tag: "at",
-      user_id: id,
-      user_name: nonBlank(tag[2]) || (id === "all" ? "all" : ""),
+      ...ids,
+      user_name: nonBlank(tag[2]) || (Object.values(ids).includes("all") ? "all" : ""),
     });
     start = tag.index + tag[0].length;
   }
@@ -209,7 +218,7 @@ function renderRawCard(
     const tag = str(node.tag);
     if (CARD_SKIP_TAGS.has(tag)) return;
     if (tag === "at") {
-      lines.push(mention(mentionId(node), node.user_name ?? node.name));
+      lines.push(mention(node));
       return;
     }
     if (tag === "img" || tag === "image") {
@@ -306,22 +315,28 @@ function renderLine(
     if (node?.tag === "md") markdownNodes(str(node.text) || str(node.content)).forEach(append);
     else append(node);
   }
-  return runs
-    .map((node, index) => {
-      // 图片等节点在正文里可能不可见，不能用它们的说明文字判断名字是否已经隔开。
-      const next = runs[index + 1];
-      const separate = next
-        ? next.tag !== "text" || !str(next.text) || NAME_CONTINUATION.test(str(next.text))
-        : separateEnd;
-      if (node.tag === "text") return read(node.text, separate);
-      if (node.tag === "at") return mention(mentionId(node), node.user_name ?? node.name, separate);
-      return other?.(node, separate) ?? "";
-    })
-    .join("");
-}
-
-function mentionId(node: Node): string {
-  return nonBlank(node.user_id) || nonBlank(node.open_id) || nonBlank(node.id);
+  let line = "";
+  let gap = false;
+  for (const [index, node] of runs.entries()) {
+    const next = runs[index + 1];
+    const separate = next
+      ? next.tag !== "text" || !str(next.text) || NAME_CONTINUATION.test(str(next.text))
+      : separateEnd;
+    let part: string;
+    if (node.tag === "text") part = read(node.text, separate);
+    else if (node.tag === "at") part = mention(node, separate);
+    else part = other?.(node, separate) ?? "";
+    // 图片、视频等单独收作附件，仍要保留它们在行内隔开的文字边界。
+    // 不能把「@writer [图] code」拼成另一个名字，也不为纯图片行生成正文。
+    if (!part) {
+      gap ||= node.tag !== "text";
+      continue;
+    }
+    if (gap && /\S$/u.test(line) && /^\S/u.test(part)) line += " ";
+    line += part;
+    gap = false;
+  }
+  return line;
 }
 
 /** 卡片的简化结构（收消息事件、默认的查询接口给的）：title + 按行排的 elements */
@@ -447,21 +462,44 @@ function contentReader(
     if (!hasMaterial && nonBlank(value)) hasMaterial = true;
   };
   const entries = new Map((mentions ?? []).filter((m) => nonBlank(m.key)).map((m) => [m.key, m]));
-  const byId = new Map((mentions ?? []).filter((m) => m.id).map((m) => [m.id, m]));
+  // 员工编号可以与另一人的 open_id 同值，先按节点给出的标识类型查找。
+  const byOpen = new Map<string, FeishuMention>();
+  const byUser = new Map<string, FeishuMention>();
+  const byUnion = new Map<string, FeishuMention>();
+  for (const entry of mentions ?? []) {
+    if (entry.id) byOpen.set(entry.id, entry);
+    if (entry.userId) byUser.set(entry.userId, entry);
+    if (entry.unionId) byUnion.set(entry.unionId, entry);
+  }
+  if (botOpenId) byOpen.set(botOpenId, { key: "", omit: true });
   const keys = [...entries.keys()]
     .sort((a, b) => b.length - a.length)
     .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const pattern = keys.length ? new RegExp(`(?:${keys.join("|")})(?!\\d)`, "g") : undefined;
-  const mention: ReadMention = (id, fallback, separate) => {
-    const key = str(id).trim();
-    const entry = entries.get(key) ?? byId.get(key);
-    if (entry?.omit || (botOpenId && (key === botOpenId || entry?.id === botOpenId))) {
+  const mention: ReadMention = (node, separate) => {
+    const nested = node.id && typeof node.id === "object" ? (node.id as Node) : undefined;
+    const open = str(node.open_id ?? nested?.open_id).trim();
+    const user = str(node.user_id ?? nested?.user_id).trim();
+    const union = str(node.union_id ?? nested?.union_id).trim();
+    const id = str(node.id).trim();
+    // 富文本的 user_id 也可能直接装提及序号或 open_id。标签的 id 没有指定类型。
+    const matches = [
+      byOpen.get(open) ?? entries.get(open),
+      byUser.get(user) ?? entries.get(user) ?? (open ? undefined : byOpen.get(user)),
+      byUnion.get(union) ?? entries.get(union),
+      entries.get(id) ?? byOpen.get(id) ?? byUser.get(id) ?? byUnion.get(id),
+    ];
+    if (matches.some((entry) => entry?.omit || (botOpenId && entry?.id === botOpenId))) {
       omittedBot = true;
       return " ";
     }
-    const name = nonBlank(entry?.name) || nonBlank(fallback);
+    const name =
+      matches.map((entry) => nonBlank(entry?.name)).find(Boolean) ||
+      nonBlank(node.user_name) ||
+      nonBlank(node.name);
     mark(name);
-    if (!mentions && key.startsWith("@_")) return key;
+    const key = !mentions && [open, user, union, id].find((value) => value.startsWith("@_"));
+    if (key) return key;
     // 单独的 @ 遇到紧随的英文会拼成选人指令，可能连同附件派到别的房间。
     if (!name) return `[${text(locale, "im.content.someone")}]`;
     // 平台提及的名字到此结束。紧跟的正文不能把 writer 变成另一个成员 writercode。
@@ -478,8 +516,7 @@ function contentReader(
       mark(raw.slice(start, index));
       start = index + key.length;
       return mention(
-        key,
-        undefined,
+        { id: key },
         start === raw.length ? separate : NAME_CONTINUATION.test(raw.slice(start)),
       );
     });
@@ -694,8 +731,27 @@ export type FeishuItem = {
     open_bot_id?: string;
   };
   body?: { content?: string };
-  mentions?: Array<{ key?: string; id?: string; name?: string }>;
+  mentions?: Array<{
+    key?: string;
+    id?: string | { open_id?: string; user_id?: string; union_id?: string };
+    id_type?: string;
+    name?: string;
+  }>;
 };
+
+/** 查询通常返回单个 ID，事件则可以同时带多种 ID。补读时按序号合并同一提及的标识。 */
+export function itemMentions(item: FeishuItem): FeishuMention[] {
+  return (item.mentions ?? []).map(({ key, id, id_type, name }) => {
+    const ids = typeof id === "string" ? { [id_type || "open_id"]: id } : id;
+    return {
+      key: key ?? "",
+      name: name ?? "",
+      ...(ids?.open_id && { id: ids.open_id }),
+      ...(ids?.user_id && { userId: ids.user_id }),
+      ...(ids?.union_id && { unionId: ids.union_id }),
+    };
+  });
+}
 
 /** 一次最多展开多少条、套几层、每条和总共多少字（UTF-16） */
 export const FORWARD_LIMITS = { items: 100, depth: 3, itemChars: 2000, totalChars: 30_000 };
@@ -757,17 +813,7 @@ export function itemContent(item: FeishuItem, options: FeishuContentOptions): Fe
   const content = parseFeishuContent(item.msg_type ?? "", item.body?.content, {
     ...options,
     placeholders: true,
-    mentions: (item.mentions ?? []).flatMap((mention) =>
-      mention.key
-        ? [
-            {
-              key: mention.key,
-              name: mention.name ?? "",
-              ...(mention.id ? { id: mention.id } : {}),
-            },
-          ]
-        : [],
-    ),
+    mentions: itemMentions(item),
     ...(options.fileMessageId || item.message_id
       ? { fileMessageId: options.fileMessageId ?? item.message_id }
       : {}),

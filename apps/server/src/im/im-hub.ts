@@ -1067,10 +1067,10 @@ export class ImHub {
             return null;
           }
         },
-        watchMentions: (message) => {
+        watchMentions: (message, pendingCard) => {
           try {
             const current = this.deps.store.getConnection(connection.id);
-            return current && this.watchMentions(current, message);
+            return current && this.watchMentions(current, message, pendingCard);
           } catch (error) {
             this.deps.log("im mention lookup failed", error);
             return () => false;
@@ -4543,7 +4543,7 @@ export class ImHub {
   private mentionStamp(
     roomId: string,
     text: string,
-    agents = this.targetAgents(roomId),
+    agents: Pick<Participant, "id" | "username">[] = this.targetAgents(roomId),
   ): string | undefined {
     const names = agents.map((agent) => agent.username);
     const tokens = parseMentions(text);
@@ -4572,6 +4572,7 @@ export class ImHub {
   private watchMentions(
     connection: StoredConnection,
     message: ImInbound,
+    pendingCard = false,
   ): ImMentionCheck | undefined {
     if (
       connection.channel !== "feishu" ||
@@ -4580,6 +4581,25 @@ export class ImHub {
       message.fromBot
     )
       return undefined;
+    if (pendingCard) {
+      // 简化事件只有升级提示，入队前还不知道原卡点了谁。保留各房间当时的名字和 ID，
+      // 不保留可变的成员对象。卡片以「[卡片]」开头，选房后只比对该房间内正文实际点到的人。
+      const members = new Map(
+        this.memberRooms(connection).map(({ id }) => [
+          id,
+          this.targetAgents(id).map(({ username, id }) => ({ username, id })),
+        ]),
+      );
+      return (target) => {
+        if (!target) return true;
+        const { roomId, text } = target;
+        const original = members.get(roomId);
+        return (
+          original !== undefined &&
+          this.mentionStamp(roomId, text, original) === this.mentionStamp(roomId, text)
+        );
+      };
+    }
     // 附言后会拼上换行和转发正文，单独一个名字也可能因此成为行首点名。
     const text =
       privateText(stripHiveTickets(message.text)) + (message.mergedForwardId ? "\n" : "");
@@ -4597,8 +4617,8 @@ export class ImHub {
     const stamps = new Map(rooms.map((id) => [id, this.mentionStamp(id, body)]));
     const matches = (id: string) =>
       stamps.has(id) && stamps.get(id) === this.mentionStamp(id, body);
-    return (roomId) => {
-      if (roomId !== undefined) return matches(roomId);
+    return (target) => {
+      if (target) return matches(target.roomId);
       if (!directive) return true;
       const current = this.directive(connection, text);
       // 同房间里新增的完整姓名也可能抢先匹配原简写，必须确认展开后的点名没有变。
@@ -7095,7 +7115,7 @@ export class ImHub {
     const deliver = (decision: RouteDecision) => {
       if (
         version !== this.sessionVersion(connection.id) ||
-        (checkMentions && !checkMentions(decision.roomId))
+        (checkMentions && !checkMentions(decision))
       )
         return this.reply(
           connection,

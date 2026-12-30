@@ -17,6 +17,7 @@ import {
   FORWARD_LIMITS,
   SenderNames,
   itemContent,
+  itemMentions,
   parseFeishuContent,
   renderForward,
   type FeishuContent,
@@ -328,6 +329,8 @@ function normalizeFeishu(
       name: mention.name ?? "",
       omit: isBot,
       ...(mention.id?.open_id ? { id: mention.id.open_id } : {}),
+      ...(mention.id?.user_id ? { userId: mention.id.user_id } : {}),
+      ...(mention.id?.union_id ? { unionId: mention.id.union_id } : {}),
     });
   }
   const content = parseFeishuContent(message.message_type, message.content, {
@@ -405,11 +408,13 @@ function historyEvent(item: FeishuItem, chatId: string): ReceiveEvent {
       chat_type: "group",
       message_type: item.msg_type!,
       content: item.body?.content ?? "{}",
-      mentions: (item.mentions ?? []).flatMap((mention) =>
-        mention.key
-          ? [{ key: mention.key, id: { open_id: mention.id }, name: mention.name ?? "" }]
-          : [],
-      ),
+      mentions: itemMentions(item)
+        .filter(({ key }) => key)
+        .map(({ key, id, userId, unionId, name }) => ({
+          key,
+          id: { open_id: id, user_id: userId, union_id: unionId },
+          name: name ?? "",
+        })),
     },
   } as ReceiveEvent;
 }
@@ -709,7 +714,8 @@ class FeishuTransport implements ImTransport {
     // 前一条还在补全时已经认出的原件不能被替换。若原件就是前一条，等它登记后再认一次。
     const capture = (id?: string) =>
       id && inbound.chatType === "p2p" ? events.quoteStamp?.(id, chatId) : undefined;
-    const checkText = inbound.chatType === "p2p" ? events.watchMentions?.(inbound) : undefined;
+    const checkText =
+      inbound.chatType === "p2p" ? events.watchMentions?.(inbound, content.rawCard) : undefined;
     const { replyToExternalId: parent, rootExternalId: root } = inbound;
     let direct = capture(parent);
     let fallback = direct === undefined && root !== parent ? capture(root) : undefined;
@@ -836,16 +842,19 @@ class FeishuTransport implements ImTransport {
         .catch(missingUnlessForeign);
       fetched = item;
       // 简化事件和原卡可能只一侧带有姓名。保留入站时认出的机器人，不能把它当成用户输入。
-      const names = new Map(mentions.map((m) => [m.key, m]));
-      for (const { key, name, id } of item?.mentions ?? []) {
-        if (!key) continue;
-        const original = names.get(key);
-        const userId = id || original?.id;
-        names.set(key, {
-          key,
-          name: name?.trim() || original?.name || "",
-          ...(userId ? { id: userId } : {}),
-          omit: Boolean(original?.omit || (id && id === this.botOpenId)),
+      const names = new Map(mentions.filter((m) => m.key).map((m) => [m.key, m]));
+      const byIdOnly = mentions.filter((m) => !m.key);
+      for (const entry of item ? itemMentions(item) : []) {
+        if (!entry.key) {
+          byIdOnly.push(entry);
+          continue;
+        }
+        const original = names.get(entry.key);
+        names.set(entry.key, {
+          ...original,
+          ...entry,
+          name: entry.name?.trim() || original?.name || "",
+          omit: Boolean(original?.omit || (entry.id && entry.id === this.botOpenId)),
         });
       }
       const card =
@@ -853,7 +862,7 @@ class FeishuTransport implements ImTransport {
           ? parseFeishuContent("interactive", item.body?.content, {
               locale: this.locale(),
               ...(privateChatId
-                ? { mentions: [...names.values()], botOpenId: this.botOpenId }
+                ? { mentions: [...names.values(), ...byIdOnly], botOpenId: this.botOpenId }
                 : {}),
             })
           : undefined;

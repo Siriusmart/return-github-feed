@@ -373,6 +373,29 @@ describe("飞书消息内容归一", () => {
   });
 
   it.each([
+    ["img", { image_key: "pic" }, { key: "pic", kind: "image" }],
+    ["media", { file_key: "vid" }, { key: "vid", kind: "file" }],
+  ] as const)("行内 %s 不把手写点名和后面的英文连成另一个名字", (tag, key, file) => {
+    const media = { tag, ...key };
+    const suffix = { tag: "text", text: "code review" };
+    const post = (row: object[]) =>
+      parseFeishuContent("post", JSON.stringify({ content: [row] }), zh);
+    for (const left of ["text", "md", "a"]) {
+      for (const name of ["@writer", "＠writer", "@"]) {
+        expect(post([{ tag: left, text: name }, media, suffix])).toEqual({
+          text: `${name} code review`,
+          files: [file],
+        });
+      }
+    }
+    const first = { tag: "text", text: "@writer" };
+    expect(post([first, media, media, { ...suffix, tag: "md" }]).text).toBe("@writer code review");
+    expect(post([{ ...first, text: "@writer " }, media, suffix]).text).toBe("@writer code review");
+    expect(post([first, { ...suffix, tag: "md" }]).text).toBe("@writercode review");
+    expect(post([media])).toEqual({ text: "", files: [file] });
+  });
+
+  it.each([
     ["text", { text: "@_user_1code review" }],
     ["post", { content: [adjacent] }],
     [
@@ -424,6 +447,63 @@ describe("飞书消息内容归一", () => {
     const other = parseFeishuContent(type, raw, { ...zh, mentions, botOpenId: "ou_other" });
     expect(other.placeholderOnly).toBeUndefined();
     expect(other.text).toContain("@助手");
+  });
+
+  it.each([
+    { tag: "at", user_id: "employee_42", open_id: "ou_bot", user_name: "helper" },
+    { tag: "at", open_id: "ou_bot", user_id: "employee_42", user_name: "helper" },
+    { tag: "at", id: { user_id: "employee_42", open_id: "ou_bot" }, user_name: "helper" },
+    { tag: "md", text: '<at user_id="employee_42" open_id="ou_bot">helper</at>' },
+    { tag: "md", text: "<at open_id=ou_bot user_id=employee_42>helper</at>" },
+  ])("同一提及的两个 ID 与属性顺序不影响机器人识别：%j", (node) => {
+    const parse = (botOpenId: string, ...extra: object[]) =>
+      parseFeishuContent("post", JSON.stringify({ content: [[node, ...extra]] }), {
+        ...zh,
+        botOpenId,
+      });
+    expect(parse("ou_bot")).toMatchObject({ text: "", placeholderOnly: true });
+    expect(parse("ou_other").text).toBe("@helper");
+    expect(parse("ou_bot", { tag: "text", text: "helper" })).toEqual({ text: "helper", files: [] });
+  });
+
+  it("员工编号与机器人的 open_id 同值时，按字段类型区分两人", () => {
+    const bot = { key: "@_user_1", id: "ou_bot", userId: "employee_42", name: "助手" };
+    const user = { key: "@_user_2", id: "ou_a", userId: "ou_bot", name: "writer" };
+    const content = JSON.stringify({
+      content: [
+        [
+          { tag: "at", user_id: "employee_42" },
+          { tag: "at", user_id: "ou_bot" },
+          { tag: "at", open_id: "ou_bot" },
+        ],
+      ],
+    });
+    for (const mentions of [
+      [bot, user],
+      [user, bot],
+    ]) {
+      const result = parseFeishuContent("post", content, { ...zh, mentions, botOpenId: "ou_bot" });
+      expect(result).toEqual({ text: "@writer", files: [] });
+    }
+  });
+
+  it("被引用或转发的原件按提及表确认节点的 user_id，不按名字排除其他人", () => {
+    const key = "@_user_1";
+    const user_id = "employee_42";
+    const content = JSON.stringify({
+      elements: [{ tag: "markdown", content: `<at id="${user_id}">helper</at>` }],
+    });
+    const read = (open_id: string) =>
+      itemContent(
+        {
+          msg_type: "interactive",
+          body: { content },
+          mentions: [{ key, id: { user_id, open_id }, name: "helper" }],
+        },
+        { ...zh, botOpenId: "ou_bot" },
+      );
+    expect(read("ou_bot").placeholderOnly).toBe(true);
+    expect(read("ou_a").text).toContain("@helper");
   });
 
   const splitKey = (left: string, right: string) => [

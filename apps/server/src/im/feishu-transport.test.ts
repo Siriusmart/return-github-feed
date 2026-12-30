@@ -816,6 +816,86 @@ describe("飞书私聊入站和补读的材料归属", () => {
     },
   );
 
+  it("等前一条消息前就标记需要补读的卡片，交出时沿用当时的成员检查", async () => {
+    const arrivals: string[] = [];
+    const delivered: boolean[] = [];
+    let member = "original";
+    const { emit } = await started({
+      watchMentions: (input, pendingCard) => {
+        if (!pendingCard) return undefined;
+        arrivals.push(input.externalId);
+        const original = member;
+        return (target) => !target?.text.includes("@helper") || member === original;
+      },
+      onMessage: (input, _version, _quote, check) => {
+        if (check) delivered.push(check({ roomId: "general", text: input.text }));
+      },
+    });
+    for (const message_id of ["first", "queued"]) {
+      messages.set(message_id, [
+        {
+          message_id,
+          msg_type: "interactive",
+          body: {
+            content: JSON.stringify({ elements: [{ tag: "markdown", content: "@helper 整理" }] }),
+          },
+        },
+      ]);
+      emit(event({ chat_type: "p2p", message_id, message_type: "interactive", content: "{}" }));
+    }
+    expect(arrivals).toEqual(["first", "queued"]);
+    member = "newcomer";
+    await vi.waitFor(() => expect(delivered).toEqual([false, false]));
+  });
+
+  it.each(["post", "interactive", "补读原卡", "补读无序号原卡"])(
+    "%s 的提及表把 user_id 和机器人 open_id 关联时，只有该提及不读取父文件",
+    async (form) => {
+      const { emit, received } = await started({
+        contextWanted: () => ({ parent: true, files: true }),
+      });
+      messages.set("om_p", [{ message_id: "om_p", ...image }]);
+      const key = "@_user_1";
+      const user_id = "employee_42";
+      const row = [{ tag: "at", user_id, user_name: "helper" }];
+      const content = JSON.stringify(form === "post" ? { content: [row] } : { elements: [row] });
+      for (const open_id of [BOT, "ou_a"]) {
+        const message_id = `om_${open_id}`;
+        const keyless = form === "补读无序号原卡";
+        const needsCard = form === "补读原卡" || keyless;
+        if (needsCard)
+          messages.set(message_id, [
+            {
+              message_id,
+              msg_type: "interactive",
+              body: { content },
+              mentions: keyless
+                ? [{ id: { user_id, open_id } }, { id: { user_id: "other", open_id: "ou_b" } }]
+                : [{ key, id: open_id }],
+            },
+          ]);
+        emit(
+          event({
+            chat_type: "p2p",
+            message_id,
+            parent_id: "om_p",
+            message_type: needsCard ? "interactive" : form,
+            content: needsCard ? "{}" : content,
+            mentions: keyless ? [] : [{ key, id: { user_id, open_id }, name: "helper" }],
+          }),
+        );
+      }
+      await vi.waitFor(() => expect(received).toHaveLength(2));
+      expect(received[0]?.placeholderOnly).toBe(true);
+      expect(received[0]?.files).toBeUndefined();
+      expect(received[1]).toMatchObject({
+        text: expect.stringContaining("@helper"),
+        files: [{ key: "img_ok" }],
+      });
+      expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+    },
+  );
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),
