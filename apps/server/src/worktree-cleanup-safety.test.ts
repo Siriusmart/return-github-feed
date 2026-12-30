@@ -2786,10 +2786,6 @@ describe("what cleaning up worktrees must never delete", () => {
         if (via === "sibling") await git(repo, "branch", "fix/second");
         const common = path.join(repo, ".git");
         const logs = path.join(common, "logs");
-        if (via === "linked logs") {
-          renameSync(logs, path.join(common, "actual-logs"));
-          symlinkSync("actual-logs", logs, "dir");
-        }
         const parent = path.join(logs, "refs/heads/fix");
         const original = path.join(parent, "straße");
         const renamed = path.join(parent, "STRAẞE");
@@ -2804,6 +2800,43 @@ describe("what cleaning up worktrees must never delete", () => {
         renameSync(boundary, path.join(common, "edge"));
         symlinkSync(via === "direct" ? "edge" : "logs/refs/heads/fix/../../../../edge", boundary);
         const before = await git(repo, "rev-list", "--count", "HEAD");
+        if (via === "linked logs") {
+          // 先取得可用的确认，再只把 logs 换成软链。手工清理在核对引用目录时就要停。
+          const preview = await manager.manualPreview(repo, directory);
+          expect(preview).toMatchObject({ branch, headCommit: tip });
+          const edge = readFileSync(boundary);
+          const log = readFileSync(renamed);
+          const { dev, ino } = statSync(logs, { bigint: true });
+          const actualLogs = path.join(common, "actual-logs");
+          renameSync(logs, actualLogs);
+          symlinkSync("actual-logs", logs, "dir");
+          await expect(manager.manualPreview(repo, directory)).rejects.toMatchObject({
+            code: "WORKTREE_IDENTITY",
+            text: { key: "error.worktree.identity", params: { path: directory } },
+          });
+          await expect(removeManual(directory, preview.confirmation)).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+            text: { key: "error.worktree.manualChanged", params: { path: directory } },
+          });
+          expect(readFileSync(path.join(directory, "done"), "utf8")).toBe("done\n");
+          expect(await git(directory, "rev-parse", "--absolute-git-dir")).toBe(gitDir);
+          expect(existsSync(path.join(gitDir, "index"))).toBe(true);
+          expect(await git(directory, "rev-parse", "HEAD")).toBe(tip);
+          expect(await git(directory, "status", "--porcelain")).toBe("");
+          expect(realpathSync.native(logs)).toBe(actualLogs);
+          expect(statSync(logs, { bigint: true })).toMatchObject({ dev, ino });
+          expect(readdirSync(parent)).toContain("STRAẞE");
+          expect(statSync(renamed, { bigint: true })).toMatchObject({
+            dev: info.dev,
+            ino: info.ino,
+          });
+          expect(readFileSync(renamed)).toEqual(log);
+          expect(readFileSync(boundary)).toEqual(edge);
+          expect(await git(repo, "rev-parse", "--is-shallow-repository")).toBe("true");
+          expect(await git(repo, "rev-list", "--count", "HEAD")).toBe(before);
+          expect(await git(repo, "rev-parse", branch)).toBe(tip);
+          return;
+        }
         const result = await removeBy(kind, directory, tip);
         expect(existsSync(directory)).toBe(false);
         expect(existsSync(gitDir)).toBe(false);
@@ -3019,14 +3052,16 @@ describe("what cleaning up worktrees must never delete", () => {
           const { confirmation } = await preview();
           const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
           const original = target.removeCheckout.bind(manager);
+          let checks = 0;
           let wrote = false;
           vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
             const ready = args[4] as () => Promise<() => void>;
             args[4] = async () => {
               const confirm = await ready();
-              // ready 和最后的文件清单都已返回，尚未同步复核索引。
+              // 手工目录在同步遍历前后各确认一次。只在第二次确认后、复核索引前改一次。
               return () => {
                 confirm();
+                if (++checks !== 2) return;
                 const before = readFileSync(index);
                 const { ino, size } = statSync(file);
                 execFileSync("git", ["update-index", flag, "Cache"], { cwd: changed });
@@ -3049,8 +3084,12 @@ describe("what cleaning up worktrees must never delete", () => {
               code: "WORKTREE_UNSAFE",
             });
           else await removeManual(directory, confirmation);
+          expect(checks).toBe(2);
           expect(wrote).toBe(true);
           await verify(which === "peer");
+          expect(await git(changed, "ls-files", "-v", "--", "Cache")).toBe(
+            flag === "--skip-worktree" ? "S Cache" : "h Cache",
+          );
           expect(await git(changed, "status", "--porcelain")).toBe("");
           const saved = new Database(file, { readonly: true, fileMustExist: true });
           try {
@@ -3153,6 +3192,7 @@ describe("what cleaning up worktrees must never delete", () => {
           const file = path.join(directory, "Cache");
           const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
           const original = target.removeCheckout.bind(manager);
+          let checks = 0;
           let fired = false;
           vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
             const change = () => {
@@ -3207,7 +3247,7 @@ describe("what cleaning up worktrees must never delete", () => {
               args[4] = async () => {
                 const confirm = await ready();
                 return () => {
-                  change();
+                  if (++checks === 1) change();
                   confirm();
                 };
               };
@@ -3217,6 +3257,7 @@ describe("what cleaning up worktrees must never delete", () => {
           const removal = removeBy(kind, directory, tip);
           if (kind === "automatic") await removal;
           else await expect(removal).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+          if (kind === "manual" && mode === "stable") expect(checks).toBe(2);
           expect(fired).toBe(true);
           expect(await count()).toBe(before);
           for (const tree of [directory, peer]) {
@@ -5021,6 +5062,9 @@ esac`,
         const record = await create();
         const tip = await commitFile(record.path, "feature.txt", "done\n");
         if (action === "cleaning up") await git(repo, "merge", "--ff-only", record.branch);
+        const linked = how === "linked from its place";
+        const gitDir = await git(record.path, "rev-parse", "--absolute-git-dir");
+        const pointer = readFileSync(path.join(record.path, ".git"));
         const clone = path.join(root, "clone");
         await git(root, "clone", "--quiet", "--branch", record.branch, repo, clone);
         writeFileSync(path.join(clone, ".git/info/exclude"), "dist/\n");
@@ -5041,8 +5085,8 @@ esac`,
           if (args[2] === true && !swapped) {
             swapped = true;
             renameSync(record.path, moved);
-            if (how === "moved into its place") renameSync(clone, record.path);
-            else symlinkSync(clone, record.path);
+            if (linked) symlinkSync(clone, record.path);
+            else renameSync(clone, record.path);
           }
           return changes(...args);
         });
@@ -5054,12 +5098,28 @@ esac`,
               by: "Alice",
             })
           : manager.remove(repo, { path: record.path });
-        await expect(removal).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        // 末级是软链时，反向登记已经无法核实。直接移入的目录在核对文件身份时才被拦住。
+        await expect(removal).rejects.toMatchObject(
+          linked
+            ? {
+                code: "WORKTREE_IDENTITY",
+                text: { key: "error.worktree.unverifiedMarker", params: { path: record.path } },
+              }
+            : { code: "WORKTREE_UNSAFE" },
+        );
         expect(swapped).toBe(true);
-        expect(existsSync(path.join(record.path, "dist/keep.js"))).toBe(true);
+        if (linked) expect(realpathSync.native(record.path)).toBe(clone);
+        expect(readFileSync(path.join(record.path, "dist/keep.js"), "utf8")).toBe("x\n");
         expect(existsSync(path.join(record.path, ".git/HEAD"))).toBe(true);
-        expect(existsSync(path.join(moved, "dist/built.js"))).toBe(true);
+        expect(await git(record.path, "rev-parse", "HEAD")).toBe(tip);
+        for (const cwd of [record.path, moved])
+          expect(readFileSync(path.join(cwd, "feature.txt"), "utf8")).toBe("done\n");
+        expect(readFileSync(path.join(moved, "dist/built.js"), "utf8")).toBe("x\n");
+        expect(readFileSync(path.join(moved, ".git"))).toEqual(pointer);
+        expect(readFileSync(path.join(gitDir, "superhive-id"), "utf8")).toBe(record.id);
+        expect(existsSync(path.join(gitDir, "index"))).toBe(true);
         expect(await git(repo, "rev-parse", record.branch)).toBe(tip);
+        expect(manager.allRecords()).toMatchObject([{ id: record.id, phase: "ready" }]);
       },
     );
 
@@ -8018,6 +8078,7 @@ esac`,
       const saved = path.join(root, "saved-gate");
       const target = internals<{ removeCheckout: (...args: unknown[]) => Promise<void> }>();
       const original = target.removeCheckout.bind(manager);
+      let checks = 0;
       let wrote = false;
       vi.spyOn(target, "removeCheckout").mockImplementationOnce(async (...args) => {
         // 只在末次 ls-files -v 执行期间切换中转软链。status、登记核验和实际删除都看到 A。
@@ -8045,7 +8106,7 @@ esac`,
         args[4] = async () => {
           const check = await ready();
           writeFileSync(readyDone, "");
-          return () => {
+          const write = () => {
             const { ino, size } = statSync(file);
             const live = new Database(file, { fileMustExist: true });
             try {
@@ -8057,6 +8118,9 @@ esac`,
             }
             expect(statSync(file)).toMatchObject({ ino, size });
             wrote = true;
+          };
+          return () => {
+            if (++checks === 1) write();
             check();
           };
         };
@@ -8069,6 +8133,7 @@ esac`,
       const removal = removeBy(kind, directory, tip);
       if (kind === "automatic") await removal;
       else await expect(removal).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(checks).toBe(kind === "manual" ? 2 : 1);
       expect(wrote).toBe(true);
       expect(readFileSync(flags, "utf8").split("\0")).toContain(mark);
       expect(await listed(directory)).toBe(mark);
