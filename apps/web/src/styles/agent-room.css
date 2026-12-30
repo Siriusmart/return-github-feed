@@ -129,6 +129,14 @@
 .composer[data-studio="editing"][data-floor-focus] .composer-footer > :not(.composer-mic) {
   display: none;
 }
+/* 听到的话再长也只占一行，露出最新的那一头，输入栏不跟着长高盖住工位。 */
+.composer[data-studio="editing"][data-floor-focus] .voice-strip-text.partial {
+  flex-direction: row;
+  white-space: nowrap;
+}
+.composer[data-studio="editing"][data-floor-focus] .voice-strip-text.partial > span {
+  margin-right: auto;
+}
 .composer[data-studio] .composer-answering {
   background: var(--studio-panel);
   box-shadow: var(--studio-elevation);
@@ -826,6 +834,19 @@
   .office-station[data-state="speaker"] .office-state {
     color: var(--accent);
   }
+}
+/* 选着工位时输入栏比预留的一行高（说话、出错提示），名单末尾多留同样高，最后几个工位也能滚出来。
+   不占位置，名单短时不会跟着挪。 */
+.office-clearance {
+  position: absolute;
+  top: 100%;
+  width: 1px;
+  pointer-events: none;
+}
+.chat-views.in-room:has(~ .composer[data-floor-focus])
+  .agent-room[data-directory="true"]
+  .office-clearance {
+  height: max(0px, calc(var(--studio-composer-height, 0px) - var(--studio-composer-space)));
 }
 .agent-room[data-scenery="error"] {
   .office-house,

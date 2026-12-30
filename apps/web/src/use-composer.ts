@@ -32,6 +32,7 @@ import { buildQuoteBlock, draftQuotes, insertQuote } from "./message-quote";
 import { isFingerTyping } from "./touch-input";
 import { STEERABLE_PROVIDERS, waitingInvocationForQuestion } from "./invocations";
 import type { PendingMessages, PendingPayload } from "./pending-messages";
+import { muteUntilReleased } from "./voice/held-keys";
 import { useVoiceInput } from "./voice/use-voice-input";
 import { insertSpoken } from "./voice/voice-text";
 
@@ -218,11 +219,10 @@ export function useComposer({
       return true;
     },
   });
-  /** 回车、Esc 里已经用来结束说话，或是在麦克风按钮上按的：没松手前的连发都不算。各记各的，按了 Esc 不影响还按着的回车 */
-  const keysUsedByVoice = useRef(new Set<string>());
   /** 点了麦克风或状态条上的按钮以后：光标回到输入框，回车、Esc 就能结束；手机上不主动弹键盘 */
   function focusAfterVoice() {
-    keysUsedByVoice.current.add("Enter").add("Escape");
+    // 可能就是在按钮上按的回车：没松手前的连发都不算
+    muteUntilReleased("Enter", "Escape");
     if (!isFingerTyping()) textareaRef.current?.focus({ preventScroll: true });
   }
   const recentMentions = useMemo(
@@ -491,18 +491,16 @@ export function useComposer({
   function handleComposerKey(event: KeyboardEvent, caret: ComposerKeyInfo): boolean {
     if (event.isComposing || event.keyCode === 229) return false;
     if (event.key === "Enter" || event.key === "Escape") {
-      const used = keysUsedByVoice.current;
       const ends = voice.active && !event.shiftKey;
-      if (event.repeat && (used.has(event.key) || ends)) return true;
+      if (ends && event.repeat) return true;
       // @ 成员的候选开着时先归它
       const choosing =
         mentionContext &&
         (event.key === "Escape" ||
           (mentionSuggestions[activeMentionIndex] && !event.metaKey && !event.ctrlKey));
       // 说话时不管回车平时是发送还是换行，都是说完了；要换行用 Shift + 回车
-      if (!event.repeat) used.delete(event.key);
       if (ends && !choosing) {
-        used.add(event.key);
+        muteUntilReleased(event.key);
         if (event.key === "Escape") voice.escape();
         else voice.finish();
         return true;

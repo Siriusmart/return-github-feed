@@ -40,6 +40,8 @@ function useStudioComposer(studio: boolean) {
     const focus = ({ target }: FocusEvent) => {
       if (!(target instanceof Element) || target.closest(".office-replay")) return;
       bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
+      // 场地接着就要按输入栏的新高度避让，不能等下一帧
+      measure();
     };
     main.addEventListener("focusin", focus);
     return () => {
@@ -295,6 +297,11 @@ export function Composer({
       data-studio={studio ? (compact ? "compact" : "editing") : undefined}
       // 输入法组字时听出来的话先等着；组完了、编辑器收拾好（富文本要 20 毫秒）就放进去
       onCompositionEnd={() => window.setTimeout(voice.flush, 30)}
+      // 按住回车的连发不算点按钮：头一下可能是在输入框里按的，不能接着点到发送、引导、麦克风
+      onKeyDownCapture={(event) => {
+        if (event.key === "Enter" && event.repeat && (event.target as Element).closest("button"))
+          event.preventDefault();
+      }}
     >
       {showJumpToBottom && !mentionContext && (
         <Tooltip content={t("回到最新消息")}>

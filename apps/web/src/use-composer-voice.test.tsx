@@ -189,6 +189,66 @@ describe("语音输入接到输入框", () => {
     expect(send).toHaveBeenCalledOnce();
   });
 
+  /** 浏览器会不会接着把这一下当成点按钮 */
+  const clicks = (target: Element, more: KeyboardEventInit = {}) =>
+    fireEvent.keyDown(target, { key: "Enter", ...more });
+
+  it("按住回车结束说话，松手前焦点移到发送、麦克风或别处：连发都不算点击", () => {
+    render(<Room />);
+    const elsewhere = document.body.appendChild(document.createElement("button"));
+    try {
+      type("帮我看一下");
+      become({ phase: "listening", partial: "", silent: false });
+      press("Enter");
+      become({ phase: "idle" });
+      const buttons = [
+        screen.getByRole("button", { name: "发送" }),
+        screen.getByRole("button", { name: "语音输入" }),
+        elsewhere,
+      ];
+      for (const button of buttons) {
+        button.focus();
+        for (const more of [{}, { shiftKey: true }, { metaKey: true }])
+          expect(clicks(button, { ...more, repeat: true })).toBe(false);
+      }
+      // 松开再按是新的一下；别的键不受影响
+      fireEvent.keyUp(elsewhere, { key: "Enter" });
+      for (const button of buttons) {
+        expect(clicks(button)).toBe(true);
+        expect(fireEvent.keyDown(button, { key: " ", repeat: true })).toBe(true);
+      }
+      expect(clicks(elsewhere, { repeat: true })).toBe(true);
+    } finally {
+      elsewhere.remove();
+    }
+  });
+
+  it("macOS 按着 Cmd 松开回车没有 keyup：下一次新按下就放行", () => {
+    render(<Room />);
+    type("帮我看一下");
+    become({ phase: "listening", partial: "", silent: false });
+    press("Enter", { metaKey: true });
+    become({ phase: "idle" });
+    const button = screen.getByRole("button", { name: "发送" });
+    expect(clicks(button, { metaKey: true, repeat: true })).toBe(false);
+    expect(clicks(button)).toBe(true);
+    press("Enter");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("没在说话时，按住回车的连发也不会点到输入栏里的按钮；输入框里照样连着换行", () => {
+    render(<Room sendShortcut="modifier-enter" />);
+    type("帮我看一下");
+    for (const name of ["发送", "语音输入"]) {
+      const button = screen.getByRole("button", { name });
+      expect(clicks(button)).toBe(true);
+      expect(clicks(button, { repeat: true })).toBe(false);
+    }
+    expect(press("Enter")).toBe(true);
+    expect(press("Enter", { repeat: true })).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it.each([{}, { metaKey: true }])(
     "回车（%o）头一下给了输入法：按住不放的连发也不会发送",
     (combo) => {

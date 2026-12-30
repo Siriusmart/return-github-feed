@@ -758,6 +758,59 @@ describe("3D 房间操作与绘制", () => {
     expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(300);
   });
 
+  it("选着工位时输入栏长高：刚被盖住的让出来，人自己滚走的不拉回来", () => {
+    const observers: { target?: Element; update: () => void }[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private entry: (typeof observers)[number];
+        constructor(update: () => void) {
+          observers.push((this.entry = { update }));
+        }
+        observe(target: Element) {
+          this.entry.target ??= target;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const view = renderRoom(data([job("Bot")]));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const clearance = view.container.querySelector<HTMLElement>(".office-clearance")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 300));
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(10, 440 - area.scrollTop, 140, 44),
+    );
+    let covered = 0;
+    Object.defineProperty(clearance, "offsetHeight", { get: () => covered });
+    const grow = (height: number) => {
+      covered = height;
+      act(() => observers.find((observer) => observer.target === clearance)!.update());
+    };
+    seat.focus();
+    expect(seat.getBoundingClientRect().bottom).toBe(296);
+    grow(46);
+    expect(seat.getBoundingClientRect().bottom).toBe(250);
+    // 又矮回去：原地不动
+    grow(0);
+    expect(seat.getBoundingClientRect().bottom).toBe(250);
+    // 已经滚到别处看别的了
+    for (const top of [0, 700]) {
+      area.scrollTop = top;
+      grow(46);
+      expect(area.scrollTop).toBe(top);
+      grow(0);
+    }
+    // 输入栏已经高着时再选工位，一开始就避开
+    seat.blur();
+    area.scrollTop = 0;
+    grow(66);
+    seat.focus();
+    expect(seat.getBoundingClientRect().bottom).toBe(230);
+  });
+
   it("空房和筛选无匹配时，提示独立于可平移和缩放的楼层", () => {
     const view = renderRoom(data([], [], { participants: [] }));
     const floor = view.container.querySelector(".office-floor")!;

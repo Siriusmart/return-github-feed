@@ -937,6 +937,9 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   const station = control.closest(".office-station");
   const frame = roomFrame(area);
   const view = frame.getBoundingClientRect();
+  // 名单末尾留出的高度，就是输入栏长高后盖住的高度。
+  const height =
+    frame.clientHeight - (area.querySelector<HTMLElement>(".office-clearance")?.offsetHeight ?? 0);
   // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。
   const art =
     !keyboard && canvasAgent && control.dataset.agentId === canvasAgent
@@ -954,9 +957,7 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   // 原生 Tab 允许只露出一个角。键盘操作时还需保留底部短线和能放下的名牌。
   const tag = keyboard ? station?.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
   const top =
-    tag?.height && rect.bottom - tag.top <= frame.clientHeight - 8
-      ? Math.min(tag.top, rect.top)
-      : rect.top;
+    tag?.height && rect.bottom - tag.top <= height - 8 ? Math.min(tag.top, rect.top) : rect.top;
   const offset = (start: number, end: number, length: number) => {
     if (!keyboard) {
       const center = (start + end) / 2;
@@ -966,7 +967,7 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
     return end > length - 4 || end - start > length - 8 ? end - length + 4 : Math.min(0, start - 4);
   };
   area.scrollLeft += offset(rect.left - view.left, rect.right - view.left, frame.clientWidth);
-  area.scrollTop += offset(top - view.top, rect.bottom - view.top, frame.clientHeight);
+  area.scrollTop += offset(top - view.top, rect.bottom - view.top, height);
 }
 
 // 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
@@ -999,6 +1000,23 @@ function useCamera(
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
+  // 选着工位时输入栏又长高（说话的提示、出错的原因）：刚被盖住的工位往上让，人自己滚走的不拉回来。
+  useLayoutEffect(() => {
+    const area = floor.current;
+    const clearance = area?.querySelector<HTMLElement>(".office-clearance");
+    if (!area || !clearance || typeof ResizeObserver === "undefined") return;
+    let covered = clearance.offsetHeight;
+    const observer = new ResizeObserver(() => {
+      const bottom = roomFrame(area).getBoundingClientRect().bottom;
+      const before = bottom - covered;
+      covered = clearance.offsetHeight;
+      const rect = area.ownerDocument.activeElement?.getBoundingClientRect();
+      if (rect && rect.top < before && rect.bottom > bottom - covered)
+        revealFloorControl(area, "restore", canvasAgent.current);
+    });
+    observer.observe(clearance);
+    return () => observer.disconnect();
+  }, []);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
@@ -1610,6 +1628,7 @@ export default function AgentRoom(props: RoomProps) {
               )}
             </div>
           ))}
+          <div className="office-clearance" aria-hidden="true" />
         </div>
       </div>
       {restoreFailed ? (

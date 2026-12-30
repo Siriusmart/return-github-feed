@@ -83,6 +83,18 @@ describe("工作区最小尺寸", () => {
     expect(views).toContain("padding-bottom: var(--studio-composer-space);");
   });
 
+  it("选着工位说话时只露一行字，名单末尾按输入栏多出的高度留空、不挤动名单", () => {
+    const css = lines(room);
+    const focused = '.composer[data-studio="editing"][data-floor-focus]';
+    expect(rule(css, `${focused} .voice-strip-text.partial`)).toContain("white-space: nowrap;");
+    const clearance = rule(css, ".office-clearance");
+    expect(clearance).toContain("position: absolute;");
+    expect(clearance).toContain("top: 100%;");
+    expect(css).toMatch(
+      /:has\(~ \.composer\[data-floor-focus\]\)\s+\.agent-room\[data-directory="true"\]\s+\.office-clearance \{\s+height: max\(0px, calc\(var\(--studio-composer-height, 0px\) - var\(--studio-composer-space\)\)\);/,
+    );
+  });
+
   it("工作室保留结果行原位，向上避开长稿，并给右侧房间对话留出整列", () => {
     const css = lines(room);
     const result = rule(css, ".chat-panel[data-studio] .office-replay");
