@@ -297,8 +297,8 @@ export const serverTexts = {
     en: "This worktree wasn't found. It may have been removed, or Hive may have registered it. Refresh the list. {path}",
   },
   "error.worktree.manualContextChanged": {
-    zh: "无法核对原房间、工作区或仓库，已停用手工目录操作。请刷新整个页面，核对工作区后从顶栏分支菜单重新打开「管理任务目录」。",
-    en: "The original room, workspace or repository could not be verified. Manual worktree actions are disabled. Reload the page, check the workspace and reopen Manage task directories from the branch menu in the header.",
+    zh: "无法核对原房间、工作区或仓库，已停用手工目录操作。请刷新整个页面，核对工作区后从顶栏分支菜单重新打开「管理任务目录」。如果关联工作树仍提示无法核对，请在使用仓库主目录的房间里打开。",
+    en: "The original room, workspace or repository could not be verified. Manual worktree actions are disabled. Reload the page, check the workspace and reopen Manage task directories from the branch menu in the header. If verification still fails in a linked worktree, open the panel in a room that uses the main checkout.",
   },
   "error.worktree.onProtectedBranch": {
     zh: "这个目录停在主分支 {branch}（或主分支的别名）上，不会清理。要清理，先在目录里切回任务分支。",

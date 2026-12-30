@@ -48,6 +48,7 @@ import {
   type Directories,
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
+import { manualPanelConfig, manualPathMatches } from "./worktree-manual-config.js";
 import { MergeHistory, type MergeCheck } from "./worktree-merge.js";
 import { aliased, removalBranchState } from "./worktree-refs.js";
 import {
@@ -248,38 +249,6 @@ function manualPanelRoot(workspace: string) {
   }
 }
 
-/** Git 会把 core.worktree 的软链解析掉。保留原路径，等查完主目录再核对一次。 */
-async function manualPanelConfig({ repo, commonDir }: Repository) {
-  // 只在本次查询前后比对。其他配置变化不让已打开的面板永久失效。
-  const stamps = () =>
-    ["config", "config.worktree"].map((name) => {
-      const stat = userFs.statSync(path.join(commonDir, name), {
-        bigint: true,
-        throwIfNoEntry: false,
-      });
-      return stat && [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size];
-    });
-  const before = stamps();
-  // Git 确定主工作区时不展开 include。实际目录始终以 rev-parse 的结果为准。
-  const result = await worktreeGit(repo, [
-    "config",
-    "--null",
-    "--no-includes",
-    "--path",
-    "--get",
-    "core.worktree",
-  ]);
-  let configured: string | undefined;
-  if (result.code === 0) {
-    const [value, end] = result.stdout.split("\0");
-    if (!value || end !== "") throw manualContextChanged();
-    configured = path.resolve(commonDir, value);
-  } else if (result.code !== 1) throw manualContextChanged();
-  return (main: string) =>
-    (!configured || userFs.realpathSync.native(configured) === main) &&
-    isDeepStrictEqual(before, stamps());
-}
-
 async function manualPanelLocation(cwd: string, commonDir: string) {
   const lines = (
     await git(cwd, [
@@ -307,7 +276,7 @@ async function manualPanelLocation(cwd: string, commonDir: string) {
 /** worktree list 首项可能是独立的 Git 目录，也不反映 core.worktree。主工作区只认 Git 实际解析的根目录。 */
 async function manualPanelCheckout(repository: Repository, workspace: string, root: string) {
   const { repo, commonDir } = repository;
-  const sameConfig = await manualPanelConfig(repository);
+  const sameConfig = await manualPanelConfig(repository, root, worktreeGit);
   const checkout = await manualPanelLocation(workspace, commonDir);
   const linked = checkout.gitDir !== commonDir;
   // 关联工作树只知道自己的根。若独立 Git 目录无法反查主工作区，拒绝把元数据目录当成主目录。
@@ -315,9 +284,9 @@ async function manualPanelCheckout(repository: Repository, workspace: string, ro
   if (
     primary.gitDir !== commonDir ||
     containsWorkspace(commonDir, primary.top.real) ||
-    (linked ? checkout.top.real !== root : root !== repo && repo !== commonDir) ||
+    (linked && checkout.top.real !== root) ||
     manualPanelRoot(workspace) !== root ||
-    !sameConfig(primary.top.real)
+    !sameConfig(checkout.gitDir, primary.top.real)
   )
     throw manualContextChanged();
   const origin = linked
@@ -328,6 +297,15 @@ async function manualPanelCheckout(repository: Repository, workspace: string, ro
   const binding = userFs.lstatSync(path.join(main.real, ".git"), { throwIfNoEntry: false })
     ? manualRepository({ ...repository, repo: main.real })
     : undefined;
+  // .git、gitdir 和 commondir 也可以包含 link/..，按原文核对查询后仍然生效的指向。
+  if (
+    !manualPathMatches(root, origin.link?.target, checkout.gitDir) ||
+    !manualPathMatches(main.real, binding?.link?.target, commonDir) ||
+    ("back" in origin &&
+      (!manualPathMatches(checkout.gitDir, origin.back.target, path.join(root, ".git")) ||
+        !manualPathMatches(checkout.gitDir, origin.common.target, commonDir)))
+  )
+    throw manualContextChanged();
   return { origin, main, binding };
 }
 

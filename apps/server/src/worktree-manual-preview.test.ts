@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ManualWorktreeContext } from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
 import { slowOps } from "./slow-ops.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
@@ -40,6 +42,8 @@ describe("manual worktree panel identity", () => {
     repo = path.join(root, "A");
     directory = path.join(root, "work");
     await git(root, "init", "-qb", "main", repo);
+    writeFileSync(path.join(repo, "seed"), "test");
+    await git(repo, "add", "seed");
     await git(
       repo,
       "-c",
@@ -48,7 +52,6 @@ describe("manual worktree panel identity", () => {
       "user.email=test@example.invalid",
       "commit",
       "--no-gpg-sign",
-      "--allow-empty",
       "-qm",
       "start",
     );
@@ -86,9 +89,9 @@ describe("manual worktree panel identity", () => {
     db.updateRoom(roomId, { workspace });
   }
 
-  async function separateGitDir() {
+  async function separateGitDir(metadata = path.join(root, "meta.git")) {
     const split = path.join(root, "split");
-    const metadata = path.join(root, "meta.git");
+    mkdirSync(path.dirname(metadata), { recursive: true });
     await git(root, "clone", "-q", "--no-local", "--separate-git-dir", metadata, repo, split);
     await git(split, "remote", "remove", "origin");
     repo = split;
@@ -97,6 +100,219 @@ describe("manual worktree panel identity", () => {
     db.updateRoom(roomId, { workspace: repo });
     return metadata;
   }
+
+  const operations = ["poll", "refresh", "preview"] as const;
+  type Operation = (typeof operations)[number];
+  function request(operation: Operation, context: ManualWorktreeContext) {
+    return operation === "preview"
+      ? manager.manualRoomPreview(room(), directory, context)
+      : manager.manualList(room(), {
+          ...context,
+          ...(operation === "poll" ? { checkOnly: true } : { fresh: true }),
+        });
+  }
+
+  /** 在最后一次核对房间时，等指定入口的位置已读出，再模拟一次配置变化。 */
+  function afterLocation(operation: Operation, cwd: string, change: () => void) {
+    const last = operation === "poll" ? 1 : 2;
+    let checks = 0;
+    let locating = false;
+    const inject = vi.fn(change);
+    const spy = vi.spyOn(slowOps, "record").mockImplementation((event) => {
+      if (event.name === "git symbolic-ref") checks++;
+      if (checks === last && event.name === "git config") locating = true;
+      if (locating && event.name === "git rev-parse" && event.repo === cwd) {
+        spy.mockRestore();
+        inject();
+      }
+      return false;
+    });
+    return inject;
+  }
+
+  describe.each(operations)("final checkout check on %s", (operation) => {
+    it.each(["room", "primary", "room link", "primary link"])(
+      "rejects a private config change after reading the %s location",
+      async (when) => {
+        await linkedRoom();
+        const sibling = path.dirname(room().workspace);
+        const link = path.join(root, "current");
+        const other = path.join(root, "B");
+        mkdirSync(other);
+        await git(repo, "config", "extensions.worktreeConfig", "true");
+        const moveLink = when.endsWith("link");
+        if (moveLink) {
+          symlinkSync(sibling, link, "junction");
+          await git(sibling, "config", "--worktree", "core.worktree", link);
+        }
+        const { context } = await manager.manualList(room(), room());
+        const inject = afterLocation(
+          operation,
+          when.startsWith("room") ? room().workspace : repo,
+          () => {
+            if (moveLink) {
+              renameSync(link, path.join(root, "saved-link"));
+              symlinkSync(other, link, "junction");
+            } else {
+              execFileSync("git", ["-C", sibling, "config", "--worktree", "core.worktree", other]);
+            }
+          },
+        );
+        await expect(request(operation, context)).rejects.toMatchObject(changed);
+        expect(inject).toHaveBeenCalledOnce();
+        expect(realpathSync.native(await git(sibling, "rev-parse", "--show-toplevel"))).toBe(other);
+        expect(existsSync(directory)).toBe(true);
+      },
+    );
+
+    it.each(["relative", "absolute"])(
+      "follows the link before .. for %s primary paths, including after reopening",
+      async (kind) => {
+        const current = path.join(repo, "dest");
+        const other = path.join(root, "C");
+        const link = path.join(repo, "link");
+        for (const folder of [repo, other]) {
+          mkdirSync(path.join(folder, "sub"), { recursive: true });
+          mkdirSync(path.join(folder, "dest"));
+        }
+        symlinkSync(path.join(repo, "sub"), link, "junction");
+        const value = kind === "relative" ? "../link/../dest" : link + "/../dest";
+        await git(repo, "config", "core.worktree", value);
+        const { context } = await manager.manualList(room(), room());
+        expect(context.repo).toBe(current);
+        const inject = afterLocation(operation, repo, () => {
+          renameSync(link, path.join(root, "saved-link"));
+          symlinkSync(path.join(other, "sub"), link, "junction");
+        });
+        await expect(request(operation, context)).rejects.toMatchObject(changed);
+        expect(inject).toHaveBeenCalledOnce();
+        const actual = realpathSync.native(await git(repo, "rev-parse", "--show-toplevel"));
+        expect(actual).toBe(path.join(other, "dest"));
+        const next = await manager.manualList(room(), room());
+        expect(next.context.repo).toBe(actual);
+        expect(
+          (await manager.manualRoomPreview(room(), directory, next.context)).context.repo,
+        ).toBe(actual);
+      },
+    );
+  });
+
+  it.each(["implicit", "explicit"])(
+    "uses the %s primary checkout with separate meta/.git storage",
+    async (kind) => {
+      await separateGitDir(path.join(root, "meta", ".git"));
+      if (kind === "explicit") await git(repo, "config", "core.worktree", repo);
+      const { context } = await manager.manualList(room(), room());
+      expect(context.repo).toBe(repo);
+      expect((await manager.manualRoomPreview(room(), directory, context)).context).toEqual(
+        context,
+      );
+    },
+  );
+
+  it.each(["missing", "copy", "hardlink"])(
+    "does not infer a primary from meta/.git with a %s file",
+    async (kind) => {
+      const meta = path.join(root, "meta");
+      await separateGitDir(path.join(meta, ".git"));
+      await linkedRoom();
+      if (kind === "copy") writeFileSync(path.join(meta, "seed"), "test");
+      if (kind === "hardlink") linkSync(path.join(repo, "seed"), path.join(meta, "seed"));
+      await expect(manager.manualList(room(), room())).rejects.toMatchObject(changed);
+      await git(repo, "config", "core.worktree", repo);
+      const { context } = await manager.manualList(room(), room());
+      expect(context.repo).toBe(repo);
+      expect((await manager.manualRoomPreview(room(), directory, context)).context.repo).toBe(repo);
+      replace(repo);
+      for (const op of operations)
+        await expect(request(op, context)).rejects.toMatchObject(changed);
+    },
+  );
+
+  it("requires a confirmed main directory if a linked checkout has no index evidence", async () => {
+    await linkedRoom();
+    const { context } = await manager.manualList(room(), room());
+    renameSync(path.join(repo, "seed"), path.join(root, "saved-seed"));
+    await expect(request("poll", context)).rejects.toMatchObject(changed);
+    await expect(manager.manualList(room(), room())).rejects.toMatchObject(changed);
+    db.updateRoom(roomId, { workspace: repo });
+    const direct = await manager.manualList(room(), room());
+    expect(direct.context.repo).toBe(repo);
+    expect((await manager.manualRoomPreview(room(), directory, direct.context)).context.repo).toBe(
+      repo,
+    );
+  });
+
+  it("recognizes an ordinary primary checkout with only nested tracked files", async () => {
+    mkdirSync(path.join(repo, "src"));
+    await git(repo, "mv", "seed", "src/seed");
+    await git(repo, "add", "src/seed");
+    await linkedRoom();
+    const { context } = await manager.manualList(room(), room());
+    expect(context.repo).toBe(repo);
+    expect((await manager.manualRoomPreview(room(), directory, context)).context).toEqual(context);
+  });
+
+  it("does not accept a directory link to the real checkout as index evidence", async () => {
+    const meta = path.join(root, "meta");
+    await separateGitDir(path.join(meta, ".git"));
+    mkdirSync(path.join(repo, "src"));
+    await git(repo, "mv", "seed", "src/seed");
+    await git(repo, "add", "src/seed");
+    symlinkSync(path.join(repo, "src"), path.join(meta, "src"), "junction");
+    await linkedRoom();
+    await expect(manager.manualList(room(), room())).rejects.toMatchObject(changed);
+  });
+
+  it("rejects a separate gitfile redirected through link/.. after the last location query", async () => {
+    const meta = path.join(root, "meta");
+    const other = path.join(root, "B");
+    const link = path.join(root, "link");
+    await separateGitDir(path.join(meta, ".git"));
+    mkdirSync(path.join(root, "sub"));
+    mkdirSync(path.join(other, "sub"), { recursive: true });
+    await git(other, "init", "-qb", "main", "meta");
+    symlinkSync(path.join(root, "sub"), link, "junction");
+    writeFileSync(path.join(repo, ".git"), "gitdir: ../link/../meta/.git\n");
+    const { context } = await manager.manualList(room(), room());
+    const inject = afterLocation("preview", repo, () => {
+      renameSync(link, path.join(root, "saved-link"));
+      symlinkSync(path.join(other, "sub"), link, "junction");
+    });
+    await expect(request("preview", context)).rejects.toMatchObject(changed);
+    expect(inject).toHaveBeenCalledOnce();
+    expect(realpathSync.native(await git(repo, "rev-parse", "--absolute-git-dir"))).toBe(
+      path.join(other, "meta", ".git"),
+    );
+  });
+
+  it("resolves relative private paths from the worktree gitdir without folding link/..", async () => {
+    await linkedRoom();
+    const sibling = path.dirname(room().workspace);
+    const gitDir = await git(sibling, "rev-parse", "--absolute-git-dir");
+    const link = path.join(root, "link");
+    const other = path.join(root, "other");
+    mkdirSync(path.join(other, "sibling"), { recursive: true });
+    symlinkSync(sibling, link, "junction");
+    await git(repo, "config", "extensions.worktreeConfig", "true");
+    await git(
+      sibling,
+      "config",
+      "--worktree",
+      "core.worktree",
+      path.relative(gitDir, link) + "/../sibling",
+    );
+    const { context } = await manager.manualList(room(), room());
+    const inject = afterLocation("preview", repo, () => {
+      renameSync(link, path.join(root, "saved-link"));
+      symlinkSync(path.join(other, "sibling"), link, "junction");
+    });
+    await expect(request("preview", context)).rejects.toMatchObject(changed);
+    expect(inject).toHaveBeenCalledOnce();
+    expect(realpathSync.native(await git(sibling, "rev-parse", "--show-toplevel"))).toBe(
+      path.join(other, "sibling"),
+    );
+  });
 
   it("identifies the primary checkout for a room inside a linked checkout", async () => {
     await linkedRoom();
