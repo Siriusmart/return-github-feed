@@ -4180,6 +4180,7 @@ describe("managed worktrees", () => {
       const { w, discard } = await partlyMerged("reftable");
       const result = await discard();
       expect(result).toMatchObject({ removed: true, branchDeleted: true });
+      expect(result.branchErrorText).toBeUndefined();
       expect(result.branchError).toBeUndefined();
       expect(await git(repo, "branch", "--list", w.branch)).toBe("");
     });

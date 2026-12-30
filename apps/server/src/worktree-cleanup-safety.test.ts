@@ -31,6 +31,7 @@ import {
 } from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
 import { userFs, userFsPromises } from "./user-fs.js";
+import * as mergeHistory from "./worktree-merge.js";
 import { WorktreeManager, missingKey, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -2301,10 +2302,18 @@ describe("what cleaning up worktrees must never delete", () => {
           await merge();
           const other = await manualWorktree("other", "-b", "other");
           await git(other, "reset", "--quiet", "--hard", record.branch);
+          database.updateRoom("general", { workspace: repo });
           const preview =
             kind === "managed"
               ? await manager.discardPreview(repo, record.path)
-              : await manager.manualPreview(repo, other);
+              : await manager.manualPreview(
+                  {
+                    roomId: "general",
+                    roomCreatedAt: database.getRoom("general")!.createdAt,
+                    workspace: repo,
+                  },
+                  other,
+                );
           expect(preview.commits.map(({ hash }) => hash)).toEqual(own.reverse());
           expect(preview.unmatched).toBeUndefined();
           const schema =
@@ -2637,6 +2646,9 @@ describe("what cleaning up worktrees must never delete", () => {
               "refs sibling",
               "logs sibling",
               "direct",
+              "entry",
+              "both",
+              ...(kind === "agent" || kind === "discard" ? ["retry"] : []),
               ...(kind === "manual" ? ["refs upper", "logs upper", "logs packed"] : []),
             ].map((via) => [kind, via] as const),
           ),
@@ -2661,10 +2673,32 @@ describe("what cleaning up worktrees must never delete", () => {
         const route =
           via === "ref"
             ? "refs/heads/" + branch
-            : via === "direct"
+            : via === "direct" || via === "entry"
               ? "edge"
               : parent + "/..".repeat(parent.split("/").length) + "/edge";
         symlinkSync(route, shallowFile);
+        // 主工作区入口和 shallow 路径可以同时依赖同一个分支父目录。
+        const entry = via === "entry" || via === "both" || via === "retry";
+        if (entry) {
+          const folder = path.join(repo, ".git", parent);
+          await git(repo, "config", "extensions.worktreeConfig", "true");
+          await git(
+            repo,
+            "config",
+            "--worktree",
+            "core.worktree",
+            folder + "/" + path.relative(folder, repo),
+          );
+        }
+        // 托管清理放锁重试时若仅剩入口保护，仍须把首轮查明的浅克隆原因报给房主。
+        const original = mergeHistory.shallowUsesBranch;
+        const check =
+          via === "retry"
+            ? vi
+                .spyOn(mergeHistory, "shallowUsesBranch")
+                .mockImplementationOnce(original)
+                .mockReturnValue(false)
+            : undefined;
         const before = await git(repo, "rev-list", "--count", "HEAD");
         const edge = readFileSync(shallowFile, "utf8");
         const result = await removeBy(kind, directory, tip);
@@ -2672,6 +2706,8 @@ describe("what cleaning up worktrees must never delete", () => {
         expect(existsSync(gitDir)).toBe(false);
         expect(await git(repo, "rev-list", "--count", "HEAD")).toBe(before);
         expect(readFileSync(shallowFile, "utf8")).toBe(edge);
+        if (entry) expect(await git(repo, "status", "--porcelain")).toBe("");
+        if (check) expect(check).toHaveBeenCalledTimes(2);
         const keep = via !== "direct" && !via.endsWith("sibling");
         expect(await branchExists(branch)).toBe(keep);
         if (keep) expect(await git(repo, "rev-parse", branch)).toBe(tip);
@@ -2680,7 +2716,18 @@ describe("what cleaning up worktrees must never delete", () => {
           expect(result).toMatchObject({
             removed: true,
             branchDeleted: !keep,
-            ...(keep ? { branchError: expect.stringContaining("浅克隆") } : {}),
+            ...(keep
+              ? {
+                  branchError: expect.stringContaining(via === "entry" ? branch : "浅克隆"),
+                  branchErrorText: {
+                    key:
+                      via === "entry"
+                        ? "error.worktree.branchRetained"
+                        : "error.worktree.branchShallowBoundary",
+                    params: { branch },
+                  },
+                }
+              : {}),
           });
       });
 
@@ -4562,7 +4609,17 @@ esac`,
       const unlink = vi.spyOn(userFs, "unlinkSync");
       await manager.scan();
       expect(existsSync(record.path)).toBe(false);
-      expect(unlink.mock.calls.map(([file]) => path.basename(String(file)))).toEqual(["other.js"]);
+      // 末次核对还会回收临时索引。工作树里只有未跟踪的构建产物由 Hive 自行删除。
+      const removed = unlink.mock.calls.map(([file]) => String(file));
+      const checkoutFiles = removed.filter(
+        (file) =>
+          !(
+            path.dirname(path.dirname(file)) === path.resolve(tmpdir()) &&
+            path.basename(path.dirname(file)).startsWith("hive-index-") &&
+            path.basename(file) === "index"
+          ),
+      );
+      expect(checkoutFiles.map((file) => path.basename(file))).toEqual(["other.js"]);
     });
 
     it("still cleans up plain build output and dependencies", async () => {

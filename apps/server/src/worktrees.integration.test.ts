@@ -1867,6 +1867,82 @@ describe("worktree MCP permissions and bindings", () => {
     }
   });
 
+  it("rechecks manual history and the SQLite group with the same room context (#5614)", async () => {
+    const { app, repo, filename, git } = await start();
+    const directory = path.join(path.dirname(repo), "manual");
+    const branch = "fix/by-hand";
+    await git(repo, ["worktree", "add", "-qb", branch, directory]);
+    await git(repo, ["commit", "--allow-empty", "-m", "main ahead"]);
+    writeFileSync(path.join(repo, ".git/info/exclude"), "dist/\n");
+    const headers = await ownerSession(app);
+    const post = (suffix: string, payload: object) =>
+      app.inject({
+        method: "POST",
+        url: "/api/local/worktrees/general/manual" + suffix,
+        headers,
+        payload,
+      });
+    const db = new HiveDatabase(filename);
+    try {
+      const cache = path.join(directory, "dist/Cache");
+      mkdirSync(path.dirname(cache));
+      for (const suffix of ["", "-wal", "-shm"])
+        writeFileSync(cache + suffix, readFileSync(filename + suffix));
+      const files = ["dist/Cache", "dist/Cache-shm", "dist/Cache-wal"];
+      const list = { roomCreatedAt: db.getRoom("general")!.createdAt, workspace: repo };
+      const { context, worktrees } = (await post("", list)).json();
+      expect(context.repo).toBe(repo);
+      expect(worktrees).toMatchObject([{ merged: true }]);
+      const review = async () => {
+        const response = await post("/preview", { path: directory, context });
+        expect(response.statusCode).toBe(200);
+        const preview = response.json();
+        expect(preview.context).toEqual(context);
+        expect(preview.leftovers.sensitive).toEqual(files);
+        return preview;
+      };
+      const old = await review();
+      const own = (await worktreeGit(directory, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+      const remove = (confirmation: string) => post("/remove", { path: directory, confirmation });
+      const reject = async (confirmation: string) => {
+        const before = [
+          path.join(directory, ".git"),
+          path.join(own, "gitdir"),
+          path.join(directory, "test.txt"),
+          ...files.map((name) => path.join(directory, name)),
+        ].map((file) => [file, readFileSync(file)] as const);
+        expect((await remove(confirmation)).statusCode).toBe(409);
+        for (const [file, data] of before) expect(readFileSync(file).equals(data)).toBe(true);
+        expect((await worktreeGit(repo, ["rev-parse", branch])).stdout.trim()).toBe(old.headCommit);
+      };
+      const boundary = path.join(repo, ".git/shallow");
+      writeFileSync(boundary, (await worktreeGit(repo, ["rev-parse", "main"])).stdout);
+      for (const fresh of [false, true])
+        expect((await post("", { ...context, fresh })).json().worktrees).toMatchObject([
+          { merged: false },
+        ]);
+      await reject(old.confirmation);
+      const shallow = await review();
+      expect(shallow).toMatchObject({ merged: false, unverified: true });
+      rmSync(boundary);
+      expect((await post("", context)).json().worktrees).toMatchObject([{ merged: true }]);
+      await reject(shallow.confirmation);
+      const full = await review();
+      writeFileSync(cache + "-wal", "change", { flag: "a" });
+      await reject(full.confirmation);
+      const current = await review();
+      expect((await remove(current.confirmation)).json()).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      expect(existsSync(directory)).toBe(false);
+      expect(existsSync(own)).toBe(false);
+      expect((await worktreeGit(repo, ["branch", "--list", branch])).stdout).toBe("");
+    } finally {
+      db.close();
+    }
+  });
+
   it.each(["archived relative", "archived absolute", "active absolute", "direct", "unrelated"])(
     "resolves broken workspace links for the manual list, preview and removal (%s)",
     async (kind) => {
