@@ -151,6 +151,12 @@
   .composer-box:not(.drag-active) {
   background: color-mix(in srgb, var(--studio-copy) 9%, transparent);
 }
+/* 收稿时底部那行按钮照常占位。重新点进输入框只往上展开，第二下不会落到挪过来的「发送」上。 */
+.chat-views.in-room:has(> .agent-room[data-dock])
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-footer {
+  display: flex;
+}
 /* 把手画在窗口边上，悬停或键盘选中才显出来。 */
 .office-dock-grip {
   position: absolute;
@@ -275,16 +281,16 @@ body.resizing-dock {
 .office-tracker {
   position: absolute;
   z-index: 1;
-  top: 10px;
+  --tracker-top: 10px;
+  top: var(--tracker-top);
   left: var(--dock-gap);
   width: var(--tracker-width, 300px);
   box-sizing: border-box;
-  --tracker-space: min(
-    100% - var(--dock-now) - 2 * var(--dock-gap) - 10px,
-    var(--tracker-floor, 100%) - 10px
+  /* 长稿顶上来时跟着变矮，放不下两行时由 agent-room.tsx 换成右上角的提醒。 */
+  max-height: calc(
+    min(100% - var(--dock-now) - 2 * var(--dock-gap), var(--tracker-floor, 100%)) -
+      var(--tracker-top)
   );
-  /* 长稿顶上来时跟着变矮，一行都放不下就整列收起，不留半行在窗口边上。 */
-  max-height: min(var(--tracker-space), max(0px, (var(--tracker-space) - 60px) * 999));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
@@ -299,11 +305,7 @@ body.resizing-dock {
   height: 14px;
 }
 .office-tools:has(> .control) ~ .office-tracker {
-  top: 48px;
-  --tracker-space: min(
-    100% - var(--dock-now) - 2 * var(--dock-gap) - 48px,
-    var(--tracker-floor, 100%) - 48px
-  );
+  --tracker-top: 48px;
 }
 .agent-room[data-zoomed] .office-tracker {
   padding: 5px;

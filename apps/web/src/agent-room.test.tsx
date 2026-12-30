@@ -1262,6 +1262,45 @@ describe("3D 房间操作与绘制", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(tracker()).toBeTruthy();
   });
+  it("长稿把对话窗口顶高，进展放不下两行时换成右上角的提醒，收稿后换回来", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    let top = 380;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.matches(".studio-chat")) return new DOMRect(14, top, 460, 680 - top);
+      if (this.matches(".office-dock")) return new DOMRect(14, 380, 460, 300);
+      return new DOMRect(0, 0, 1200, 700);
+    });
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(el: Element) {
+          if (el.matches(".studio-chat")) resize = this.notify;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const jobs = [job("Bee1"), job("Bee2", { status: "waiting_human" })];
+    const view = renderRoom(data(jobs, [], { participants: [bot("Bee1"), bot("Bee2")] }));
+    const shown = () => [
+      Boolean(view.container.querySelector(".office-tracker")),
+      Boolean(screen.queryByText("1 个待处理")),
+    ];
+    const grow = (to: number) => {
+      top = to;
+      act(() => resize());
+      return shown();
+    };
+    expect(shown()).toEqual([true, false]);
+    expect(grow(170)).toEqual([true, false]);
+    expect(grow(160)).toEqual([false, true]);
+    expect(grow(380)).toEqual([true, false]);
+  });
   it("大厅密集时也默认显示姓名，手动隐藏才隐藏，待处理列表无角色", () => {
     const view = renderRoom(workingRoom(48));
     const room = view.container.querySelector<HTMLElement>(".agent-room")!;

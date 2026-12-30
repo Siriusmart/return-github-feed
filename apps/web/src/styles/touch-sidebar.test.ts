@@ -115,6 +115,11 @@ describe("工作区最小尺寸", () => {
     );
     expect(composer).toContain("inset: auto auto var(--dock-gap) var(--dock-gap);");
     expect(composer).toContain("width: var(--dock-w);");
+    // 收稿时底部按钮照常占位，展开只往上长，「发送」不会挪到刚点过的地方。
+    const kept =
+      ".chat-views.in-room:has(> .agent-room[data-dock]) " +
+      '~ .composer[data-studio="editing"][data-floor-focus] .composer-footer';
+    expect(rule(css, kept)).toContain("display: flex;");
     // 收起后按一行草稿的高度占位，写短句时房间和提醒都不动。
     const folded = rule(css, '.agent-room[data-dock="folded"] .office-dock');
     expect(folded).toContain("height: 158px;");

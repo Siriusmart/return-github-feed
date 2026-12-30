@@ -272,8 +272,9 @@ describe("工作室房间对话", () => {
     expect(now()).toEqual(["524px", "356px"]);
     const corner = view.container.querySelector('[data-edge="corner"]')!;
     // jsdom 的指针事件不带坐标，用鼠标事件补上。
-    const pointer = (type: string, clientX: number, clientY: number) => {
-      const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+    const pointer = (type: string, clientX: number, clientY: number, buttons = 1) => {
+      const init = { bubbles: true, cancelable: true, clientX, clientY, buttons };
+      const event = new MouseEvent(type, init);
       fireEvent(corner, Object.assign(event, { pointerId: 1 }));
     };
     pointer("pointerdown", 500, 300);
@@ -297,6 +298,11 @@ describe("工作室房间对话", () => {
     pointer("pointermove", 560, 260);
     expect(now()).toEqual(["360px", "240px"]);
     expect(view.container.querySelector(".studio-chat-list")).toBeTruthy();
+    // 在浏览器外松手没收到事件，回来时没按着，不再跟着鼠标变。
+    pointer("pointerdown", 500, 300);
+    expect(dragging()).toBe(true);
+    pointer("pointermove", 560, 260, 0);
+    expect([...now(), dragging()]).toEqual(["360px", "240px", false]);
     // 拖到一半窗口变窄换成弹窗，把手已经不在，禁选也要一起清掉。
     pointer("pointerdown", 500, 300);
     expect(dragging()).toBe(true);
@@ -333,6 +339,36 @@ describe("工作室房间对话", () => {
     fireEvent.scroll(list);
     show(13);
     expect(list.scrollTop).toBe(300);
+  });
+  it("读旧消息时拖小窗口，看得见的选中行跟着留在列表里，自己滚走的不拉回来", () => {
+    size(1200, 700);
+    const messages = Array.from({ length: 30 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    let height = 480;
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    const key = chatLayout(list, {});
+    const drag = (to: number) => {
+      height = to;
+      view.rerender(<Room messages={[...messages]} />);
+      fireEvent.scroll(list);
+    };
+    drag(480);
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    key("Home");
+    for (let i = 0; i < 5; i++) key("ArrowDown");
+    const row = () => document.activeElement!.getBoundingClientRect();
+    expect([list.scrollTop, row().top, row().bottom]).toEqual([0, 400, 480]);
+    drag(200);
+    expect([row().top, row().bottom]).toEqual([120, 200]);
+    // 比列表还高时从头显示。
+    drag(60);
+    expect(row().top).toBe(0);
+    drag(480);
+    list.scrollTop = 1200;
+    fireEvent.scroll(list);
+    drag(200);
+    expect(list.scrollTop).toBe(1200);
   });
   it("窄屏正反 Tab 只停选中行，方向键和首尾键浏览，撤回最后一条移回关闭键", () => {
     size(390, 780);

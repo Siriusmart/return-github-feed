@@ -983,7 +983,7 @@ function useCamera(
   large: boolean,
   dense: boolean,
   fallback: boolean,
-  dock: { on: boolean; speech: boolean; scrolls: boolean },
+  dock: { on: boolean; scope: string; speech: boolean; scrolls: boolean },
 ) {
   const floor = useRef<HTMLDivElement>(null);
   const canvasAgent = useRef<string | undefined>(undefined);
@@ -998,6 +998,7 @@ function useCamera(
     minZoom,
   );
   const [cramped, setCramped] = useState(false);
+  const trackerFloor = useRef(0);
   const [showLabels, setLabels] = useState(true);
   const labels = fallback || showLabels;
   // 矮屏全景里的密集工位只有二十多像素高。展开姓名时用名单，避免盖住后一排屏幕。
@@ -1007,7 +1008,22 @@ function useCamera(
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  const { on: docked, speech, scrolls } = dock;
+  const { on: docked, scope, speech, scrolls } = dock;
+  // 进展列往下最多排到对话窗口。长稿会把窗口顶高，所以量窗口本身，放不下两行就换成右上角的提醒。
+  const crowd = useCallback(() => {
+    const room = floor.current?.parentElement;
+    const chat = room?.querySelector(".office-dock > .studio-chat")?.getBoundingClientRect();
+    if (!room || !chat?.height) return setCramped(false);
+    const free = Math.min(trackerFloor.current, chat.top - room.getBoundingClientRect().top);
+    setCramped(free < 168);
+  }, []);
+  useLayoutEffect(() => {
+    const chat = floor.current?.parentElement?.querySelector(".office-dock > .studio-chat");
+    if (!docked || !chat || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(crowd);
+    observer.observe(chat, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [docked, scope, crowd]);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
@@ -1049,14 +1065,18 @@ function useCamera(
         area.style.setProperty("--fit-insets", `${top} ${side} ${bottom} ${left}px`);
         const size = Math.min(view.size, (right - left) * 0.99);
         area.style.setProperty("--fit-width", size + "px");
-        // 左上角那列进展排到房间左墙为止，再往右会盖住工位。左边太窄时排在房间上方，两处都放不下两行就不显示。
+        // 左上角那列进展排到房间左墙为止，再往右会盖住工位。左边太窄时排在房间上方。
         const wall = Math.round(left + (right - left - size) / 2);
         const beside = wall >= 224;
-        const free = beside ? box.top - bounds.top : directory || scrolls ? 0 : view.top;
+        trackerFloor.current = beside
+          ? bounds.height
+          : directory || scrolls
+            ? 0
+            : Math.round(view.top);
         const room = area.parentElement?.style;
         room?.setProperty("--tracker-width", (beside ? Math.min(wall - 24, 340) : 340) + "px");
-        room?.setProperty("--tracker-floor", (beside ? bounds.height : Math.round(free)) + "px");
-        setCramped(box.height > 0 && free < 168);
+        room?.setProperty("--tracker-floor", trackerFloor.current + "px");
+        crowd();
         // 圆桌的发言条在画面下方居中。会被窗口盖住时，改从窗口右边开始排。
         const clear = box.right - bounds.left + 10;
         area.style.setProperty("--speech-stage", clear + "px");
@@ -1087,7 +1107,7 @@ function useCamera(
       observer?.disconnect();
       pointer?.removeEventListener?.("change", fit);
     };
-  }, [query, large, directory, fallback, autoFit, span, labels, docked, speech, scrolls]);
+  }, [query, large, directory, fallback, autoFit, span, labels, docked, speech, scrolls, crowd]);
   return {
     floor,
     canvasAgent,
@@ -1234,6 +1254,7 @@ export default function AgentRoom(props: RoomProps) {
     failed && !scene,
     {
       on: docked,
+      scope: chatScope,
       speech: levels.some((level) => level.meetings.some((table) => table.speech)),
       scrolls: levels.length > 1,
     },

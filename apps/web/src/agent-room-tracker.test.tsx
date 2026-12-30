@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Invocation } from "@superhive/protocol";
 import type { CompletedSeat } from "./agent-room-activity";
@@ -50,6 +50,20 @@ describe("左上角的进展列表", () => {
     expect(calls.locate).toHaveBeenCalledExactlyOnceWith(asking);
     expect(calls.read).toHaveBeenCalledExactlyOnceWith(done);
     expect(calls.inspect).toHaveBeenCalledExactlyOnceWith(busy);
+  });
+
+  it("键盘选中的那行整行滚进来，鼠标按下时不滚动", () => {
+    setup({ seats: [seat("a"), seat("b")] });
+    const row = screen.getAllByRole("button")[1]!;
+    const scroll = vi.fn();
+    row.scrollIntoView = scroll;
+    const keyboard = vi.spyOn(row, "matches").mockReturnValue(false);
+    act(() => row.focus());
+    expect(scroll).not.toHaveBeenCalled();
+    act(() => row.blur());
+    keyboard.mockReturnValue(true);
+    act(() => row.focus());
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: "nearest" });
   });
 
   it("只把这次任务里说过的话当进展，任务被撤回时不再显示原文", () => {

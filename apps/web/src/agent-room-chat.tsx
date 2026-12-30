@@ -286,6 +286,13 @@ function useChatScroll(rows: readonly ChatMessage[]) {
         el.scrollTop +=
           anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
       else el.scrollTop = 0;
+      // 窗口拖矮后，刚才还看得见的选中行可能落到下沿外面，按回车仍会打开它。带着它一起往上走。
+      const row = document.activeElement;
+      if (row && held.some(({ node, top }) => node === row && top >= 0)) {
+        const { start, end, tall } = measureRow(el, row);
+        const gap = tall ? start : end;
+        if (gap > 0) el.scrollTop += gap;
+      }
       remember();
     }
     align();

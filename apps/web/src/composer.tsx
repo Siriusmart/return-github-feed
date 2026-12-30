@@ -29,8 +29,20 @@ function useStudioComposer(studio: boolean) {
     const bar = ref.current;
     const main = bar?.parentElement;
     if (!studio || !bar || !main) return;
-    const measure = () =>
+    // 停靠时房间不随输入栏动，长稿只会向上盖住一部分。键盘选中的入口真被盖住了才收成一行，
+    // 点别处都保持原样，免得按下到松开之间按钮挪走。回到输入框再展开。
+    const uncover = () => {
+      const entry = document.activeElement;
+      const panel = main.querySelector(".office-dock > .studio-chat");
+      if (!panel || !entry?.matches(".office-floor :focus-visible")) return;
+      const [over, spot] = [panel.getBoundingClientRect(), entry.getBoundingClientRect()];
+      if (spot.left < over.right && spot.bottom + 4 > over.top)
+        bar.toggleAttribute("data-floor-focus", true);
+    };
+    const measure = () => {
       main.style.setProperty("--studio-composer-height", `${bar.offsetHeight}px`);
+      uncover();
+    };
     measure();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
     observer?.observe(bar, { box: "border-box" });
@@ -38,13 +50,8 @@ function useStudioComposer(studio: boolean) {
     // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
     const focus = ({ target }: FocusEvent) => {
       if (!(target instanceof Element) || target.closest(".office-replay")) return;
-      const docked = target.closest(".agent-room[data-dock]");
-      const behind = target.closest(
-        docked ? ".office-floor, .office-tracker, .office-tools > .control" : ".office-floor",
-      );
-      // 停靠时长稿只会盖住一部分入口，鼠标点得到的都没被盖住。按下时保持原样，收起只为键盘走到的入口。
-      if (docked && behind && !target.matches(":focus-visible")) return;
-      bar.toggleAttribute("data-floor-focus", Boolean(behind));
+      if (main.querySelector(".agent-room[data-dock]") && !bar.contains(target)) return uncover();
+      bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
     };
     main.addEventListener("focusin", focus);
     return () => {

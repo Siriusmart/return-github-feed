@@ -75,20 +75,21 @@ export function StudioTracker(props: Props) {
       .map((seat) => row(seat, "working", progress(seat), () => props.inspect(seat))),
   ];
   const shown = rows.length > 0;
-  // 键盘走进来时长稿才收起，列表随后变高。重新把选中的那行滚到看得见的地方。
+  // 键盘选中的那行要整行可见。露出一半时浏览器不一定会滚，列表也会随对话窗口变高变矮。
+  function reveal() {
+    const row = document.activeElement;
+    if (row?.matches(".office-tracker :focus-visible")) row.scrollIntoView?.({ block: "nearest" });
+  }
   useLayoutEffect(() => {
     const el = list.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      const row = document.activeElement;
-      if (el.contains(row)) row?.scrollIntoView({ block: "nearest" });
-    });
+    const observer = new ResizeObserver(reveal);
     observer.observe(el);
     return () => observer.disconnect();
   }, [shown]);
   if (!shown) return null;
   return (
-    <section ref={list} className="office-tracker" aria-label={t("房间动态")}>
+    <section ref={list} className="office-tracker" aria-label={t("房间动态")} onFocus={reveal}>
       {rows}
     </section>
   );

@@ -1151,17 +1151,35 @@ describe("RoomWorkspace", () => {
       act(() => editor.focus());
       expect(bar.hasAttribute("data-floor-focus")).toBe(false);
       expect(editor.value).toBe(draft);
-      // 停靠时鼠标点得到的工位没被长稿盖住，按下不收起，只有键盘走到才收。
+      // 停靠时只有键盘选中的工位真被长稿盖住才收。鼠标点哪都保持原样，免得按下到松开之间按钮挪走。
       const room = container.querySelector<HTMLElement>(".agent-room")!;
       room.dataset.dock = "open";
-      const keyboard = vi.spyOn(seat, "matches").mockReturnValue(false);
+      const dock = document.createElement("div");
+      dock.className = "office-dock";
+      dock.innerHTML = '<aside class="studio-chat"><button>收起</button></aside>';
+      room.append(dock);
+      const collapsed = () => bar.hasAttribute("data-floor-focus");
+      let top = 500;
+      dock.firstElementChild!.getBoundingClientRect = () => new DOMRect(14, top, 460, 700 - top);
+      seat.getBoundingClientRect = () => new DOMRect(300, 350, 120, 120);
+      const keyboard = vi.spyOn(seat, "matches").mockReturnValue(true);
       act(() => seat.focus());
-      expect(bar.hasAttribute("data-floor-focus")).toBe(false);
-      keyboard.mockReturnValue(true);
+      expect(collapsed()).toBe(false);
+      // 停在工位上时长稿又长高，刚被盖住也要让开。
+      top = 300;
+      act(() => listeners.forEach((resize) => resize()));
+      expect(collapsed()).toBe(true);
+      act(() => dock.querySelector("button")!.focus());
+      expect(collapsed()).toBe(true);
       act(() => editor.focus());
+      expect(collapsed()).toBe(false);
+      act(() => dock.querySelector("button")!.focus());
+      expect(collapsed()).toBe(false);
+      keyboard.mockReturnValue(false);
       act(() => seat.focus());
-      expect(bar.hasAttribute("data-floor-focus")).toBe(true);
+      expect(collapsed()).toBe(false);
       keyboard.mockRestore();
+      dock.remove();
       delete room.dataset.dock;
       act(() => out.current!.workspace.setRoomViewOpen(false));
       expect(bar.hasAttribute("data-floor-focus")).toBe(false);

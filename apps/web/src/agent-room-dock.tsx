@@ -170,6 +170,8 @@ export function DockGrips() {
       "pointermove",
       (next: PointerEvent) => {
         if (next.pointerId !== pointerId) return;
+        // 在浏览器外松手时可能收不到松开事件，回来后没按着就不再跟着鼠标变。
+        if (!next.buttons) return end();
         change({
           ...(edge !== "top" ? { width: now.width + next.clientX - clientX } : {}),
           ...(edge !== "right" ? { height: now.height - next.clientY + clientY } : {}),
