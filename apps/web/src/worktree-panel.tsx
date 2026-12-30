@@ -175,6 +175,8 @@ export function WorktreePanel({
       setDiscarding(undefined);
       setLeftovers(next);
       sensitive.reset();
+      // 上次选过保留、没清成的，这次默认还是保留
+      if (items.some((item) => item.worktree.keepBranch)) setKeepBranch(true);
       setSelected(items.map((item) => item.worktree.id));
       setConfirmCleanup(true);
     } catch (reason) {

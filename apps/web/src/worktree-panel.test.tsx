@@ -954,6 +954,33 @@ describe("WorktreePanel", () => {
     await screen.findByText("已清理 1 个目录，保留 0 个。");
   });
 
+  it.each([true, false])(
+    "starts with the choice made last time about keeping the branch (kept: %s)",
+    async (kept) => {
+      const client = api();
+      const item = row("merged", true);
+      if (kept) item.worktree.keepBranch = true;
+      client.worktrees.mockResolvedValue({
+        worktrees: [item],
+        autoCleanup: false,
+        cleanupBatch: null,
+      });
+      render(<WorktreePanel roomId="general" api={client} onClose={vi.fn()} />);
+      fireEvent.click(await screen.findByLabelText("选择目录 feat/merged"));
+      fireEvent.click(screen.getByText("清理选中（1）"));
+      const keep = await screen.findByLabelText<HTMLInputElement>("保留分支");
+      expect(keep.checked).toBe(kept);
+      if (kept) fireEvent.click(keep);
+      fireEvent.click(screen.getByText("确认清理"));
+      await waitFor(() =>
+        expect(client.cleanupWorktrees).toHaveBeenCalledWith(
+          "general",
+          expect.objectContaining({ deleteBranch: true }),
+        ),
+      );
+    },
+  );
+
   it("requires a new selection after a legacy checkout is rebuilt at the same commit", async () => {
     const client = api();
     const legacy = { ...row("legacy", true), legacyCheckout: "1".repeat(64) };

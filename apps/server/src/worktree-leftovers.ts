@@ -15,6 +15,8 @@ const SCAN_LIMIT = 200_000;
 const STAT_CONCURRENCY = 16;
 /** 依赖和构建产物里最多看多少个条目（十几万个大约半秒）；再多就当成挡住清理，让房主看过再删 */
 const GENERATED_SCAN_LIMIT = 500_000;
+/** 看文件、删文件是同步的，一口气最多做这么久就让一让，别的请求要等它 */
+const SLICE_MS = 8;
 /** 比对依赖自带的文件时最多读多大 */
 const SAME_FILE_LIMIT = 1024 * 1024;
 
@@ -130,12 +132,44 @@ function byDatabase(names: string[]): Map<string, string[]> {
   return groups;
 }
 
+const gone = (error: NodeJS.ErrnoException) => error.code === "ENOENT";
+
+/** 不跟随软链；没有这个文件时返回 undefined */
+const lstatSync = (file: string) => userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+
+/** 数据库文件开头的记号，和它从第几个字节开始 */
+const DATABASE_MARKS = [
+  ["SQLite format 3\0", 0],
+  ["DUCK", 8],
+] as const;
+/** 数据库按页存，大小总是这个数的整数倍。别的文件碰巧也是的不多，不用个个打开看 */
+const DATABASE_PAGE = 512;
+
+/** 源码和文本。依赖里绝大多数是它们，逐个去看太慢，也没有数据库会叫这种名字 */
+const TEXT_FILE = /\.(?:[cm]?[jt]sx?|map|json|css|scss|less|html?|mdx?|svg|ya?ml|flow)$/i;
+
+/** 按内容认 SQLite、DuckDB：可以叫任何名字，正常关掉以后旁边也没有别的文件了。读不了的说不清，也算 */
+function isDatabase(file: string, known?: BigIntStats): boolean {
+  if (TEXT_FILE.test(file)) return false;
+  const info = known ?? lstatSync(file);
+  if (!info?.isFile() || !info.size || Number(info.size) % DATABASE_PAGE) return false;
+  let opened: number | undefined;
+  try {
+    opened = userFs.openSync(file, "r");
+    const head = Buffer.alloc(16);
+    userFs.readSync(opened, head, 0, head.length, 0);
+    return DATABASE_MARKS.some(([mark, at]) => head.indexOf(mark, 0, "latin1") === at);
+  } catch (error) {
+    return !gone(error as NodeJS.ErrnoException);
+  } finally {
+    if (opened !== undefined) userFs.closeSync(opened);
+  }
+}
+
 /** 一个文件现在的样子。换成同名、同大小、同修改时间的另一个文件，inode 或 ctime 也会不一样 */
 function stampOf(info: BigIntStats): string {
   return [info.mode, info.size, info.mtimeNs, info.ctimeNs, info.dev, info.ino].join("/");
 }
-
-const gone = (error: NodeJS.ErrnoException) => error.code === "ENOENT";
 
 /** 主工作区在哪。很少用得上，用到才去问 git */
 export type Main = () => Promise<string>;
@@ -170,9 +204,15 @@ async function keptInMain(checkout: string, main: Main, relative: string): Promi
 /** 依赖和构建产物里，删了找不回来的文件。同一个数据库的几个文件，有一个是就都是 */
 async function precious(checkout: string, names: string[], main: Main): Promise<string[]> {
   const found: string[] = [];
+  let until = performance.now() + SLICE_MS;
   for (const group of byDatabase(names).values())
     for (const relative of group) {
-      if (regenerable(relative)) continue;
+      if (performance.now() > until) {
+        await setImmediate(undefined);
+        until = performance.now() + SLICE_MS;
+      }
+      const file = path.join(checkout, relative);
+      if (regenerable(relative) && !isDatabase(file)) continue;
       if (inDependencies(relative) && (await keptInMain(checkout, main, relative))) continue;
       found.push(...group);
       break;
@@ -307,7 +347,10 @@ async function screenshotBlockers(checkout: string): Promise<string[]> {
       const child = `${relative}${entry.name}`;
       if (entry.isDirectory()) {
         if (!(await walk(`${child}/`))) return false;
-      } else if (!entry.isFile() || !disposableScreenshot(child)) blockers.push(child);
+        continue;
+      }
+      const file = path.join(checkout, child);
+      if (!entry.isFile() || !disposableScreenshot(child) || isDatabase(file)) blockers.push(child);
     }
     return true;
   };
@@ -430,8 +473,6 @@ export class UnexpectedFile extends Error {
 
 /** 目录删空的时候又冒出能重新生成的文件（还在打包），再删几遍 */
 const EMPTY_ATTEMPTS = 3;
-/** 一口气最多删多久就让一让：删文件是同步的，别的请求要等它 */
-const SLICE_MS = 8;
 /** 目录的 ctime 过了这么久没动，才拿它当「里面没多出东西」的依据：有的磁盘时间只记到秒 */
 const SETTLED_NS = 3_000_000_000n;
 
@@ -450,7 +491,7 @@ type Place = {
   settled?: bigint;
 };
 /** 任务目录自己。link 是它的 .git 文件当时的样子：原地换成一个独立的仓库，目录还是同一个 */
-export type Checkout = Place & { link: string | undefined };
+export type Checkout = Place & { link: string | undefined; above: readonly string[] };
 /** 核对里面的内容之前，每个目录是哪一个 */
 export type Directories = ReadonlyMap<string, string>;
 /** 依赖、构建产物和截图按名字认；其余只删房主看过、样子没变的 */
@@ -459,6 +500,7 @@ type Rule = "generated" | "screenshots" | "reviewed";
 type Work<T = void> = Generator<Promise<boolean> | undefined, T, boolean | undefined>;
 type Found = { name: string; relative: string; info: BigIntStats };
 
+const confirmedKey = (relative: string) => databaseName(foldName(relative));
 const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code;
 const identityOf = ({ dev, ino }: { dev: bigint; ino: bigint }) => `${dev}/${ino}`;
 /** macOS 上组合字符的两种写法是同一个目录：git 给的是一种，列目录看到的可能是另一种 */
@@ -482,9 +524,6 @@ function pinned(dev: bigint, ino: bigint): string | undefined {
   }
 }
 
-/** 不跟随软链；没有这个文件时返回 undefined */
-const lstatSync = (file: string) => userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-
 /** 只问在不在。每删一个文件要问十几次，路径直接拼、不取大整数，省一半时间 */
 const has = (at: string, name: string) =>
   userFs.lstatSync(`${at}/${name}`, { throwIfNoEntry: false }) !== undefined;
@@ -499,7 +538,9 @@ export function identify(checkout: string): Checkout {
   const real = userFs.realpathSync.native(checkout);
   const { dev, ino } = userFs.statSync(real, { bigint: true });
   const at = pinned(dev, ino) ?? real;
-  return { relative: "", real, dev, ino, at, link: linkOf(at) };
+  const above: string[] = [];
+  for (let up = path.dirname(real); !above.includes(up); up = path.dirname(up)) above.push(up);
+  return { relative: "", real, dev, ino, at, link: linkOf(at), above };
 }
 
 /**
@@ -562,7 +603,7 @@ function current(place: Place): BigIntStats | undefined {
   return info;
 }
 
-/** 同上，还要求整条路径上都没有软链。慢一些，进目录的时候才看；动每个文件之前是一层一层认的（见 assertOrdinary） */
+/** 同上，还要求整条路径上都没有软链。进目录的时候看；动每个文件之前是一层一层认的（见 assertOrdinary） */
 function present(place: Place): boolean {
   if (!current(place)) return false;
   try {
@@ -574,9 +615,15 @@ function present(place: Place): boolean {
   throw new UnexpectedFile(place.relative);
 }
 
-/** 任务目录还是核对过的那一个，.git 也没换过，不是就抛 UnexpectedFile */
+/**
+ * 任务目录还是核对过的那一个，.git 也没换过，不是就抛 UnexpectedFile。装着它的文件夹也可能被挪走、再用软链指回来，
+ * 所以上面每一层都得还是真的文件夹。删每个文件之前都要看，这样比 realpath 省
+ */
 export function assertInPlace(root: Checkout): void {
-  if (!present(root) || linkOf(root.at) !== root.link) throw new UnexpectedFile("");
+  for (const up of root.above)
+    if (!userFs.lstatSync(up, { throwIfNoEntry: false })?.isDirectory())
+      throw new UnexpectedFile("");
+  if (!current(root) || linkOf(root.at) !== root.link) throw new UnexpectedFile("");
 }
 
 /**
@@ -589,7 +636,7 @@ export function assertInPlace(root: Checkout): void {
 class Remover {
   /** 放在一边的：数据库的几个文件算一份 */
   private readonly aside = new Map<string, { parent: Place; base: string }>();
-  /** 房主看过的文件属于哪些数据库（普通文件就是它自己） */
+  /** 房主看过的文件属于哪些数据库（普通文件就是它自己），不分大小写 */
   private readonly confirmed: ReadonlySet<string>;
 
   constructor(
@@ -599,9 +646,7 @@ class Remover {
     private readonly reviewed: ReviewedFiles,
     private readonly main: Main,
   ) {
-    this.confirmed = new Set(
-      Array.from(reviewed.keys(), (file) => directoryKey(databaseName(file))),
-    );
+    this.confirmed = new Set(Array.from(reviewed.keys(), confirmedKey));
   }
 
   get waiting(): boolean {
@@ -700,11 +745,12 @@ class Remover {
     if (!file) return true;
     if (file.info.isDirectory()) throw new UnexpectedFile(file.relative);
     const base = databaseName(name);
-    // 能重新生成的按名字删。旁边还有同一个数据库的别的文件时不行：数据库可能刚刚才打开，所以现看，不用列目录时的。
-    // 给房主看过的也不行：它当时就是个数据库，正常关掉以后旁边那几个文件会消失，看着又像个普通文件
+    // 能重新生成的按名字删，数据库不行。旁边还有同一个数据库的别的文件时也算：可能刚刚才打开，所以现看，不用列目录
+    // 时的。给房主看过的也不行：它可能是个认不出内容的数据库，正常关掉以后旁边那几个文件会消失
     const alone = () =>
-      !this.confirmed.has(directoryKey(join(parent, base))) &&
-      databaseFiles(base).every((other) => other === name || !has(parent.at, other));
+      !this.confirmed.has(confirmedKey(file.relative)) &&
+      databaseFiles(base).every((other) => other === name || !has(parent.at, other)) &&
+      !isDatabase(path.join(parent.at, name), file.info);
     if (
       SCREENSHOT_NOISE.has(name) ||
       (((rule === "generated" && regenerable(file.relative)) ||
@@ -764,8 +810,8 @@ class Remover {
         throw new UnexpectedFile(`${place.relative}/`);
       if (BigInt(Date.now()) * 1_000_000n - ctime > SETTLED_NS) place.settled = ctime;
     }
-    if (!current(this.root) || linkOf(this.root.at) !== this.root.link)
-      throw new UnexpectedFile("");
+    // 装着任务目录的文件夹也可能被挪走、再用软链指回来，所以这里还要核对整条路径
+    assertInPlace(this.root);
   }
 
   /** 紧接着 look 调用：所在的目录刚认过 */

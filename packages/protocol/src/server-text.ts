@@ -1138,6 +1138,10 @@ export const serverTexts = {
     zh: "当前 Agent 尚未启用安全目录交接，请升级并重启本机 Agent 后再创建 worktree；不会扩大现有会话的写权限。",
     en: "This agent has not enabled safe workspace handoff. Upgrade and restart the local agent before creating a worktree; the existing session's write permissions are not expanded.",
   },
+  "error.worktree.branchKept": {
+    zh: "目录已清理。清理它时选过「保留分支」，所以分支 {branch} 还在。",
+    en: "The checkout was removed. Branch {branch} is still there because “Keep branch” was chosen for this checkout.",
+  },
   "error.worktree.branchRetained": {
     zh: "目录已清理，但分支 {branch} 没删掉，已保留：它刚有新提交、正被别的目录使用，或者 Git 正忙。",
     en: "The checkout was removed, but branch {branch} was kept: it just got new commits, is checked out elsewhere, or Git is busy.",

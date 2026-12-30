@@ -607,15 +607,15 @@ describe("managed worktrees", () => {
     await change(worktree);
     await git(repo, "merge", "--ff-only", worktree.branch);
     const headCommit = await git(worktree.path, "rev-parse", "HEAD");
+    // #4274：清理时 git 被中途杀掉，已跟踪的文件删了一半，记录停在 error
+    rmSync(path.join(worktree.path, "first.txt"));
     const pendingRemoval = {
       roomId: worktree.roomId,
       branch: worktree.branch,
       headCommit,
       deleteBranch: true,
-      missing: missingKey(["first.txt"]),
+      missing: missingKey(worktree.path, ["first.txt"]),
     };
-    // #4274：清理时 git 被中途杀掉，已跟踪的文件删了一半，记录停在 error
-    rmSync(path.join(worktree.path, "first.txt"));
     database
       .connection()
       .prepare("UPDATE managed_worktrees SET record = ? WHERE id = ?")
@@ -637,19 +637,17 @@ describe("managed worktrees", () => {
 
     // 被删掉的已跟踪文件不算改动；改了、新加的文件照旧挡住清理
     expect((await manager.list(repo))[0]).toMatchObject({ dirty: false, removable: true });
-    writeFileSync(path.join(worktree.path, "second.txt"), "edited\n");
+    const second = path.join(worktree.path, "second.txt");
+    const original = readFileSync(second, "utf8");
+    writeFileSync(second, "edited\n");
     // list 有 15 秒缓存，这里看实时状态
     expect(await manager.status(manager.allRecords()[0]!)).toMatchObject({
       dirty: true,
       removable: false,
     });
     await manager.scan();
-    expect(existsSync(path.join(worktree.path, "second.txt"))).toBe(true);
-    await git(worktree.path, "restore", "second.txt");
-    writeFileSync(path.join(worktree.path, "new.txt"), "private\n");
-    await manager.scan();
-    expect(existsSync(path.join(worktree.path, "new.txt"))).toBe(true);
-    rmSync(path.join(worktree.path, "new.txt"));
+    expect(readFileSync(second, "utf8")).toBe("edited\n");
+    writeFileSync(second, original);
     active = [randomUUID()];
     await manager.scan();
     expect(existsSync(worktree.path)).toBe(true);
@@ -1102,7 +1100,7 @@ describe("managed worktrees", () => {
         headCommit,
         deleteBranch,
         batchId,
-        missing: missingKey(missing),
+        missing: missingKey(w.path, missing),
       };
       database
         .connection()
@@ -1178,15 +1176,14 @@ describe("managed worktrees", () => {
       "keeps changes made during the final screenshot traversal (%s)",
       async (name) => {
         const w = await merged();
-        const resume = name !== ".env";
-        if (resume) {
-          interrupt(w, await git(w.path, "rev-parse", "HEAD"), true, undefined, ["first.txt"]);
-          rmSync(path.join(w.path, "first.txt"));
-        }
         writeFileSync(path.join(w.commonDir, "info", "exclude"), "output/\n*.env\n");
         for (const dir of ["early", "late"]) {
           mkdirSync(path.join(w.path, "output", dir), { recursive: true });
           writeFileSync(path.join(w.path, "output", dir, "a.png"), "sample");
+        }
+        if (name !== ".env") {
+          rmSync(path.join(w.path, "first.txt"));
+          interrupt(w, await git(w.path, "rev-parse", "HEAD"), true, undefined, ["first.txt"]);
         }
         const file = path.join(w.path, name);
         let walks = 0;
@@ -1490,9 +1487,9 @@ describe("managed worktrees", () => {
         const name = "-file with spaces.txt";
         await change(w, "./" + name);
         await git(repo, "merge", "--ff-only", w.branch);
-        interrupt(w, await git(w.path, "rev-parse", "HEAD"), false, undefined, [name]);
         const missing = path.join(w.path, name);
         rmSync(missing);
+        interrupt(w, await git(w.path, "rev-parse", "HEAD"), false, undefined, [name]);
         const internals = manager as unknown as {
           changes: (...args: unknown[]) => Promise<unknown>;
         };

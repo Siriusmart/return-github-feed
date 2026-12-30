@@ -2912,6 +2912,7 @@ async function configureApp(
               legacyCheckout: selection.legacyCheckout,
               leftovers: selection.leftovers,
               deleteBranch: input.deleteBranch,
+              byOwner: true,
             });
             results.push({ id: selection.id, ...result });
           } catch (error) {

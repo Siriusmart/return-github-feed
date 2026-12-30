@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { userFsPromises } from "./user-fs.js";
+import { userFs, userFsPromises } from "./user-fs.js";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -44,7 +44,7 @@ import {
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
 import { MergeHistory, type MergeCheck } from "./worktree-merge.js";
-import { aliasElsewhere, aliasLeft, linkedTables, removalBranchState } from "./worktree-refs.js";
+import { aliased, removalBranchState } from "./worktree-refs.js";
 import {
   dependencyPlan,
   planCommand,
@@ -764,23 +764,20 @@ async function deleteVerifiedBranch(
   targets: MergeTarget[] = [],
 ): Promise<{ branchDeleted: boolean; branchError?: string }> {
   const { repo, branch } = record;
-  const retained = (text?: string) => ({
-    branchDeleted: false,
-    branchError: text ?? zhText(serverText("error.worktree.branchRetained", { branch })),
-  });
+  const busy = zhText(serverText("error.worktree.branchRetained", { branch }));
+  const retained = (text = busy) => ({ branchDeleted: false, branchError: text });
   /** 有没有理由留着它。git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个 */
   const kept = async (commonDir: string) => {
     if (isProtected(await protectedBranches(repo, record.target), branch))
       return retained(zhText(serverText("error.worktree.branchProtected", { branch })));
     return (await branchAmbiguous(repo, branch)) ||
       (await branchInUse(repo, branch)) ||
-      (await aliasElsewhere(repo, commonDir, branch, worktreeGit))
+      (await aliased(commonDir, branch))
       ? retained()
       : undefined;
   };
   const ref = `refs/heads/${branch}`;
   let deleted = false;
-  let tables = "";
   try {
     const commonDir = await commonDirOf(repo);
     let reason = await kept(commonDir);
@@ -790,7 +787,6 @@ async function deleteVerifiedBranch(
       targets,
       async (_, commit) => {
         // 目录一删，这条分支就空出来了，刚才看的时候可能正有人切过来。锁住以后再认一遍
-        tables = await linkedTables(commonDir);
         reason = await kept(commonDir);
         return !reason && (await commit());
       },
@@ -798,11 +794,9 @@ async function deleteVerifiedBranch(
     );
     if (!deleted) return reason ?? retained();
     // 切到一条分支、给它起个别名都不用锁它，删的那一刻仍可能刚被用上。查不清楚也一样，补回同一个提交，什么都没丢
-    const needed = await Promise.all([
-      branchInUse(repo, branch),
-      aliasLeft(commonDir, branch),
-      linkedTables(commonDir).then((now) => now !== tables),
-    ]).catch(() => [true]);
+    const needed = await Promise.all([branchInUse(repo, branch), aliased(commonDir, branch)]).catch(
+      () => [true],
+    );
     if (needed.includes(true)) {
       const create = ["update-ref", "--no-deref", ref, tip, "0".repeat(tip.length)];
       const restored = await worktreeGit(repo, create);
@@ -817,7 +811,7 @@ async function deleteVerifiedBranch(
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     if (deleted) return { branchDeleted: true, branchError: reason };
-    return retained(error instanceof TargetUnavailable ? undefined : reason);
+    return retained(error instanceof TargetUnavailable ? busy : `${busy} ${reason}`);
   }
 }
 
@@ -923,11 +917,33 @@ function interruptedRemoval(record: ManagedWorktree, headCommit: string) {
     : undefined;
 }
 
-/** 缺的是哪几个文件。只用来比是不是同样的一批，名字可能有几万个，不存原文 */
-export const missingKey = (files: string[]) =>
-  createHash("sha256")
-    .update(JSON.stringify([...files].sort()))
+/**
+ * 缺了哪些已跟踪的文件，还有装着它们的文件夹现在是什么样。补回来以后又删掉的，缺的还是那几个，文件夹却动过了，
+ * 不能当成原来那次。只用来比是不是同一回事，名字可能有几万个，不存原文
+ */
+export function missingKey(directory: string, files: string[]): string {
+  const folders = new Map<string, string>();
+  const stateOf = (folder: string): string => {
+    const known = folders.get(folder);
+    if (known !== undefined) return known;
+    const info = userFs.lstatSync(path.join(directory, folder), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    // 文件夹也没了，就看还在的那一层
+    const state = info
+      ? `${folder}/${info.dev}/${info.ino}/${info.ctimeNs}`
+      : folder === "."
+        ? ""
+        : stateOf(path.dirname(folder));
+    folders.set(folder, state);
+    return state;
+  };
+  for (const file of files) stateOf(path.dirname(file));
+  return createHash("sha256")
+    .update(JSON.stringify([[...files].sort(), [...new Set(folders.values())].sort()]))
     .digest("hex");
+}
 
 /** 动手以后停下来了，但 git 还没开始删目录：最多少了几个忽略文件，目录和分支都留着，照常能用 */
 class RemovalInterrupted extends HiveError {}
@@ -3181,6 +3197,8 @@ export class WorktreeManager {
     pinned?: PinnedCheckout,
   ) {
     const root = pinned ?? identifyCheckout(directory);
+    // 暂存删除（D.）仍然挡住清理。
+    const missing = (entry: string) => entry.startsWith("1 .D N... ");
     const look = async () => {
       const [status, hidden] = await Promise.all([
         git(directory, [
@@ -3196,7 +3214,11 @@ export class WorktreeManager {
         ]),
         hiddenChanges(directory, git),
       ]);
-      return { entries: status.split("\0").filter(Boolean), hidden };
+      const entries = status.split("\0").filter(Boolean);
+      // porcelain v2 的普通条目在路径前有八个字段。保留路径中的空格、换行和前导短横线。
+      const lost = entries.filter(missing).map((entry) => entry.split(" ").slice(8).join(" "));
+      // 要在 git status 之后看：文件夹这时还没动过，刚才列的就还作数
+      return { entries, hidden, lost, key: lost.length ? missingKey(directory, lost) : undefined };
     };
     const isIgnored = (entry: string) => entry.startsWith("! ");
     const snapshot = await look();
@@ -3229,14 +3251,8 @@ export class WorktreeManager {
     };
     const changedDuringScan = beforeRemoval && !(await settled());
 
-    // 暂存删除（D.）仍然挡住清理。
-    const missing = (entry: string) => entry.startsWith("1 .D N... ");
-    // porcelain v2 的普通条目在路径前有八个字段。保留路径中的空格、换行和前导短横线。
-    const missingTracked = entries
-      .filter(missing)
-      .map((entry) => entry.split(" ").slice(8).join(" "));
-    // 缺的正好是清理停下时缺的那些，才是它删的。多一个少一个，都有别人动过
-    const leftover = missingKey(missingTracked) === leftoverDeletions;
+    // 缺的正好是清理停下时缺的那些，才是它删的。多一个少一个，或者补回来又删掉，都有别人动过
+    const leftover = snapshot.key !== undefined && snapshot.key === leftoverDeletions;
     return {
       hidden: snapshot.hidden || undefined,
       dirty:
@@ -3244,7 +3260,8 @@ export class WorktreeManager {
         changedDuringScan ||
         entries.some((entry) => !/^[#!?] /.test(entry) && !(leftover && missing(entry))),
       untracked: entries.some((entry) => entry.startsWith("? ")),
-      missingTracked,
+      missingTracked: snapshot.lost,
+      missingKey: snapshot.key,
       ignoredFiles,
       deepScan,
       matches: (branch: string, tip: string) =>
@@ -3626,6 +3643,7 @@ export class WorktreeManager {
           const previous = record.branch;
           this.assertRegistered(record);
           record.branch = branch;
+          delete record.keepBranch;
           delete record.pendingRemoval;
           this.options.database
             .connection()
@@ -3652,6 +3670,8 @@ export class WorktreeManager {
     input: {
       path: string;
       deleteBranch?: boolean;
+      /** 房主自己在面板上点的。只有这样才能把之前「保留分支」的选择改过来，Agent 没写要不要留时不算 */
+      byOwner?: boolean;
       expectedCommit?: string;
       legacyCheckout?: string | undefined;
       expected?: Pick<ManagedWorktree, "id" | "roomId" | "branch">;
@@ -3681,6 +3701,11 @@ export class WorktreeManager {
       )
         throw unsafe();
       return this.writing(record.id, async () => {
+        // 说过要留着分支就先记下：这次没清成、登记又恢复成没清理过的样子，之后的自动清理也得照办
+        if (input.deleteBranch === false && !input.resume && !record.keepBranch) {
+          record.keepBranch = true;
+          this.save(record);
+        }
         const checkout = pinCheckout(record.path);
         const status = await this.status(record, repository.target);
         if (status.operation) throw operationInProgress(record.path, status.operation);
@@ -3726,6 +3751,12 @@ export class WorktreeManager {
         const tip = await commit(record.repo, `refs/heads/${record.branch}`);
         if (status.headCommit !== tip || (input.expectedCommit && tip !== input.expectedCommit))
           throw unsafe();
+        if (input.deleteBranch && input.byOwner && record.keepBranch) {
+          if (!this.stillRegistered(record)) throw unsafe();
+          delete record.keepBranch;
+          this.save(record);
+        }
+        const deleteBranch = input.deleteBranch !== false && !record.keepBranch;
         const pending = record.checkoutMarked ? interruptedRemoval(record, tip) : undefined;
         if (
           input.resume
@@ -3825,7 +3856,7 @@ export class WorktreeManager {
               roomId: record.roomId,
               branch: record.branch,
               headCommit: tip,
-              deleteBranch: input.deleteBranch !== false,
+              deleteBranch,
               batchId: input.batchId ?? null,
               ...(input.legacyCheckout ? { legacyCheckout: input.legacyCheckout } : {}),
             },
@@ -3838,7 +3869,18 @@ export class WorktreeManager {
             ready,
             removal.started,
           ).catch(removal.stopped);
-          if (input.deleteBranch === false) return { removed: true as const, branchDeleted: false };
+          if (!deleteBranch)
+            return {
+              removed: true as const,
+              branchDeleted: false,
+              ...(input.deleteBranch === false
+                ? {}
+                : {
+                    branchError: zhText(
+                      serverText("error.worktree.branchKept", { branch: record.branch }),
+                    ),
+                  }),
+            };
           return {
             removed: true as const,
             ...(held() && this.stillRegistered(record)
@@ -3850,7 +3892,7 @@ export class WorktreeManager {
           };
         });
         // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过。
-        if (input.deleteBranch !== false && !result.branchDeleted && this.stillRegistered(record))
+        if (deleteBranch && !result.branchDeleted && this.stillRegistered(record))
           result = { removed: true, ...(await deleteVerifiedBranch(record, tip, [evidence])) };
         if (this.stillRegistered(record)) this.finishRemoval(record, false, result);
         // 提交号不在主分支上的分支删了就只能靠提交号找回；残留文件删了找不回来。两种都留个底
@@ -4104,14 +4146,13 @@ export class WorktreeManager {
             record.phase = "error";
             if (!pendingRemoval) record.discardFailed = true;
             this.save(record);
-            const missing = await this.changes(record.path, undefined, false, false).then(
-              (changes) => changes.missingTracked,
+            const left = await this.changes(record.path, undefined, false, false).catch(
               () => undefined,
             );
-            if (missing && this.stillRegistered(record)) {
-              if (!missing.length) restore();
+            if (left && this.stillRegistered(record)) {
+              if (!left.missingKey) restore();
               else if (pendingRemoval) {
-                record.pendingRemoval = { ...pendingRemoval, missing: missingKey(missing) };
+                record.pendingRemoval = { ...pendingRemoval, missing: left.missingKey };
                 this.save(record);
               }
             }
