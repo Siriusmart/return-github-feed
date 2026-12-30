@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { manualWorktreeSchema, serverText, worktreeStatusSchema } from "@superhive/protocol";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  manualWorktreeSchema,
+  renderServerText,
+  serverText,
+  worktreeStatusSchema,
+} from "@superhive/protocol";
 import type {
   ManualWorktree,
   ManualWorktreePreview,
@@ -14,7 +19,7 @@ import type {
 import { WorktreePanel } from "./worktree-panel";
 import { RoomWorktreeCleanup } from "./worktree-auto-cleanup";
 import { DiscardReview, LeftoverReview } from "./worktree-review";
-import { setLocalePreference } from "./i18n";
+import { getLocalePreference, setLocalePreference, t } from "./i18n";
 
 afterEach(cleanup);
 const row = (id: string, removable: boolean): WorktreeStatus => ({
@@ -1646,5 +1651,203 @@ describe("WorktreePanel", () => {
     expect(client.worktrees).toHaveBeenCalledWith("general");
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await waitFor(() => expect(client.worktrees).toHaveBeenCalledWith("general", { fresh: true }));
+  });
+});
+
+describe.each(["zh-CN", "en"] as const)("managed worktree results in %s", (locale) => {
+  const previous = getLocalePreference();
+  beforeEach(() => setLocalePreference(locale));
+  afterEach(() => setLocalePreference(previous));
+
+  const english = locale === "en";
+  const branch = "feat/topic";
+  const removed = english
+    ? "Deleted task directory /repo-wt/topic."
+    : "已删除任务目录 /repo-wt/topic。";
+  const discarded = english
+    ? "Discarded and deleted feat/topic, dropping 2 commits."
+    : "已丢弃并删除 feat/topic，丢掉 2 个提交。";
+  const cleaned = english ? "Cleaned up 1 checkout; retained 0." : "已清理 1 个目录，保留 0 个。";
+  const unconfirmed = english
+    ? "Could not confirm whether branch feat/topic was deleted."
+    : "无法确认分支 feat/topic 是否已删除。";
+  const noDetail = english
+    ? "The server issued a branch warning without details."
+    : "服务器发出了分支警告，但未提供详情。";
+  const original = "分支操作异常\n  Git: E_BUSY_5686  ";
+  const protectedBranch = serverText("error.worktree.branchProtected", { branch });
+  const retained = serverText("error.worktree.branchRetained", { branch });
+  const timeout = serverText("error.worktree.lookupTimeout", { seconds: 30 });
+  const future = { key: "future.worktree.reason" };
+  const nested = serverText("error.worktree.operation", {
+    reason: serverText("error.worktree.repository", { reason: future }),
+  });
+  const empty = { autoCleanup: false, cleanupBatch: null, worktrees: [] };
+  const unmerged = { ...row("topic", false), dirty: false, merged: false, discardable: true };
+
+  async function confirmDiscard() {
+    fireEvent.click(await screen.findByText(t("丢弃并删除")));
+    fireEvent.click(await screen.findByText(t("确认丢弃并删除")));
+  }
+
+  async function confirmCleanup(count: number, keep = false) {
+    fireEvent.click(await screen.findByText(t("选择可清理项（{0}）", { 0: count })));
+    fireEvent.click(screen.getByText(t("清理选中（{0}）", { 0: count })));
+    if (keep) fireEvent.click(await screen.findByLabelText(t("保留分支")));
+    fireEvent.click(await screen.findByText(t("确认清理")));
+  }
+
+  describe.each(["discard", "cleanup"] as const)("%s", (action) => {
+    const discard = action === "discard";
+    it.each([
+      ["no reason", { branchDeleted: false }, unconfirmed],
+      ["no branch status", {}, unconfirmed],
+      ["blank reason", { branchDeleted: false, branchError: "  " }, unconfirmed],
+      ["legacy warning", { branchDeleted: false, branchError: original }, original],
+      [
+        "unknown reason",
+        { branchDeleted: false, branchErrorText: future, branchError: original },
+        original,
+      ],
+      [
+        "nested unknown reason",
+        { branchDeleted: false, branchErrorText: nested, branchError: original },
+        original,
+      ],
+      [
+        "structured only",
+        { branchDeleted: false, branchErrorText: protectedBranch },
+        renderServerText(protectedBranch, locale),
+      ],
+      [
+        "translated warning",
+        { branchDeleted: false, branchErrorText: retained, branchError: original },
+        renderServerText(retained, locale),
+      ],
+      ["success", { branchDeleted: true }, undefined],
+      ["success with warning", { branchDeleted: true, branchError: original }, original],
+      [
+        "success with translated warning",
+        { branchDeleted: true, branchErrorText: timeout, branchError: original },
+        renderServerText(timeout, locale),
+      ],
+      ["success with empty warning", { branchDeleted: true, branchError: "" }, noDetail],
+    ] as const)(
+      "keeps the directory and branch outcomes after refresh for %s",
+      async (_, result, warning) => {
+        const client = api();
+        const topic = discard ? unmerged : row("topic", true);
+        client.worktrees
+          .mockResolvedValueOnce({ ...empty, worktrees: [topic] })
+          .mockResolvedValue(empty);
+        const actions = {
+          ...client,
+          // 兼容旧响应，模拟缺少当前类型要求的 branchDeleted 字段。
+          discardWorktree: vi
+            .fn()
+            .mockResolvedValue({ discarded: ["a".repeat(40), "b".repeat(40)], ...result }),
+          cleanupWorktrees: async () => ({ results: [{ id: "topic", removed: true, ...result }] }),
+        };
+        render(<WorktreePanel roomId="general" api={actions} onClose={vi.fn()} />);
+        if (discard) await confirmDiscard();
+        else await confirmCleanup(1);
+        await screen.findByText(t("还没有 Hive 登记的任务目录。"));
+        const success = "branchDeleted" in result && result.branchDeleted;
+        const summary = discard ? (success ? discarded : removed) : cleaned;
+        expect(screen.getByRole("status").textContent).toBe(
+          [summary, warning].filter(Boolean).join("\n"),
+        );
+      },
+    );
+  });
+
+  it("keeps the discard result through a failed refresh and a retry", async () => {
+    const client = api();
+    client.worktrees
+      .mockResolvedValueOnce({ ...empty, worktrees: [unmerged] })
+      .mockRejectedValueOnce(new Error("E_REFRESH"))
+      .mockResolvedValue(empty);
+    const result = {
+      branchDeleted: false,
+      discarded: ["a".repeat(40)],
+      branchErrorText: nested,
+      branchError: original,
+    };
+    const actions = { ...client, discardWorktree: async () => result };
+    render(<WorktreePanel roomId="general" api={actions} onClose={vi.fn()} />);
+    await confirmDiscard();
+    await screen.findByText("E_REFRESH");
+    expect(screen.getByRole("status").textContent).toBe(`${removed}\n${original}`);
+    fireEvent.click(screen.getByRole("button", { name: t("刷新") }));
+    await screen.findByText(t("还没有 Hive 登记的任务目录。"));
+    expect(screen.getByRole("status").textContent).toBe(`${removed}\n${original}`);
+  });
+
+  it("counts directories, matches branches by id and prefers the removal error", async () => {
+    const client = api();
+    const busy = row("busy", true);
+    client.worktrees
+      .mockResolvedValueOnce({
+        ...empty,
+        worktrees: [row("done", true), busy, row("topic", true)],
+      })
+      .mockResolvedValue({ ...empty, worktrees: [busy] });
+    const results = [
+      { id: "topic", removed: true, branchDeleted: false },
+      {
+        id: "busy",
+        removed: false,
+        error: "E_BUSY",
+        branchErrorText: retained,
+        branchError: original,
+      },
+      { id: "done", removed: true, branchDeleted: true },
+    ];
+    render(
+      <WorktreePanel
+        roomId="general"
+        api={{ ...client, cleanupWorktrees: async () => ({ results }) }}
+        onClose={vi.fn()}
+      />,
+    );
+    await confirmCleanup(3);
+    const summary = english
+      ? "Cleaned up 2 checkouts; retained 1."
+      : "已清理 2 个目录，保留 1 个。";
+    expect((await screen.findByRole("status")).textContent).toBe(
+      [summary, unconfirmed, "E_BUSY"].join("\n"),
+    );
+  });
+
+  it("does not warn for an intentional keep and preserves real warnings through a failed refresh", async () => {
+    const client = api();
+    client.worktrees
+      .mockResolvedValueOnce({
+        ...empty,
+        worktrees: [row("keep", true), row("topic", true)],
+      })
+      .mockRejectedValueOnce(new Error("E_REFRESH"))
+      .mockResolvedValue(empty);
+    const results = [
+      { id: "keep", removed: true, branchDeleted: false },
+      { id: "topic", removed: true, branchDeleted: false, branchErrorText: retained },
+    ];
+    render(
+      <WorktreePanel
+        roomId="general"
+        api={{ ...client, cleanupWorktrees: async () => ({ results }) }}
+        onClose={vi.fn()}
+      />,
+    );
+    await confirmCleanup(2, true);
+    await screen.findByText("E_REFRESH");
+    const summary = english
+      ? "Cleaned up 2 checkouts; retained 0."
+      : "已清理 2 个目录，保留 0 个。";
+    const expected = [summary, renderServerText(retained, locale)].join("\n");
+    expect(screen.getByRole("status").textContent).toBe(expected);
+    fireEvent.click(screen.getByRole("button", { name: t("刷新") }));
+    await screen.findByText(t("还没有 Hive 登记的任务目录。"));
+    expect(screen.getByRole("status").textContent).toBe(expected);
   });
 });

@@ -92,6 +92,7 @@ import type {
   UpdateRuntimeProfileRequest,
   ManualWorktree,
   ManualWorktreePreview,
+  WireServerText,
   WorktreeDiscardPreview,
   WorktreeLeftoversPreview,
   WorktreeStatus,
@@ -159,6 +160,7 @@ export type LocalAgentsState = {
       removed: boolean;
       branchDeleted?: boolean;
       branchError?: string;
+      branchErrorText?: WireServerText;
       error?: string;
     }>;
   }>;
@@ -178,7 +180,12 @@ export type LocalAgentsState = {
     id: string,
     preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation" | "leftovers">,
     legacyCheckout?: string,
-  ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
+  ): Promise<{
+    branchDeleted: boolean;
+    branchError?: string;
+    branchErrorText?: WireServerText;
+    discarded: string[];
+  }>;
   /** 已合入但留有忽略文件的任务目录：会一起删掉的文件清单 */
   worktreeLeftovers(roomId: string, id: string): Promise<WorktreeLeftoversPreview>;
   /** 仓库里不是 Hive 建的工作树 */

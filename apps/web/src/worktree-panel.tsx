@@ -71,6 +71,20 @@ function dependencyLabel(state: NonNullable<WorktreeStatus["dependencies"]>["sta
 const cleanable = (item: WorktreeStatus | undefined) => Boolean(item?.removable || item?.clearable);
 
 type Remote = Awaited<ReturnType<WorktreeApi["worktrees"]>>["remote"];
+type CleanupResult = Awaited<ReturnType<WorktreeApi["cleanupWorktrees"]>>["results"][number];
+
+function branchWarning(
+  result: Pick<CleanupResult, "branchDeleted" | "branchError" | "branchErrorText">,
+  requestedBranch?: string,
+) {
+  const reason = worktreeErrorText(result.branchErrorText, result.branchError);
+  if (reason?.trim()) return reason;
+  if (requestedBranch && result.branchDeleted !== true)
+    return t("无法确认分支 {0} 是否已删除。", { 0: requestedBranch });
+  // 分支已删但恢复失败时，Git 的错误输出可能为空。
+  if (result.branchDeleted === true && (reason !== undefined || result.branchErrorText))
+    return t("服务器发出了分支警告，但未提供详情。");
+}
 
 function remoteNote(remote: NonNullable<Remote>): string {
   if (remote.failed)
@@ -210,13 +224,17 @@ export function WorktreePanel({
         deleteBranch: !keepBranch,
       });
       const removed = response.results.filter((item) => item.removed).length;
-      setResult(
-        t("已清理 {0} 个目录，保留 {1} 个。", { 0: removed, 1: response.results.length - removed }),
+      const branches = new Map(picked.map(({ worktree }) => [worktree.id, worktree.branch]));
+      const summary = t("已清理 {0} 个目录，保留 {1} 个。", {
+        0: removed,
+        1: response.results.length - removed,
+      });
+      const problems = response.results.map(
+        (item) =>
+          item.error ||
+          branchWarning(item, item.removed && !keepBranch ? branches.get(item.id) : undefined),
       );
-      const problems = response.results.flatMap((item) =>
-        item.error || item.branchError ? [item.error ?? item.branchError!] : [],
-      );
-      if (problems.length) setResult((current) => `${current}\n${problems.join("\n")}`);
+      setResult([summary, ...problems].filter(Boolean).join("\n"));
       setSelected([]);
       setConfirmCleanup(false);
       await refresh();
@@ -272,15 +290,13 @@ export function WorktreePanel({
       const response = item.legacyCheckout
         ? await api.discardWorktree(roomId, item.worktree.id, preview, item.legacyCheckout)
         : await api.discardWorktree(roomId, item.worktree.id, preview);
-      setResult(
-        [
-          t("已丢弃并删除 {0}，丢掉 {1} 个提交。", {
-            0: item.worktree.branch,
-            1: response.discarded.length,
-          }),
-          ...(response.branchError ? [response.branchError] : []),
-        ].join("\n"),
-      );
+      // 分支没删时，discarded 也会带回预览过的提交清单。
+      const { branch, path } = item.worktree;
+      const summary =
+        response.branchDeleted === true
+          ? t("已丢弃并删除 {0}，丢掉 {1} 个提交。", { 0: branch, 1: response.discarded.length })
+          : t("已删除任务目录 {0}。", { 0: path });
+      setResult([summary, branchWarning(response, branch)].filter(Boolean).join("\n"));
       setDiscarding(undefined);
       await refresh();
     } catch (reason) {
