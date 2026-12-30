@@ -6,7 +6,7 @@ Directory reservations appear in the whiteboard's collapsed **Task directories**
 
 ## Create and reuse
 
-Only a writable, server-managed local agent working on an owner's task can create or remove a worktree. Guest-origin tasks, guest agents, unconfigured agents and remote/proxied requests are rejected. The room must have a local, non-bare Git workspace.
+The worktree tools require a local, non-bare Git workspace. Only a writable, server-managed local agent can create or remove a checkout for a task started by the owner or a guest explicitly allowed to assign work to agents. A guest's task can remove only that guest's own task directories in the same room. Cleanup reminders go to the owner. Guest agents, unconfigured agents and remote or proxied requests are rejected.
 
 Call `hive_worktree_create({ slug, base?, branch? })`. The default directory is `<repository-parent>/<repository-name>-wt/<agent>-<slug>` and the default branch is `feat/<agent>-<slug>`. Creation uses the latest **local** default-branch commit: the local branch named by `origin/HEAD`, falling back to `main` or `master`. It does not fetch, pull, change the primary checkout or execute Git hooks.
 
@@ -24,7 +24,7 @@ A slug identifies one development task line, not one message. Supplements, retri
 
 Reservations are persisted before Git runs. Failed creations remain visible and are not forcibly removed. An interrupted successful creation can be reused if its repository, path and branch still match the reservation.
 
-Existing manually created directories, including the current `superhive-wt` convention, are not adopted or deleted. They can continue to be used manually. New managed directories use the actual repository directory name; no existing paths are moved.
+Creation leaves existing manual worktrees in place. Hive never adopts them or cleans them up automatically. The owner can [review them separately](#manual-worktrees) in the web panel.
 
 ## Runtime permissions
 
@@ -59,35 +59,63 @@ A rebase or bisect in progress is not a detached-HEAD case. Git detaches HEAD wh
 
 ## Inventory and cleanup
 
-`hive_worktree_list()` reports only registered worktrees, including tracked changes, untracked files, ignored files that block removal, merge evidence, active invocation IDs and whether removal is safe. Failed Git checks or changed checkout identities are not removable.
+On the server's computer, the owner can open the **⎇ branch** dropdown under the room name in the chat header and choose **Manage task directories**. The room workspace must be a Git repository. The panel opens as a resizable side drawer, can fill the window and closes with Esc. Mutations require a local owner token or an approved owner-device management grant. The shared agent join token is insufficient.
 
-Ignored files that can be regenerated do not block removal: `node_modules` at any depth (real directories or symlinks, including each pnpm workspace package's), `dist/`, `coverage/`, `.astro/` and `*.tsbuildinfo`. They are deleted together with the checkout; `git worktree remove` unlinks symlinks and never follows them into the primary checkout's dependencies. Ignored screenshots and recordings under the root `output/` directory can also be removed. Other ignored files, such as `.env` and local configuration, still block removal. `ignored: true` marks such a checkout and `ignoredFiles` lists the first 20 blocking paths (directories end with `/`); the web Task directories panel shows the same paths. A checkout whose dependencies are still being prepared is not removable. This exception never overrides other protections: a checkout whose branch was switched (see below) stays non-removable even when its only ignored files are dependencies and build output.
+`hive_worktree_list()` reports registered worktrees only. It includes tracked changes, untracked files, blocking ignored paths, merge evidence, active invocation IDs and cleanup eligibility. The panel shows this room's registrations and lists manual worktrees separately.
 
-`hive_worktree_remove({ path, deleteBranch? })` validates the exact registered directory and linked Git identity. It refuses dirty, untracked, unmerged, locked or occupied checkouts and checkouts with blocking ignored files. Callers cannot request a forced removal.
+### How Hive checks for a merge
 
-Merge evidence is evaluated against the recorded default branch's current commit:
+Hive checks the latest locally available remote-tracking branch for the recorded default branch (for example, `origin/main`) first, then the local branch (`main`). Evidence on either one counts. `mergedInto` names the matching branch. If both are available and only the local branch matches, the panel shows **Merged into the local main branch, not pushed yet** (`unpushed: true`). Cleanup never merges or pushes changes.
 
-- Ordinary merges use ancestor reachability.
-- Linear cherry-picks use Git's patch-equivalence checks; unrepresented merge commits are not accepted through this shortcut.
-- Multi-commit squashes compare the aggregate patch with first-parent target-branch patches. Search is bounded to 500 commits and Git operations have time/output limits. Uncertain or unmatched histories remain non-removable rather than being guessed safe.
+Choose **Refresh** in the panel to fetch the latest default branch from `origin`. Hive tries to update just the existing remote-tracking ref. If the fetch fails, the panel reports it and Hive uses the last available copy. A missing or symbolic remote-tracking ref is skipped, leaving only the local branch to check. The local default branch must remain readable. Background scans and agent cleanup use the refs already on this computer.
+
+If the task tip is an ancestor of the target commit, the task counts as merged. For a cherry-pick, rebase, squash or other rewritten history, Hive can use the changes and the resulting file contents to verify the merge. Conflict resolutions, later edits or limits on Git checks can leave a merge unverified. In that case ordinary cleanup is unavailable. The line comparison in the discard preview is for the owner's review only.
+
+### Which checkouts qualify
+
+Automatic cleanup, cleanup from a batch reminder and an authorized `hive_worktree_remove({ path, deleteBranch? })` require a verified merge and a marked, idle checkout with no tracked changes, untracked files or blocking ignored files. They cannot confirm file lists or discard unmerged commits. There is no force option.
+
+Hive verifies the exact path, repository, checkout identity, branch and commit again before removal. Git locks, failed checks, a branch switch, dependency preparation and unfinished Git operations block cleanup. Edits hidden from ordinary `git status` by `skip-worktree` or `assume-unchanged` count as changes. Hive also refuses removal when it detects an initialized submodule or a nested repository.
 
 Bound running, queued, cancelling, waiting-human and unresolved timed-out invocations block cleanup, as do the owning agent's own active descendants (for example the turn woken by a subtask receipt) and queued tasks for the same room/agent. Work delegated to a different agent never uses this checkout and does not occupy it. A new independent task must register its slug before writing. A completed turn alone is not proof that a branch was merged.
 
-Branch deletion defaults to `git branch -d`. Squash/cherry-pick equivalence can justify removing the checkout while Git still refuses `-d`; in that case the tool reports `removed: true`, `branchDeleted: false` and `branchError`. The branch is retained. `deleteBranch: false` also retains it. No force option is provided.
+### Reviewing ignored files
 
-The server scans registered checkouts and batches newly eligible ones by room and owner. By default, it waits a minute after startup and between scans. Notifications are persisted once per checkout/branch tip, not sent after every reply. The web **Task directories** panel shows the branch, agent, path and safety states; select eligible entries, review the paths and confirm removal. Open it from the **⎇ branch** dropdown under the room name in the chat header, then **Manage task directories** at the bottom of the dropdown. Like the dropdown, it is only available to the owner on the server's own computer and only in rooms whose workspace is a Git repository. It is a large panel like **Code** and **Files**: it opens as a resizable side drawer by default, can fill the window, and closes with Esc. It is not part of room settings, which only hold actual room settings. A changed branch tip invalidates the selection. Local owner tokens or approved owner-device management grants are required for mutations; the shared Agent join token is insufficient.
+Hive normally removes ignored dependencies (`node_modules` at any depth) and build output (`dist/`, `coverage/`, `.astro/` and `*.tsbuildinfo`) with the checkout. For a linked dependency, Hive removes only the link. Ordinary screenshots and recordings in the root `output/` are also disposable. Reports, scripts, symlinks and sensitive paths there can block cleanup. Hive scans dependencies and build output for local files. Keep valuable data outside these directories, since file detection can miss it.
 
-The room's cleanup banner and Feishu card can request cleanup of the displayed batch. IM callbacks only enqueue the request, returning promptly; the server rechecks each recorded commit and checkout and sends a separate result. Personal WeChat has no buttons: send the batch-specific `/worktree clean <batch-id>` command from the linked owner account, or use the web. Old or changed batches never authorize a newer branch tip. Blocking ignored files such as `.env` remain protected and must be handled separately; there is no force-delete.
+When `ignored: true`, `ignoredFiles` shows up to 20 blocking paths. If these are the only obstacle on a merged checkout (`clearable`), the owner can choose **Review files and clean up**, or select individual entries and choose **Clean up selected**. **Select eligible** skips entries that need file review.
+
+1. Check the paths, file counts and sizes for each directory. If the panel reports omitted entries, inspect them in the checkout. Save anything you need before confirming.
+2. For each directory with flagged files such as `.env`, keys, local databases or their logs, review the separate list and tick **I don't need these files anymore** only if all can be deleted.
+3. Check the branch choice and choose **Confirm cleanup**. A changed file list requires a fresh review. If Hive cannot verify the list because files are changing, there are too many entries or it finds a nested repository, confirmation cannot override the check.
+
+### Keeping a task branch
+
+After a verified merge, cleanup deletes the local task branch by default, including after a verified squash, cherry-pick or rebase. Those original commits may be absent from the default branch. Hive logs the tip for such deletions. To preserve the history, tick **Keep branches** for the selection before confirming, or pass `deleteBranch: false` to the agent tool. Keeping the branch does not save uncommitted files.
+
+Hive records a request to keep the branch even if that cleanup attempt fails. Later automatic, batch and agent cleanups honor it. To change the choice, refresh the panel, reopen the cleanup confirmation and clear **Keep branches**. A stale confirmation cannot override a newer request to keep the branch.
+
+Hive checks the expected tip when deleting the branch. The default branch, `main`, `master` and branches involved in symbolic references are protected. A new commit, ambiguous name or another checkout using the branch can also prevent branch deletion. The tool can return `removed: true` and `branchDeleted: false` together. Check `branchError` for an explanation if deletion was requested.
+
+### Batch reminders and automatic cleanup
+
+The server scans registered checkouts and groups eligible entries by room and owner. By default, it waits a minute after startup and between scans. With automatic cleanup off, Hive records a reminder once per checkout and branch tip. **Clean up this batch** in the room or the Feishu card requests cleanup of that batch only. The server queues the request, rechecks each commit and checkout, then sends a separate result. In personal WeChat, send `/worktree clean <batch-id>` from the linked owner account or use the web panel. Old batches cannot authorize a newer branch tip or the removal of blocking ignored files.
 
 Automatic cleanup is on by default in new rooms, including the initial `general` room of a new installation. Existing rooms keep their settings on upgrade. A missing preference in an older room still means off. Owners can change this setting below the workspace in **Room settings** or at the top of **Task directories**. Both checkboxes control the same room preference. Turning it off takes effect immediately. Turning it on requires confirmation. Neither action requires saving the room form. Automatic cleanup applies the same checks and also skips branches at their starting commit and checkouts used as room workspaces, including subdirectories and archived rooms. Disabling it stops subsequent batch items but cannot undo a Git removal already issued. Queued batches survive a server restart. Cleanup never merges or publishes changes.
 
-Before removing a merged checkout, Hive asks Git to verify the target commit in a reference transaction. If the target moved, the ref is busy or verification is unavailable, Hive skips removal. Git holds the target ref lock through the final file check and removal. Hive then aborts the transaction without updating the target. Concurrent attempts to update the target may need to retry. Repositories using the reftable backend may lock the entire ref store. If Git refuses to delete the task branch under this lock, Hive keeps it and reports that the checkout was removed but the branch remains.
+Cleaning up registered checkouts in the panel also removes them from pending batch notices. Empty batches or notices for older branch tips expire and cannot be requested again. A partially cleaned batch retains only its remaining checkouts. The web refreshes eligibility and clears expired notices without dismissing a newer batch for the same room. Temporarily occupied or dirty entries are not offered for cleanup.
+
+### Checks during removal and recovery
+
+Before removing a merged checkout, Hive asks Git to verify and lock the ref that proved the merge. If the target moved, the ref is busy or verification is unavailable, Hive skips removal. Git holds the target lock through the final checks and removal, then releases it without updating the target. Concurrent writers may need to retry. Repositories using `reftable` may lock the entire ref store. If branch deletion fails under the lock, Hive can retry after releasing it, verifying the target and deleting the task branch in the same transaction.
+
+Hive checks and removes ignored files individually, then rechecks the checkout and occupancy before asking Git to remove the directory without force. If cleanup stops, some files may already be gone. Stop builds and other writers before cleanup.
 
 When creating a worktree, Hive writes the registration ID to `superhive-id` in its private Git directory. Git removes this marker with the checkout. A new checkout at the same path cannot inherit a pending removal even if its branch and commit match.
 
 Earlier versions registered worktrees without a marker. Reusing such a worktree never adds one. Automatic cleanup, queued requests, old batch reminders and agent removal calls skip these registrations. In **Manage task directories**, the owner can check the path and branch and confirm a fresh selection. The server compares the file identities of the checkout's Git links with the selection before removal or discard. If the worktree has been rebuilt, refresh the list and check the replacement before selecting it again. A missing or incorrect marker on a worktree created with one blocks cleanup.
 
-Hive records the room, branch, commit, batch and whether to keep the branch. Resuming a deletion requires a matching record, automatic cleanup enabled and a fresh check of the registration, room workspaces (including path aliases), merge status, active tasks and files. After scanning ignored screenshots, Hive rechecks the file list and Git status before removal. If a verified interruption left tracked files missing, Hive asks Git to restore only those paths from the index without overwriting existing files. It repeats the checks and uses ordinary worktree removal. Staged deletions still block removal.
+Hive records the room, branch, commit, batch and whether to keep the branch. Automatic resumption requires a matching record, automatic cleanup enabled and a fresh check of the registration, room workspaces (including path aliases), merge status, active tasks and files. If Git was interrupted partway through removal, the missing tracked paths and their parent directories must still match the recorded state. Only then can Hive restore those paths from the index without overwriting existing files. It repeats the checks and uses ordinary worktree removal. Staged deletions still block removal.
 
 If Git already removed the checkout before a restart, Hive verifies that the path and checkout are gone and the branch is absent or unchanged. A broken or unreadable branch reference prevents this step. Hive releases the verified registration and records the batch result together, even when automatic cleanup is off. A remaining branch is left in place. A temporary worktree lock or read failure during recovery keeps the original batch pending until the check succeeds. The completion notice counts each removed checkout once.
 
@@ -95,11 +123,21 @@ If Hive can verify that a different directory now occupies the path, it leaves t
 
 The target lock protects the Git reference only. An external reset that fails to update the reference may already have changed the index. Check staged changes before retrying. Avoid writing files during removal, as external programs can still write after the final check.
 
-**Discard an unmerged task line.** A branch that was rebased or had conflicts resolved before merging no longer matches main by commit or patch, so it stays unmerged and none of the paths above can remove it. For such entries the web Task directories panel offers the local owner (or an approved owner device) **Discard and delete**, shown only when the checkout is unmerged, clean (no tracked changes, untracked or blocking ignored files), idle and not mid-dependency-install. Clicking it lists the commits that exist only on that branch (hash and subject, up to 20, plus a count of the rest); after confirmation the server rechecks everything, refuses if the branch tip differs from the one shown, removes the checkout without `--force` and deletes the branch with `git branch -D`. The server log records who discarded which task line and every dropped commit hash. Agents have no equivalent tool: dropping unmerged commits is the owner's decision.
+### Discarding an unmerged task line
+
+Only the owner can choose **Discard and delete** for an unmerged, idle checkout with no tracked changes or untracked files. Wait for dependency preparation and any Git operation to finish. Review the commits at risk, any comparison with the default branch and any ignored files. The preview can omit equivalent changes and shows up to 20 remaining commits with a count of the rest. Even a complete line match does not prove the final result was merged.
+
+Confirm only if you no longer need the commits and files. The same sensitive-file confirmation applies. Hive rechecks the checkout, commits at risk, branch tip, file list and occupancy before removing the directory and attempting to delete its branch. If the commits at risk change, review a new preview. The server logs the decision and commit IDs. Agents cannot discard unmerged work.
 
 If Git refuses to remove a checkout during discard, Hive records the failure and leaves automatic retries off for that operation. After resolving the issue, the owner can refresh the list, review the unmerged commits again and confirm a new discard request.
 
-Manual cleanup also removes those checkouts from pending batch notices. Empty batches or notices for older branch tips expire and cannot be requested again; a partially cleaned batch retains only its remaining checkouts. The web refreshes eligibility and clears expired notices without dismissing a newer batch for the same room. Temporarily occupied or dirty entries are not offered for cleanup.
+### Manual worktrees
+
+The panel lists unregistered linked worktrees from the repository under **Directories not created by Hive**. Only the owner can remove these through **Review and delete**. They are excluded from agent cleanup, batch reminders and automatic cleanup. Check **Last commit or branch switch** and verify nobody is using the directory. Hive cannot see all activity outside this server.
+
+Only eligible merged entries can be selected together. Review unmerged entries and those marked **Possibly created by another Hive** individually. Check for active tasks on the other server first. Uncommitted changes, untracked files, a Git lock, an unfinished Git operation or a room or agent workspace in the directory block deletion.
+
+Review the commits, ignored files and sensitive items for each directory. The preview states whether deletion includes the branch. Protected branches stay, and a detached checkout has no branch to delete. Other branches are normally removed with the directory. This action has no **Keep branches** option.
 
 ## Handing off for review
 
