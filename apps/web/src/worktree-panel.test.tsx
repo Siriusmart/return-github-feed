@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { manualWorktreeSchema, serverText, worktreeStatusSchema } from "@superhive/protocol";
 import type {
   ManualWorktree,
   ManualWorktreePreview,
@@ -195,6 +196,11 @@ describe("WorktreePanel", () => {
         expect(screen.getByText(/undo x/)).toBeTruthy();
         expect(screen.getByText(/add x/)).toBeTruthy();
         expect(screen.queryByText(/没能逐行核对|comparison was unavailable/)).toBeNull();
+        rerender(<DiscardReview preview={{ ...preview, noNetChanges: "origin/main" }} />);
+        expect(
+          screen.getByText(english ? /no net change.*origin\/main/i : /origin\/main.*没有净变化/),
+        ).toBeTruthy();
+        expect(screen.queryByText(/处改动在|changes? .*not found/i)).toBeNull();
         // 旧版 Server 对同一场景返回缺零行，不能据此断定这些提交曾经合入。
         rerender(
           <DiscardReview
@@ -299,6 +305,48 @@ describe("WorktreePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭任务目录面板" }));
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["zh-CN", "en"] as const)(
+    "explains the shallow boundary in both lists in %s (#5645)",
+    async (locale) => {
+      setLocalePreference(locale);
+      try {
+        const client = api();
+        const blocked = (name: string) => ({
+          error: "fallback",
+          errorText: serverText("error.worktree.shallowBoundary", { path: "/repo-wt/" + name }),
+          removable: false,
+          merged: false,
+          dirty: false,
+        });
+        const managed = row("managed", false);
+        managed.worktree.id = "04be89ac-472c-40c1-985e-1f3c00687b27";
+        client.worktrees.mockResolvedValue({
+          worktrees: [worktreeStatusSchema.parse({ ...managed, ...blocked("managed") })],
+          autoCleanup: false,
+          cleanupBatch: null,
+        });
+        client.manualWorktrees.mockResolvedValue([
+          manualWorktreeSchema.parse(manual("manual", blocked("manual"))),
+          manual("old", { removable: false, error: "old server" }),
+          manual("new", { removable: false, error: "future server", errorText: { key: "future" } }),
+        ]);
+        render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+        await screen.findByText("old server");
+        expect(screen.getByText("future server")).toBeTruthy();
+        expect(screen.queryByText("fallback")).toBeNull();
+        expect(screen.queryByText(/^(尚未合入|Not merged|工作区干净|Clean checkout)$/)).toBeNull();
+        const warnings = screen.getAllByText(locale === "en" ? /shallow history/ : /浅克隆/);
+        expect(warnings).toHaveLength(2);
+        for (const name of ["manual", "managed"])
+          expect(
+            warnings.some((element) => element.textContent?.includes("/repo-wt/" + name)),
+          ).toBe(true);
+      } finally {
+        setLocalePreference("zh-CN");
+      }
+    },
+  );
 
   it("lists the ignored files that block cleanup", async () => {
     const client = api();

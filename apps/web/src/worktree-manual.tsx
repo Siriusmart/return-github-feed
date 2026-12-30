@@ -4,6 +4,7 @@ import type { LocalAgentsState } from "./local-agents";
 import { Button } from "./button";
 import { Checkbox } from "./checkbox";
 import { t } from "./i18n";
+import { serverString } from "./server-text";
 import { formatRelativeTime } from "./whiteboard";
 import {
   CheckoutStatus,
@@ -204,7 +205,9 @@ export function ManualWorktrees({
                     </span>
                   )}
                 </div>
-                {item.error && <small role="alert">{item.error}</small>}
+                {item.error && (
+                  <small role="alert">{serverString(item.errorText, item.error)}</small>
+                )}
               </div>
             </label>
             {item.removable && api.canManage && (

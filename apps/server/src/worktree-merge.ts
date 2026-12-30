@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WorktreeStatus } from "@superhive/protocol";
@@ -357,6 +358,63 @@ function cache<T>(known: Map<string, T>, key: string, value: T) {
 /** 见 MergeHistory.missing */
 type Missing = { commits: Map<string, string[]>; unproven: boolean };
 
+const identity = ({ dev, ino }: BigIntStats) => `${dev}/${ino}`;
+const boundaryStamp = (info: BigIntStats) =>
+  `${identity(info)}/${info.ctimeNs}/${info.mtimeNs}/${info.size}`;
+
+/** 浅克隆的边界可能是软链。只看最终文件会漏掉经过工作树、再从里面跳出去的入口。
+ * 逐段展开，保留每个目录的身份和每条链接的版本。目录本身正常增删文件不让确认过期。 */
+function boundaryPath(commonDir: string, directories?: Set<string>): string | undefined {
+  const file = path.join(commonDir, "shallow");
+  const options = { bigint: true } as const;
+  try {
+    const first = userFs.lstatSync(file, { ...options, throwIfNoEntry: false });
+    if (!first) return undefined;
+    if (first.isFile()) return boundaryStamp(first);
+    if (!first.isSymbolicLink()) return "unknown";
+    let parent = commonDir;
+    const pending = ["shallow"];
+    const steps: string[] = [];
+    let links = 0;
+    while (pending.length) {
+      const part = pending.pop()!;
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        parent = path.dirname(parent);
+        continue;
+      }
+      const current = path.join(parent, part);
+      const info = userFs.lstatSync(current, options);
+      if (info.isSymbolicLink()) {
+        if (++links > 40) return "unknown";
+        const raw = userFs.readlinkSync(current);
+        if (raw.includes("\uFFFD")) return "unknown";
+        const link = path.sep === "/" ? raw : raw.replaceAll("/", path.sep);
+        const { root } = path.parse(link);
+        if (root) {
+          if (!path.isAbsolute(link)) return "unknown";
+          parent = root;
+        }
+        steps.push(boundaryStamp(info));
+        pending.push(...link.slice(root.length).split(path.sep).reverse());
+      } else if (info.isDirectory()) {
+        const id = identity(info);
+        directories?.add(id);
+        steps.push(id);
+        parent = current;
+      } else {
+        if (pending.length || !info.isFile()) return "unknown";
+        const stamp = boundaryStamp(info);
+        if (stamp !== boundaryStamp(userFs.statSync(file, options))) return "unknown";
+        return [...steps, stamp].join(":");
+      }
+    }
+  } catch {
+    // 断链、循环、读取失败时不能确定删了会不会破坏历史。仍可列出目录。
+  }
+  return "unknown";
+}
+
 /**
  * 判断一条分支的改动是不是已经在目标分支上。判成已合入的会被自动删掉，所以只认两种：
  * - 是目标分支的祖先；
@@ -381,25 +439,36 @@ export class MergeHistory {
 
   /** 浅克隆看不到更早的改动，断开处的提交也算不对。加深克隆不一定改变分支，列表还要认这份边界文件 */
   shallowBoundary({ commonDir }: Repository): string | undefined {
-    const file = path.join(commonDir, "shallow");
-    const options = { bigint: true, throwIfNoEntry: false } as const;
-    const info = userFs.lstatSync(file, options);
-    if (!info) return undefined;
-    const stamp = (entry: NonNullable<typeof info>) =>
-      `${entry.dev}/${entry.ino}/${entry.ctimeNs}/${entry.mtimeNs}/${entry.size}`;
-    if (!info.isSymbolicLink()) return stamp(info);
-    // Git 读的是链接指向的文件。它可以被单独改写，链接和公共目录的时间都不变。
-    const target = userFs.statSync(file, options);
-    return `${stamp(info)}:${target ? stamp(target) : "missing"}`;
+    return boundaryPath(commonDir);
   }
 
   /** 核对整次读取，中途截短再补全时，shallow 已经消失，但所在目录变过。
    * 跨请求只绑定边界，主分支正常前进时不会单因所在目录变过就要求重新确认。 */
   snapshot(repository: Repository) {
     const info = userFs.statSync(repository.commonDir, { bigint: true });
-    const boundary = this.shallowBoundary(repository);
-    const version = `${info.dev}/${info.ino}/${info.ctimeNs}/${info.mtimeNs}/${boundary ?? ""}`;
-    return { boundary, version };
+    const directories = new Set<string>();
+    const boundary = boundaryPath(repository.commonDir, directories);
+    // 最后一个关联工作树被移除时，Git 会顺手删空的 worktrees 目录。
+    // 若浅边界经 worktrees/.. 折返，其他登记的增减也要让列表缓存失效。
+    const registry = path.join(repository.commonDir, "worktrees");
+    const parent = directories.size
+      ? userFs.statSync(registry, { bigint: true, throwIfNoEntry: false })
+      : undefined;
+    const viaRegistry = parent && directories.has(identity(parent));
+    const listKey = viaRegistry ? `${boundary}:${boundaryStamp(parent)}` : boundary;
+    const version = `${info.dev}/${info.ino}/${info.ctimeNs}/${info.mtimeNs}/${listKey ?? ""}`;
+    const guard = (directory: string, gitDir?: string) => {
+      if (boundary === "unknown") return undefined;
+      if (!directories.size) return () => true;
+      if (!gitDir) return undefined;
+      const id = (entry: string) => identity(userFs.statSync(entry, { bigint: true }));
+      if (directories.has(id(directory)) || directories.has(id(gitDir))) return undefined;
+      if (!viaRegistry) return () => true;
+      const own = path.basename(userFs.realpathSync.native(gitDir));
+      // 不能只看预览时有几项。删除前的同批清理可能刚刚移除了别的工作树。
+      return () => userFs.readdirSync(registry).some((name) => name !== own);
+    };
+    return { boundary, listKey, version, linked: directories.size > 0, guard };
   }
 
   fullHistoryVersion(repository: Repository): string | undefined {

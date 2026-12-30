@@ -17,6 +17,7 @@ import {
 } from "./worktree-review";
 import { formatRelativeTime } from "./whiteboard";
 import { t } from "./i18n";
+import { serverString } from "./server-text";
 import { DocsLink } from "./docs-link";
 import { Button, IconButton } from "./button";
 import { Checkbox } from "./checkbox";
@@ -391,7 +392,7 @@ export function WorktreePanel({
                         {item.dirty || item.untracked ? t("有未提交文件") : t("工作区干净")}
                       </span>
                     ) : (
-                      <CheckoutStatus item={item} />
+                      !item.error && <CheckoutStatus item={item} />
                     )}
                     {item.dependencies && item.dependencies.state !== "skipped" && (
                       <Tooltip content={item.dependencies.message}>
@@ -411,7 +412,9 @@ export function WorktreePanel({
                       {t("留下的文件：{0}", { 0: item.ignoredFiles.join(t("、")) })}
                     </small>
                   )}
-                  {item.error && !item.branchSwitched && <small role="alert">{item.error}</small>}
+                  {item.error && !item.branchSwitched && (
+                    <small role="alert">{serverString(item.errorText, item.error)}</small>
+                  )}
                 </div>
               </label>
               {item.clearable && api.canManage && (

@@ -506,12 +506,32 @@ async function linkedGitDir(directory: string): Promise<string | undefined> {
   }
 }
 
+/** 最后遍历剩下的目录时，连同根目录一起记下。时间精度可能不足时还要核对目录项。 */
+export type DirectoryVersions = Map<string, { stamp: string; names?: Set<string> }>;
+
+export function assertDirectories(checkout: string, versions: DirectoryVersions): void {
+  for (const [relative, { stamp, names }] of versions) {
+    const directory = path.join(checkout, relative);
+    const info = lstatSync(directory);
+    if (!info || stampOf(info) !== stamp) throw new UnexpectedFile(relative);
+    if (names) {
+      const current = userFs.readdirSync(directory);
+      if (current.length !== names.size || current.some((name) => !names.has(name)))
+        throw new UnexpectedFile(relative);
+    }
+  }
+}
+
 /**
  * 目录里别的 Git 仓库，路径带 `/`。外层跟踪着里面的文件时，git 只逐个列出其余的忽略文件；内外都干净时什么都不列。
  * 两种都看不出那是另一个仓库，里面的提交会跟着目录一起没了，所以自己走一遍。不跟随软链；
  * ignored 里整个被忽略的目录另外有地方看，不重复走。登记过的子模块不算，git 自己就不让删，另有说明。
  */
-export async function nestedRepositories(checkout: string, ignored: string[]): Promise<string[]> {
+export async function nestedRepositories(
+  checkout: string,
+  ignored: string[],
+  versions?: DirectoryVersions,
+): Promise<string[]> {
   const bare = (entry: string) => entry.replace(/\/$/, "");
   const skipped = new Set(ignored.filter((entry) => entry.endsWith("/")).map(bare));
   const listed = new Set(ignored.map((entry) => path.posix.dirname(bare(entry))));
@@ -519,15 +539,25 @@ export async function nestedRepositories(checkout: string, ignored: string[]): P
   const pending = [""];
   while (pending.length) {
     const batch = await Promise.all(
-      pending.splice(-STAT_CONCURRENCY).map(async (relative) => ({
-        relative,
-        children: await userFsPromises
-          .readdir(path.join(checkout, relative), { withFileTypes: true })
+      pending.splice(-STAT_CONCURRENCY).map(async (relative) => {
+        const directory = path.join(checkout, relative);
+        const info = versions ? await userFsPromises.lstat(directory, { bigint: true }) : undefined;
+        if (info && !info.isDirectory()) throw new UnexpectedFile(relative);
+        const children = await userFsPromises
+          .readdir(directory, { withFileTypes: true })
           .catch((error: NodeJS.ErrnoException) => {
-            if (!gone(error)) throw error;
+            if (!gone(error) || versions) throw error;
             return [];
-          }),
-      })),
+          });
+        if (versions && info)
+          versions.set(relative, {
+            stamp: stampOf(info),
+            ...(!settled(info.ctimeNs)
+              ? { names: new Set(children.map((child) => child.name)) }
+              : {}),
+          });
+        return { relative, children };
+      }),
     );
     for (const { relative, children } of batch) {
       const names = children.map((child) => child.name);

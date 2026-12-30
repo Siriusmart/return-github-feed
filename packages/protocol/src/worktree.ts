@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { serverTextSchema } from "./server-text.js";
 
 const mergeMethodSchema = z.enum(["ancestor", "patches", "squash"]).optional();
 const confirmationSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -124,6 +125,7 @@ export const worktreeStatusSchema = z.object({
    */
   discardable: z.boolean().optional(),
   error: z.string().optional(),
+  errorText: serverTextSchema.optional(),
   headCommit: z.string().optional(),
   missing: z.boolean().optional(),
   /** 有人在任务目录里换了分支（同一个 checkout，只是不在登记的分支上）：标出来，交给房主处理 */
@@ -247,6 +249,7 @@ export const manualWorktreeSchema = z.object({
   /** 干净、空闲，房主看过清单后可以删；没合入的会列出要丢的提交 */
   removable: z.boolean(),
   error: z.string().optional(),
+  errorText: serverTextSchema.optional(),
 });
 
 export const manualWorktreePreviewSchema = worktreeDiscardPreviewSchema.extend({
