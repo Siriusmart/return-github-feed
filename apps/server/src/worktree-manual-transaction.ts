@@ -17,29 +17,46 @@ export function manualTransaction(paths: string[], required: string, privateLock
     for (const { fd } of parents.values()) if (fd !== undefined) fs.closeSync(fd);
     parents.clear();
   };
-  const pin = (directory: string) => {
-    const known = parents.get(directory);
-    if (known) return known;
-    const info = stat(directory);
-    if (!info) return undefined; // packed 引用在 prepare 时才建目录
+  const pin = (directory: string, at: string) => {
+    const info = stat(at);
+    if (!info) return false;
     if (!info.isDirectory() || !info.ino) throw new Error("Invalid lock parent");
-    const parent: { id: string; at: string; fd?: number } = { id: id(info), at: directory };
-    parents.set(directory, parent);
+    const parent: { id: string; at: string; fd?: number } = { id: id(info), at };
     if (process.platform === "linux") {
-      parent.fd = fs.openSync(directory, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      parent.fd = fs.openSync(at, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
       parent.at = `/proc/self/fd/${parent.fd}`;
     } else if (process.platform === "darwin") {
       const volume = `/.vol/${info.dev}/${info.ino}`;
       if (fs.existsSync(volume)) parent.at = volume;
     }
-    if (id(fs.statSync(parent.at, { bigint: true })) !== parent.id)
-      throw new Error("Lock parent moved");
-    return parent;
+    try {
+      if (id(fs.statSync(parent.at, { bigint: true })) !== parent.id)
+        throw new Error("Lock parent moved");
+    } catch (error) {
+      if (parent.fd !== undefined) fs.closeSync(parent.fd);
+      throw error;
+    }
+    parents.set(directory, parent);
+    return true;
+  };
+  // 打包引用可能没有松散文件的父目录。先固定最近的现存祖先，按从外到内的顺序记下缺的层级。
+  const missing = new Set<string>();
+  const reserve = (directory: string) => {
+    if (parents.has(directory) || missing.has(directory) || pin(directory, directory)) return;
+    const above = path.dirname(directory);
+    if (above === directory) throw new Error("Missing lock root");
+    reserve(above);
+    missing.add(directory);
+  };
+  const original = (directory: string) => {
+    const parent = parents.get(directory);
+    if (parent && id(fs.statSync(parent.at, { bigint: true })) === parent.id) return parent.at;
+    throw new Error("Lost lock parent");
   };
   const candidates: string[] = [];
   try {
     for (const file of new Set(paths)) {
-      pin(path.dirname(file));
+      reserve(path.dirname(file));
       if (!stat(file)) candidates.push(file);
     }
   } catch (error) {
@@ -52,14 +69,28 @@ export function manualTransaction(paths: string[], required: string, privateLock
   return {
     prepared() {
       prepared = true;
-      for (const file of candidates) {
-        const parent = pin(path.dirname(file));
-        if (!parent) continue;
-        const at = path.join(parent.at, path.basename(file));
-        const info = stat(at);
-        if (info?.isFile()) locks.push({ file, at, stamp: stamp(info) });
+      // Git 建好目录到收到 prepare 回应之间，原路径可能已经指向别的仓库。
+      // 只从已固定的目录往下找。认不清的跳过，其余能认出的锁仍要收回。
+      let known = true;
+      for (const directory of missing) {
+        try {
+          const at = path.join(original(path.dirname(directory)), path.basename(directory));
+          if (!pin(directory, at)) known = false;
+        } catch {
+          known = false;
+        }
       }
-      complete = locks.some(({ file }) => file === required);
+      for (const file of candidates) {
+        try {
+          const at = path.join(original(path.dirname(file)), path.basename(file));
+          const info = stat(at);
+          if (info?.isFile()) locks.push({ file, at, stamp: stamp(info) });
+          else if (info) known = false;
+        } catch {
+          known = false;
+        }
+      }
+      complete = known && locks.some(({ file }) => file === required);
     },
     intact(releasing = false) {
       if (!prepared) return true;
@@ -81,9 +112,7 @@ export function manualTransaction(paths: string[], required: string, privateLock
     discard() {
       for (const { file, at, stamp: expected } of locks) {
         try {
-          const directory = path.dirname(file);
-          const parent = fs.statSync(path.dirname(at), { bigint: true });
-          if (id(parent) !== parents.get(directory)?.id) continue;
+          original(path.dirname(file));
           const info = stat(at);
           if (info?.isFile() && stamp(info) === expected) fs.unlinkSync(at);
         } catch {

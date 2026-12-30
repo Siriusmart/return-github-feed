@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -18,6 +19,8 @@ import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HiveDatabase } from "./database.js";
 import { userFsPromises } from "./user-fs.js";
+import { manualRefStore } from "./worktree-manual-refs.js";
+import { manualTransaction } from "./worktree-manual-transaction.js";
 import { WorktreeManager, worktreeGit } from "./worktrees.js";
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -123,6 +126,71 @@ describe("locks held while removing a reviewed manual worktree", () => {
       [],
     );
   }
+
+  it.each(["checkout", "branch"])(
+    "anchors missing packed-ref parents before the %s transaction",
+    (phase) => {
+      const heads = path.join(root, "heads");
+      const saved = path.join(root, "original");
+      const suffix = path.join("nested", "topic", "ref.lock");
+      const pending = path.join(heads, suffix);
+      const required = phase === "checkout" ? path.join(root, "HEAD.lock") : pending;
+      mkdirSync(heads);
+      const guard = manualTransaction([required, pending], required);
+      try {
+        // 用临时文件表示 Git 在 prepare 中才创建的锁。记录完成时原目录已被移走。
+        mkdirSync(path.dirname(pending), { recursive: true });
+        writeFileSync(pending, "original");
+        if (pending !== required) writeFileSync(required, "HEAD");
+        renameSync(heads, saved);
+        mkdirSync(path.dirname(pending), { recursive: true });
+        writeFileSync(pending, "unrelated");
+        guard.prepared();
+        expect(guard.intact(true)).toBe(false);
+        guard.discard();
+        expect(readFileSync(pending, "utf8")).toBe("unrelated");
+        if (process.platform === "darwin" || process.platform === "linux")
+          expect(existsSync(path.join(saved, suffix))).toBe(false);
+      } finally {
+        guard.close();
+      }
+    },
+  );
+
+  it.each(["checkout", "branch"])("tracks intermediate symbolic refs during %s", async (phase) => {
+    const common = path.join(repo, ".git");
+    const own = await git(directory, "rev-parse", "--absolute-git-dir");
+    const middle = "refs/heads/aliases/current";
+    const last = "refs/heads/trunk";
+    await git(repo, "branch", "-m", "main", "trunk");
+    await git(repo, "symbolic-ref", middle, last);
+    await git(repo, "symbolic-ref", "refs/heads/main", middle);
+    const storage = manualRefStore(common, own, "files", ["refs/heads/main", last, ref]);
+    const guard = storage.transaction(phase === "branch" ? ref : undefined);
+    const alias = path.join(common, middle);
+    const lock = alias + ".lock";
+    try {
+      writeFileSync(phase === "branch" ? file + ".lock" : path.join(own, "HEAD.lock"), "");
+      writeFileSync(lock, "");
+      guard.prepared();
+      expect(guard.intact()).toBe(true);
+      renameSync(path.dirname(alias), path.join(root, "original"));
+      expect(guard.intact(true)).toBe(false);
+      expect(() => storage.verify()).toThrow();
+    } finally {
+      guard.close();
+    }
+  });
+
+  it("still allows cleanup with a two-hop main alias", async () => {
+    await git(repo, "branch", "-m", "main", "trunk");
+    await git(repo, "symbolic-ref", "refs/heads/aliases/current", "refs/heads/trunk");
+    await git(repo, "symbolic-ref", "refs/heads/main", "refs/heads/aliases/current");
+    const { confirmation } = await manager.manualPreview(repo, directory);
+    expect(await remove(confirmation)).toMatchObject({ removed: true, branchDeleted: true });
+    expect(await git(repo, "rev-parse", "main")).toBe(head);
+    expectUnlocked();
+  });
 
   it.each([
     "first check",
