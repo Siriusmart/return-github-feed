@@ -194,7 +194,6 @@ export function useRoomWorkspace({
   const currentRoomWorkspace = currentRoom?.workspace;
   const {
     participants,
-    setMessages,
     whiteboard,
     whiteboardEpochRef,
     loadWhiteboardHistory,
@@ -467,7 +466,7 @@ export function useRoomWorkspace({
   const currentLeadAgent = participants.find(isLeadAgent)?.username;
   const messageWindow = useMessageWindow({
     messages,
-    gap: room.gaps.get(gapKey(sessionId)),
+    gaps: room.gaps.get(gapKey(sessionId)),
     invocations,
     participants,
   });
@@ -499,7 +498,9 @@ export function useRoomWorkspace({
     timeline,
     releaseWindow: messageWindow.releaseWindow,
     loadNewer:
-      messageWindow.loadNewer ?? (messageWindow.detached ? loadNewerFromServer : undefined),
+      messageWindow.loadNewer ??
+      (messageWindow.detachedAt === undefined ? undefined : loadNewerFromServer),
+    historyThrough: room.historyThrough.get(gapKey(sessionId)),
   });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
   const closeStudioMessageRef = useRef<(() => void) | undefined>(undefined);
@@ -518,9 +519,10 @@ export function useRoomWorkspace({
     authToken,
     messages: messageWindow.loaded,
     messagesLoaded: room.messagesLoaded,
+    changes: room.changes,
     addHistory: room.addHistory,
-    detachedAt: messageWindow.detached ? room.gaps.get(gapKey(sessionId)) : undefined,
-    extendWindow: messageWindow.extendWindow,
+    detachedAt: messageWindow.detachedAt,
+    extendWindow: messageWindow.loadNewer ? undefined : messageWindow.extendWindow,
     firstSeq: session?.firstSeq ?? room.firstSeq,
     setFirstSeq: room.setFirstSeq,
     roomEpochRef: room.roomEpochRef,
@@ -719,7 +721,8 @@ export function useRoomWorkspace({
     messages: room.messages,
     gaps: room.gaps,
     messagesLoaded: room.messagesLoaded,
-    setMessages,
+    changes: room.changes,
+    mergeFetched: room.mergeFetched,
     addHistory: room.addHistory,
     firstSeq: room.firstSeq,
     meta,
@@ -1748,7 +1751,6 @@ export function RoomWorkspace({
             <SharePanel
               share={share}
               messages={roomViewOpen ? messages : messageWindow.loaded}
-              partial={messageWindow.loaded.length < messages.length}
               currentRoomName={currentRoomName}
               agentAvatarByName={agentAvatarByName}
             />

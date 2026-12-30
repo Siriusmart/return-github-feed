@@ -695,13 +695,19 @@ describe("single connection room navigation", () => {
       ["room.switch"],
       [message("general", 91), message("general", 92)],
     );
-    act(() =>
-      result.current.room.addHistory({
-        kind: "around",
-        sessionId: undefined,
-        messages: [20, 21, 22].map((seq) => message("general", seq)),
-        reachesLatest: false,
-      }),
+    act(
+      () =>
+        void result.current.room.addHistory(
+          [
+            {
+              sessionId: undefined,
+              messages: [20, 21, 22].map((seq) => message("general", seq)),
+              from: 20,
+              to: 22,
+            },
+          ],
+          result.current.room.changes.mark(),
+        ),
     );
     // 断档里的撤回通知、清理提示都不放进列表
     const recalled = (seq: number) => ({
@@ -725,7 +731,7 @@ describe("single connection room navigation", () => {
     act(() => socket.receive(snapshot("second")));
     act(() => result.current.switchRoom("general"));
     expect(seqs()).toEqual([20, 21, 22, 91, 92]);
-    expect([...result.current.room.gaps]).toEqual([["main", 22]]);
+    expect([...result.current.room.gaps]).toEqual([["main", [22]]]);
     // 离开时第 21 条被撤回；断档里还有 23 到 90 条
     const server = Array.from({ length: 95 }, (_, index) =>
       index + 1 === 21 ? recalled(21) : message("general", index + 1),
@@ -746,8 +752,158 @@ describe("single connection room navigation", () => {
     );
     expect(seqs()).toEqual([20, 21, 22, 91, 92, 93, 94, 95]);
     expect(result.current.room.messages[1]?.deletedAt).toBeTruthy();
-    expect([...result.current.room.gaps]).toEqual([["main", 22]]);
-    expect(queries).toEqual(["92/500", "19/100", "90/500"]);
+    expect([...result.current.room.gaps]).toEqual([["main", [22]]]);
+    // 每段只取自己那几条，多要一条确认后面没有漏的
+    expect(queries).toEqual(["92/500", "19/4", "90/3"]);
+  });
+
+  describe("撤回、更新、清理和取旧消息同时发生", () => {
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => message("general", from + index));
+    const recall = (seq: number) => ({
+      ...message("general", seq),
+      content: "",
+      deletedAt: "2026-11-26T01:00:00Z",
+    });
+    const setup = () => {
+      const view = start(["room.switch"], range(941, 1040));
+      const room = () => view.result.current.room;
+      const place = (rows: ChatMessage[], from: number, to: number, since: number) =>
+        act(
+          () => void room().addHistory([{ sessionId: undefined, messages: rows, from, to }], since),
+        );
+      const seqs = () => room().messages.map((item) => item.seq);
+      return { ...view, room, place, seqs };
+    };
+
+    it("撤回还没载入的旧消息：不插进列表，跳转后断档还在，翻到时是撤回后的样子", () => {
+      const { socket, room, place, seqs } = setup();
+      act(() => socket.receive({ type: "message.deleted", message: recall(13) }));
+      expect(seqs()[0]).toBe(941);
+      place(range(151, 300), 151, 300, room().changes.mark());
+      expect(room().gaps.get("main")).toEqual([300]);
+      // 先跳再撤回也一样：不成为这一段的第一条，往上翻仍从 151 接
+      act(() => socket.receive({ type: "message.deleted", message: recall(14) }));
+      expect(seqs()[0]).toBe(151);
+      // 已经载入的当场换成撤回占位
+      act(() => socket.receive({ type: "message.deleted", message: recall(203) }));
+      expect(room().messages.find((item) => item.seq === 203)?.deletedAt).toBeTruthy();
+      expect(seqs()).toHaveLength(250);
+    });
+
+    it("等旧页的时候撤回、收回提问或清理了：晚到的正文不再显示出来", () => {
+      const { socket, room, place, seqs } = setup();
+      const since = room().changes.mark();
+      const withdrawn = { reason: "已经发进群了", at: "2026-12-03T03:00:00Z" };
+      const notice = {
+        ...message("general", 160),
+        id: "notice",
+        kind: "notice",
+        content: "已删除",
+      };
+      act(() => {
+        socket.receive({ type: "message.deleted", message: recall(203) });
+        socket.receive({
+          type: "message.updated",
+          message: { ...message("general", 204), kind: "question", withdrawn },
+        });
+        // 第 155 条受保留规则保护，没有删
+        socket.receive({
+          type: "messages.pruned",
+          roomId: "general",
+          seqs: range(100, 160)
+            .map((item) => item.seq)
+            .filter((seq) => seq !== 155),
+          notice,
+          firstSeq: 155,
+        });
+      });
+      expect(seqs()[0]).toBe(941);
+      place(range(151, 300), 151, 300, since);
+      expect(seqs().slice(0, 3)).toEqual([155, 160, 161]);
+      const find = (seq: number) => room().messages.find((item) => item.seq === seq);
+      expect(find(160)?.content).toBe("已删除");
+      expect(find(203)).toMatchObject({ content: "" });
+      expect(find(203)?.deletedAt).toBeTruthy();
+      expect(find(204)?.withdrawn).toEqual(withdrawn);
+    });
+
+    it("等的时候房间被清空：晚到的旧页作废", () => {
+      const { socket, room, place, seqs } = setup();
+      const since = room().changes.mark();
+      act(() => socket.receive({ type: "room.cleared", message: message("general", 1041) }));
+      place(range(151, 300), 151, 300, since);
+      expect(seqs()).toEqual([1041]);
+      expect(room().gaps.size).toBe(0);
+    });
+  });
+
+  it("几个会话的消息隔得很远时重连：各会话只核对自己载入的，不把中间整段读回来", async () => {
+    const inSession = (seq: number, sessionId?: string) => ({
+      ...message("general", seq),
+      ...(sessionId && { sessionId }),
+    });
+    const sessionOf = (seq: number) => (seq <= 400 ? "a" : seq <= 840 ? "b" : undefined);
+    const server = Array.from({ length: 6485 }, (_, index) =>
+      inSession(index + 1, sessionOf(index + 1)),
+    );
+    const features = ["room.switch", "room-sessions"];
+    const { result, socket } = start(features, server.slice(-100));
+    act(() => {
+      for (const [sessionId, from, to] of [
+        ["a", 301, 400],
+        ["b", 741, 840],
+        [undefined, 931, 1080],
+      ] as const)
+        result.current.room.addHistory(
+          [
+            {
+              sessionId,
+              messages: server.slice(from - 1, to),
+              from,
+              to: sessionId ? Infinity : to,
+            },
+          ],
+          result.current.room.changes.mark(),
+        );
+    });
+    const loaded = result.current.room.messages.length;
+    expect(loaded).toBe(450);
+    server[981] = { ...server[981]!, content: "", deletedAt: "2026-11-26T01:00:00Z" };
+    server.push(inSession(6486));
+    let rows = 0;
+    const queries: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const query = new URL(String(input), "http://hive.test").searchParams;
+      const session = query.get("sessionId");
+      const found = server
+        .filter(
+          (item) =>
+            item.seq > Number(query.get("afterSeq")) &&
+            (session === "all" || (item.sessionId ?? "main") === session),
+        )
+        .slice(0, Number(query.get("limit")));
+      rows += found.length;
+      queries.push([query.get("afterSeq"), query.get("limit"), session].join("/"));
+      return new Response(JSON.stringify({ messages: found, latestSeq: 6486 }));
+    });
+    await act(async () =>
+      socket.receive({
+        ...(snapshot("general", server.slice(-100), features) as Record<string, unknown>),
+        firstSeq: 1,
+      }),
+    );
+    expect(queries).toEqual([
+      "6485/500/all",
+      "930/151/main",
+      "6385/2/main",
+      "300/101/a",
+      "740/101/b",
+    ]);
+    expect(rows).toBeLessThan(loaded + 5);
+    expect(result.current.room.messages.find((item) => item.seq === 982)?.deletedAt).toBeTruthy();
+    expect(result.current.room.messages).toHaveLength(loaded + 1);
+    expect([...result.current.room.gaps]).toEqual([["main", [1080]]]);
   });
 
   it("does not undo a recall with an older in-flight HTTP response", async () => {

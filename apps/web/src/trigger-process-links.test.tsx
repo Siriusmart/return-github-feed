@@ -15,6 +15,7 @@ import { MessageList } from "./message-list";
 import { RunningChips } from "./running-chips";
 import { useMessageJump } from "./use-message-timeline";
 import { NO_GAPS } from "./history-gap";
+import { MessageChanges } from "./message-changes";
 
 vi.mock("./shadow-content", () => ({
   ShadowContent: ({ children }: { children: ReactNode }) => children,
@@ -590,7 +591,8 @@ describe("jumpToProcess", () => {
       useMessageJump({
         messages: [],
         messagesLoaded: true,
-        setMessages: vi.fn(),
+        changes: new MessageChanges(),
+        mergeFetched: vi.fn(),
         meta: undefined,
         authToken: undefined,
         base: "",

@@ -80,18 +80,12 @@ export function useShareSelection({
     });
   }
 
-  function toggleSelectAllMessages(scope?: readonly ChatMessage[]) {
-    if (!scope) {
-      setSelectedMessageIds((previous) =>
-        previous.size === messages.length
-          ? new Set()
-          : new Set(messages.map((message) => message.id)),
-      );
-      return;
-    }
-    // 工作室里的全选只作用于筛选结果，不改变其他已选消息。
+  /** 全选只加上正在看的这些，之前在别处选的留着；都选上了再点就是清空，全部去掉，不留看不见的 */
+  function toggleSelectAllMessages(scope: readonly ChatMessage[], filtered = false) {
     setSelectedMessageIds((previous) => {
       const clear = scope.every(({ id }) => previous.has(id));
+      if (clear && !filtered) return new Set();
+      // 工作室里的全选和清空只作用于筛选结果，不改变其他已选消息。
       const next = new Set(previous);
       for (const { id } of scope) {
         if (clear) next.delete(id);
@@ -180,11 +174,8 @@ export function ShareBar({
   currentRoomName,
   agentAvatarByName,
   studio = false,
-  partial = false,
 }: {
   studio?: boolean;
-  /** messages 只是正在看的那一段（和已载入的另一段之间有断档）：全选只选这一段 */
-  partial?: boolean;
   share: ShareSelection;
   messages: ChatMessage[];
   currentRoomName: string;
@@ -204,7 +195,6 @@ export function ShareBar({
     downloadShareMarkdown,
     exportShareImage,
   } = share;
-  const scoped = studio || partial;
   return (
     <>
       {shareMode && (
@@ -213,13 +203,10 @@ export function ShareBar({
             {t("已选 {0} 条", { 0: selectedMessages.length })}
           </span>
           <Button
-            onClick={() => toggleSelectAllMessages(scoped ? messages : undefined)}
+            onClick={() => toggleSelectAllMessages(messages, studio)}
             disabled={studio && !messages.length}
           >
-            {messages.length > 0 &&
-            (scoped
-              ? messages.every(({ id }) => selectedMessageIds.has(id))
-              : selectedMessageIds.size === messages.length)
+            {messages.length > 0 && messages.every(({ id }) => selectedMessageIds.has(id))
               ? t("清空")
               : t("全选")}
           </Button>

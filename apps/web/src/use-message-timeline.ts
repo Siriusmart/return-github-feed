@@ -28,7 +28,14 @@ import { compactReceiptMeta, isTurnProcessMessage } from "./turn-fold";
 import { EARLIER_PAGE_SIZE } from "./use-earlier-messages";
 import type { MessageScroll } from "./use-message-scroll";
 import type { ReadingWindow } from "./room-cache";
-import { gapKey, recentMessages, type HistoryGaps, type HistoryPage } from "./history-gap";
+import {
+  gapKey,
+  loadedRun,
+  recentMessages,
+  type HistoryGaps,
+  type HistoryPage,
+} from "./history-gap";
+import type { MessageChanges } from "./message-changes";
 
 /** 跳转时短暂高亮的「另一头」：消息和调用（状态条、过程卡）各一组 */
 export type FlashTargets = {
@@ -116,13 +123,13 @@ const JUMP_PAGE_BEFORE = 50;
 /** 消息列表的渲染窗口：只挂载当前话题里最近的一段，更早的按需展开 */
 export function useMessageWindow({
   messages: allMessages,
-  gap,
+  gaps,
   invocations,
   participants,
 }: {
   messages: ChatMessage[];
-  /** 这个会话里断档前最后一条的 seq（见 history-gap.ts），没有断档时不给 */
-  gap?: number | undefined;
+  /** 这个会话里的断档（见 history-gap.ts） */
+  gaps?: readonly number[] | undefined;
   invocations?: ReadonlyMap<string, Invocation>;
   participants?: readonly Participant[];
 }) {
@@ -142,24 +149,17 @@ export function useMessageWindow({
     if (!held) return;
     setReadingStart(undefined);
     // 在旧消息里往上翻了多少页，都不能带回最新消息那头一起挂载。
-    if (held.jumped) setVisibleLimit(held.limit);
+    if (held.restore !== undefined) setVisibleLimit(held.restore);
   }, [setReadingStart]);
   const extendWindow = useCallback(() => {
     const held = readingRef.current;
     if (held) setReadingStart({ ...held, size: held.size + EARLIER_PAGE_SIZE });
   }, [setReadingStart]);
-  // 断档两头的消息不能画在一起：读旧段时只看断档之前的，其余时候只看最近的。
-  const { messages, detached } = useMemo(() => {
-    const next = gap === undefined ? 0 : allMessages.findIndex((message) => message.seq > gap);
-    const split = next < 0 ? allMessages.length : next;
-    if (split === 0) return { messages: allMessages, detached: false };
-    const held = allMessages.findIndex((message) => message.id === readingStart?.id);
-    const older = held >= 0 && held < split;
-    return {
-      messages: older ? allMessages.slice(0, split) : allMessages.slice(split),
-      detached: older,
-    };
-  }, [allMessages, gap, readingStart]);
+  // 断档两头的消息不能画在一起：固定着的那条在哪一段就只看哪一段，其余时候看最近的。
+  const { messages, end: detachedAt } = useMemo(() => {
+    const held = readingStart && allMessages.find((message) => message.id === readingStart.id);
+    return loadedRun(allMessages, gaps, held?.seq);
+  }, [allMessages, gaps, readingStart]);
   // 默认只显示当前话题（最近一条话题分隔之后）；更早的话题折叠，按需展开。
   // 展开状态绑定到分隔消息本身：开启新话题或切换房间后自动重新折叠
   const [expandedTopicId, setExpandedTopicId] = useState<string>();
@@ -169,7 +169,7 @@ export function useMessageWindow({
     }
     return undefined;
   }, [messages]);
-  const jumpedFrom = readingStart?.jumped ? readingStart.id : undefined;
+  const jumpedFrom = readingStart?.restore === undefined ? undefined : readingStart.id;
   const readingEarlierTopic = useMemo(
     () =>
       jumpedFrom !== undefined &&
@@ -178,7 +178,10 @@ export function useMessageWindow({
     [messages, jumpedFrom, currentTopic],
   );
   const earlierTopicCount =
-    currentTopic && expandedTopicId !== currentTopic.id && !detached && !readingEarlierTopic
+    currentTopic &&
+    expandedTopicId !== currentTopic.id &&
+    detachedAt === undefined &&
+    !readingEarlierTopic
       ? currentTopic.index
       : 0;
   const topicMessages = useMemo(
@@ -222,12 +225,15 @@ export function useMessageWindow({
   );
   function holdWindow() {
     const first = timeline[0]?.message;
-    if (first && first.id !== readingStart?.id)
-      setReadingStart({
-        id: first.id,
-        limit: visibleLimit,
-        size: timeline.length + EARLIER_PAGE_SIZE,
-      });
+    if (!first || first.id === readingStart?.id) return;
+    // 跳转后往上翻过、又展开了过程：换成从现在的首行固定，仍记着是跳转来的
+    const restore = readingStart?.restore;
+    setReadingStart({
+      id: first.id,
+      limit: visibleLimit,
+      size: timeline.length + EARLIER_PAGE_SIZE,
+      ...(restore !== undefined && { restore }),
+    });
   }
 
   /**
@@ -235,36 +241,35 @@ export function useMessageWindow({
    * instant：显示的内容整段换过，和原来的画面不相连。
    */
   function readAround(messageId: string): { placed: boolean; instant: boolean } {
-    const jumped = Boolean(readingRef.current?.jumped);
+    const restore = readingRef.current?.restore;
+    const jumped = restore !== undefined;
     // 在旧消息里又点了附近的引用：目标就在这一段里，不换内容，照常滚过去
     if (jumped && timeline.some(({ message }) => message.id === messageId))
       return { placed: true, instant: false };
-    const target = allMessages.findIndex((message) => message.id === messageId);
-    if (target < 0) return { placed: false, instant: false };
-    const older = gap !== undefined && allMessages[target]!.seq <= gap;
-    if (!older && allMessages.length - target <= Math.max(visibleLimit, JUMP_EXPAND_LIMIT))
+    const found = allMessages.find((message) => message.id === messageId);
+    if (!found) return { placed: false, instant: false };
+    const run = loadedRun(allMessages, gaps, found.seq);
+    const target = run.messages.indexOf(found);
+    if (
+      run.end === undefined &&
+      run.messages.length - target <= Math.max(visibleLimit, JUMP_EXPAND_LIMIT)
+    )
       return { placed: false, instant: jumped };
-    const next = gap === undefined ? 0 : allMessages.findIndex((message) => message.seq > gap);
-    const run = older && next >= 0 ? allMessages.slice(0, next) : allMessages;
-    const first = older ? 0 : Math.max(0, next);
-    const start = Math.max(
-      first,
-      windowStart(
-        run,
-        JUMP_ROWS_BEFORE,
-        (name) => humanNames.has(name.toLocaleLowerCase()),
-        invocationsByMessage,
-        target + 1,
-      ),
+    const start = windowStart(
+      run.messages,
+      JUMP_ROWS_BEFORE,
+      (name) => humanNames.has(name.toLocaleLowerCase()),
+      invocationsByMessage,
+      target + 1,
     );
     // 连着跳几次时仍记最初那次的条数，回到最新后和跳转前一样。
-    const limit = readingRef.current?.jumped ? readingRef.current.limit : visibleLimit;
+    const limit = restore ?? visibleLimit;
     setVisibleLimit(limit);
     setReadingStart({
-      id: run[start]!.id,
+      id: run.messages[start]!.id,
       limit,
       size: target - start + 1 + JUMP_ROWS_AFTER,
-      jumped: true,
+      restore: limit,
     });
     return { placed: true, instant: true };
   }
@@ -273,8 +278,8 @@ export function useMessageWindow({
     invocationsByMessage,
     /** 正在看的那一段：最近的消息，或跳转取回的旧段。段内连续 */
     loaded: messages,
-    /** 正在看跳转取回的旧段，它和最近的消息之间还有没载入的 */
-    detached,
+    /** 正在看跳转取回的旧段时，它后面那处断档 */
+    detachedAt,
     readAround,
     reading: readingStart,
     restoreReading: setReadingStart,
@@ -302,7 +307,8 @@ export function useMessageJump({
   messages,
   gaps,
   messagesLoaded,
-  setMessages,
+  changes,
+  mergeFetched,
   addHistory,
   firstSeq,
   meta,
@@ -333,8 +339,10 @@ export function useMessageJump({
   messagesLoaded: boolean;
   sessionId?: string | undefined;
   switchSession?: (id?: string) => void;
-  setMessages: Dispatch<SetStateAction<ChatMessage[]>>;
-  addHistory: (page: HistoryPage) => void;
+  changes: MessageChanges;
+  /** 从已载入的最新一条往后补的消息，不改断档 */
+  mergeFetched: (rows: ChatMessage[], since: number) => boolean;
+  addHistory: (pages: readonly HistoryPage[], since: number) => boolean;
   /** 房间现存最早一条的 seq。旧服务端不给，也不认 beforeSeq，就不往目标之前取 */
   firstSeq: number | undefined;
   meta: MetaResponse | undefined;
@@ -393,6 +401,8 @@ export function useMessageJump({
   sessionIdRef.current = sessionId;
   const gapsRef = useRef(gaps);
   gapsRef.current = gaps;
+  const prunedThroughRef = useRef(prunedThrough);
+  prunedThroughRef.current = prunedThrough;
   // 补拉、搜索回来时的闭包可能是旧的，按最新的消息算窗口。
   const readAroundRef = useRef(readAround);
   readAroundRef.current = readAround;
@@ -459,6 +469,26 @@ export function useMessageJump({
     return localizeServerPayload((await response.json()) as MessagesResponse);
   }
 
+  /** 会话最近的一页。一条都没载入时和跳转目标一起取，免得回到最新时是空的 */
+  async function fetchRecent(
+    roomId: string,
+    sessionId: string | undefined,
+    scope: string,
+    signal?: AbortSignal,
+  ): Promise<HistoryPage[]> {
+    const loaded = recentMessages(messagesRef.current, gapsRef.current).some(
+      (message) => gapKey(message.sessionId) === gapKey(sessionId),
+    );
+    // 旧服务端不认 beforeSeq，会从头给一页，不能要
+    if (loaded || firstSeq === undefined) return [];
+    const { messages: rows } = await fetchMessages(
+      roomId,
+      `beforeSeq=${Number.MAX_SAFE_INTEGER}&limit=${EARLIER_PAGE_SIZE}${scope}`,
+      signal,
+    );
+    return rows.length ? [{ sessionId, messages: rows, from: rows[0]!.seq, to: Infinity }] : [];
+  }
+
   /** 只取目标前后各一小段，离最新再远也是这么多；往两头滚时再接着取。scope 是查询里的会话参数。 */
   async function fetchAround(
     roomId: string,
@@ -466,30 +496,24 @@ export function useMessageJump({
     scope: string,
     signal?: AbortSignal,
   ) {
-    // 旧服务端不认 beforeSeq，会从头给一页，不能要
-    const pages = firstSeq !== undefined;
-    const empty = !recentMessages(messagesRef.current, gapsRef.current).some(
-      (message) => gapKey(message.sessionId) === gapKey(sessionId),
-    );
-    const [before, after, latest] = await Promise.all([
-      pages && fetchMessages(roomId, `beforeSeq=${seq}&limit=${JUMP_PAGE_BEFORE}${scope}`, signal),
+    const [before, after, recent] = await Promise.all([
+      firstSeq !== undefined &&
+        fetchMessages(roomId, `beforeSeq=${seq}&limit=${JUMP_PAGE_BEFORE}${scope}`, signal),
       fetchMessages(roomId, `afterSeq=${seq - 1}&limit=${EARLIER_PAGE_SIZE}${scope}`, signal),
-      pages &&
-        empty &&
-        fetchMessages(
-          roomId,
-          `beforeSeq=${Number.MAX_SAFE_INTEGER}&limit=${EARLIER_PAGE_SIZE}${scope}`,
-          signal,
-        ),
+      fetchRecent(roomId, sessionId, scope, signal),
     ]);
-    const page: HistoryPage = {
-      kind: "around",
-      sessionId,
-      messages: [...(before ? before.messages : []), ...after.messages],
-      reachesLatest: after.messages.length < EARLIER_PAGE_SIZE,
-      ...(latest && { latest: latest.messages }),
-    };
-    return { page, prunedThrough: after.prunedThrough ?? 0 };
+    const rows = [...(before ? before.messages : []), ...after.messages];
+    const full = after.messages.length >= EARLIER_PAGE_SIZE;
+    const pages: HistoryPage[] = [
+      {
+        sessionId,
+        messages: rows,
+        from: rows[0]?.seq ?? seq,
+        to: full ? rows.at(-1)!.seq : Infinity,
+      },
+      ...recent,
+    ];
+    return { pages, prunedThrough: after.prunedThrough ?? 0 };
   }
 
   function locateAttention(invocation: Invocation, triggerSeq?: number, options?: JumpOptions) {
@@ -537,15 +561,29 @@ export function useMessageJump({
       return localizeServerPayload((await response.json()) as MessagesResponse);
     };
     const scope = invocation.sessionId ? "&sessionId=" + invocation.sessionId : "";
-    const resolve = async () => {
+    const { sessionId } = invocation;
+    /** 按已有的和取回的消息认出要跳到哪条，提问已经不在时退回触发消息 */
+    const pick = (rows: ChatMessage[], historyComplete: boolean) => {
+      const combined = mergeMessages(rows, messagesRef.current);
+      const resolved = attentionTarget(invocation, combined);
+      const messageId = historyComplete ? resolved.messageId : invocation.messageId;
+      return (
+        combined.find((message) => message.id === messageId && !message.deletedAt) ??
+        combined.find((message) => message.id === invocation.messageId)
+      );
+    };
+    const gather = async () => {
       const loaded: ChatMessage[] = [];
-      let page: HistoryPage | undefined;
+      let pages: HistoryPage[] = [];
       let historyComplete = true;
       const around = async (seq: number) => {
-        const { sessionId } = invocation;
-        page = (await fetchAround(invocation.roomId, { seq, sessionId }, scope, dialog?.signal))
-          .page;
-        loaded.push(...page.messages);
+        ({ pages } = await fetchAround(
+          invocation.roomId,
+          { seq, sessionId },
+          scope,
+          dialog?.signal,
+        ));
+        loaded.push(...pages.flatMap((page) => page.messages));
       };
       const initial = attentionTarget(invocation, messagesRef.current);
       let target = messagesRef.current.find(
@@ -569,7 +607,10 @@ export function useMessageJump({
           () => undefined,
         );
         const reply = previous?.messages[0];
-        if (reply?.id === target.replyToMessageId) loaded.push(reply);
+        if (reply?.id === target.replyToMessageId) {
+          loaded.push(reply);
+          pages = [{ sessionId, messages: [reply], from: reply.seq, to: target.seq }];
+        }
       } else if (!target && !question) {
         const result = await request(`messageId=${encodeURIComponent(initial.messageId)}&limit=1`);
         const found = result?.messages.find(
@@ -588,52 +629,46 @@ export function useMessageJump({
             ? `messageId=${encodeURIComponent(invocation.messageId)}&limit=500`
             : `afterSeq=${afterSeq - 1}&limit=500`,
         );
-        // 只为找到提问。翻过的几页不放进列表，找到后截取它附近的一段。
         const scanned: ChatMessage[] = [];
         let reachesLatest = false;
         for (let count = 0; next && count < 10 && valid(); count += 1) {
           scanned.push(...next.messages);
           afterSeq = next.messages.at(-1)?.seq;
           reachesLatest = afterSeq === undefined || afterSeq >= next.latestSeq;
-          if (attentionKind(invocation) !== "question" || afterSeq === undefined || reachesLatest)
-            break;
+          if (!question || afterSeq === undefined || reachesLatest) break;
           if (count < 9) next = await request(`afterSeq=${afterSeq}&limit=500`);
           else historyComplete = false;
         }
         loaded.push(...scanned);
-        page = {
-          kind: "around",
-          sessionId: invocation.sessionId,
-          messages: scanned,
-          reachesLatest,
-        };
+        // 翻过的几页只为找到提问，不都放进列表，和别的跳转一样只截取它附近的一段。
+        const found = pick(loaded, historyComplete);
+        const index = found ? scanned.findIndex((message) => message.id === found.id) : -1;
+        if (index >= 0 && !messagesRef.current.some((message) => message.id === found!.id)) {
+          const end = index + EARLIER_PAGE_SIZE;
+          const rows = scanned.slice(Math.max(0, index - JUMP_PAGE_BEFORE), end);
+          pages = [
+            {
+              sessionId,
+              messages: rows,
+              from: rows[0]!.seq,
+              to: reachesLatest && end >= scanned.length ? Infinity : rows.at(-1)!.seq,
+            },
+            ...(await fetchRecent(invocation.roomId, sessionId, scope, dialog?.signal)),
+          ];
+        }
       }
+      return { loaded, pages, historyComplete };
+    };
+    const resolve = async () => {
+      const { result, since } = await changes.fetch(gather);
       if (!valid()) return;
-      const combined = mergeMessages(loaded, messagesRef.current);
-      const resolved = attentionTarget(invocation, combined);
-      const messageId = historyComplete ? resolved.messageId : invocation.messageId;
-      target =
-        combined.find((message) => message.id === messageId && !message.deletedAt) ??
-        combined.find((message) => message.id === invocation.messageId);
+      const target = pick(changes.apply(result.loaded, since), result.historyComplete);
       setAttentionJump(undefined);
-      if (!target) {
+      if (!target || (result.pages.length && !addHistory(result.pages, since))) {
         (dialog?.onError ?? setGotoNotice)(t("这条消息已经不在了，可能被撤回或房间被清空。"));
         return;
       }
-      const targetId = target.id;
-      const index = page ? page.messages.findIndex((message) => message.id === targetId) : -1;
-      if (messagesRef.current.some((message) => message.id === targetId)) {
-        // 目标本来就在列表里：只补上紧挨着它的那条分析，别的不动
-        if (!page && loaded.length) setMessages((current) => mergeMessages(current, loaded));
-      } else if (page?.kind === "around" && index >= 0) {
-        const end = index + EARLIER_PAGE_SIZE;
-        addHistory({
-          ...page,
-          messages: page.messages.slice(Math.max(0, index - JUMP_PAGE_BEFORE), end),
-          reachesLatest: page.reachesLatest && end >= page.messages.length,
-        });
-      }
-      setPendingLocate({ id: targetId, options: attentionJump.options, navigation });
+      setPendingLocate({ id: target.id, options: attentionJump.options, navigation });
     };
     void resolve().catch((reason: unknown) => {
       if (!valid()) return;
@@ -909,62 +944,70 @@ export function useMessageJump({
       navigationRef.current === navigation &&
       roomId === currentRoomIdRef.current;
     const latest = currentMessages.at(-1)?.seq;
-    let pruned = prunedThrough ?? 0;
-    let found: ChatMessage | undefined;
-    let place = () => {};
-    try {
-      if (latest !== undefined && target.messageSeq !== undefined && target.messageSeq > latest) {
-        // 比已载入的最新一条还新：切回有缓存的房间时，快照和断开期间的补拉还没回来，缓存里还没有它。
-        // 从最新一条往后补到目标为止，不留断档
-        const loaded: ChatMessage[] = [];
-        for (let afterSeq = latest; afterSeq < target.messageSeq;) {
+    let pruned = 0;
+    /** 目标和它附近的几页；目标比已载入的都新时是从最新一条往后补的几页，不留断档 */
+    const load = async (): Promise<{ rows: ChatMessage[] } | { pages: HistoryPage[] }> => {
+      const { messageId, messageSeq } = target;
+      if (latest !== undefined && messageSeq !== undefined && messageSeq > latest) {
+        // 比已载入的最新一条还新：切回有缓存的房间时，快照和断开期间的补拉还没回来，缓存里还没有它
+        const rows: ChatMessage[] = [];
+        for (let afterSeq = latest; afterSeq < messageSeq && valid();) {
           const payload = await fetchMessages(
             roomId,
             `afterSeq=${afterSeq}&limit=500${switchSession ? "&sessionId=all" : ""}`,
             dialog?.signal,
           );
-          if (!valid()) return;
           pruned = Math.max(pruned, payload.prunedThrough ?? 0);
           const next = payload.messages.at(-1)?.seq;
           if (next === undefined || next <= afterSeq) break;
-          loaded.push(...payload.messages);
+          rows.push(...payload.messages);
           afterSeq = next;
           if (next >= payload.latestSeq) break;
         }
-        found = loaded.find(matches);
-        place = () => setMessages((current) => mergeMessages(current, loaded));
-      } else {
-        let seq = target.messageSeq;
-        if (switchSession || seq === undefined) {
-          // 各会话的历史是分开的：先看目标在哪个会话，再只取那个会话里它附近的一段
-          const payload = await fetchMessages(
-            roomId,
-            `${target.messageId && seq === undefined ? "messageId=" + encodeURIComponent(target.messageId) : "afterSeq=" + ((seq ?? 1) - 1)}&limit=1${switchSession ? "&sessionId=all" : ""}`,
-            dialog?.signal,
-          );
-          if (!valid()) return;
-          pruned = Math.max(pruned, payload.prunedThrough ?? 0);
-          found = payload.messages.find(matches);
-          seq = found?.seq;
-        }
-        if (seq !== undefined) {
-          const { page, prunedThrough: through } = await fetchAround(
-            roomId,
-            { seq, sessionId: found?.sessionId },
-            switchSession ? "&sessionId=" + gapKey(found?.sessionId) : "",
-            dialog?.signal,
-          );
-          if (!valid()) return;
-          pruned = Math.max(pruned, through);
-          found = page.messages.find(matches);
-          place = () => addHistory(page);
-        }
+        return { rows };
       }
+      let seq = messageSeq;
+      let sessionId: string | undefined;
+      if (switchSession || seq === undefined) {
+        // 各会话的历史是分开的：先看目标在哪个会话，再只取那个会话里它附近的一段
+        const payload = await fetchMessages(
+          roomId,
+          `${messageId && seq === undefined ? "messageId=" + encodeURIComponent(messageId) : "afterSeq=" + ((seq ?? 1) - 1)}&limit=1${switchSession ? "&sessionId=all" : ""}`,
+          dialog?.signal,
+        );
+        pruned = Math.max(pruned, payload.prunedThrough ?? 0);
+        const hit = payload.messages.find(matches);
+        seq = hit?.seq;
+        sessionId = hit?.sessionId;
+      }
+      if (seq === undefined || !valid()) return { pages: [] };
+      const around = await fetchAround(
+        roomId,
+        { seq, sessionId },
+        switchSession ? "&sessionId=" + gapKey(sessionId) : "",
+        dialog?.signal,
+      );
+      pruned = Math.max(pruned, around.prunedThrough);
+      return { pages: around.pages };
+    };
+    let found: ChatMessage | undefined;
+    try {
+      const { result, since } = await changes.fetch(load);
+      if (!valid()) return;
+      const rows = "rows" in result ? result.rows : result.pages.flatMap((page) => page.messages);
+      // 等的时候可能刚被撤回或清理掉
+      found = changes.apply(rows, since).find(matches);
+      if (
+        found &&
+        !("rows" in result ? mergeFetched(rows, since) : addHistory(result.pages, since))
+      )
+        found = undefined;
     } catch (reason) {
       if (!valid()) return;
       (dialog?.onError ?? setError)(reason instanceof Error ? reason.message : String(reason));
       return;
     }
+    pruned = Math.max(pruned, prunedThroughRef.current ?? 0);
     if (!found || (dialog && found.deletedAt)) {
       // 白板、待办、引用、消息链接、产物指着的旧消息被保留设置删掉了：说清是怎么没的
       (dialog?.onError ?? setGotoNotice)(
@@ -974,7 +1017,6 @@ export function useMessageJump({
       );
       return;
     }
-    place();
     setPendingLocate({ id: found.id, options, navigation });
   }
 

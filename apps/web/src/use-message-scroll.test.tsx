@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatMessage } from "@superhive/protocol";
 import { useShareSelection } from "./share-bar";
 import { useMessageScroll } from "./use-message-scroll";
 
@@ -49,6 +50,55 @@ function setup() {
   act(() => result.current.setScrollContentElement(content));
   return { result, list, box, scrollTo, content };
 }
+
+describe("正在看跳转去的旧消息", () => {
+  const message = (seq: number) =>
+    ({ id: `${seq}`, seq, senderName: "helper", createdAt: "2026-12-30T00:00:00Z" }) as ChatMessage;
+  type Props = Parameters<typeof useMessageScroll>[0];
+
+  it("会话最近的一页晚一步补上：不算新消息，也不把人拉走；之后真来的才算", () => {
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: { messages: [], username: "rd", timeline: [] } as Props,
+    });
+    const show = (messages: ChatMessage[], historyThrough: number) =>
+      rerender({ messages, username: "rd", timeline: [], historyThrough });
+    show([message(1), message(2)], 2);
+    act(() => result.current.releaseBottomPin());
+    const filled = [1, 2, 101, 102, 103].map(message);
+    show(filled, 103);
+    expect(result.current.pendingNewMessages).toBe(0);
+    show([...filled, message(104)], 103);
+    expect(result.current.pendingNewMessages).toBe(1);
+  });
+
+  it("停在这一段的末尾、没有滚动事件时也接着往下取，离末尾还远就不取", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
+      frames.push(callback),
+    );
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const loadNewer = vi.fn();
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: { messages: [], username: "rd", timeline: [] } as Props,
+    });
+    const list = document.createElement("div");
+    let scrollTop = 600;
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => 1000 },
+      clientHeight: { get: () => 400 },
+      scrollTop: { get: () => scrollTop },
+    });
+    result.current.messageListRef.current = list;
+    const settle = () => act(() => frames.splice(0).forEach((run) => run(0)));
+    rerender({ messages: [], username: "rd", timeline: [], loadNewer });
+    settle();
+    expect(loadNewer).toHaveBeenCalledTimes(1);
+    scrollTop = 100;
+    rerender({ messages: [], username: "rd", timeline: [], loadNewer });
+    settle();
+    expect(loadNewer).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("进出分享模式", () => {
   function setupShare() {

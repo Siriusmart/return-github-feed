@@ -16,6 +16,7 @@ import { buildTimeline } from "./timeline";
 import { MessageList } from "./message-list";
 import { useMessageJump, useMessageWindow } from "./use-message-timeline";
 import { NO_GAPS } from "./history-gap";
+import { MessageChanges } from "./message-changes";
 import { useMessageScroll, type MessageScroll } from "./use-message-scroll";
 
 vi.mock("./shadow-content", () => ({
@@ -319,7 +320,8 @@ describe("跳到折起来的消息", () => {
       firstSeq: undefined,
       messages,
       messagesLoaded: true,
-      setMessages: vi.fn(),
+      changes: new MessageChanges(),
+      mergeFetched: vi.fn(),
       meta: {} as MetaResponse,
       authToken: "test",
       base: "",

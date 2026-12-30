@@ -3,8 +3,8 @@ export type ReadingWindow = {
   id: string;
   limit: number;
   size: number;
-  /** 跳到远处的消息时固定的：不受话题折叠限制，离开时把渲染条数还原 */
-  jumped?: boolean;
+  /** 跳到远处的消息时才有：离开时把渲染条数还原成这个数。在看的那段不受话题折叠限制 */
+  restore?: number;
 };
 
 export type RoomScrollPosition = {

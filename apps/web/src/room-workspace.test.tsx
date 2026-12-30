@@ -1400,42 +1400,50 @@ describe("RoomWorkspace", () => {
     expect(contents()).toEqual(["别人的 general"]);
   });
 
+  /** 打开一个有 1000 条消息的房间，只带最近 100 条，旧的按请求给 */
+  function openLongRoom(view: ReturnType<typeof mount>) {
+    const history = Array.from({ length: 1000 }, (_, index) =>
+      message("general", index + 1, `第 ${index + 1} 条`),
+    );
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hive.test");
+      if (!url.pathname.endsWith("/general/messages"))
+        return Response.json({ error: "not found" }, { status: 404 });
+      const limit = Number(url.searchParams.get("limit"));
+      const before = url.searchParams.get("beforeSeq");
+      const rows = before
+        ? history.filter((item) => item.seq < Number(before)).slice(-limit)
+        : history
+            .filter((item) => item.seq > Number(url.searchParams.get("afterSeq")))
+            .slice(0, limit);
+      return Response.json({ messages: rows, latestSeq: 1000, firstSeq: 1 });
+    });
+    const recent = { ...snapshot("general", history.slice(-100)), firstSeq: 1 };
+    const socket = FakeSocket.instances.at(-1)!;
+    act(() => {
+      socket.open();
+      socket.receive(recent);
+    });
+    const shown = () =>
+      view.out.current!.workspace.messageWindow.timeline.map((entry) => entry.message.seq);
+    const locate = (seq: number) =>
+      act(async () =>
+        view.out.current!.workspace.locateMessage({
+          messageId: history[seq - 1]!.id,
+          messageSeq: seq,
+        }),
+      );
+    return { history, recent, socket, shown, locate };
+  }
+
   it("跳到很久以前后切去别的房间再回来，还停在那一段；回到最新只挂最近几十条", async () => {
     Element.prototype.scrollIntoView = noOp;
     try {
       const view = mount(LOCAL);
-      const history = Array.from({ length: 1000 }, (_, index) =>
-        message("general", index + 1, `第 ${index + 1} 条`),
-      );
-      fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
-        const url = new URL(String(input), "http://hive.test");
-        if (!url.pathname.endsWith("/general/messages"))
-          return Response.json({ error: "not found" }, { status: 404 });
-        const limit = Number(url.searchParams.get("limit"));
-        const before = url.searchParams.get("beforeSeq");
-        const rows = before
-          ? history.filter((item) => item.seq < Number(before)).slice(-limit)
-          : history
-              .filter((item) => item.seq > Number(url.searchParams.get("afterSeq")))
-              .slice(0, limit);
-        return Response.json({ messages: rows, latestSeq: 1000, firstSeq: 1 });
-      });
-      const recent = { ...snapshot("general", history.slice(-100)), firstSeq: 1 };
-      const socket = FakeSocket.instances.at(-1)!;
-      act(() => {
-        socket.open();
-        socket.receive(recent);
-      });
-      const shown = () =>
-        view.out.current!.workspace.messageWindow.timeline.map((entry) => entry.message.seq);
+      const { recent, socket, shown, locate } = openLongRoom(view);
       const usual = shown();
       expect(usual.at(-1)).toBe(1000);
-      await act(async () =>
-        view.out.current!.workspace.locateMessage({
-          messageId: history[299]!.id,
-          messageSeq: 300,
-        }),
-      );
+      await locate(300);
       await vi.waitFor(() => expect(timeline().getByText("第 300 条")).toBeTruthy());
       const reading = shown();
       expect(reading).toHaveLength(70);
@@ -1457,6 +1465,38 @@ describe("RoomWorkspace", () => {
 
       act(() => view.out.current!.workspace.scroll.jumpToLatest());
       expect(shown()).toEqual(usual);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  it("分享时在两段旧消息之间来回跳：选中的都留着，取过的不再取", async () => {
+    Element.prototype.scrollIntoView = noOp;
+    try {
+      const view = mount(LOCAL);
+      const { history, shown, locate } = openLongRoom(view);
+      const share = () => view.out.current!.workspace.share;
+      const selected = () => share().selectedMessages.map((item) => item.seq);
+      act(() => share().setShareMode(true));
+      await locate(300);
+      expect(shown()).toContain(300);
+      act(() => share().toggleMessageSelected(history[299]!.id));
+      await locate(600);
+      expect(shown()).toContain(600);
+      expect(shown()).not.toContain(300);
+      act(() => share().toggleMessageSelected(history[599]!.id));
+      expect(selected()).toEqual([300, 600]);
+      const requested = () =>
+        fetchMock.mock.calls
+          .map(([input]) => String(input))
+          .filter((url) => url.includes("/general/messages"));
+      const before = requested();
+      expect(before.length).toBeGreaterThan(0);
+      await locate(300);
+      expect(shown()).toContain(300);
+      expect(selected()).toEqual([300, 600]);
+      // 之前取回的那段还在，跳回去不用重新取
+      expect(requested()).toEqual(before);
     } finally {
       delete (Element.prototype as Partial<Element>).scrollIntoView;
     }

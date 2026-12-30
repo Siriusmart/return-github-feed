@@ -34,6 +34,7 @@ import {
 import { useMessageScroll, type MessageScroll } from "./use-message-scroll";
 import { useMessageJump, useMessageWindow } from "./use-message-timeline";
 import { NO_GAPS } from "./history-gap";
+import { MessageChanges } from "./message-changes";
 
 vi.mock("./shadow-content", () => ({
   ShadowContent: ({ children }: { children: ReactNode }) => children,
@@ -527,7 +528,7 @@ function makeListProps(
       releaseWindow: vi.fn(),
       loadNewer: undefined,
       loaded: messages,
-      detached: false,
+      detachedAt: undefined,
       readAround: vi.fn(),
       reading: undefined,
       restoreReading: vi.fn(),
@@ -1146,7 +1147,7 @@ describe("跳到折叠的同轮消息与并入回执自动展开并高亮", () =
     let jumpApi!: ReturnType<typeof useMessageJump>;
 
     function JumpHarness() {
-      const [list, setList] = useState(messages);
+      const [list] = useState(messages);
       const [openMachineIds, setOpenMachineIds] = useState<ReadonlySet<string>>(new Set());
       const [expandedChatterIds, setExpandedChatterIds] = useState<ReadonlySet<string>>(new Set());
       const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
@@ -1171,7 +1172,8 @@ describe("跳到折叠的同轮消息与并入回执自动展开并高亮", () =
         firstSeq: undefined,
         messages: list,
         messagesLoaded: true,
-        setMessages: setList,
+        changes: new MessageChanges(),
+        mergeFetched: vi.fn(),
         meta: {} as MetaResponse,
         authToken: "t",
         base: "",
@@ -1252,7 +1254,7 @@ describe("跳到折叠的同轮消息与并入回执自动展开并高亮", () =
     let jumpApi!: ReturnType<typeof useMessageJump>;
 
     function AttentionHarness() {
-      const [list, setList] = useState(messages);
+      const [list] = useState(messages);
       const [openMachineIds, setOpenMachineIds] = useState<ReadonlySet<string>>(new Set());
       const [expandedChatterIds, setExpandedChatterIds] = useState<ReadonlySet<string>>(new Set());
       const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
@@ -1277,7 +1279,8 @@ describe("跳到折叠的同轮消息与并入回执自动展开并高亮", () =
         firstSeq: undefined,
         messages: list,
         messagesLoaded: true,
-        setMessages: setList,
+        changes: new MessageChanges(),
+        mergeFetched: vi.fn(),
         meta: {} as MetaResponse,
         authToken: "t",
         base: "",

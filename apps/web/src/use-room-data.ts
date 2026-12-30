@@ -12,7 +12,16 @@ import { upsertWhiteboardEntry } from "./whiteboard";
 import { t } from "./i18n";
 import type { LoadingPhase } from "./loading-status";
 import { RoomCache, type RoomScrollPosition } from "./room-cache";
-import { addHistoryPage, NO_GAPS, type HistoryGaps, type HistoryPage } from "./history-gap";
+import {
+  addHistoryPage,
+  gapKey,
+  isLoadedAt,
+  NO_GAPS,
+  type HistoryGaps,
+  type HistoryPage,
+} from "./history-gap";
+import { MessageChanges } from "./message-changes";
+import { mergeMessages } from "./timeline";
 
 type CachedRoom = {
   participants: Participant[];
@@ -38,6 +47,8 @@ function cacheKey(sourceId: string, roomId: string) {
 type RoomMessages = {
   messages: ChatMessage[];
   gaps: HistoryGaps;
+  /** 各会话里跳转、翻页取回来的消息最新到哪条：它们不是新来的消息，不算「N 条新消息」 */
+  historyThrough: ReadonlyMap<string, number>;
   clearedAttachments?: ReadonlySet<number>;
 };
 
@@ -82,14 +93,22 @@ export function useRoomData({
   // 子话题 ID 不复用。删除前发起的补拉、跳转或切房缓存都不能把旧消息写回来。
   const removedSessions = useRef(new Set<string>());
   // 清理事件和消息写入共用一个更新队列。换房、换身份或清空时旧请求已作废，序号也一起丢掉。
-  const [{ messages, gaps }, setHistory] = useState<RoomMessages>({ messages: [], gaps: NO_GAPS });
+  const [{ messages, gaps, historyThrough }, setHistory] = useState<RoomMessages>({
+    messages: [],
+    gaps: NO_GAPS,
+    historyThrough: new Map(),
+  });
+  const [changes] = useState(() => new MessageChanges());
   const resetMessages = useCallback(
-    (rows: ChatMessage[], nextGaps: HistoryGaps = NO_GAPS) =>
+    (rows: ChatMessage[], nextGaps: HistoryGaps = NO_GAPS) => {
+      changes.reset();
       setHistory({
         messages: filterRemovedSessions(rows, removedSessions.current),
         gaps: nextGaps,
-      }),
-    [],
+        historyThrough: new Map(),
+      });
+    },
+    [changes],
   );
   const setMessages = useCallback((change: SetStateAction<ChatMessage[]>) => {
     setHistory((current) => {
@@ -101,19 +120,62 @@ export function useRoomData({
       return { ...current, messages: applyAttachmentRemovals(next, current.clearedAttachments) };
     });
   }, []);
-  /** 跳转、翻页取回的一页：消息和断档位置一起更新（见 history-gap.ts） */
-  const addHistory = useCallback((page: HistoryPage) => {
-    setHistory((current) => {
-      const next = addHistoryPage(current, page);
-      if (next === current) return current;
-      const kept = filterRemovedSessions(next.messages, removedSessions.current);
-      return {
-        ...current,
-        gaps: next.gaps,
-        messages: applyAttachmentRemovals(kept, current.clearedAttachments),
-      };
-    });
-  }, []);
+  /**
+   * 跳转、翻页取回的几页：消息和断档位置一起更新（见 history-gap.ts）。since 是发请求的时刻，
+   * 等的时候撤回、更新、清理过的按最新的放。房间已经换了或清空了就不放，返回 false
+   */
+  const addHistory = useCallback(
+    (pages: readonly HistoryPage[], since: number) => {
+      if (changes.expired(since)) return false;
+      const current = pages.map((page) => ({
+        ...page,
+        messages: changes.apply(page.messages, since),
+      }));
+      setHistory((history) => {
+        const next = current.reduce(addHistoryPage, history);
+        if (next === history) return history;
+        const through = new Map(history.historyThrough);
+        for (const { sessionId, messages } of current) {
+          const key = gapKey(sessionId);
+          through.set(key, Math.max(through.get(key) ?? 0, messages.at(-1)?.seq ?? 0));
+        }
+        const kept = filterRemovedSessions(next.messages, removedSessions.current);
+        return {
+          ...history,
+          gaps: next.gaps,
+          historyThrough: through,
+          messages: applyAttachmentRemovals(kept, history.clearedAttachments),
+        };
+      });
+      return true;
+    },
+    [changes],
+  );
+  /** 断线期间的新消息，或对已载入那几段的核对：不改断档 */
+  const mergeFetched = useCallback(
+    (rows: ChatMessage[], since: number) => {
+      if (changes.expired(since)) return false;
+      const current = changes.apply(rows, since);
+      setMessages((loaded) => mergeMessages(loaded, current));
+      return true;
+    },
+    [changes, setMessages],
+  );
+  /** 按保留设置或房主手动删了一批旧消息。删掉的地方留的那行提示只在那一段已经载入时放进来，其余翻到那里时自然拿到 */
+  const removePruned = useCallback(
+    (seqs: number[], notice?: ChatMessage) => {
+      changes.prune(seqs, notice);
+      const removed = new Set(seqs);
+      setHistory((current) => {
+        const kept = current.messages.filter((message) => !removed.has(message.seq));
+        return {
+          ...current,
+          messages: notice && isLoadedAt(current, notice) ? mergeMessages(kept, [notice]) : kept,
+        };
+      });
+    },
+    [changes],
+  );
   const clearAttachments = useCallback((seqs: number[]) => {
     setHistory((current) => {
       const clearedAttachments = new Set(current.clearedAttachments);
@@ -378,12 +440,16 @@ export function useRoomData({
     setParticipants,
     messages,
     gaps,
+    historyThrough,
+    changes,
     setMessages,
     addHistory,
+    mergeFetched,
     dropSessions,
     sessionRemoved: (id: string) => removedSessions.current.has(id),
     resetMessages,
     clearAttachments,
+    removePruned,
     firstSeq,
     setFirstSeq,
     prunedThrough,

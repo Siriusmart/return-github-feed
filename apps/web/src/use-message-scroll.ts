@@ -97,12 +97,15 @@ export function useMessageScroll({
   timeline,
   releaseWindow,
   loadNewer,
+  historyThrough = 0,
 }: {
   messages: ChatMessage[];
   username: string;
   timeline: TimelineEntry[];
   releaseWindow?: () => void;
-  loadNewer?: () => void;
+  loadNewer?: (() => void) | undefined;
+  /** 跳转、翻页取回来的消息最新到哪条：它们不算新消息 */
+  historyThrough?: number | undefined;
 }) {
   const [pendingNewMessages, setPendingNewMessages] = useState(0);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
@@ -259,7 +262,10 @@ export function useMessageScroll({
     if (!last) return;
     // 末尾没变（往上加载了更早的、跳转补拉了旧消息、某条被撤回）：不贴底、不算新消息。
     // 不然往上翻时最后一条是自己发的，加载一页就会被拉回底部，或冒出「↓ 100 条新消息」
-    if (previousCount !== 0 && previousLastSeq !== undefined && last.seq <= previousLastSeq) return;
+    // 会话最近的一页可能晚于跳转去的旧消息才补上，补的也不是新来的
+    const known =
+      previousLastSeq === undefined ? undefined : Math.max(previousLastSeq, historyThrough);
+    if (previousCount !== 0 && known !== undefined && last.seq <= known) return;
     const own = last.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
     if (nearBottomRef.current || own) {
       setPendingNewMessages(0);
@@ -276,9 +282,7 @@ export function useMessageScroll({
       // 系统提示（改名、自动设主 Agent……）不算新消息，不出「↓ N 条新消息」；
       // 按 seq 数末尾新来的，同一批里顺带插到前面的更早消息不算
       const fresh = messages.filter(
-        (message) =>
-          (previousLastSeq === undefined || message.seq > previousLastSeq) &&
-          countsAsNewMessage(message),
+        (message) => (known === undefined || message.seq > known) && countsAsNewMessage(message),
       ).length;
       if (fresh > 0) setPendingNewMessages((current) => current + fresh);
     }
@@ -305,6 +309,19 @@ export function useMessageScroll({
     if (nearBottom) setPendingNewMessages(0);
     setShowJumpToBottom(distance > 320);
   }, [loadNewer, releaseWindow]);
+
+  // 接上一页、换回房间或恢复位置后可能已经停在这一段的末尾，滚不动也就没有 scroll 事件：接着往下取。
+  // 等这一帧的定位都做完再量。
+  useEffect(() => {
+    if (!loadNewer) return;
+    const frame = requestAnimationFrame(() => {
+      const list = messageListRef.current;
+      if (!list?.clientHeight) return;
+      if (list.scrollHeight - list.scrollTop - list.clientHeight < EARLIER_AUTO_LOAD_PX)
+        handleMessageListScroll();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [timeline, loadNewer, handleMessageListScroll]);
 
   // 读者在底部附近点「展开全文」：内容变高时不能被贴底逻辑拉到底，停在原处继续读。
   // 之后滚回底部时 handleMessageListScroll 会恢复贴底
