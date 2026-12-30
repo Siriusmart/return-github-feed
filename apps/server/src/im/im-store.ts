@@ -10,7 +10,7 @@ import {
   type ImGroupStatus,
 } from "@superhive/protocol";
 import type { SecretBox } from "./secret-box.js";
-import type { ImRich } from "./types.js";
+import { USER_TARGET, type ImRich } from "./types.js";
 
 /** 渠道私有的非机密配置，如飞书 appId、区域；机密部分加密后单独存放 */
 export type ImConfig = Record<string, string>;
@@ -623,6 +623,31 @@ export class ImStore {
       ...(row.external_id ? { externalId: row.external_id } : {}),
       direction: row.direction,
     }));
+  }
+
+  /** 私聊原件、转发附言及回执要属于同一聊天。主动推送也可以使用房主的用户 ID。 */
+  belongsToOtherChat(connection: StoredConnection, externalId: string, chatId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM im_links
+           WHERE connection_id = @connectionId AND chat_id != @chatId
+             AND (direction != 'out' OR chat_id != @owner)
+             AND external_id IN (@externalId,
+               (SELECT merged_into FROM im_inbound WHERE connection_id = @connectionId AND external_id = @externalId),
+               (SELECT input_id FROM im_external_rooms WHERE connection_id = @connectionId AND external_id = @externalId))
+           UNION ALL
+           SELECT 1 FROM im_deliveries
+           WHERE connection_id = @connectionId AND external_id = @externalId AND chat_id NOT IN (@chatId, @owner)
+           LIMIT 1`,
+        )
+        .get({
+          connectionId: connection.id,
+          externalId,
+          chatId,
+          owner: USER_TARGET + connection.ownerActorId,
+        }),
+    );
   }
 
   /** 推出去的、发进来要派活的那条（不含被动同步进来的群消息：回复它们不算冲着机器人） */

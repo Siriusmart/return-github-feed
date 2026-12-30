@@ -877,6 +877,48 @@ describe("飞书回复和话题的上下文", () => {
     }
   });
 
+  it.each([
+    ["空图片卡", "interactive", { schema: "2.0", body: { elements: [{ tag: "img" }] } }],
+    ["空代码块", "post", { content: [[{ tag: "code_block", language: "TypeScript", text: "" }]] }],
+    ["空提及", "post", { content: [[{ tag: "at" }]] }],
+    ["空表格", "interactive", { elements: [{ tag: "table", columns: [{}, {}] }] }],
+  ] as const)("私聊直接引用和逐层转发都不能只靠%s，群聊仍显示原排版", async (_, msg_type, body) => {
+    const { received, emit } = await started({ contextWanted: () => ({ parent: true }) });
+    const leaf = { message_id: "om_leaf", msg_type, body: { content: JSON.stringify(body) } };
+    const forward = { message_id: "om_fw", msg_type: "merge_forward" };
+    messages.set("om_leaf", [leaf]);
+    messages.set("om_fw", [forward, { ...leaf, upper_message_id: "om_fw" }]);
+    messages.set("om_outer", [
+      { message_id: "om_outer", msg_type: "merge_forward" },
+      { ...forward, upper_message_id: "om_outer" },
+    ]);
+    const parents = ["om_leaf", "om_fw", "om_outer"];
+    for (const parent_id of parents) {
+      emit(event({ chat_type: "p2p", message_id: `reply_${parent_id}`, parent_id }));
+    }
+    emit(event({ message_id: "om_group", parent_id: "om_outer" }));
+    await vi.waitFor(() => expect(received).toHaveLength(4));
+    const quote = (id: string) =>
+      received.find((inbound) => inbound.externalId === id)!.context!.items[0]!;
+    for (const id of parents) {
+      expect(quote(`reply_${id}`).unavailable).toBe(true);
+    }
+    expect(quote("om_group").unavailable).toBeUndefined();
+    expect(quote("om_group").long).toBe(true);
+    messages.get("om_fw")!.push({
+      message_id: "om_real",
+      upper_message_id: "om_fw",
+      msg_type: "text",
+      body: text("[图片]"),
+    });
+    emit(event({ chat_type: "p2p", message_id: "om_valid", parent_id: "om_outer" }));
+    await vi.waitFor(() => expect(received).toHaveLength(5));
+    const mixed = quote("om_valid");
+    expect(mixed.unavailable).toBeUndefined();
+    expect(mixed.text).toContain("[图片]");
+    expect(mixed.long).toBe(true);
+  });
+
   it("私聊展开转发只剩撤回、空白和不可读嵌套时失效，读到嵌套文件时有效，群聊不变", async () => {
     const { received, emit } = await started(
       { contextWanted: () => ({ parent: true }) },

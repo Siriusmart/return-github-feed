@@ -41,6 +41,7 @@ import {
   type ImGroupEvent,
   type ImInbound,
   type ImInboundFile,
+  type ImMentionCheck,
   type ImRich,
   type ImLoginCallbacks,
   type ImLoginResult,
@@ -263,7 +264,7 @@ type ForwardWindow = {
   until: number;
   quoted: boolean;
   comment?: ImInbound;
-  checkComment?: (() => boolean) | undefined;
+  checkComment?: ImMentionCheck | undefined;
   version: number | undefined;
 };
 
@@ -851,34 +852,15 @@ class FeishuTransport implements ImTransport {
   }
 
   /** 私聊引用要能读到原件。图片等即使没有资源键也会生成显示用的占位，不能仅凭显示文本判断。 */
-  private hasQuoteMaterial(item: FeishuItem, parsed: FeishuContent): boolean {
-    if (parsed.unsupportedKind || parsed.rawCard || parsed.skip || parsed.mergeForward)
-      return false;
-    if (parsed.files.some((file) => typeof file.key === "string" && file.key.trim())) return true;
-    if (!item.body?.content?.trim() || !parsed.text.trim()) return false;
-    switch (item.msg_type) {
-      case "image":
-      case "file":
-      case "media":
-        return false;
-      case "post":
-        // 不带资源键的图片节点也可能是富文本的全部内容。去掉占位后还要有正文。
-        return Boolean(
-          parseFeishuContent("post", item.body.content, { locale: this.locale() }).text.trim(),
-        );
-      case "share_chat":
-        return Boolean(parsed.shareChatId?.trim());
-      case "share_user":
-        return Boolean(parsed.shareUserId?.trim());
-      case "text":
-      case "interactive":
-        return true;
-      default: {
-        // 位置、日程等即使只有元数据也会显示类型名称。按同一格式化规则排除空模板。
-        const empty = parseFeishuContent(item.msg_type ?? "", "{}", { locale: this.locale() });
-        return parsed.text.trim() !== empty.text.trim();
-      }
-    }
+  private hasQuoteMaterial(parsed: FeishuContent): boolean {
+    return (
+      !parsed.unsupportedKind &&
+      !parsed.rawCard &&
+      !parsed.skip &&
+      !parsed.mergeForward &&
+      !parsed.placeholderOnly &&
+      Boolean(parsed.text.trim())
+    );
   }
 
   /**
@@ -936,7 +918,7 @@ class FeishuTransport implements ImTransport {
           // 套几层都按最外层那条（收到的、或被回复的那段记录）下载
           const parsed = itemContent(item, { locale, fileMessageId: messageId });
           // 必须有实际的子消息，转发标题、已撤回提示和嵌套读取失败提示都不算。
-          readable ||= fetched <= FORWARD_LIMITS.items && this.hasQuoteMaterial(item, parsed);
+          readable ||= fetched <= FORWARD_LIMITS.items && this.hasQuoteMaterial(parsed);
           entry.text = parsed.text;
           for (const file of parsed.files) if (files.length < 10) files.push(file);
         }
@@ -985,7 +967,7 @@ class FeishuTransport implements ImTransport {
       } else {
         const parsed = itemContent(item, { locale });
         text = parsed.text;
-        missing = quoted && !this.hasQuoteMaterial(item, parsed);
+        missing = quoted && !this.hasQuoteMaterial(parsed);
         if (relation === "parent" && request.files) files.push(...parsed.files);
       }
       return {

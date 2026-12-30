@@ -226,6 +226,124 @@ describe("飞书消息内容归一", () => {
     ).toMatchObject({ mergeForward: true });
   });
 
+  it.each([
+    ["原始图片", "interactive", { schema: "2.0", body: { elements: [{ tag: "img" }] } }],
+    [
+      "组合图片",
+      "interactive",
+      { elements: [{ tag: "img_combination", img_list: [{}, { img_key: "  " }] }] },
+    ],
+    ["空表格", "interactive", { elements: [{ tag: "table", columns: [{}, {}], rows: [{}] }] }],
+    ["空代码卡", "interactive", { elements: [[{ tag: "code_block", text: " " }]] }],
+    [
+      "空备注",
+      "interactive",
+      { elements: [[{ tag: "note", elements: [{ tag: "img" }, { tag: "at" }] }]] },
+    ],
+    ["空提及标签", "interactive", { elements: [{ tag: "lark_md", content: "<at>   </at>" }] }],
+    ["空代码块", "post", { content: [[{ tag: "code_block", language: "TypeScript", text: "" }]] }],
+    [
+      "空提及",
+      "post",
+      {
+        content: [
+          [
+            { tag: "at", user_name: " " },
+            { tag: "at", user_id: "@_user_1" },
+          ],
+        ],
+      },
+    ],
+    [
+      "空链接和视频",
+      "post",
+      { content: [[{ tag: "a", text: " ", href: "  " }, { tag: "media" }]] },
+    ],
+    ["空任务", "todo", { summary: { content: [[{ tag: "code_block" }]] } }],
+    ["空投票", "vote", { options: ["  ", "  "] }],
+    ["非字符串群名片", "share_chat", { chat_id: [] }],
+    ["空个人名片", "share_user", { user_id: " \u200B" }],
+    ["空文件", "file", { file_name: "报告.pdf", file_key: {} }],
+    ["数字图片键", "image", { image_key: 12 }],
+    [
+      "空组合图片键",
+      "interactive",
+      { elements: [{ tag: "img_combination", img_list: [null, { img_key: [] }] }] },
+    ],
+    [
+      "富文本资源键类型错误",
+      "post",
+      {
+        content: [
+          [
+            { tag: "img", image_key: [] },
+            { tag: "media", file_key: {} },
+          ],
+        ],
+      },
+    ],
+    ["无效提及名", "post", { content: [[{ tag: "at", user_name: {}, user_id: [] }]] }],
+    ["非法时间", "calendar", { start_time: [1] }],
+  ] as const)("引用只有排版占位时标明无材料，保留显示文字：%s", (_, msg_type, body) => {
+    const item = itemContent({ msg_type, body: { content: JSON.stringify(body) } }, zh);
+    expect(item.text.trim()).not.toBe("");
+    expect(item.placeholderOnly).toBe(true);
+    expect(item.files).toEqual([]);
+    expect(item.shareChatId).toBeUndefined();
+    expect(item.shareUserId).toBeUndefined();
+  });
+
+  it.each([
+    ["真实图片", "interactive", { elements: [[{ tag: "img", image_key: "img_ok" }]] }],
+    [
+      "组合中的一张图",
+      "interactive",
+      { elements: [{ tag: "img_combination", img_list: [{}, { img_key: "img_ok" }] }] },
+    ],
+    [
+      "表格中的零",
+      "interactive",
+      {
+        elements: [{ tag: "table", columns: [{ name: "n", display_name: " " }], rows: [{ n: 0 }] }],
+      },
+    ],
+    ["卡片原文", "interactive", { elements: [{ tag: "lark_md", content: "[图片]" }] }],
+    ["提及人名", "interactive", { elements: [[{ tag: "at", user_name: "李四" }]] }],
+    ["代码块", "post", { content: [[{ tag: "code_block", text: "return 0" }]] }],
+    ["用户键入的提及符", "post", { content: [[{ tag: "text", text: "@" }]] }],
+    ["带名称的提及序号", "post", { content: [[{ tag: "at", user_id: "@_user_1" }]] }],
+    ["群名片", "share_chat", { chat_id: "oc_group" }],
+    ["个人名片", "share_user", { user_id: "ou_name" }],
+    ["文件", "file", { file_key: "file_ok" }],
+  ] as const)("引用按节点里的实际材料放行：%s", (_, msg_type, body) => {
+    const item = itemContent(
+      {
+        msg_type,
+        body: { content: JSON.stringify(body) },
+        mentions: [{ key: "@_user_1", name: "李四" }],
+      },
+      zh,
+    );
+    expect(item.text.trim()).not.toBe("");
+    expect(item.rawCard).toBeUndefined();
+    expect(item.placeholderOnly).toBeUndefined();
+  });
+
+  it.each([
+    ["text", { text: "@_user_1" }],
+    ["post", { content: [[{ tag: "text", text: "@_user_1" }]] }],
+    ["interactive", { elements: [[{ tag: "text", text: "@_user_1" }]] }],
+  ] as const)("引用只有平台提及序号时必须有姓名，用户亲自输入仍有效：%s", (msg_type, content) => {
+    const item = { msg_type, body: { content: JSON.stringify(content) } };
+    const key = "@_user_1";
+    expect(itemContent({ ...item, mentions: [{ key, name: " " }] }, zh).placeholderOnly).toBe(true);
+    expect(itemContent({ ...item, mentions: [{ key, name: "李四" }] }, zh).text).toContain("@李四");
+    expect(
+      itemContent({ ...item, mentions: [{ key, name: "李四" }] }, zh).placeholderOnly,
+    ).toBeUndefined();
+    expect(itemContent(item, zh).placeholderOnly).toBeUndefined();
+  });
+
   it("卡片：简化结构抽出标题和每行的字，按钮、选择器不要；新版卡片只剩「请升级客户端」时标记要拉原始 JSON", () => {
     const simple = parseFeishuContent(
       "interactive",

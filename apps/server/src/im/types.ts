@@ -188,18 +188,21 @@ export type ImBotMenuItem = {
 /** 等待同一私聊队列中先到的输入时，只接受它首次成功入库后填入的引用。 */
 export type ImQuoteStamp = string | null | { readonly posted: string | null };
 
+/** 去处未定时核对选房指令，确定后核对目标房间里被点名的成员。 */
+export type ImMentionCheck = (roomId?: string) => boolean;
+
 export type ImTransportEvents = {
   /** 私聊补全转发内容期间如果用户已切换会话，不能把旧输入送到新会话。 */
   sessionVersion?(): number;
   /** 私聊在等前一条消息或补全前记录已认出的原件。只在本次处理期间传递，不发给平台。 */
   quoteStamp?(externalId: string, chatId?: string): ImQuoteStamp | undefined;
   /** 补读期间保留正文或附言点名时的成员身份，只在内存中核对。 */
-  watchMentions?(message: ImInbound): (() => boolean) | undefined;
+  watchMentions?(message: ImInbound): ImMentionCheck | undefined;
   onMessage(
     message: ImInbound,
     sessionVersion?: number,
     quote?: ImQuoteStamp,
-    checkMentions?: () => boolean,
+    checkMentions?: ImMentionCheck,
   ): void;
   /**
    * 这条消息（回复了别的消息、或在话题里）要读哪些上下文；返回 undefined 不读。

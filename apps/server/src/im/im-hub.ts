@@ -117,6 +117,7 @@ import {
   type ImChannelDriver,
   type ImContextRequest,
   type ImInbound,
+  type ImMentionCheck,
   type ImQuoteStamp,
   type ImAction,
   type ImActionResult,
@@ -1354,7 +1355,7 @@ export class ImHub {
     received: ImInbound,
     version?: number,
     quote?: ImQuoteStamp,
-    checkMentions?: () => boolean,
+    checkMentions?: ImMentionCheck,
   ): void {
     const message = withoutHiveTickets(received);
     const connection = this.deps.store.getConnection(connectionId);
@@ -1621,6 +1622,8 @@ export class ImHub {
       context = {
         ...context,
         items: context.items.filter((item) => {
+          if (this.deps.store.belongsToOtherChat(connection, item.externalId, message.chatId))
+            return false;
           if (lookup(item.externalId)) return true;
           return (
             (item.relation === "parent" ||
@@ -4556,7 +4559,10 @@ export class ImHub {
 
   /** 补读、拼接附言和排队都发生在选出房间之前。按收到的原文核对可选房间里的点名，
    * 后来读到的转发正文和引用内容不参与判断。 */
-  private watchMentions(connection: StoredConnection, message: ImInbound) {
+  private watchMentions(
+    connection: StoredConnection,
+    message: ImInbound,
+  ): ImMentionCheck | undefined {
     if (
       connection.channel !== "feishu" ||
       message.chatType !== "p2p" ||
@@ -4568,38 +4574,39 @@ export class ImHub {
     const text =
       privateText(stripHiveTickets(message.text)) + (message.mergedForwardId ? "\n" : "");
     if (!/^[A-Za-z#＃]/u.test(text) && !parseMentions(text).length) return undefined;
-    // 直接引用的消息仍在排队时，不能用话题根的房间缩小候选范围。
-    const ref = message.replyToExternalId ?? message.rootExternalId;
-    const source = ref
-      ? this.sessionOfCard(connection, this.deps.store.inboundId(connection.id, ref) ?? ref)
-      : undefined;
-    const original = source && source !== "ambiguous" ? source.roomId : undefined;
-    const snapshot = () => {
-      // 去处已明确时，只比较目标房间，别处出现同名成员不影响这次追问。
-      const directive = /^[#＃@]/u.test(text) ? this.directive(connection, text) : undefined;
-      const body = directive && "content" in directive ? directive.content : text;
-      const room =
-        directive?.kind === "agent" || directive?.kind === "room" ? directive.roomId : original;
-      if (room && directive?.kind !== "ambiguous")
-        return JSON.stringify([room, this.mentionStamp(room, body)]);
-      const rooms =
-        directive?.kind === "ambiguous" && directive.roomIds.length
-          ? directive.roomIds
+    // 父消息可能尚未入库，且目的地未必是话题根所在房间。先分房记下点名，再按实际去处核对。
+    const directive = /^[#＃@]/u.test(text) ? this.directive(connection, text) : undefined;
+    const body =
+      directive && "content" in directive && !(directive.kind === "ambiguous" && directive.agents)
+        ? directive.content
+        : text;
+    const rooms =
+      directive?.kind === "agent" || directive?.kind === "room"
+        ? [directive.roomId]
+        : this.memberRooms(connection).map(({ id }) => id);
+    const stamps = new Map(rooms.map((id) => [id, this.mentionStamp(id, body)]));
+    const matches = (id: string) =>
+      stamps.has(id) && stamps.get(id) === this.mentionStamp(id, body);
+    return (roomId) => {
+      if (roomId !== undefined) return matches(roomId);
+      if (!directive) return true;
+      const current = this.directive(connection, text);
+      // 同房间里新增的完整姓名也可能抢先匹配原简写，必须确认展开后的点名没有变。
+      if (
+        current.kind !== directive.kind ||
+        ("content" in current && "content" in directive && current.content !== directive.content)
+      )
+        return false;
+      if (current.kind === "room" || current.kind === "agent") return matches(current.roomId);
+      // 选房卡列出的每个去处都仍可能被选中，不能给换过人的候选项生成新卡。
+      if (current.kind === "ambiguous") {
+        const candidates = current.roomIds.length
+          ? current.roomIds
           : this.memberRooms(connection).map(({ id }) => id);
-      return JSON.stringify(
-        rooms
-          .flatMap((id) => {
-            const stamp = this.mentionStamp(
-              id,
-              directive?.kind === "ambiguous" && directive.agents ? text : body,
-            );
-            return stamp ? [[id, stamp]] : [];
-          })
-          .sort(),
-      );
+        return candidates.every(matches);
+      }
+      return true;
     };
-    const initial = snapshot();
-    return () => initial === snapshot();
   }
 
   /** 按成员 ID 记住打开选房或改投卡时的对象。没选人时也锁住房间默认设置。 */
@@ -6841,7 +6848,8 @@ export class ImHub {
   ): ImQuoteStamp | undefined {
     const id = this.deps.store.inboundId(connection.id, externalId) ?? externalId;
     const pending = this.queuedInputs.get(`${connection.id}\u0000${id}`);
-    if (pending && pending.chatId === chatId) return pending;
+    if (pending) return pending.chatId === chatId ? pending : null;
+    if (chatId && this.deps.store.belongsToOtherChat(connection, id, chatId)) return null;
     return this.cardStamp(connection, id);
   }
 
@@ -6862,9 +6870,17 @@ export class ImHub {
 
   private quoteExpired(
     connection: StoredConnection,
-    message: Pick<ImInbound, "replyToExternalId" | "rootExternalId">,
+    message: Pick<ImInbound, "chatId" | "replyToExternalId" | "rootExternalId">,
     expected?: string | null,
   ): boolean {
+    // 转发或附言可能在另一个聊天补读期间才入库。直接引用和话题根均按此刻的关联核对。
+    const { replyToExternalId: parent, rootExternalId: root, chatId } = message;
+    const store = this.deps.store;
+    if (
+      (parent && store.belongsToOtherChat(connection, parent, chatId)) ||
+      (root && root !== parent && store.belongsToOtherChat(connection, root, chatId))
+    )
+      return true;
     const current = this.quoteStamp(connection, message);
     return current === null || (expected !== undefined && current !== expected);
   }
@@ -7001,7 +7017,7 @@ export class ImHub {
     text: string,
     files: NonNullable<ImInbound["files"]>,
     receivedQuote?: ImQuoteStamp,
-    receivedMentions?: () => boolean,
+    receivedMentions?: ImMentionCheck,
   ): void {
     const key = `${connection.id}\u0000${message.chatId}`;
     const previous = this.routeChains.get(key);
@@ -7025,7 +7041,7 @@ export class ImHub {
           message.externalId,
         );
       const expected = quote && typeof quote === "object" ? quote.posted : quote;
-      return this.routeAndDeliver(connection.id, message, text, files, expected);
+      return this.routeAndDeliver(connection.id, message, text, files, expected, checkMentions);
     };
     const next = previous ? previous.then(run) : run();
     if (!next) return;
@@ -7047,6 +7063,7 @@ export class ImHub {
     text: string,
     files: NonNullable<ImInbound["files"]>,
     quote?: string | null,
+    checkMentions?: ImMentionCheck,
   ): Promise<void> | undefined {
     const connection = this.deps.store.getConnection(connectionId);
     if (!connection || connection.status === "paused") return undefined;
@@ -7064,21 +7081,35 @@ export class ImHub {
     }
     const decided = this.decideRoom(connection, message, text, files, quote);
     if (!decided) return undefined;
+    const version = this.sessionVersion(connection.id);
+    const deliver = (decision: RouteDecision) => {
+      if (
+        version !== this.sessionVersion(connection.id) ||
+        (checkMentions && !checkMentions(decision.roomId))
+      )
+        return this.reply(
+          connection,
+          message.chatId,
+          this.t(connection, "im.session.changed"),
+          message.externalId,
+        );
+      this.deliverRouted(connectionId, message, files, decision);
+    };
     if (decided instanceof Promise) {
-      const version = this.sessionVersion(connection.id);
-      const checkMentions = this.watchMentions(connection, message);
+      // 可能已经等过补读或前一条选房，沿用第一次收到消息时的成员身份。
+      checkMentions ??= this.watchMentions(connection, message);
       return decided.then((decision) => {
-        if (version !== this.sessionVersion(connection.id) || (checkMentions && !checkMentions()))
+        if (connection.channel === "feishu" && this.quoteExpired(connection, message, quote))
           return this.reply(
             connection,
             message.chatId,
-            this.t(connection, "im.session.changed"),
+            this.t(connection, "im.session.quote"),
             message.externalId,
           );
-        this.deliverRouted(connectionId, message, files, decision);
+        deliver(decision);
       });
     }
-    this.deliverRouted(connectionId, message, files, decided);
+    deliver(decided);
     return undefined;
   }
 
@@ -7153,7 +7184,7 @@ export class ImHub {
       );
       return undefined;
     }
-    if (quote !== undefined && this.quoteExpired(connection, message, quote)) {
+    if (feishu && this.quoteExpired(connection, message, quote)) {
       this.reply(
         connection,
         message.chatId,
@@ -7694,7 +7725,7 @@ export class ImHub {
     const sessionId = selected?.sessionId;
     if (!sessionId || !this.validSession({ roomId, sessionId }))
       return this.rejectPicker(connection, card, this.t(connection, "im.session.missing"));
-    if (pick.quote !== undefined && this.quoteExpired(connection, pick.inbound, pick.quote))
+    if (this.quoteExpired(connection, pick.inbound, pick.quote))
       return this.rejectPicker(connection, card, this.t(connection, "im.session.quote"));
     const pickedTarget = this.pickedTarget(roomId, selected.recipient);
     if (pickedTarget === undefined || selected.mentions !== this.mentionStamp(roomId, pick.content))

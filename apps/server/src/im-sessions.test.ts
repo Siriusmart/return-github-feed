@@ -515,7 +515,7 @@ describe("飞书私聊里的房间子会话", () => {
   // 模拟飞书先询问上下文，等转发记录或话题读完后才连同最初的引用一起交出。
   function beginRead(
     transport: ImTransportEvents,
-    input: Omit<ImInbound, "chatId" | "chatType" | "senderId">,
+    input: Omit<ImInbound, "chatId" | "chatType" | "senderId"> & { chatId?: string },
     comment?: Pick<ImInbound, "externalId" | "text">,
   ) {
     const sender = { chatId: "dm", chatType: "p2p", senderId: "owner" } as const;
@@ -539,6 +539,112 @@ describe("飞书私聊里的房间子会话", () => {
         transport.onMessage({ ...message, ...completion }, version, quote, check),
     };
   }
+
+  it.each(["补读为空", "补读被拒", "原件已入库"])(
+    "跨私聊引用转发或附言（%s）不下载、不派发，同一私聊仍能追问",
+    async (stage) => {
+      const { db, api, join, emit, push, responseTo, transport, download, deliverOne } =
+        await setup();
+      await api("/api/rooms", { id: "side", name: "侧房" });
+      await join("rd", "side");
+      const runner = await join("runner", "side");
+      const root = await push(db.createSession("general", "原话题"));
+      expect(root.chatId).toBe("user:owner");
+      const forward = "om_forward";
+      const note = "om_note";
+      const posted = stage === "原件已入库";
+      const replies = [forward, note].flatMap((id): ImInbound[] => {
+        const from = { chatId: "other-dm", chatType: "p2p", senderId: "owner" } as const;
+        return [
+          {
+            ...from,
+            externalId: `text-${id}`,
+            text: "跨聊天追问",
+            ...(posted ? { rootExternalId: id } : { replyToExternalId: id }),
+          },
+          {
+            ...from,
+            externalId: `file-${id}`,
+            text: "",
+            files: [{ kind: "file", key: "private" }],
+            replyToExternalId: id,
+            ...(posted ? { rootExternalId: root.externalId } : {}),
+          },
+        ];
+      });
+      // 第二个私聊先开始补读。到平台返回空或拒绝时，第一个私聊已经写入同 ID 的原件。
+      const pending = posted ? [] : replies.map((reply) => beginRead(transport, reply));
+      for (const read of pending) expect(read.request?.parent).toBe(true);
+
+      emit("#side @runner 核对\n\n转发记录", { externalId: note, mergedForwardId: forward });
+      await responseTo(note);
+      await runner.next((event) => event.type === "agent.mentioned");
+      const before = db.latestSeq("general");
+      const [original] = db.getMessages("side");
+      for (const [index, reply] of replies.entries()) {
+        const read = pending[index];
+        if (read) {
+          read.finish({
+            context: stage === "补读被拒" ? { items: [], unavailable: "denied" } : { items: [] },
+          });
+        } else {
+          // 已入库、不需补读的消息直接到达中枢，没有渠道额外提供的原件标识。
+          transport.onMessage(reply);
+        }
+        const result = await responseTo(reply.externalId);
+        expect(result.chatId).toBe("other-dm");
+        expect.soft(result.text).toContain("没发出");
+      }
+      expect(download).not.toHaveBeenCalled();
+      expect(db.latestSeq("general")).toBe(before);
+      expect(db.getMessages("side")).toEqual([original]);
+
+      for (const follow of [
+        emit("同聊天追问", { replyToExternalId: forward }),
+        emit("", { rootExternalId: note, files: [{ kind: "file", key: "valid" }] }),
+      ]) {
+        await responseTo(follow);
+        const received = await runner.next((event) => event.type === "agent.mentioned");
+        expect(received).toMatchObject({ message: { quote: { messageId: original!.id } } });
+      }
+      expect(download).toHaveBeenCalledOnce();
+      // 按用户 ID 推出的卡片仍允许从聊天 ID 正常引用。
+      expect(await deliverOne("继续", { replyToExternalId: root.externalId })).toMatchObject({
+        mentions: ["helper"],
+      });
+    },
+  );
+
+  it("跨私聊的回执和话题根不能派发，也不能把另一聊天的历史带进有效追问", async () => {
+    const { db, emit, responseTo, deliverOne, download } = await setup();
+    const same = emit("@helper 这边的原件");
+    await responseTo(same);
+    const other = emit("@helper 另一边的资料", { chatId: "other-dm" });
+    const receipt = await responseTo(other);
+    expect(receipt.chatId).toBe("other-dm");
+    const before = db.latestSeq("general");
+    for (const ref of [
+      { replyToExternalId: receipt.externalId },
+      { replyToExternalId: same, rootExternalId: other },
+      { replyToExternalId: other, rootExternalId: same },
+    ]) {
+      const result = await responseTo(
+        emit("继续", { ...ref, files: [{ kind: "file", key: "report" }] }),
+      );
+      expect.soft(result.text).toContain("无法确定");
+    }
+    expect(download).not.toHaveBeenCalled();
+    expect(db.latestSeq("general")).toBe(before);
+    const reply = await deliverOne("补充", {
+      threadId: "t",
+      replyToExternalId: same,
+      context: {
+        items: [{ externalId: other, relation: "thread", sender: "rd", text: "另一边的资料" }],
+      },
+    });
+    expect(reply.content).toContain("这边的原件");
+    expect(reply.content).not.toContain("另一边的资料");
+  });
 
   it("补读时别的房间新增同名成员，不影响引用已明确的收件人", async () => {
     const { db, join, push, responseTo, transport, download, api } = await setup();
