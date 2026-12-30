@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  isServerTextKey,
   manualWorktreeListSchema,
   manualWorktreePreviewSchema,
   serverText,
@@ -8,14 +7,13 @@ import {
   type ManualWorktreeContext,
   type ManualWorktreeList,
   type ManualWorktreePreview,
-  type WireServerText,
 } from "@superhive/protocol";
 import { serverString } from "./server-text";
 import type { LocalAgentsState } from "./local-agents";
 import { Button } from "./button";
 import { Checkbox } from "./checkbox";
 import { t } from "./i18n";
-import { serverString } from "./server-text";
+import { worktreeErrorText } from "./worktree-error";
 import { formatRelativeTime } from "./whiteboard";
 import {
   CheckoutStatus,
@@ -60,22 +58,11 @@ function ManualPath({ path }: { path: string }) {
   );
 }
 
-// 渲染器会把无法翻译的嵌套文案替换为空串。任一层不认识，都应保留完整原文。
-function canTranslateBranchNotice(text: WireServerText): boolean {
-  return (
-    isServerTextKey(text.key) &&
-    Object.values(text.params ?? {}).every(
-      (value) => typeof value !== "object" || (value !== null && canTranslateBranchNotice(value)),
-    )
-  );
-}
-
 function branchNotice(
   preview: ManualWorktreePreview,
   response: Awaited<ReturnType<ManualApi["removeManualWorktree"]>>,
 ) {
-  const text = response.branchErrorText;
-  const reason = text && canTranslateBranchNotice(text) ? serverString(text) : response.branchError;
+  const reason = worktreeErrorText(response.branchErrorText, response.branchError);
   // 分支删除后恢复失败也会返回警告，Git 不一定给出具体原因。
   const branch = response.branch ?? preview.branch;
   if (response.branchDeleted && branch && reason !== undefined)
@@ -412,7 +399,7 @@ export function ManualWorktrees({
                   )}
                 </div>
                 {item.error && (
-                  <small role="alert">{serverString(item.errorText, item.error)}</small>
+                  <small role="alert">{worktreeErrorText(item.errorText, item.error)}</small>
                 )}
               </div>
             </label>
@@ -468,7 +455,7 @@ export function ManualWorktrees({
                     ? t("只删目录，分支 {0} 会留着：它是主分支，或者有别名指着它。", {
                         0: preview.branch,
                       })
-                    : t("目录和分支 {0} 一起删掉。", { 0: preview.branch })}
+                    : t("删除目录，并尝试删除分支 {0}。请核对删除结果。", { 0: preview.branch })}
               </p>
               {preview.otherHive && (
                 <p className="worktree-caution">

@@ -145,8 +145,8 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
     [
       topic,
       true,
-      "目录和分支 topic 一起删掉。",
-      "The directory and branch topic are both deleted.",
+      "删除目录，并尝试删除分支 topic。请核对删除结果。",
+      "Hive will delete the directory and try to delete branch topic. Check the result after deletion.",
     ],
     [
       { ...preview("/one", "main"), branchKept: true as const },
@@ -164,20 +164,21 @@ describe.each(["zh-CN", "en"] as const)("manual removal feedback in %s", (locale
     },
   );
 
-  it.each([retained, serverText("error.worktree.branchProtected", { branch: "topic" })])(
-    "localizes $key and counts the directory as removed",
-    async (branchErrorText) => {
-      await review(
-        [topic],
-        [{ branchDeleted: false, branchError: zhText(branchErrorText), branchErrorText }],
-      );
-      const result = await confirm();
-      expect(result).toContain(one);
-      expect(result).toContain("/one");
-      expect(result).toContain(serverString(branchErrorText));
-      if (en) expect(result).not.toMatch(/[一-鿿]/);
-    },
-  );
+  it.each([
+    retained,
+    serverText("error.worktree.branchShallowBoundary", { branch: "topic" }),
+    serverText("error.worktree.branchProtected", { branch: "topic" }),
+  ])("localizes $key and counts the directory as removed", async (branchErrorText) => {
+    await review(
+      [topic],
+      [{ branchDeleted: false, branchError: zhText(branchErrorText), branchErrorText }],
+    );
+    const result = await confirm();
+    expect(result).toContain(one);
+    expect(result).toContain("/one");
+    expect(result).toContain(serverString(branchErrorText));
+    if (en) expect(result).not.toMatch(/[一-鿿]/);
+  });
 
   it("distinguishes a retained branch, an unknown final state and a rejected directory", async () => {
     const unknown = serverText("error.worktree.branchStateUnknown", { branch: "next" });
