@@ -496,11 +496,16 @@ export function preciousDependencies(
 }
 
 /** `.git` 是文件时，它指着的真正的仓库在哪 */
-async function linkedGitDir(directory: string): Promise<string | undefined> {
+export async function linkedGitDir(directory: string): Promise<string | undefined> {
   try {
     const link = await userFsPromises.readFile(path.join(directory, ".git"), "utf8");
     if (!link.startsWith("gitdir: ")) return undefined;
-    return await userFsPromises.realpath(path.resolve(directory, link.slice(8).trim()));
+    const target = link.slice(8).replace(/[\r\n]+$/, "");
+    if (!target || /[\r\n\uFFFD]/.test(target)) return undefined;
+    // 只去掉行尾。空白可以是登记名的一部分，软链后的 .. 要交给文件系统解析。
+    return await userFsPromises.realpath(
+      path.isAbsolute(target) ? target : directory + path.sep + target,
+    );
   } catch {
     return undefined;
   }

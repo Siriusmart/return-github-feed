@@ -35,6 +35,7 @@ import {
   assertRemaining,
   identify,
   ignoredBlockers,
+  linkedGitDir,
   NOTHING_REVIEWED,
   nestedRepositories,
   preciousDependencies,
@@ -109,6 +110,7 @@ type Checkout = {
   head: string | undefined;
   locked: boolean;
 };
+type ManualCheckout = Checkout & { gitDir: string | undefined; otherHive?: true };
 
 /** 任务目录里进行到一半的 git 操作：变基、git am、二分查找 */
 type GitOperation = NonNullable<WorktreeStatus["operation"]>;
@@ -574,8 +576,19 @@ async function branchAmbiguous(repo: string, branch: string): Promise<boolean> {
   return spelled.length !== 1 || spelled[0] !== branch;
 }
 
-const commonDirOf = async (repo: string) =>
-  (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+/** rev-parse 每行输出一个值。移动工作树不会改掉私有登记名，末尾的空白也必须保留。 */
+function gitLines(output: string): string[] {
+  return output.replace(/\r?\n$/, "").split(/\r?\n/);
+}
+
+const commonDirOf = async (repo: string) => {
+  const [common, extra] = gitLines(
+    await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+  );
+  if (!common || extra !== undefined || !path.isAbsolute(common))
+    throw new Error("Invalid Git common directory");
+  return common;
+};
 
 /** 有没有目录检出了这条分支，或者正在变基、二分它（这时 HEAD 是分离的，worktree list 看不出来） */
 async function branchInUse(repo: string, branch: string): Promise<boolean> {
@@ -713,16 +726,17 @@ export async function worktreeRepository(workspace: string): Promise<Repository>
   try {
     const cwd = await realpath(workspace);
     // 一条 rev-parse 同时问两件事，按参数顺序各输出一行
-    const [bare, gitCommonDir] = (
+    const [bare, gitCommonDir, extra] = gitLines(
       await git(cwd, [
         "rev-parse",
         "--is-bare-repository",
         "--path-format=absolute",
         "--git-common-dir",
-      ])
-    ).split("\n");
-    if (bare?.trim() !== "false") throw new Error("Bare repository");
-    const commonDir = await realpath(gitCommonDir!.trim());
+      ]),
+    );
+    if (bare !== "false" || !gitCommonDir || extra !== undefined)
+      throw new Error("Invalid worktree repository");
+    const commonDir = await realpath(gitCommonDir);
     const listed = await checkouts(cwd);
     const repo = await realpath(listed[0]!.path);
     let target: string | undefined;
@@ -2984,8 +2998,10 @@ export class WorktreeManager {
       "--git-dir",
     ])
       .then(async (output) => {
-        const [common = "", own = ""] = output.split("\n");
-        return [await realpath(common.trim()), own.trim()] as const;
+        const [common, own, extra] = gitLines(output);
+        if (!common || !own || extra !== undefined)
+          throw new Error("Invalid worktree registration");
+        return Promise.all([realpath(common), realpath(own)]);
       })
       .catch((error: unknown) => {
         // 机器忙（git 超时）照旧抛出，可以稍后重试；目录里根本不是 Git 仓库就是被换掉了
@@ -4598,7 +4614,7 @@ export class WorktreeManager {
 
   private async manualStatus(
     repository: Repository,
-    item: Checkout & { otherHive?: true },
+    item: ManualCheckout,
     targets: MergeTarget[],
     shallow: string | undefined,
     fresh = false,
@@ -4625,21 +4641,21 @@ export class WorktreeManager {
     }
   }
 
-  private async manualCheckouts(
-    repository: Repository,
-  ): Promise<Array<Checkout & { otherHive?: true }>> {
+  private async manualCheckouts(repository: Repository): Promise<ManualCheckout[]> {
     // 第一个永远是主工作区。登记的都是真实路径，手工建的可能带着软链，两种写法都比
     const [, ...linked] = await checkouts(repository.repo);
     const present = await Promise.all(
-      linked.map(async (item) => ({
-        item,
-        real: await realpath(item.path).catch(() => undefined),
+      linked.map(async (item) => {
+        const [real, gitDir] = await Promise.all([
+          realpath(item.path).catch(() => undefined),
+          linkedGitDir(item.path),
+        ]);
         // 任务目录被 git worktree move 挪走后路径对不上，建目录时写的标记还在
-        id: await readFile(path.join(item.path, ".git"), "utf8")
-          .then((link) => path.resolve(item.path, link.replace(/^gitdir: /, "").trim()))
-          .then((gitDir) => readFile(path.join(gitDir, "superhive-id"), "utf8"))
-          .catch(() => undefined),
-      })),
+        const id = gitDir
+          ? await readFile(path.join(gitDir, "superhive-id"), "utf8").catch(() => undefined)
+          : undefined;
+        return { item: { ...item, gitDir }, real, id };
+      }),
     );
     const records = this.records(repository.repo);
     const paths = new Set(records.map((record) => record.path));
@@ -4676,38 +4692,46 @@ export class WorktreeManager {
   /** 确实是这个仓库的一个 linked worktree。instance 认的是这一次建的目录，同路径重建过就不一样 */
   private async manualIdentity(
     repository: Repository,
-    directory: string,
+    { path: directory, gitDir: original }: ManualCheckout,
   ): Promise<{ gitDir: string; instance: string; operation: GitOperation | undefined }> {
     const mismatch = () =>
       new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
     const link = await lstat(path.join(directory, ".git"), { bigint: true }).catch(() => undefined);
-    if (!link?.isFile()) throw mismatch();
-    const [common = "", own = "", top = ""] = (
+    if (!original || !link?.isFile()) throw mismatch();
+    const [common, own, top, extra] = gitLines(
       await git(directory, [
         "rev-parse",
         "--path-format=absolute",
         "--git-common-dir",
         "--git-dir",
         "--show-toplevel",
-      ])
-    ).split("\n");
-    const gitDir = await realpath(own.trim());
+      ]),
+    );
+    if (!common || !own || !top || extra !== undefined) throw mismatch();
+    const gitDir = await realpath(own);
     if (
-      (await realpath(common.trim())) !== repository.commonDir ||
+      (await realpath(common)) !== repository.commonDir ||
       path.dirname(gitDir) !== path.join(repository.commonDir, "worktrees") ||
-      (await realpath(top.trim())) !== (await realpath(directory))
+      original !== gitDir ||
+      (await realpath(top)) !== (await realpath(directory))
     )
       throw mismatch();
+    const registration = await lstat(gitDir, { bigint: true });
+    if (!registration.isDirectory()) throw mismatch();
     return {
       gitDir,
-      instance: `${link.dev}/${link.ino}/${link.birthtimeNs}`,
+      instance: JSON.stringify([
+        `${link.dev}/${link.ino}/${link.birthtimeNs}`,
+        gitDir,
+        `${registration.dev}/${registration.ino}/${registration.birthtimeNs}`,
+      ]),
       operation: (await gitOperation(gitDir))?.kind,
     };
   }
 
   private async inspectManual(
     repository: Repository,
-    item: Checkout & { otherHive?: true },
+    item: ManualCheckout,
     targets: MergeTarget[],
   ): Promise<ManualWorktree> {
     const base = {
@@ -4719,7 +4743,7 @@ export class WorktreeManager {
     };
     try {
       if (!item.head) throw new Error("No commit is checked out");
-      const { gitDir, operation } = await this.manualIdentity(repository, item.path);
+      const { gitDir, operation } = await this.manualIdentity(repository, item);
       const { dirty, untracked, hidden, ignoredFiles, deepScan } = await this.changes(
         item.path,
         undefined,
@@ -4775,7 +4799,7 @@ export class WorktreeManager {
         serverText("error.worktree.manualGone", { path: directory }),
       );
     const head = item.head;
-    const { gitDir, instance, operation } = await this.manualIdentity(repository, directory);
+    const { gitDir, instance, operation } = await this.manualIdentity(repository, item);
     if (operation) throw operationInProgress(directory, operation);
     const occupied = await this.occupiedDirectories();
     const changes = await this.changes(directory, undefined, removing, true, checkout);
@@ -4894,7 +4918,7 @@ export class WorktreeManager {
     const configured = this.configuredDirectories();
     const [listed, identity, occupied] = await Promise.all([
       this.manualCheckouts(repository),
-      this.manualIdentity(repository, item.path),
+      this.manualIdentity(repository, item),
       this.occupiedDirectories(configured),
     ]);
     const same =

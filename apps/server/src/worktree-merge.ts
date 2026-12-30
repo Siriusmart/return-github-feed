@@ -2,7 +2,7 @@ import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { WorktreeStatus } from "@superhive/protocol";
-import { foldName, readableName, unquoteName } from "./git-names.js";
+import { readableName, unquoteName } from "./git-names.js";
 import { userFs, userFsPromises } from "./user-fs.js";
 
 type TryGit = typeof import("./worktrees.js").worktreeGit;
@@ -364,7 +364,10 @@ const boundaryStamp = (info: BigIntStats) =>
 
 /** 浅克隆的边界可能是软链。只看最终文件会漏掉经过工作树、再从里面跳出去的入口。
  * 逐段展开，保留每个目录的身份和每条链接的版本。目录本身正常增删文件不让确认过期。 */
-function boundaryPath(commonDir: string, visit?: (info: BigIntStats) => void): string | undefined {
+function boundaryPath(
+  commonDir: string,
+  visit?: (info: BigIntStats, entry: string) => void,
+): string | undefined {
   const file = path.join(commonDir, "shallow");
   const options = { bigint: true } as const;
   try {
@@ -385,7 +388,7 @@ function boundaryPath(commonDir: string, visit?: (info: BigIntStats) => void): s
       }
       const current = path.join(parent, part);
       const info = userFs.lstatSync(current, options);
-      visit?.(info);
+      visit?.(info, current);
       if (info.isSymbolicLink()) {
         if (++links > 40) return "unknown";
         const raw = userFs.readlinkSync(current);
@@ -415,29 +418,62 @@ function boundaryPath(commonDir: string, visit?: (info: BigIntStats) => void): s
   return "unknown";
 }
 
+/** 同一 inode 也可以有多个硬链接。不同父目录或同目录下两个独立的名字，删一个不影响另一个。
+ * 两种拼写只列出其中一种时（如大小写不敏感的磁盘），不能认作独立的入口。 */
+function sameEntry(file: string, entry: string, info: BigIntStats): boolean {
+  if (info.nlink === 1n) return true;
+  const parent = path.dirname(file);
+  const id = (dir: string) => identity(userFs.statSync(dir, { bigint: true }));
+  if (id(parent) !== id(path.dirname(entry))) return false;
+  // 普通文件可先取回磁盘拼写。软链不能穿过去比较终点。
+  const basename = (name: string) =>
+    path.basename(info.isFile() ? userFs.realpathSync.native(name) : name);
+  const name = basename(file);
+  const other = basename(entry);
+  if (name === other) return true;
+  const names = userFs.readdirSync(parent);
+  return !names.includes(name) || !names.includes(other);
+}
+
+/** Git 每层至多移除一项。按真实目录项计数，不能靠字符串大小写转换识别它：
+ * 同一项在 Git 和磁盘上的拼写可能不同，也可能确实有两个不同名字指向同一文件。 */
+function hasSibling(parent: string, child: string, ignoreLocks: boolean): boolean {
+  const entries = userFs.readdirSync(parent);
+  const count = ignoreLocks
+    ? entries.filter((name) => !name.endsWith(".lock")).length
+    : entries.length;
+  return count > 1 || (count === 1 && !userFs.lstatSync(child, { throwIfNoEntry: false }));
+}
+
 /** update-ref 删除松散引用和日志后还会逐层清空目录。shallow 可以直接借用引用文件，
  * 也可能经其中一个目录再用 .. 折返。只要同级还有别的文件，Git 就不能移除该目录和上层。
  * prepare 产生的临时锁马上会消失，不能算。打包过的引用可能只剩日志，两边分开核实。 */
 export function shallowUsesBranch(commonDir: string, ref: string): boolean {
   const visited = new Set<string>();
-  const boundary = boundaryPath(commonDir, (entry) => visited.add(identity(entry)));
+  const files: Array<{ id: string; entry: string }> = [];
+  const boundary = boundaryPath(commonDir, (info, entry) => {
+    if (info.isDirectory()) visited.add(identity(info));
+    else files.push({ id: identity(info), entry });
+  });
   if (boundary === "unknown") return true;
-  if (!visited.size) return false;
+  if (!files.length) return false;
   const options = { bigint: true, throwIfNoEntry: false } as const;
   try {
     for (const relative of [ref, `logs/${ref}`]) {
       let child = path.join(commonDir, relative);
       const file = userFs.lstatSync(child, options);
-      if (file && visited.has(identity(file))) return true;
+      if (
+        file &&
+        files.some(({ id, entry }) => id === identity(file) && sameEntry(child, entry, file))
+      )
+        return true;
       while (true) {
         const parent = path.dirname(child);
         if (parent === commonDir) break;
         if (parent === child) return true;
         const dir = userFs.statSync(parent, options);
         if (dir) {
-          const name = foldName(path.basename(child));
-          const siblings = userFs.readdirSync(parent);
-          if (siblings.some((entry) => !entry.endsWith(".lock") && foldName(entry) !== name)) break;
+          if (hasSibling(parent, child, true)) break;
           if (visited.has(identity(dir))) return true;
         }
         child = parent;
@@ -500,9 +536,8 @@ export class MergeHistory {
       const id = (entry: string) => identity(userFs.statSync(entry, { bigint: true }));
       if (directories.has(id(directory)) || directories.has(id(gitDir))) return undefined;
       if (!viaRegistry) return () => true;
-      const own = path.basename(userFs.realpathSync.native(gitDir));
       // 不能只看预览时有几项。删除前的同批清理可能刚刚移除了别的工作树。
-      return () => userFs.readdirSync(registry).some((name) => name !== own);
+      return () => hasSibling(registry, gitDir, false);
     };
     return { boundary, listKey, version, linked: directories.size > 0, guard };
   }
