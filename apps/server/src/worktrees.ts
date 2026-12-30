@@ -313,11 +313,15 @@ export function worktreeGit(
 }
 
 /** 仅供删除前的只读命令使用，不把登记和索引设置传给删除事务。 */
-type IndexRead = { gitDir: string; commonDir: string; indexFile: string };
+type IndexRead = {
+  gitDir: string;
+  commonDir: string;
+  indexFile: string;
+  track: (closed: Promise<void>) => void;
+};
 
-/** 任一检查失败也要等另一项退出，避免 Git 还没读完就清走临时索引。 */
-async function finishIndexReads<A, B>(first: Promise<A>, second: Promise<B>) {
-  const reads = [first, second] as const;
+/** 三路一起取首错，等它们都不再启动新的读取。已启动的进程何时关闭由快照单独跟踪。 */
+async function finishIndexReads<T extends Promise<unknown>[]>(...reads: T) {
   try {
     return await Promise.all(reads);
   } catch (error) {
@@ -445,7 +449,12 @@ function spawnGit(
       if (stopped) return;
       stopped = true;
       clearTimeout(timer);
-      child.kill("SIGKILL");
+      try {
+        child.kill("SIGKILL");
+      } catch (error) {
+        // 快照读取仍按原来的限额报错。即使终止请求失败，也只能等 close 后再清理。
+        if (!index) throw error;
+      }
       reject(
         timedOut && deadline && limitMs < GIT_TIMEOUT_MS
           ? lookupTimeout(deadline.ms)
@@ -470,6 +479,7 @@ function spawnGit(
     });
     // 没起来的可能连输入输出都没有，等上面的 error
     if (child.pid === undefined) return;
+    if (index) index.track(new Promise<void>((resolve) => child.once("close", () => resolve())));
     child.stdout.setEncoding(encoding);
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => collect(chunk, "stdout"));
@@ -3295,9 +3305,8 @@ export class WorktreeManager {
       // git status 一回来就看，不等别的检查：文件夹这时还没动过，刚才列的就还作数
       return { entries, lost, key: lost.length ? missingKey(directory, lost) : undefined };
     };
-    const look = async (final?: typeof git, versions?: RemainingVersions) => {
-      const reads = [listed(final), hiddenChanges(directory, final ?? git, versions)] as const;
-      const [now, hidden] = await (final ? finishIndexReads(...reads) : Promise.all(reads));
+    const look = async () => {
+      const [now, hidden] = await Promise.all([listed(), hiddenChanges(directory, git)]);
       return { ...now, hidden };
     };
     const isIgnored = (entry: string) => entry.startsWith("! ");
@@ -3373,15 +3382,15 @@ export class WorktreeManager {
         const [nested] = await nestedRepositories(directory, [], versions);
         if (nested) throw new UnexpectedFile(nested);
         const {
-          value: [confirm, left],
+          value: [confirm, now, hidden],
           checkIndex,
-        } = await withIndexSnapshot(gitDir, (indexFile) => {
+        } = await withIndexSnapshot(gitDir, (indexFile, track) => {
+          const index = { gitDir, commonDir, indexFile, track };
           const run: typeof git = async (cwd, args, input, encoding) =>
-            gitOutput(
-              await recordedGit(cwd, args, input, encoding, { gitDir, commonDir, indexFile }),
-            );
-          return finishIndexReads(ready(), look(run, versions));
+            gitOutput(await recordedGit(cwd, args, input, encoding, index));
+          return finishIndexReads(ready(), listed(run), hiddenChanges(directory, run, versions));
         });
+        const left = { ...now, hidden };
         const kept = entries.filter((entry) => !isIgnored(entry));
         if (isDeepStrictEqual(left, { ...snapshot, entries: kept }))
           return {

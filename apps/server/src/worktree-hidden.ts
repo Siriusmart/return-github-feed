@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readableName } from "./git-names.js";
@@ -22,7 +23,7 @@ const STAT_CONCURRENCY = 16;
 /** 一条命令最多带多长的文件名：Windows 的命令行上限是 32K */
 const ARGUMENT_LIMIT = 8_000;
 
-async function copyIndex(index: string, version: string, file: string) {
+async function copyIndex(index: string, version: string, target: FileHandle) {
   const source = await userFsPromises.open(
     index,
     userFs.constants.O_RDONLY | userFs.constants.O_NONBLOCK,
@@ -36,12 +37,36 @@ async function copyIndex(index: string, version: string, file: string) {
         : stampOf(opened) !== version)
     )
       throw new UnexpectedFile("");
-    await userFsPromises.writeFile(file, source.createReadStream({ autoClose: false }), {
-      flag: "wx",
-      mode: 0o600,
-    });
+    await target.writeFile(source.createReadStream({ autoClose: false }));
   } finally {
     await source.close();
+  }
+}
+
+/** 等进程关闭或重试期间，临时目录和副本都可能已被换掉。只动自己创建的那两个条目。 */
+function assertSnapshotEntry(file: string, before: BigIntStats) {
+  const now = userFs.lstatSync(file, { bigint: true });
+  if (
+    !now.ino ||
+    now.isSymbolicLink() ||
+    now.ino !== before.ino ||
+    now.birthtimeNs !== before.birthtimeNs ||
+    // Windows 按句柄和按路径取得的 dev 可能不同。
+    ((now.isDirectory() || process.platform !== "win32") && now.dev !== before.dev)
+  )
+    throw new Error("Temporary Git index path changed");
+}
+
+async function retryBusy(remove: () => Promise<void>) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await remove();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 3 || !["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(code ?? ""))
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
   }
 }
 
@@ -50,7 +75,10 @@ async function copyIndex(index: string, version: string, file: string) {
  * 从核实过的文件句柄流式复制一次，末次 status、ls-files 和 hash-object 共用这份只读快照。
  * 真实索引仍要留到清理进度登记后同步复核，不能漏掉后来才加的标记。
  */
-export async function withIndexSnapshot<T>(gitDir: string, read: (file: string) => Promise<T>) {
+export async function withIndexSnapshot<T>(
+  gitDir: string,
+  read: (file: string, track: (closed: Promise<void>) => void) => Promise<T>,
+) {
   const index = path.join(gitDir, "index");
   const version = () => {
     const opts = { bigint: true, throwIfNoEntry: false } as const;
@@ -66,15 +94,56 @@ export async function withIndexSnapshot<T>(gitDir: string, read: (file: string) 
   };
   const dir = await userFsPromises.mkdtemp(path.resolve(tmpdir(), "hive-index-"));
   const file = path.join(dir, "index");
+  const folder = userFs.lstatSync(dir, { bigint: true });
+  if (!folder.isDirectory() || !folder.ino)
+    throw new Error("Invalid temporary Git index directory");
+  let created: BigIntStats | undefined;
+  const checkSnapshot = () => {
+    assertSnapshotEntry(dir, folder);
+    if (created) assertSnapshotEntry(file, created);
+  };
+  const pending = new Set<Promise<void>>();
+  const track = (closed: Promise<void>) => {
+    pending.add(closed);
+    void closed.then(() => pending.delete(closed));
+  };
+  const dispose = async () => {
+    await Promise.all(pending);
+    if (created)
+      await retryBusy(() => {
+        checkSnapshot();
+        return userFsPromises.rm(file, { force: true });
+      });
+    await retryBusy(() => {
+      assertSnapshotEntry(dir, folder);
+      return userFsPromises.rmdir(dir);
+    });
+  };
+  let value: T;
   try {
-    if (before) await copyIndex(index, before, file);
+    if (before) {
+      const target = await userFsPromises.open(file, "wx", 0o600);
+      try {
+        created = await target.stat({ bigint: true });
+        await copyIndex(index, before, target);
+      } finally {
+        await target.close();
+      }
+    }
+    checkSnapshot();
     checkIndex();
-    const value = await read(file);
-    return { value, checkIndex };
-  } finally {
-    await userFsPromises.rm(file, { force: true });
-    await userFsPromises.rmdir(dir);
+    value = await read(file, track);
+  } catch (error) {
+    // 超时或超限会在 close 前报错。让请求和仓库锁先返回，最后一个读取进程关闭后再收尾。
+    const cleanup = dispose().catch((failure) => {
+      console.warn("[worktree] 清理临时 Git 索引失败", failure);
+    });
+    if (!pending.size) await cleanup;
+    throw error;
   }
+  // 查询成功也要等清理成功，才能继续删除。
+  await dispose();
+  return { value, checkIndex };
 }
 
 /**
