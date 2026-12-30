@@ -95,6 +95,21 @@ it("「发送」是圆的：原来点不到的角上，挪过来以后也不算"
   expect(clicked).toHaveBeenCalledOnce();
 });
 
+it("第一下以后页面滚了、窗口变宽了：原来点得到的照常算，刚从窗口外露出来的不算", () => {
+  // 窗口到 x=110 为止，「发送」露出来一半；滚一下往右挪了 12，又整个露出来
+  let edge = 110;
+  const shown = document.elementFromPoint;
+  document.elementFromPoint = (x, y) => (x < edge ? shown.call(document, x, y) : null);
+  at(send, 78, 104);
+  tap(done);
+  edge = 1_000;
+  at(send, 90, 104);
+  expect(tap(send, { x: 116, y: 116, after: 200 })).toBe(false);
+  expect(clicked).not.toHaveBeenCalled();
+  expect(tap(send, { x: 104, y: 116, after: 200 })).toBe(true);
+  expect(clicked).toHaveBeenCalledOnce();
+});
+
 it("一直盯着挪过来的按钮点，两秒后就算数；从点到它的第一下算起，前面等了多久不管", () => {
   tap(done);
   for (let i = 0; i < 6; i++) tap(document.body, { after: 500 });

@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Invocation, Participant } from "@superhive/protocol";
 import type { SendShortcut } from "./app-storage";
 import { Composer } from "./composer";
 import { useComposer } from "./use-composer";
@@ -14,6 +15,8 @@ const voice = vi.hoisted(() => {
   let state: { phase: string } = { phase: "idle" };
   return {
     active: false,
+    turn: 0,
+    placed: 0,
     get startable() {
       return state.phase === "idle" || state.phase === "notice";
     },
@@ -31,7 +34,9 @@ const voice = vi.hoisted(() => {
       return () => void listeners.delete(listener);
     },
     become(next: { phase: string }) {
+      const before = this.startable;
       state = next;
+      if (this.startable !== before) this.turn += 1;
       this.active = ["starting", "listening", "finishing"].includes(next.phase);
       for (const listener of listeners) listener();
     },
@@ -48,29 +53,35 @@ const spoken = (text: string) => {
   let placed = false;
   act(() => {
     placed = vi.mocked(useVoiceInput).mock.lastCall![0].insert(text);
+    if (placed) voice.placed += 1;
   });
   return placed;
 };
 
 const send = vi.fn();
+const coder = { id: "coder", username: "Coder", type: "agent", provider: "codex" } as Participant;
+const work = { status: "running", roomId: "build", agentId: "coder" } as Invocation;
 function Room({
   roomId = "build",
   shown = true,
   active = true,
+  busy = false,
   sendShortcut = "enter",
 }: {
   roomId?: string;
   shown?: boolean;
   active?: boolean;
+  /** 房间里有正在干活的 Agent，可以引导 */
+  busy?: boolean;
   sendShortcut?: SendShortcut;
 }) {
   const composer = useComposer({
     active,
     username: "rd",
     currentRoomId: roomId,
-    participants: [],
+    participants: busy ? [coder] : [],
     messages: [],
-    invocations: new Map(),
+    invocations: new Map(busy ? [["task", work]] : []),
     autoSaveDraft: false,
     sendShortcut,
     richComposer: false,
@@ -122,7 +133,11 @@ beforeEach(() => {
     call.mockReset();
   voice.become({ phase: "idle" });
 });
-afterEach(cleanup);
+afterEach(() => {
+  // 换个地方点一下，上一条里的连点到此为止
+  document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 900 }));
+  cleanup();
+});
 
 describe("语音输入接到输入框", () => {
   it("说的话插到光标处，紧接着的下一句接着往后排；光标跟着走", () => {
@@ -314,35 +329,130 @@ describe("语音输入接到输入框", () => {
     expect(voice.toggle).toHaveBeenCalledTimes(4);
   });
 
-  it.each(["鼠标", "空格"])("用%s按住麦克风要停下，松手前自己停了：松手不会又录上", (way) => {
+  /** 按住一个按钮，松手时浏览器认不认这一下由它自己决定；返回松手 */
+  const hold = (way: string, target: Element) => {
+    if (way === "鼠标") {
+      // jsdom 的 PointerEvent 没有坐标
+      fireEvent(target, new MouseEvent("pointerdown", { bubbles: true }));
+      return () => fireEvent.click(target, { detail: 1 });
+    }
+    fireEvent.keyDown(target, { key: " " });
+    fireEvent.keyDown(target, { key: " ", repeat: true });
+    // 拦下松开空格，浏览器就不会点
+    return () => fireEvent.keyUp(target, { key: " " }) && fireEvent.click(target, { detail: 0 });
+  };
+  const mic = () => document.querySelector(".composer-mic")!;
+
+  it.each(["鼠标", "空格"])("用%s按住麦克风，松手前停了、开了、换了一次录音：都不算", (way) => {
     render(<Room />);
-    const mic = () => document.querySelector(".composer-mic")!;
-    const hold = () =>
-      way === "鼠标" ? fireEvent.pointerDown(mic()) : fireEvent.keyDown(mic(), { key: " " });
-    const release = () => fireEvent.click(mic(), { detail: way === "鼠标" ? 1 : 0 });
     // 按下是要开始录，松手前没变，照常
-    hold();
+    hold(way, mic())();
+    expect(voice.toggle).toHaveBeenCalledOnce();
+    const listening = { phase: "listening", partial: "", silent: false } as const;
+    become(listening);
+    let release = hold(way, mic());
+    become({ phase: "idle" });
+    release();
+    // 按下时没在录，松手前录了又停了
+    release = hold(way, mic());
+    become(listening);
+    become({ phase: "notice", notice: "quiet" });
+    release();
+    // 按下时还在写最后一句，按钮是灰的
+    become({ phase: "finishing", partial: "", slow: false });
+    release = hold(way, mic());
+    become({ phase: "idle" });
     release();
     expect(voice.toggle).toHaveBeenCalledOnce();
+    // 正在打开时按下，松手前打开好了：还是要停
+    become({ phase: "starting" });
+    release = hold(way, mic());
+    become(listening);
+    release();
+    expect(voice.toggle).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["回车", "轻触"])("正在打开时按住空格，用%s取消：松开空格不会又录上", (way) => {
+    render(<Room />);
+    voice.toggle.mockImplementation(() =>
+      voice.become({ phase: voice.startable ? "starting" : "idle" }),
+    );
+    fireEvent.click(mic(), { detail: 0 });
+    const release = hold("空格", mic());
+    if (way === "轻触") hold("鼠标", mic())();
+    else {
+      fireEvent.keyDown(mic(), { key: "Enter" });
+      fireEvent.click(mic(), { detail: 0 });
+    }
+    expect(voice.toggle).toHaveBeenCalledTimes(2);
+    release();
+    expect(voice.toggle).toHaveBeenCalledTimes(2);
+    expect(voice.getPhase()).toBe("idle");
+  });
+
+  it("在麦克风上按下拖到别处松开，再点「重试」录上：读屏直接触发，第一次就停", () => {
+    render(<Room />);
+    become({ phase: "notice", notice: "denied" });
+    hold("鼠标", mic());
     become({ phase: "listening", partial: "", silent: false });
-    hold();
-    become({ phase: "idle" });
-    release();
-    // 按下时还在写最后一句
-    become({ phase: "finishing", partial: "", slow: false });
-    hold();
-    become({ phase: "idle" });
-    release();
+    fireEvent.click(mic(), { detail: 0 });
     expect(voice.toggle).toHaveBeenCalledOnce();
   });
 
-  it("读屏直接触发麦克风（没有按下）照常；按在灰掉的按钮上没有按下的事件，松手时好了也不算", () => {
+  it.each(["发送", "引导"])("按住「%s」，松手前草稿里又进了话：不发出去，看过再点才发", (name) => {
+    render(<Room busy />);
+    type("@Coder 帮我看一下");
+    const button = () => screen.getByRole<HTMLButtonElement>("button", { name });
+    const listening = { phase: "listening", partial: "", silent: false } as const;
+    for (const way of ["鼠标", "空格"]) {
+      // 按下时还在写最后一句，按钮是灰的
+      become({ phase: "finishing", partial: "", slow: false });
+      expect(button().disabled).toBe(true);
+      let release = hold(way, button());
+      spoken("还没确认");
+      become({ phase: "idle" });
+      expect(button().disabled).toBe(false);
+      release();
+      // 按下时能发，松手前又录了一句
+      release = hold(way, button());
+      become(listening);
+      spoken("又一句");
+      become({ phase: "idle" });
+      release();
+      expect(send, way).not.toHaveBeenCalled();
+    }
+    // 只是开了一下麦克风，草稿没变，照常发
+    const release = hold("鼠标", button());
+    become(listening);
+    become({ phase: "idle" });
+    release();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("读屏直接触发麦克风、发送（没有按下）照常；按在灰掉的按钮上没有按下的事件，松手时好了也不算", () => {
     render(<Room />);
-    const mic = document.querySelector(".composer-mic")!;
-    fireEvent.click(mic, { detail: 1 });
-    expect(voice.toggle).not.toHaveBeenCalled();
-    fireEvent.click(mic, { detail: 0 });
-    expect(voice.toggle).toHaveBeenCalledOnce();
+    type("帮我看一下");
+    const sendButton = screen.getByRole("button", { name: "发送" });
+    for (const [button, done] of [
+      [mic(), voice.toggle],
+      [sendButton, send],
+    ] as const) {
+      fireEvent.click(button, { detail: 1 });
+      expect(done).not.toHaveBeenCalled();
+      fireEvent.click(button, { detail: 0 });
+      expect(done).toHaveBeenCalledOnce();
+    }
+    // Firefox 里读屏触发的 detail 是 1，但不是哪种指针点的
+    type("再看一下");
+    for (const [button, done] of [
+      [mic(), voice.toggle],
+      [sendButton, send],
+    ] as const) {
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 });
+      Object.defineProperty(click, "pointerType", { value: "" });
+      fireEvent(button, click);
+      expect(done).toHaveBeenCalledTimes(2);
+    }
   });
 
   it("连点「重试」：第二下不会点到换上来的「完成」", () => {

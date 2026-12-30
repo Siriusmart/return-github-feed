@@ -10,10 +10,12 @@ export function roomFrame(area: HTMLElement) {
   return frame?.clientWidth ? frame : area;
 }
 
-/** 屏幕（矮屏和小窗口上是外层的滚动容器）有多大，输入栏长高后盖住了多少 */
+/** 取景框、屏幕（矮屏和小窗口上是外层的滚动容器）有多大，输入栏长高后盖住了多少 */
 export function screenOf(area: HTMLElement) {
   const outer = area.closest("#root");
+  const { clientWidth, clientHeight } = roomFrame(area);
   return {
+    frame: { width: clientWidth, height: clientHeight },
     width: outer?.clientWidth || window.innerWidth,
     height: outer?.clientHeight || window.innerHeight,
     covered: area.querySelector<HTMLElement>(".office-clearance")?.offsetHeight ?? 0,
@@ -29,16 +31,16 @@ export function visibleFrame(
   size = { width: 0, height: 0 },
   screen = screenOf(area),
 ) {
-  const frame = roomFrame(area);
-  const { left, top } = frame.getBoundingClientRect();
+  const { frame } = screen;
+  const { left, top } = roomFrame(area).getBoundingClientRect();
   const clip = (start: number, end: number, limit: number, needed: number) => {
     const from = Math.max(start, 0);
     const to = Math.min(end, limit);
     return to - from < needed + 8 ? { start, end } : { start: from, end: to };
   };
   return {
-    x: clip(left, left + frame.clientWidth, screen.width, size.width),
-    y: clip(top, top + frame.clientHeight - screen.covered, screen.height, size.height),
+    x: clip(left, left + frame.width, screen.width, size.width),
+    y: clip(top, top + frame.height - screen.covered, screen.height, size.height),
   };
 }
 

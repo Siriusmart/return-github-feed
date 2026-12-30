@@ -927,22 +927,30 @@ function fitOverview(area: HTMLElement) {
       : 0;
 }
 
-function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
+/** 场景里选着的入口、它在哪里 */
+function focusedControl(area: HTMLElement, canvasAgent?: string) {
   const control = area.ownerDocument.activeElement;
   if (!(control instanceof HTMLButtonElement) || !area.contains(control)) return;
   const keyboard = control.matches(":focus-visible");
-  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原入口是否还点得到。
-  if (!keyboard && reason === "focus") return;
-  // 电视、便签、白板等也在浮层下，和工位一样要把键盘焦点移到可见范围内。
-  const station = control.closest(".office-station");
-  const frame = roomFrame(area);
   // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。
   const art =
     !keyboard && canvasAgent && control.dataset.agentId === canvasAgent
       ? control.querySelector(".office-art")?.getBoundingClientRect()
       : undefined;
-  const rect = art?.height ? art : control.getBoundingClientRect();
-  const { x, y } = visibleFrame(area, rect);
+  return { control, keyboard, rect: art?.height ? art : control.getBoundingClientRect() };
+}
+
+function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
+  const focused = focusedControl(area, canvasAgent);
+  if (!focused) return;
+  const { control, keyboard, rect } = focused;
+  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原入口是否还点得到。
+  if (!keyboard && reason === "focus") return;
+  // 电视、便签、白板等也在浮层下，和工位一样要把键盘焦点移到可见范围内。
+  const station = control.closest(".office-station");
+  const frame = roomFrame(area);
+  // 点选的看得见中心就行，露出来的一截放不下整个入口也按这一截算。
+  const { x, y } = visibleFrame(area, keyboard ? rect : undefined);
   const height = y.end - y.start;
   // 浮层之间露出的入口可以直接点开。返回时如果原位仍能点到，就不必把它移回取景框。
   if (!keyboard && frame !== area) {
@@ -967,15 +975,11 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   area.scrollLeft += offset(rect.left - x.start, rect.right - x.start, x.end - x.start);
   area.scrollTop += offset(top - y.start, rect.bottom - y.start, height);
   // 全景时场景自己没得滚，放得很大时又比露出来的高：还在屏幕外的由外层补上。
-  const outer = keyboard ? area.closest("#root") : null;
-  if (!outer) return;
-  const now = control.getBoundingClientRect();
-  const missing = (start: number, end: number, length: number) => {
-    const spare = length - 4 - end;
-    return spare < 0 ? -spare : -Math.max(0, Math.min(4 - start, spare));
-  };
-  outer.scrollLeft += missing(now.left, now.right, outer.clientWidth);
-  outer.scrollTop += missing(now.top, now.bottom, outer.clientHeight);
+  const outer = area.closest("#root");
+  const now = outer && focusedControl(area, canvasAgent)?.rect;
+  if (!now) return;
+  outer.scrollLeft += offset(now.left, now.right, outer.clientWidth);
+  outer.scrollTop += offset(now.top, now.bottom, outer.clientHeight);
 }
 
 // 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
@@ -1008,44 +1012,59 @@ function useCamera(
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  // 选着工位时输入栏又长高（说话的提示、出错的原因）、窗口又变小：刚被盖住、刚到屏幕外的让出来，
-  // 人自己滚走的不拉回来。
-  useLayoutEffect(() => {
-    const area = floor.current;
-    const clearance = area?.querySelector<HTMLElement>(".office-clearance");
-    if (!area || !clearance || typeof ResizeObserver === "undefined") return;
-    let screen = screenOf(area);
-    const observer = new ResizeObserver(() => {
-      const before = visibleFrame(area, undefined, screen);
-      screen = screenOf(area);
-      const now = visibleFrame(area, undefined, screen);
-      const control = area.ownerDocument.activeElement;
-      if (!control || !area.contains(control)) return;
-      const rect = control.getBoundingClientRect();
-      // 键盘选中的要看得见底部短线，点选的看得见中心就行
-      const keyboard = control.matches(":focus-visible");
-      const lost = (axis: "x" | "y", start: number, end: number) => {
-        const edge = keyboard ? end : (start + end) / 2;
-        return edge <= before[axis].end + 1 && edge > now[axis].end;
-      };
-      if (lost("x", rect.left, rect.right) || lost("y", rect.top, rect.bottom))
-        revealFloorControl(area, "restore", canvasAgent.current);
-    });
-    observer.observe(clearance);
-    // 矮到最小高度以下时，取景框不再跟着变，只有外层变小
-    const outer = area.closest("#root");
-    if (outer) observer.observe(outer);
-    return () => observer.disconnect();
-  }, []);
+  /** 人把选着的入口滚出去了 */
+  const away = useRef(false);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
     const pointer = window.matchMedia?.("(any-pointer: fine)");
     const frame = area.parentElement?.querySelector<HTMLElement>(".office-viewfinder");
     const stage = area.closest(".chat-views") ?? area.parentElement;
+    const outer = area.closest("#root");
     if (!frame || !stage) return;
-    let width = frame.clientWidth;
-    let height = frame.clientHeight;
+    let screen = screenOf(area);
+    /** 选着的入口现在露着没有，露一点也算 */
+    const shown = () => {
+      const rect = focusedControl(area, canvasAgent.current)?.rect;
+      if (!rect) return true;
+      const { x, y } = visibleFrame(area);
+      return rect.right > x.start && rect.left < x.end && rect.bottom > y.start && rect.top < y.end;
+    };
+    const scrolled = () => {
+      // 窗口正在变时，滚动位置是浏览器跟着挪的，不是人滚的
+      if (JSON.stringify(screen) === JSON.stringify(screenOf(area))) away.current = !shown();
+    };
+    const arrive = () => {
+      away.current = false;
+    };
+    // 选着入口时窗口、输入栏（说话的提示、出错的原因）又变大变小：原来看得见的留在看得见的地方，
+    // 人自己滚走的不拉回来，横着滚走、竖着滚走都算。
+    const follow = () => {
+      const before = visibleFrame(area, undefined, screen);
+      const { frame } = screen;
+      screen = screenOf(area);
+      if (away.current) {
+        // 窗口变大，又露出来了，以后接着跟
+        away.current = !shown();
+        return;
+      }
+      const focused = focusedControl(area, canvasAgent.current);
+      if (!focused) return;
+      const now = visibleFrame(area, undefined, screen);
+      const { left, right, top, bottom } = focused.rect;
+      // 键盘选中的要看得见底部短线，点选的看得见中心就行
+      const lost = (axis: "x" | "y", start: number, end: number) => {
+        const edge = focused.keyboard ? end : (start + end) / 2;
+        return edge <= before[axis].end + 1 && edge > now[axis].end;
+      };
+      if (
+        frame.width !== screen.frame.width ||
+        frame.height !== screen.frame.height ||
+        lost("x", left, right) ||
+        lost("y", top, bottom)
+      )
+        revealFloorControl(area, "restore", canvasAgent.current);
+    };
     const fit = () => {
       const bounds = stage.getBoundingClientRect();
       const inner = frame.getBoundingClientRect();
@@ -1063,21 +1082,31 @@ function useCamera(
       // 桌面全景两侧都留出缩放空间。小画幅和纯触屏保留原下限，避免缩小工位点击区。
       setMinZoom(pointer?.matches && !short && frame.clientWidth >= 640 ? -1 : 0);
       setLayout(short ? "short" : compact ? "compact" : "wide");
-      if (autoFit) fitOverview(area);
       // 缩放切换名单时会重新订阅，初次回调不能用先前的焦点覆盖手势落点。
-      if (autoFit || width !== frame.clientWidth || height !== frame.clientHeight) {
-        revealFloorControl(area, "restore", canvasAgent.current);
-        width = frame.clientWidth;
-        height = frame.clientHeight;
-      }
+      if (!autoFit) return follow();
+      fitOverview(area);
+      screen = screenOf(area);
+      revealFloorControl(area, "restore", canvasAgent.current);
     };
     fit();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
-    observer?.observe(frame);
-    observer?.observe(stage);
+    const observe = (update: () => void, ...targets: (Element | null)[]) => {
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(update);
+      for (const target of targets) if (target) observer.observe(target);
+      return observer;
+    };
+    const observers = [
+      observe(fit, frame, stage),
+      // 矮到最小高度以下时，取景框不再跟着变，只有外层变小
+      observe(follow, area.querySelector(".office-clearance"), outer),
+    ];
+    area.addEventListener("focusin", arrive);
+    for (const scroller of [area, outer]) scroller?.addEventListener("scroll", scrolled);
     pointer?.addEventListener?.("change", fit);
     return () => {
-      observer?.disconnect();
+      for (const observer of observers) observer?.disconnect();
+      area.removeEventListener("focusin", arrive);
+      for (const scroller of [area, outer]) scroller?.removeEventListener("scroll", scrolled);
       pointer?.removeEventListener?.("change", fit);
     };
   }, [query, large, directory, fallback, autoFit, span, labels]);

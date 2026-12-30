@@ -59,6 +59,30 @@ beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
 afterEach(() => vi.useRealTimers());
 
 describe("语音输入", () => {
+  it("记着点麦克风要做的事换过几次、往草稿里放过几句", async () => {
+    let composing = false;
+    const run = setup({ insert: () => !composing });
+    const seen = () => [run.voice.turn, run.voice.placed];
+    expect(seen()).toEqual([0, 0]);
+    // 打开、听、写完最后一句，点麦克风都是停；写完了才又能开
+    await run.listen();
+    run.engine.onHeard("第一句。", "");
+    expect(seen()).toEqual([1, 1]);
+    // 输入法组字时放不进去，放进去了才算
+    composing = true;
+    run.engine.onHeard("第二句。", "");
+    run.voice.finish();
+    run.engine.onFinished();
+    expect(seen()).toEqual([1, 1]);
+    composing = false;
+    run.voice.flush();
+    expect(seen()).toEqual([2, 2]);
+    // 开了马上取消，一样要认得出换过
+    run.voice.toggle();
+    run.voice.toggle();
+    expect(seen()).toEqual([4, 2]);
+  });
+
   it("说话时没定下来的只显示，定下来的才进草稿；说完关麦克风、等最后一句", async () => {
     const run = setup();
     await run.listen();

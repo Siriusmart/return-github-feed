@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ChatMessage, Invocation, Participant, TraceStep } from "@superhive/protocol";
 import AgentRoom from "./agent-room";
 import { drawSeat } from "./agent-room-art";
@@ -869,6 +869,119 @@ describe("3D 房间操作与绘制", () => {
       root.remove();
     },
   );
+
+  /** 放大后选着工位，屏幕、取景框能分开变 */
+  function zoomedRoom(input: string, size: { width: number; height: number }) {
+    const updates = new Set<(entries: ResizeObserverEntry[]) => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private update: (entries: ResizeObserverEntry[]) => void) {
+          updates.add(update);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          updates.delete(this.update);
+        }
+      },
+    );
+    const root = document.createElement("div");
+    root.id = "root";
+    document.body.append(root);
+    onTestFinished(() => root.remove());
+    const page = { width: 640, height: 400, top: 0, reach: 1_000 };
+    const view = renderRoom(data([job("Bot")]), root);
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    let scrolled = 0;
+    Object.defineProperties(area, {
+      clientWidth: { get: () => page.width },
+      // 取景框最矮 300
+      clientHeight: { get: () => Math.max(300, page.height) },
+      scrollTop: {
+        get: () => scrolled,
+        set: (y: number) => (scrolled = Math.max(0, Math.min(y, page.reach))),
+      },
+    });
+    Object.defineProperties(root, {
+      clientWidth: { get: () => page.width },
+      clientHeight: { get: () => page.height },
+      scrollTop: { get: () => page.top, set: (y: number) => (page.top = y) },
+    });
+    vi.spyOn(area, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, -page.top, page.width, area.clientHeight),
+    );
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () =>
+        new DOMRect(
+          300 - area.scrollLeft,
+          200 - area.scrollTop - page.top,
+          size.width,
+          size.height,
+        ),
+    );
+    if (input === "触屏") mockPointerFocus(seat);
+    const resize = (next: Partial<typeof page>) => {
+      Object.assign(page, next);
+      act(() => {
+        for (const update of updates) update([]);
+      });
+    };
+    resize({});
+    seat.focus();
+    const scroll = (x: number, y: number) => {
+      area.scrollLeft = x;
+      area.scrollTop = y;
+      fireEvent.scroll(area);
+    };
+    return { area, seat, page, resize, scroll };
+  }
+
+  it.each(["键盘", "触屏"])(
+    "放大后用%s选着工位，人横着、竖着滚走都不拉回来；又露出来了就接着跟",
+    (input) => {
+      const { area, seat, resize, scroll } = zoomedRoom(input, { width: 60, height: 60 });
+      // 横着滚走，窗口只变矮；竖着滚走，窗口只变窄
+      for (const [x, y, next] of [
+        [500, 0, { height: 220 }],
+        [0, 700, { width: 320 }],
+      ] as const) {
+        scroll(x, y);
+        resize(next);
+        expect([area.scrollLeft, area.scrollTop]).toEqual([x, y]);
+        resize({ width: 640, height: 400 });
+        expect([area.scrollLeft, area.scrollTop]).toEqual([x, y]);
+      }
+      // 自己滚回来，窗口再变小：留在看得见的地方
+      scroll(0, 0);
+      resize({ height: 200 });
+      expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(200);
+      resize({ height: 400 });
+      resize({ width: 320 });
+      expect(seat.getBoundingClientRect().right).toBeLessThanOrEqual(320);
+      // 滚到右边看不见，窗口变宽又露出来，再变窄就跟着
+      resize({ width: 280 });
+      scroll(0, 0);
+      resize({ width: 640 });
+      expect(area.scrollLeft).toBe(0);
+      resize({ width: 280 });
+      expect(seat.getBoundingClientRect().right).toBeLessThanOrEqual(280);
+    },
+  );
+
+  it.each([
+    ["场景能滚", 1_000],
+    ["场景滚不动，由外层补上", 0],
+  ])("点选的工位比露出来的一截还高：窗口变矮后中心仍看得见，%s", (_, reach) => {
+    const { seat, page, resize } = zoomedRoom("触屏", { width: 150, height: 190 });
+    page.reach = reach;
+    resize({ height: 180 });
+    const { top, bottom } = seat.getBoundingClientRect();
+    expect((top + bottom) / 2).toBeGreaterThanOrEqual(0);
+    expect((top + bottom) / 2).toBeLessThan(180);
+  });
 
   it.each([
     ["场景能滚，在露出来的一截里放好", 1_000, 0, 440, 60, [264, 0]],

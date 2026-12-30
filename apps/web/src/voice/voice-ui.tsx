@@ -77,8 +77,6 @@ export function VoiceButton({
   // 用不了时变灰；照样能点，点了在输入框里写明原因（手机上没有悬停提示）
   const blocked = voiceBlocked();
   const button = useRef<HTMLButtonElement>(null);
-  // 按下的时候，这一下是要开始录，还是要停
-  const pressed = useRef<boolean>(undefined);
   // 兜底：不管哪处样式把按钮藏了，看不见就不能还在录；说过的话照样写完。弹窗盖在上面不算藏
   useEffect(() => {
     if (!recording) return;
@@ -106,19 +104,7 @@ export function VoiceButton({
         disabled={phase === "finishing"}
         // 不抢输入框的焦点：手机上键盘开着就开着
         onMouseDown={(event) => event.preventDefault()}
-        onPointerDown={() => {
-          pressed.current = voice.startable;
-        }}
-        onKeyDown={(event) => {
-          if (!event.repeat && (event.key === "Enter" || event.key === " "))
-            pressed.current = voice.startable;
-        }}
-        onClick={(event) => {
-          const starts = pressed.current;
-          pressed.current = undefined;
-          // 按住「结束」时自己停了，松手不能又录上：按下时要做的和现在会做的对不上，就不算。
-          // 按下时按钮还是灰的，没有记录，也不算；读屏直接触发的（detail 是 0）照常
-          if (starts === undefined ? event.detail : starts !== voice.startable) return;
+        onClick={() => {
           voice.toggle();
           onAction();
         }}

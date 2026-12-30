@@ -9,16 +9,14 @@ const GAP_MS = 650;
 const NEAR_PX = 24;
 /** 盯着挪过来的那个按钮一直点，这么久了就是真想点它 */
 const INSIST_MS = 2_000;
-/** 隔多远看一眼周围有什么；比最窄的按钮小就不会漏 */
-const STEP_PX = 6;
 const PRESSABLE = "button, a, input, textarea, [contenteditable='true']";
 
 type Series = {
   /** 第一下点的东西；接着点它自己算不算 */
   control: Element;
   again: () => boolean;
-  /** 第一下按的时候周围有什么、各在哪里 */
-  around: Map<Element, DOMRect>;
+  /** 第一下按的时候，周围每一点点得到什么 */
+  around: Map<string, Element>;
   x: number;
   y: number;
   /** 上一下松手的时候；还按着就是按下的时候 */
@@ -66,7 +64,8 @@ function press(event: PointerEvent) {
   series.stray = undefined;
   if (event.button) return;
   const another = !itself && target.matches(PRESSABLE);
-  if (itself ? series.again() : wasHere(series.around.get(target), target, x, y)) {
+  const was = series.around.get(spot(x - series.x, y - series.y));
+  if (itself ? series.again() : was === target) {
     // 点了旁边另一个按钮，就是在做别的事了
     if (another) stop();
     return;
@@ -83,41 +82,38 @@ function release(event: PointerEvent) {
 }
 
 function swallow(event: MouseEvent) {
-  // 键盘按出来的 click，detail 是 0
-  if (!series?.stray || !event.detail) return;
+  if (!series?.stray || isDirectClick(event)) return;
   event.preventDefault();
   event.stopImmediatePropagation();
 }
 
+/**
+ * 一点一点问浏览器。只记外框不够：圆按钮的四个角点不到，滚到窗口外的一截也点不到；
+ * 等它挪过来再倒推原来点不点得到也不行，那时窗口、滚动位置都可能变了。
+ */
 function lookAround(x: number, y: number) {
   const around: Series["around"] = new Map();
-  const reach = NEAR_PX + STEP_PX;
-  for (let dx = -reach; dx <= reach; dx += STEP_PX)
-    for (let dy = -reach; dy <= reach; dy += STEP_PX) {
+  for (let dx = -NEAR_PX; dx <= NEAR_PX; dx++)
+    for (let dy = -NEAR_PX; dy <= NEAR_PX; dy++) {
+      // 边上的一圈取整后会多出半格
+      if (Math.hypot(dx, dy) > NEAR_PX + 1) continue;
       const found = document.elementFromPoint?.(x + dx, y + dy);
-      const target = found && pressable(found);
-      if (target && !around.has(target)) around.set(target, target.getBoundingClientRect());
+      if (found) around.set(spot(dx, dy), pressable(found));
     }
   return around;
 }
 
+/**
+ * 键盘、读屏直接触发的点击，前面没有按下。detail 一般是 0；Firefox 里读屏触发的是 1，
+ * 不过不是哪种指针点的（pointerType 是空的）。
+ */
+export function isDirectClick(event: MouseEvent) {
+  return !event.detail || (event as Partial<PointerEvent>).pointerType === "";
+}
+
+const spot = (dx: number, dy: number) => `${Math.round(dx)},${Math.round(dy)}`;
+
 /** 点在图标上算点那个按钮，点在一段字上算点那个输入框 */
 function pressable(target: Element) {
   return target.closest(PRESSABLE) ?? target;
-}
-
-/**
- * 那一点原来就是 target 吗。只看外框不够：圆按钮的四个角点不到，按钮一挪，原来的空白就成了按钮。
- * 所以把那一点按比例换到按钮现在的位置上，问浏览器点不点得到。
- */
-function wasHere(before: DOMRect | undefined, target: Element, x: number, y: number) {
-  if (!before || x < before.left || x >= before.right || y < before.top || y >= before.bottom)
-    return false;
-  if (!target.matches("button, a")) return true;
-  const now = target.getBoundingClientRect();
-  const found = document.elementFromPoint(
-    now.left + ((x - before.left) / before.width) * now.width,
-    now.top + ((y - before.top) / before.height) * now.height,
-  );
-  return target.contains(found);
 }

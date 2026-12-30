@@ -20,6 +20,7 @@ import { TextArea } from "./input";
 import { startPressSeries } from "./press-series";
 import { Pressable } from "./pressable";
 import { VoiceButton, VoiceStrip, useVoicePhase } from "./voice/voice-ui";
+import { useSteadyPress } from "./voice/use-steady-press";
 
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
@@ -164,6 +165,11 @@ export function Composer({
   const voicePhase = useVoicePhase(voice);
   // 输入框没了（会话在别处被归档、房间只能看了）就停下：麦克风按钮都不见了，不能还在录
   useLayoutEffect(() => () => voice.cancel(), [voice]);
+  // 按着的时候听出来的话又进了草稿，松手不能发出去；按着的时候麦克风开了、停了，松手也不算
+  const steadyPress = useSteadyPress((button) => {
+    if (button.matches(".composer-mic")) return voice.turn;
+    return button.matches(".composer-send, .composer-steer") ? voice.placed : undefined;
+  });
   // 说话时先别发：最后几个字可能还没出来
   const speaking =
     voicePhase === "starting" || voicePhase === "listening" || voicePhase === "finishing";
@@ -302,9 +308,13 @@ export function Composer({
       onKeyDownCapture={(event) => {
         if (event.key === "Enter" && event.repeat && (event.target as Element).closest("button"))
           event.preventDefault();
+        steadyPress.onKeyDown(event);
       }}
+      onKeyUpCapture={steadyPress.onKeyUp}
+      onClickCapture={steadyPress.onClick}
       // 点这几处输入栏会换布局：在原处连点，后面几下不能落到挪过来的「发送」上
       onPointerDownCapture={(event) => {
+        steadyPress.onPointerDown(event);
         const target = event.target as Element;
         const mic = target.closest(".composer-mic");
         if (!mic && !target.closest(".voice-strip, .composer[data-floor-focus]")) return;

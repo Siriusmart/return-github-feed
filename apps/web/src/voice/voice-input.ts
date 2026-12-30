@@ -67,6 +67,10 @@ export type VoiceDeps = {
  * 状态放在 React 外面、由用到的组件各自订阅：说话时每秒变好几次，不该带着整个房间一起重画。
  */
 export class VoiceInput {
+  /** 点麦克风要做的事（开始录、停下）换过几次。按着的时候换过，松手就不算 */
+  turn = 0;
+  /** 往草稿里放过几句。按着「发送」的时候又放了，松手就不发 */
+  placed = 0;
   #state: VoiceState = IDLE;
   readonly #listeners = new Set<() => void>();
   readonly #levelListeners = new Set<(level: number) => void>();
@@ -159,6 +163,7 @@ export class VoiceInput {
         this.#retry = setTimeout(this.flush, RETRY_INSERT_MS);
         return;
       }
+      this.placed += 1;
       this.#pending.shift();
     }
     if (this.#settled) this.#done();
@@ -306,7 +311,9 @@ export class VoiceInput {
   }
 
   #set(state: VoiceState): void {
+    const before = this.startable;
     this.#state = state;
+    if (this.startable !== before) this.turn += 1;
     for (const listener of this.#listeners) listener();
   }
 }
