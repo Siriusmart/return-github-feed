@@ -1470,6 +1470,40 @@ describe("worktree MCP permissions and bindings", () => {
     expect(await pending).toBe(409);
   });
 
+  it("requires a new manual worktree preview even when a recreated room uses the same repository", async () => {
+    const { app, repo, git, filename } = await start();
+    const directory = path.join(path.dirname(repo), "by-hand");
+    await git(repo, ["worktree", "add", "-qb", "fix/by-hand", directory]);
+    const headers = await ownerSession(app);
+    const post = (action: string, payload: object) =>
+      app.inject({
+        method: "POST",
+        url: `/api/local/worktrees/dev/manual/${action}`,
+        headers,
+        payload,
+      });
+    const db = new HiveDatabase(filename);
+    try {
+      const room = { id: "dev", workspace: repo };
+      const first = db.createRoom(room);
+      const previous = await post("preview", { path: directory });
+      expect(previous.statusCode).toBe(200);
+      db.deleteRoomRecords(room.id);
+      expect(db.createRoom(room).createdAt).not.toBe(first.createdAt);
+      const stale = await post("remove", previous.json());
+      expect(stale.statusCode).toBe(409);
+      expect(existsSync(directory)).toBe(true);
+      await git(repo, ["show-ref", "--verify", "refs/heads/fix/by-hand"]);
+      const current = await post("preview", { path: directory });
+      expect((await post("remove", current.json())).json()).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it("rechecks on a manual refresh and ignores older list/cache results still in flight", async () => {
     const server = await start();
     const db = new HiveDatabase(server.filename);
