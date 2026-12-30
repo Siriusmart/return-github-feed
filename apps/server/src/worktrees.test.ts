@@ -1308,8 +1308,8 @@ describe("managed worktrees", () => {
         if (action === "cleanup") await git(repo, "merge", "--ff-only", w.branch);
         await legacyRegistration(w);
         const first = await manager.status(w);
-        const { confirmation } = await manager.discardPreview(repo, w.path);
-        const remove = (legacyCheckout?: string) => {
+        const preview = await manager.discardPreview(repo, w.path);
+        const remove = (legacyCheckout?: string, confirmation = preview.confirmation) => {
           const selection = {
             path: w.path,
             expected: w,
@@ -1329,7 +1329,24 @@ describe("managed worktrees", () => {
         });
         const current = await manager.status(w);
         expect(current.legacyCheckout).not.toBe(first.legacyCheckout);
-        await expect(remove(current.legacyCheckout)).resolves.toMatchObject({ removed: true });
+        // 重建后，重新选择只更新了目录身份，不能沿用上一次丢弃预览（#5711）。
+        if (action === "discard") {
+          await expect(remove(current.legacyCheckout)).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          expect(existsSync(w.path)).toBe(true);
+          expect(await git(repo, "rev-parse", w.branch)).toBe(first.headCommit);
+          const fresh = await manager.discardPreview(repo, w.path);
+          expect(fresh.confirmation).not.toBe(preview.confirmation);
+          await expect(remove(first.legacyCheckout, fresh.confirmation)).rejects.toMatchObject({
+            code: "WORKTREE_UNSAFE",
+          });
+          await expect(remove(current.legacyCheckout, fresh.confirmation)).resolves.toMatchObject({
+            removed: true,
+          });
+        } else {
+          await expect(remove(current.legacyCheckout)).resolves.toMatchObject({ removed: true });
+        }
         expect(existsSync(w.path)).toBe(false);
       },
     );

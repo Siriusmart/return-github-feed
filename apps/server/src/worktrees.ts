@@ -50,6 +50,7 @@ import {
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
 import { MergeHistory, shallowUsesBranch, type MergeCheck } from "./worktree-merge.js";
+import { pinRegistration } from "./worktree-registration.js";
 import { aliased, removalBranchState } from "./worktree-refs.js";
 import {
   dependencyPlan,
@@ -1043,9 +1044,10 @@ function identifyCheckout(directory: string): PinnedCheckout {
 }
 
 /** 动手删之前先记下是哪一个目录，要早于任何核对。目录已经没了时没有，由后面的核对去报 */
-function pinCheckout(directory: string): PinnedCheckout | undefined {
+function pinCheckout(directory: string, commonDir: string) {
   try {
-    return identify(directory);
+    const root = identify(directory);
+    return { ...root, registration: pinRegistration(root.real, commonDir) };
   } catch {
     return undefined;
   }
@@ -3372,27 +3374,29 @@ export class WorktreeManager {
    * 也抛 RemovalInterrupted，少了抛 RemovalHalfway
    */
   private async removeCheckout(
-    { repo, gitDir }: { repo: string; gitDir: string },
+    { repo, registration }: { repo: string; registration: ReturnType<typeof pinRegistration> },
     directory: string,
     changes: Awaited<ReturnType<WorktreeManager["changes"]>>,
     reviewed = NOTHING_REVIEWED,
     ready: () => Promise<() => void>,
     started: () => void = () => undefined,
-    sameDepth?: () => boolean,
+    sameDepth: () => boolean,
   ): Promise<void> {
+    // 删分支时目录和登记已经不在了，不能把这项检查并进删除之后还会用的 sameDepth。
+    const current = () => sameDepth() && registration.current();
     try {
-      if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
-      await changes.removeIgnored(reviewed, sameDepth);
-      const { confirm, checkFiles } = await changes.cleared(gitDir, ready);
+      if (!current()) throw removalInterrupted(directory);
+      await changes.removeIgnored(reviewed, () => sameDepth() && registration.linked());
+      const { confirm, checkFiles } = await changes.cleared(registration.gitDir, ready);
       confirm();
       changes.assertInPlace();
-      if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
+      if (!current()) throw removalInterrupted(directory);
       // 登记清理进度可能在等待数据库写锁。登记后、启动 Git 前最后核对一次。
       started();
       // git status 读完到登记完成之间新建的忽略文件、原位改过的隐藏文件，Git 都会直接删掉。
       changes.assertInPlace();
       checkFiles();
-      if (sameDepth && !sameDepth()) throw removalInterrupted(directory);
+      if (!current()) throw removalInterrupted(directory);
     } catch (error) {
       if (error instanceof HiveError || error instanceof CleanupDeferred) throw error;
       throw error instanceof UnexpectedFile
@@ -3798,7 +3802,7 @@ export class WorktreeManager {
           record.keepBranch = randomUUID();
           this.save(record);
         }
-        const checkout = pinCheckout(record.path);
+        const checkout = pinCheckout(record.path, record.commonDir);
         const status = await this.status(record, repository.target);
         if (status.operation) throw operationInProgress(record.path, status.operation);
         const automaticBatch = input.automatic && input.batchId && record.phase === "ready";
@@ -3854,6 +3858,8 @@ export class WorktreeManager {
         )
           throw unsafe();
         const { operation, gitDir } = await this.identity(record);
+        if (gitDir !== checkout.registration.gitDir || !checkout.registration.current())
+          throw unsafe();
         if (operation) throw operationInProgress(record.path, operation);
         const targets = await mergeTargets(record.repo, record.target);
         const { sameDepth } = this.checkBoundary(record, gitDir);
@@ -3953,7 +3959,7 @@ export class WorktreeManager {
             },
           );
           await this.removeCheckout(
-            { repo: record.repo, gitDir },
+            { repo: record.repo, registration: checkout.registration },
             record.path,
             changes,
             kept?.reviewed,
@@ -4315,10 +4321,12 @@ export class WorktreeManager {
     return { boundary: snapshot.boundary, version: snapshot.version, sameDepth };
   }
 
-  /** 托管预览通常不需要私有目录。只有边界经过软链时才向 Git 查询。 */
-  private async managedBoundary(record: ManagedWorktree) {
+  /** 浅克隆边界经过软链时，再向 Git 核实它和本次确认绑定的是同一份登记。 */
+  private async managedBoundary(record: ManagedWorktree, expectedGitDir?: string) {
     const snapshot = this.history.snapshot(record);
-    const gitDir = snapshot.linked ? (await this.identity(record)).gitDir : undefined;
+    const gitDir = snapshot.linked ? (await this.identity(record)).gitDir : expectedGitDir;
+    if (expectedGitDir && expectedGitDir !== gitDir)
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: record.path }));
     return this.checkBoundary(record, gitDir, snapshot);
   }
 
@@ -4328,9 +4336,14 @@ export class WorktreeManager {
     repository: RepositoryRef,
     manual: boolean,
     { boundary, version, sameDepth }: ReturnType<WorktreeManager["checkBoundary"]>,
+    registration: ReturnType<typeof pinRegistration>,
   ) {
     const check = () => {
-      if (this.history.snapshot(repository).version !== version || !sameDepth())
+      if (
+        this.history.snapshot(repository).version !== version ||
+        !sameDepth() ||
+        !registration.current()
+      )
         throw new HiveError(
           "WORKTREE_UNSAFE",
           serverText(manual ? "error.worktree.manualChanged" : "error.worktree.discardChanged", {
@@ -4347,8 +4360,21 @@ export class WorktreeManager {
    * 不绑定主分支的提交号，主分支照常前进、结果没变时，房主看过的确认仍然有效。
    * 也绑定「保留分支」：丢弃会连分支一起删，打开确认框以后又有人选了保留，就要重新看一遍。
    */
-  private async discardScope(record: ManagedWorktree, tip: string, targets: MergeTarget[]) {
-    const history = this.reviewHistory(record, false, await this.managedBoundary(record));
+  private async discardScope(
+    record: ManagedWorktree,
+    tip: string,
+    targets: MergeTarget[],
+    checkout = pinCheckout(record.path, record.commonDir),
+  ) {
+    if (!checkout)
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: record.path }));
+    const { registration } = checkout;
+    const history = this.reviewHistory(
+      record,
+      false,
+      await this.managedBoundary(record, registration.gitDir),
+      registration,
+    );
     const hashes = (
       await git(record.repo, [
         "rev-list",
@@ -4367,6 +4393,7 @@ export class WorktreeManager {
         JSON.stringify([
           record.id,
           record.branch,
+          registration.key,
           record.discardRevision ?? null,
           record.keepBranch ?? null,
           tip,
@@ -4433,7 +4460,7 @@ export class WorktreeManager {
         );
       return this.writing(record.id, async () => {
         if (input.expected && !isDeepStrictEqual(input.expected, record)) throw unsafe();
-        const checkout = pinCheckout(record.path);
+        const checkout = pinCheckout(record.path, record.commonDir);
         const status = await this.status(record, repository.target);
         if (status.operation) throw operationInProgress(record.path, status.operation);
         if (!checkout || !status.discardable || status.headCommit !== input.expectedCommit)
@@ -4451,10 +4478,12 @@ export class WorktreeManager {
           hashes: discarded,
           confirmation,
           history,
-        } = await this.discardScope(record, tip, targets);
+        } = await this.discardScope(record, tip, targets, checkout);
         history.check();
         if (input.confirmation !== confirmation) throw changed();
         const { operation, gitDir } = await this.identity(record);
+        if (gitDir !== checkout.registration.gitDir || !checkout.registration.current())
+          throw changed();
         if (operation) throw operationInProgress(record.path, operation);
         const changes = await this.changes(record.path, undefined, true, true, checkout);
         const kept = changes.ignoredFiles.length
@@ -4496,7 +4525,7 @@ export class WorktreeManager {
             record.discardRevision = randomUUID();
             const removal = this.beginRemoval(record);
             await this.removeCheckout(
-              { repo: record.repo, gitDir },
+              { repo: record.repo, registration: checkout.registration },
               record.path,
               changes,
               kept?.reviewed,
@@ -4791,15 +4820,20 @@ export class WorktreeManager {
 
   /** 预览和删除前（removing）各算一遍：目录、分支、提交、会丢什么、分支留不留、残留文件，都绑进同一个凭据 */
   private async manualScope(repository: Repository, directory: string, removing = false) {
-    const checkout = pinCheckout(directory);
+    const checkout = pinCheckout(directory, repository.commonDir);
     const item = (await this.manualCheckouts(repository)).find((entry) => entry.path === directory);
-    if (!item?.head || (removing && !checkout))
+    if (!item?.head)
       throw new HiveError(
         "WORKTREE_UNREGISTERED",
         serverText("error.worktree.manualGone", { path: directory }),
       );
+    if (!checkout)
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
     const head = item.head;
     const { gitDir, instance, operation } = await this.manualIdentity(repository, item);
+    const { registration } = checkout;
+    if (gitDir !== registration.gitDir || !registration.current())
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
     if (operation) throw operationInProgress(directory, operation);
     const occupied = await this.occupiedDirectories();
     const changes = await this.changes(directory, undefined, removing, true, checkout);
@@ -4816,7 +4850,7 @@ export class WorktreeManager {
     await refuseSubmodules({ path: directory }, gitDir);
     const targets = await mergeTargets(repository.repo, repository.target);
     const ref = { ...repository, path: directory, branch: item.branch };
-    const history = this.reviewHistory(ref, true, this.checkBoundary(ref, gitDir));
+    const history = this.reviewHistory(ref, true, this.checkBoundary(ref, gitDir), registration);
     const { status: merge } = await this.merged(ref, head, targets);
     // 主分支也可能检出在别的目录里：目录可以删，分支不能动
     const branchKept =
@@ -4853,6 +4887,7 @@ export class WorktreeManager {
         JSON.stringify([
           directory,
           instance,
+          registration.key,
           item.branch ?? null,
           item.otherHive ?? null,
           branchKept,
@@ -4873,7 +4908,7 @@ export class WorktreeManager {
       item,
       head,
       instance,
-      gitDir,
+      registration,
       history,
       targets,
       holder,
@@ -4984,7 +5019,7 @@ export class WorktreeManager {
         if (!settled || !unchanged() || !held() || !scope.history.sameDepth()) throw changed();
         const { changes, reviewed } = scope;
         await this.removeCheckout(
-          { repo: repository.repo, gitDir: scope.gitDir },
+          { repo: repository.repo, registration: scope.registration },
           input.path,
           changes,
           reviewed,

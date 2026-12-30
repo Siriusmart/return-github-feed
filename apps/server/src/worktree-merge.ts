@@ -459,8 +459,12 @@ export function shallowUsesBranch(commonDir: string, ref: string): boolean {
   if (!files.length) return false;
   const options = { bigint: true, throwIfNoEntry: false } as const;
   try {
-    for (const relative of [ref, `logs/${ref}`]) {
-      let child = path.join(commonDir, relative);
+    for (const base of [commonDir, path.join(commonDir, "logs")]) {
+      // Git 只清理分支名中的空父目录，refs/heads 自身会留下。
+      // reftable 仓库的 refs/heads 还可能只是占位文件。
+      const root = path.join(base, "refs/heads");
+      if (!userFs.statSync(root, options)?.isDirectory()) continue;
+      let child = path.join(base, ref);
       const file = userFs.lstatSync(child, options);
       if (
         file &&
@@ -469,8 +473,8 @@ export function shallowUsesBranch(commonDir: string, ref: string): boolean {
         return true;
       while (true) {
         const parent = path.dirname(child);
-        if (parent === commonDir) break;
-        if (parent === child) return true;
+        if (parent === root) break;
+        if (parent === base || parent === child) return true;
         const dir = userFs.statSync(parent, options);
         if (dir) {
           if (hasSibling(parent, child, true)) break;
