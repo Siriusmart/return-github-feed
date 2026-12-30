@@ -467,7 +467,7 @@ export function WorktreePanel({
                   <strong>{t("确认丢弃 {0}？", { 0: item.worktree.branch })}</strong>
                   <p>
                     {t(
-                      "下面这些提交不在主分支上，会随目录和分支一起删掉，找不回来。删除前会重新核对：有改动、任务占用或分支又有新提交就不删。",
+                      "未合入主分支的提交一旦丢弃，可能无法恢复。删除前会重新核对，若文件有改动、目录被任务占用或分支有新提交，就停止删除。移除目录后，Hive 会尝试删除本地分支。请核对删除结果。",
                     )}
                   </p>
                   <DiscardReview preview={discarding.preview} />
@@ -591,7 +591,7 @@ export function WorktreePanel({
             </label>
             <p>
               {t(
-                "不勾就连分支一起删，内容都已经在主分支上。最后的提交号会记进 Server 日志，短期内还能找回。",
+                "勾选「保留分支」可只清理目录。不勾选时，Hive 还会尝试删除对应的本地分支。请核对清理结果。",
               )}
             </p>
             <div className="dialog-actions">

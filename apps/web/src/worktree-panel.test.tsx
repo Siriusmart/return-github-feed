@@ -1728,6 +1728,53 @@ describe.each(["zh-CN", "en"] as const)("managed worktree results in %s", (local
   const empty = { autoCleanup: false, cleanupBatch: null, worktrees: [] };
   const unmerged = { ...row("topic", false), dirty: false, merged: false, discardable: true };
 
+  it("warns about permanent loss and conditional branch deletion before discard (#5810)", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({ ...empty, worktrees: [unmerged] });
+    render(<WorktreePanel roomId="general" api={client} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText(t("丢弃并删除")));
+    const warning = (await screen.findByRole("alert")).textContent;
+    expect(warning).toMatch(
+      english ? /main branch.*lost permanently/ : /未合入主分支.*可能无法恢复/,
+    );
+    expect(warning).toMatch(
+      english
+        ? /rechecks.*stops if files have changed.*task.*new commits/
+        : /重新核对.*文件有改动.*任务占用.*分支有新提交.*停止删除/,
+    );
+    expect(warning).toMatch(
+      english
+        ? /try to delete the local branch.*Check the result after deletion/
+        : /尝试删除本地分支.*请核对删除结果/,
+    );
+    expect(client.discardWorktree).not.toHaveBeenCalled();
+  });
+
+  it("explains the keep option and conditional branch deletion before cleanup (#5810)", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({ ...empty, worktrees: [row("topic", true)] });
+    render(<WorktreePanel roomId="general" api={client} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByLabelText(`${t("选择目录")} ${branch}`));
+    fireEvent.click(screen.getByText(t("清理选中（{0}）", { 0: 1 })));
+    const keep = await screen.findByLabelText<HTMLInputElement>(t("保留分支"));
+    const warning = screen.getByRole("alert").textContent;
+    expect(warning).toContain(
+      english
+        ? "Select “Keep branches” to remove only the directories"
+        : "勾选「保留分支」可只清理目录",
+    );
+    expect(warning).toMatch(
+      english
+        ? /unchecked.*try to delete.*local branches.*Check the cleanup results/
+        : /不勾选.*尝试删除.*本地分支.*请核对清理结果/,
+    );
+    expect(warning).not.toMatch(/短期内还能找回|can still be recovered/);
+    expect(keep.checked).toBe(false);
+    fireEvent.click(keep);
+    expect(keep.checked).toBe(true);
+    expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+  });
+
   async function confirmDiscard() {
     fireEvent.click(await screen.findByText(t("丢弃并删除")));
     fireEvent.click(await screen.findByText(t("确认丢弃并删除")));
