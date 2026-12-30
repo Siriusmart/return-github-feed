@@ -139,9 +139,15 @@ If Git refuses to remove a checkout during discard, Hive records the failure and
 
 The panel lists unregistered linked worktrees from the repository under **Directories not created by Hive**. Only the owner can remove these through **Review and delete**. They are excluded from agent cleanup, batch reminders and automatic cleanup. Check **Last commit or branch switch** and verify nobody is using the directory. Hive cannot see all activity outside this server.
 
+If the room uses a linked worktree and Git doesn't explicitly specify the main checkout path, Hive can't verify the repository. Only manual worktree actions are disabled. Open a room that uses the repository's main checkout and choose **Manage task directories** from the branch menu in the chat header.
+
 Only eligible merged entries can be selected together. Review unmerged entries and those marked **Possibly created by another Hive** individually. Check for active tasks on the other server first. Deletion is blocked if the worktree is locked, has tracked changes or untracked files, or contains a room or agent workspace. A rebase, `git am` or bisect in progress also blocks deletion.
 
+Check that **Repository main directory** in the confirmation dialog points to the intended repository. If the workspace has changed, reload the page, verify the workspace, then reopen the panel and preview the directories again.
+
 Review the commits, ignored files and sensitive items for each directory. The preview states whether deletion includes the branch. Protected branches stay, and a detached checkout has no branch to delete. Other branches are normally removed with the directory. This action has no **Keep branches** option.
+
+Batch totals show how many directories Hive deleted or kept. A branch can remain after its directory is deleted, so check the branch notices separately.
 
 ## Handing off for review
 

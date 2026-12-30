@@ -204,6 +204,10 @@ On the computer running the server, open the room as the owner. In the chat head
 - **Want to keep the branch?** Cleanup deletes the local task branch by default after a verified merge, including a squash or rebase. Tick **Keep branches** before confirming. An authorized agent can pass `deleteBranch: false` to `hive_worktree_remove`. Once the server saves that choice, later cleanups honor it even if this attempt fails. A new commit or another checkout using the branch can also leave the branch in place after the directory is removed.
 - **Directories not created by Hive** appear at the bottom of the panel. Automatic cleanup, batch reminders and agents skip these manual worktrees. Check that nobody is using them, then choose **Review and delete** to inspect the files, commits and whether the branch will be deleted. The main branch stays. Review unmerged directories and those marked **Possibly created by another Hive** one at a time.
 
+  **Manual worktree actions disabled?** If the room uses a linked worktree and Git doesn't explicitly specify the main checkout path, Hive can't verify the repository. Only manual worktree actions are disabled. Open a room that uses the repository's main checkout and choose **Manage task directories** from the branch menu in the chat header.
+
+  Check that **Repository main directory** in the confirmation dialog points to the intended repository. If the workspace has changed, reload the page, verify the workspace, then reopen the panel and preview the directories again. Batch totals show how many directories Hive deleted or kept. A branch can remain after its directory is deleted, so check the branch notices separately.
+
 **If cleanup is refused**, leave the directory in place and try again later. Never delete it by hand, force-delete the branch, remove the registration or delete credentials or local settings to pass the checks. A `403` or `404` does not prove safe removal. See the [Worktree guide](/en/guides/worktrees/).
 
 ## Attachments won't open, images can't be seen or copying a command does nothing
