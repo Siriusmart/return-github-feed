@@ -365,7 +365,8 @@ function checkoutUsesBranch(commonDir: string, branch: string, routes: Workspace
   };
   return ["refs/heads", "logs/refs/heads"].some((prefix) => {
     let file = path.join(commonDir, prefix);
-    const parents = [file];
+    // Git 清理空目录到 heads 为止，引用和日志的 heads 根目录本身都会留下。
+    const parents: string[] = [];
     for (const part of branch.split("/")) {
       file = path.join(file, part);
       parents.push(file);
@@ -391,6 +392,26 @@ function checkoutUsesBranch(commonDir: string, branch: string, routes: Workspace
   });
 }
 
+/** 工作树自己的 .git 可以直达实际的私有目录，主仓仍要通过 worktrees/<id> 列举工作树和查询分支占用。
+ * 只记录登记目录和关联文件的软链入口，避免把待删目录自己的普通登记算作占用。 */
+function registrationLinks(parent: string) {
+  const root = userFs.lstatSync(parent, { throwIfNoEntry: false });
+  if (!root) return [];
+  const links = root.isSymbolicLink() ? [parent] : [];
+  for (const item of userFs.readdirSync(parent, { withFileTypes: true })) {
+    if (!item.isDirectory() && !item.isSymbolicLink()) continue;
+    for (const name of ["gitdir", "commondir"]) {
+      const file = path.join(parent, item.name, name);
+      if (
+        item.isSymbolicLink() ||
+        userFs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
+      )
+        links.push(file);
+    }
+  }
+  return links.sort();
+}
+
 /** 主工作区和关联房间都可能经待删目录进入外部目录。保留最初的配置和路径，动手前再同步解析。 */
 async function readCheckoutAccess(
   repository: Pick<Repository, "repo" | "commonDir">,
@@ -405,7 +426,7 @@ async function readCheckoutAccess(
   const read = (paths: WorkspaceRoute[]) => {
     const entries = config.entries();
     const origin = entries.origin.map(workspacePathNow);
-    const peers = entries.peers.map(workspacePathNow);
+    const peers = [...entries.peers, ...registrationLinks(parent)].map(workspacePathNow);
     // 和无法解析的工作区路径一样，不能确认哪些目录会切断入口，就不能清理。
     if (entries.uncertain) peers.push(undefined);
     const viaParent = [...paths, ...origin, ...peers].some((route) => route?.includes(parent));

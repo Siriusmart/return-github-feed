@@ -447,6 +447,173 @@ describe("#5679 preserving the Git entry used by a workspace", () => {
     expect(await git(repo, "rev-parse", "fix/other")).toBe(await git(repo, "rev-parse", "main"));
   });
 
+  async function relocatedRegistration(
+    owner: string,
+    part: "directory" | "gitdir" | "commondir" = "directory",
+  ) {
+    await git(repo, "worktree", "add", "-qb", "sibling", peer);
+    const head = await git(peer, "rev-parse", "HEAD");
+    const own = await git(peer, "rev-parse", "--absolute-git-dir");
+    const file = part !== "directory";
+    const registration = file ? path.join(own, part) : own;
+    const store = path.join(repo, ".git/store/other-id");
+    mkdirSync(path.dirname(store));
+    renameSync(registration, store);
+    // 工作树自己直达实际目录，只有主仓列举时才需要原来的登记。
+    if (!file) writeFileSync(path.join(peer, ".git"), "gitdir: " + store + "\n");
+    const type = file ? "file" : "dir";
+    symlinkSync(store, registration, type);
+    if (owner === "agent") agentDirectories = [peer];
+    else if (owner !== "git") {
+      db.createRoom({ id: "sibling", workspace: peer });
+      if (owner === "archived") db.updateRoom("sibling", { archived: true });
+    }
+    const redirect = (destination: string) => {
+      rmSync(registration);
+      symlinkSync(destination, registration, type);
+    };
+    const check = async () => {
+      expect(await status(repo)).toBe("");
+      expect(await status(peer)).toBe("");
+      expect(await git(peer, "rev-parse", "--absolute-git-dir")).toBe(file ? own : store);
+      expect(await git(repo, "worktree", "list", "--porcelain", "-z")).toContain(
+        `worktree ${peer}\0HEAD ${head}\0branch refs/heads/sibling\0`,
+      );
+      expect(await git(repo, "branch", "--list", "--format=%(worktreepath)", "sibling")).toBe(peer);
+      expect(await git(repo, "rev-parse", "sibling")).toBe(head);
+      expect(realpathSync.native(registration)).toBe(store);
+    };
+    return { store, registration, redirect, check };
+  }
+
+  it.each([
+    ["manual", false, "active"],
+    ["manual", true, "archived"],
+    ["remove", false, "agent"],
+    ["remove", true, "active"],
+    ["auto", false, "archived"],
+    ["auto", true, "agent"],
+    ["discard", false, "active"],
+    ["discard", true, "archived"],
+    ["manual", false, "git"],
+  ] as const)(
+    "#5720 protects the worktree listing on %s (private %s, %s)",
+    async (action, privateDir, owner) => {
+      const { store, registration, redirect, check } = await relocatedRegistration(owner);
+      const task = await candidate(action, store, privateDir);
+      const entry = privateDir ? path.relative(path.dirname(registration), task.via) : task.via;
+      await rejectionAndRecovery(
+        action,
+        task,
+        check,
+        async () => redirect(entry),
+        async () => redirect(store),
+      );
+    },
+  );
+
+  it.each([
+    ["manual", "directory"],
+    ["manual", "gitdir"],
+    ["auto", "gitdir"],
+    ["remove", "gitdir"],
+    ["discard", "directory"],
+    ["manual", "commondir"],
+    ["auto", "commondir"],
+  ] as const)(
+    "#5720 rechecks intermediate links used only by Git on %s (%s)",
+    async (action, part) => {
+      const { store, redirect, check } = await relocatedRegistration("git", part);
+      const task = await candidate(action, path.dirname(store), action === "remove");
+      const via = path.join(root, "middle");
+      symlinkSync(path.dirname(store), via, "dir");
+      redirect(path.join(via, path.basename(store)));
+      const point = async (to: string) => {
+        rmSync(via);
+        symlinkSync(to, via, "dir");
+      };
+      await rejectionAndRecovery(
+        action,
+        task,
+        check,
+        () => point(task.via),
+        () => point(path.dirname(store)),
+      );
+    },
+  );
+
+  it.each(["manual", "discard"] as const)(
+    "#5720 expires an old %s confirmation after the enumeration path changes",
+    async (action) => {
+      const { store, redirect, check } = await relocatedRegistration("active");
+      const task = await candidate(action);
+      const old = await task.preview();
+      const alias = path.join(root, "alias");
+      symlinkSync(store, alias, "dir");
+      redirect(alias);
+      await check();
+      await expect(task.apply(old)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      await task.intact();
+      await check();
+      const fresh = await task.preview();
+      expect(fresh).not.toBe(old);
+      expect(await task.apply(fresh)).toMatchObject({ removed: true, branchDeleted: true });
+      await check();
+    },
+  );
+
+  it.each([
+    ["manual", "refs/heads", false],
+    ["manual", "logs/refs/heads", false],
+    ["auto", "refs/heads", false],
+    ["remove", "logs/refs/heads", false],
+    ["discard", "refs/heads", false],
+    ["manual", "refs/heads", true],
+    ["manual", "logs/refs/heads", true],
+  ] as const)(
+    "#5720 preserves the registration through a branch directory on %s (%s, sibling %s)",
+    async (action, prefix, shared) => {
+      const { store, redirect, check } = await relocatedRegistration("active");
+      const task = await candidate(action);
+      const parent = path.dirname(path.join(repo, ".git", prefix, task.branch));
+      if (shared) await git(repo, "branch", path.posix.dirname(task.branch) + "/other");
+      redirect(parent + "/" + path.relative(parent, store));
+      await check();
+      const result = await task.apply(await task.preview());
+      await check();
+      expect(existsSync(task.work)).toBe(false);
+      expect(existsSync(task.own)).toBe(false);
+      if (action !== "auto") {
+        expect(result).toMatchObject({ removed: true, branchDeleted: shared });
+        if (!shared) expect(result?.branchError).toContain(task.branch);
+      }
+      if (!shared && action === "manual")
+        expect(result).toMatchObject({ branchErrorText: { key: "error.worktree.branchRetained" } });
+      expect(await git(repo, "branch", "--list", "--format=%(objectname)", task.branch)).toBe(
+        shared ? "" : task.head,
+      );
+    },
+  );
+
+  it.each(["refs/heads", "logs/refs/heads"])(
+    "#5720 allows deleting the last loose branch below the permanent %s root",
+    async (prefix) => {
+      await git(repo, "pack-refs", "--all");
+      rmSync(path.join(repo, ".git/logs/refs/heads/main"));
+      const task = await candidate("manual");
+      const base = path.join(repo, ".git", prefix);
+      const via = base + "/" + path.relative(base, repo);
+      await set(repo, via);
+      expect(await status(repo)).toBe("");
+      const result = await task.apply(await task.preview());
+      expect(await status(repo)).toBe("");
+      expect(realpathSync.native(via)).toBe(repo);
+      expect(existsSync(base)).toBe(true);
+      expect(result).toMatchObject({ removed: true, branchDeleted: true });
+      expect(await git(repo, "branch", "--list", task.branch)).toBe("");
+    },
+  );
+
   it.each(["worktree", "bare"])("stops at a real nested repository (%s)", async (kind) => {
     await git(repo, "worktree", "add", "-q", "--detach", peer);
     const sub = path.join(peer, "sub");
