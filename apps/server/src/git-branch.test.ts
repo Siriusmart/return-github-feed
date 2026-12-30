@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -33,6 +33,26 @@ describe("gitBranch", () => {
     writeFileSync(path.join(meta, "HEAD"), "27cf5334a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\n");
     expect(gitBranch(worktree)).toBe("27cf533");
   });
+
+  it.each(["relative", "absolute"])(
+    "shows the actual branch in the worktree menu for gitfile paths with link/.. (%s)",
+    (kind) => {
+      const room = temp();
+      const storage = temp();
+      const via = path.join(room, "via");
+      for (const [root, branch] of [
+        [room, "wrong"],
+        [storage, "actual"],
+      ] as const) {
+        mkdirSync(path.join(root, "meta"));
+        writeFileSync(path.join(root, "meta", "HEAD"), `ref: refs/heads/${branch}\n`);
+      }
+      symlinkSync(path.join(storage, "meta"), via, "junction");
+      const link = kind === "relative" ? "via" : via;
+      writeFileSync(path.join(room, ".git"), `gitdir: ${link}/../meta\n`);
+      expect(gitBranch(room)).toBe("actual");
+    },
+  );
 
   it("returns nothing outside a repository", () => {
     expect(gitBranch(temp())).toBeUndefined();

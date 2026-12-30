@@ -185,24 +185,34 @@ function manualFolder(directory: string) {
   return { real, id: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}` };
 }
 
-/** Git repair 可以原地改写指向。正向、反向都核对实际指向，兼容相对路径。 */
-function manualLink(file: string, destination: string, prefix = "") {
+function readManualLink(file: string, prefix = "") {
   const stat = userFs.lstatSync(file, { bigint: true });
   if (!stat.isFile() || !stat.ino || stat.size > 64n * 1024n)
     throw new Error("Invalid worktree link");
   const text = userFs.readFileSync(file, "utf8").replace(/\r?\n$/, "");
   const target = text.slice(prefix.length);
-  if (
-    !text.startsWith(prefix) ||
-    !target ||
-    userFs.realpathSync.native(path.resolve(path.dirname(file), target)) !== destination
-  )
-    throw new Error("Worktree link mismatch");
+  if (!text.startsWith(prefix) || !target) throw new Error("Invalid worktree link");
   return { target, id: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}/${stat.ctimeNs}` };
 }
 
+/** Git repair 可以原地改写指向。正向、反向都核对实际指向，兼容相对路径。 */
+function manualLink(file: string, destination: string, prefix = "") {
+  const link = readManualLink(file, prefix);
+  if (userFs.realpathSync.native(path.resolve(path.dirname(file), link.target)) !== destination)
+    throw new Error("Worktree link mismatch");
+  return link;
+}
+
+/** 面板核对房间和主目录时，保留 Git 关联文件中软链与 .. 的实际解析顺序。 */
+function manualPanelLink(file: string, destination: string, prefix = "") {
+  const link = readManualLink(file, prefix);
+  if (!manualPathMatches(path.dirname(file), link.target, destination))
+    throw manualContextChanged();
+  return link;
+}
+
 /** 删掉工作树后，还能独立核对的是主工作区和共享 Git 目录。 */
-function manualRepository({ repo, commonDir }: Repository) {
+function manualRepository({ repo, commonDir }: Repository, verifyLink = manualLink) {
   const main = manualFolder(repo);
   const common = manualFolder(commonDir);
   // 即便 .git 本身没换，新增 commondir 也会把下一次 git -C repo 的写操作转到另一仓库。
@@ -215,24 +225,29 @@ function manualRepository({ repo, commonDir }: Repository) {
   )
     throw new Error("Repository moved");
   if (repo !== commonDir && userFs.realpathSync.native(dotGit) !== commonDir)
-    return { main, common, link: manualLink(dotGit, commonDir, "gitdir: ") };
+    return { main, common, link: verifyLink(dotGit, commonDir, "gitdir: ") };
   return { main, common };
 }
 
 /** 最后一次要在所有异步核对之后、动手之前同步比，避免用等待期间已被替换的目录。 */
-function manualInstance(repository: Repository, directory: string, gitDir: string) {
+function manualInstance(
+  repository: Repository,
+  directory: string,
+  gitDir: string,
+  verifyLink = manualLink,
+) {
   const root = manualFolder(directory);
   const own = manualFolder(gitDir);
   const dotGit = path.join(root.real, ".git");
   if (own.real !== gitDir || path.dirname(gitDir) !== path.join(repository.commonDir, "worktrees"))
     throw new Error("Worktree gitdir moved");
   return {
-    repository: manualRepository(repository),
+    repository: manualRepository(repository, verifyLink),
     root,
     own,
-    link: manualLink(dotGit, gitDir, "gitdir: "),
-    back: manualLink(path.join(gitDir, "gitdir"), dotGit),
-    common: manualLink(path.join(gitDir, "commondir"), repository.commonDir),
+    link: verifyLink(dotGit, gitDir, "gitdir: "),
+    back: verifyLink(path.join(gitDir, "gitdir"), dotGit),
+    common: verifyLink(path.join(gitDir, "commondir"), repository.commonDir),
   };
 }
 
@@ -290,22 +305,13 @@ async function manualPanelCheckout(repository: Repository, workspace: string, ro
   )
     throw manualContextChanged();
   const origin = linked
-    ? manualInstance(repository, root, checkout.gitDir)
-    : manualRepository({ ...repository, repo: root });
+    ? manualInstance(repository, root, checkout.gitDir, manualPanelLink)
+    : manualRepository({ ...repository, repo: root }, manualPanelLink);
   // core.worktree 可指向没有 .git 的普通目录。若有 .git，则必须指回同一仓库。
   const main = primary.top;
   const binding = userFs.lstatSync(path.join(main.real, ".git"), { throwIfNoEntry: false })
-    ? manualRepository({ ...repository, repo: main.real })
+    ? manualRepository({ ...repository, repo: main.real }, manualPanelLink)
     : undefined;
-  // .git、gitdir 和 commondir 也可以包含 link/..，按原文核对查询后仍然生效的指向。
-  if (
-    !manualPathMatches(root, origin.link?.target, checkout.gitDir) ||
-    !manualPathMatches(main.real, binding?.link?.target, commonDir) ||
-    ("back" in origin &&
-      (!manualPathMatches(checkout.gitDir, origin.back.target, path.join(root, ".git")) ||
-        !manualPathMatches(checkout.gitDir, origin.common.target, commonDir)))
-  )
-    throw manualContextChanged();
   return { origin, main, binding };
 }
 
@@ -4589,7 +4595,7 @@ export class WorktreeManager {
       const root = manualPanelRoot(workspace.real);
       const repository = await worktreeRepository(room.workspace);
       const checkout = await manualPanelCheckout(repository, workspace.real, root);
-      const identity = manualRepository(repository);
+      const identity = manualRepository(repository, manualPanelLink);
       const repositoryId = createHash("sha256")
         .update(JSON.stringify([room, workspace, identity, checkout]))
         .digest("hex");
