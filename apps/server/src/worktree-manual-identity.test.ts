@@ -367,6 +367,7 @@ describe("the identity of a reviewed manual worktree", () => {
     it("checks the gitfile of the room's own linked checkout", async () => {
       const home = path.join(root, "sibling");
       await git(repo, "worktree", "add", "--detach", "-q", home);
+      await git(repo, "config", "core.worktree", repo);
       const apply = await reviewFrom(home);
       const dotGit = path.join(home, ".git");
       atCheck(2, () => {
@@ -383,7 +384,10 @@ describe("the identity of a reviewed manual worktree", () => {
       "allows a subdirectory of the original %s checkout despite an unrelated archived broken link",
       async (kind) => {
         const home = kind === "main" ? repo : path.join(root, "sibling");
-        if (home !== repo) await git(repo, "worktree", "add", "--detach", "-q", home);
+        if (home !== repo) {
+          await git(repo, "worktree", "add", "--detach", "-q", home);
+          await git(repo, "config", "core.worktree", repo);
+        }
         const workspace = path.join(home, "subdir");
         mkdirSync(workspace);
         const alias = path.join(root, "alias");

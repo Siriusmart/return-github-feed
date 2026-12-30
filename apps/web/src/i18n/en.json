@@ -328,6 +328,8 @@
   "还有 {0} 个文件没列出。": "{0} more {0|file|files} not listed.",
   "另有 {0} 个提交没列：它们的改动在主分支上有一模一样的。": "{0} more {0|commit is|commits are} not listed: the main branch has identical changes.",
   "不是 Hive 建的目录": "Directories not created by Hive",
+  "仓库主目录": "Repository main directory",
+  "当前版本无法核对仓库，已停用手工目录操作。请将 Hive Server 和客户端更新到同一版本，刷新整个页面后重新打开「管理任务目录」。": "This version cannot verify the repository. Manual worktree actions are disabled. Update Hive Server and the client to the same version, reload the page and reopen Manage task directories.",
   "正在看有没有不是 Hive 建的目录…": "Looking for directories not created by Hive…",
   "不是 Hive 建的目录（{0}）": "Directories not created by Hive ({0})",
   "这些目录现在不能一起删，没放进这一批。要删就单独点「查看并删除」：{0}": "These directories can no longer be deleted together, so they were left out. To delete one, click its own \"Review and delete\": {0}",

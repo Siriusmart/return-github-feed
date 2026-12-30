@@ -32,7 +32,10 @@ import {
   repairWorktreeRequestSchema,
   discardWorktreeRequestSchema,
   cleanupWorktreesRequestSchema,
-  manualWorktreePathSchema,
+  manualWorktreeListRequestSchema,
+  manualWorktreePreviewRequestSchema,
+  type ManualWorktreeContext,
+  type ManualWorktreeListRequest,
   removeManualWorktreeRequestSchema,
   type CleanupWorktreesRequest,
   restartLocalAgentRequestSchema,
@@ -230,8 +233,12 @@ export type LocalRoomActions = {
     /** 已合入但留有忽略文件的任务目录：清理前给房主看的文件清单 */
     leftovers?: (roomId: string, id: string) => Promise<unknown>;
     /** 仓库里不是 Hive 建的工作树：列出、删前预览、确认后删 */
-    manual?: (roomId: string, options?: { fresh?: boolean }) => Promise<unknown[]>;
-    manualPreview?: (roomId: string, path: string) => Promise<unknown>;
+    manual?: (roomId: string, input: ManualWorktreeListRequest) => Promise<unknown>;
+    manualPreview?: (
+      roomId: string,
+      path: string,
+      context: ManualWorktreeContext,
+    ) => Promise<unknown>;
     removeManual?: (
       roomId: string,
       input: { path: string; confirmation: string; by: string },
@@ -843,32 +850,42 @@ export function registerLocalAgentRoutes(
       }
     },
   );
-  app.get<{ Params: { roomId: string }; Querystring: { fresh?: string } }>(
-    "/api/local/worktrees/:roomId/manual",
-    async (request, reply) => {
+  // 旧页面的 GET 和只带路径的预览都无法核对原仓库。新页面用 POST，避免把完整工作区路径放进 URL。
+  const manualContextRequired = (reply: FastifyReply) =>
+    reply.code(409).send({
+      code: "WORKTREE_CONTEXT_CHANGED",
+      ...errorText(serverText("error.worktree.manualContextChanged")),
+    });
+  app.route<{ Params: { roomId: string }; Body: unknown }>({
+    method: ["GET", "POST"],
+    url: "/api/local/worktrees/:roomId/manual",
+    async handler(request, reply) {
       if (!authorize(request, reply)) return reply;
       if (!rooms.worktrees?.manual) return reply.code(404).send({ error: "Worktrees unavailable" });
+      const input = manualWorktreeListRequestSchema.safeParse(request.body);
+      if (!input.success) return manualContextRequired(reply);
       try {
-        return {
-          worktrees: await rooms.worktrees.manual(request.params.roomId, {
-            fresh: request.query.fresh === "1",
-          }),
-        };
+        return await rooms.worktrees.manual(request.params.roomId, input.data);
       } catch (error) {
         if (!(error instanceof HiveError)) throw error;
         return reply.code(ERROR_STATUS[error.code] ?? 409).send(hiveErrorBody(error));
       }
     },
-  );
+  });
   app.post<{ Params: { roomId: string }; Body: unknown }>(
     "/api/local/worktrees/:roomId/manual/preview",
     async (request, reply) => {
       if (!authorize(request, reply)) return reply;
-      const input = manualWorktreePathSchema.safeParse(request.body);
-      if (!input.success || !rooms.worktrees?.manualPreview)
+      const input = manualWorktreePreviewRequestSchema.safeParse(request.body);
+      if (!input.success) return manualContextRequired(reply);
+      if (!rooms.worktrees?.manualPreview)
         return reply.code(400).send({ error: "Invalid worktree" });
       try {
-        return await rooms.worktrees.manualPreview(request.params.roomId, input.data.path);
+        return await rooms.worktrees.manualPreview(
+          request.params.roomId,
+          input.data.path,
+          input.data.context,
+        );
       } catch (error) {
         if (!(error instanceof HiveError)) throw error;
         return reply.code(ERROR_STATUS[error.code] ?? 409).send(hiveErrorBody(error));

@@ -14,6 +14,9 @@ import {
   type CreateWorktreeRequest,
   type ManagedWorktree,
   type ManualWorktree,
+  type ManualWorktreeContext,
+  type ManualWorktreeList,
+  type ManualWorktreeListRequest,
   type ManualWorktreePreview,
   type Participant,
   type ServerText,
@@ -26,6 +29,7 @@ import {
   type WorktreeUnmatched,
 } from "@superhive/protocol";
 import { HiveDatabase, HiveError } from "./database.js";
+import { realGitPath } from "./git-branch.js";
 import { branchName, foldName } from "./git-names.js";
 import { gitOperationName, slowOps } from "./slow-ops.js";
 import { unmatchedOnTarget } from "./worktree-content.js";
@@ -46,6 +50,7 @@ import {
   type Directories,
   type ReviewedFiles,
 } from "./worktree-leftovers.js";
+import { manualPanelConfig } from "./worktree-manual-config.js";
 import { MergeHistory, type MergeCheck } from "./worktree-merge.js";
 import { manualRefStore, type ManualRefStore } from "./worktree-manual-refs.js";
 import { aliased, removalBranchState } from "./worktree-refs.js";
@@ -167,10 +172,19 @@ type RepositorySnapshot = {
 type Repository = { repo: string; commonDir: string; target: string };
 /** 房主从房间打开的手工目录清单还要认原房间。只供仓库内部直接调用时可只给工作区路径。 */
 type ManualRoom = { roomId: string; roomCreatedAt: string; workspace: string };
-type ManualOrigin = ManualRoom & {
+type ManualOrigin = {
   revision: string | undefined;
   checkout: ReturnType<typeof manualWorkspace>;
+  context: ManualWorktreeContext;
+  panel: Awaited<ReturnType<typeof manualPanelCheckout>>;
 };
+
+function manualContextChanged() {
+  return new HiveError(
+    "WORKTREE_CONTEXT_CHANGED",
+    serverText("error.worktree.manualContextChanged"),
+  );
+}
 
 /** 目录的时间戳会随清理变化，只认真实路径和目录本身。缺少文件号时无法区分同路径重建。 */
 function manualFolder(directory: string) {
@@ -184,17 +198,20 @@ function readManualLink(file: string, prefix = "") {
   const stat = userFs.lstatSync(file, { bigint: true });
   if (!stat.isFile() || !stat.ino || stat.size > 64n * 1024n)
     throw new Error("Invalid worktree link");
-  const text = userFs.readFileSync(file, "utf8").replace(/\r?\n$/, "");
+  const text = userFs.readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
   const target = text.slice(prefix.length);
   if (!text.startsWith(prefix) || !target) throw new Error("Invalid worktree link");
-  return { target, id: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}/${stat.ctimeNs}` };
+  return {
+    target,
+    real: realGitPath(path.dirname(file), target),
+    id: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}/${stat.ctimeNs}`,
+  };
 }
 
 /** Git repair 可以原地改写指向。正向、反向都核对实际指向，兼容相对路径。 */
 function manualLink(file: string, destination: string, prefix = "") {
   const link = readManualLink(file, prefix);
-  if (userFs.realpathSync.native(path.resolve(path.dirname(file), link.target)) !== destination)
-    throw new Error("Worktree link mismatch");
+  if (link.real !== destination) throw new Error("Worktree link mismatch");
   return link;
 }
 
@@ -230,6 +247,66 @@ function manualInstance(repository: Repository, directory: string, gitDir: strin
     link: manualLink(dotGit, gitDir, "gitdir: "),
     back: manualLink(path.join(gitDir, "gitdir"), dotGit),
     common: manualLink(path.join(gitDir, "commondir"), repository.commonDir),
+  };
+}
+
+async function manualPanelLocation(cwd: string, commonDir: string) {
+  const lines = (
+    await git(cwd, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+      "--git-dir",
+      "--show-toplevel",
+    ])
+  )
+    .replace(/\r?\n$/, "")
+    .split(/\r?\n/);
+  const [common, own, top] = lines;
+  if (
+    lines.length !== 3 ||
+    !common ||
+    !own ||
+    !top ||
+    userFs.realpathSync.native(common) !== commonDir
+  )
+    throw manualContextChanged();
+  return { gitDir: userFs.realpathSync.native(own), top: manualFolder(top) };
+}
+
+/** worktree list 首项可能是独立的 Git 目录，也不反映 core.worktree。主工作区只认 Git 实际解析的根目录。 */
+async function manualPanelCheckout(repository: Repository, workspace: string, root: string) {
+  const { repo, commonDir } = repository;
+  const sameConfig = await manualPanelConfig(repository, root, worktreeGit);
+  const checkout = await manualPanelLocation(workspace, commonDir);
+  const linked = checkout.gitDir !== commonDir;
+  // 关联工作树只知道自己的根。若独立 Git 目录无法反查主工作区，拒绝把元数据目录当成主目录。
+  const primary = linked ? await manualPanelLocation(repo, commonDir) : checkout;
+  if (
+    primary.gitDir !== commonDir ||
+    containsWorkspace(commonDir, primary.top.real) ||
+    (linked && checkout.top.real !== root)
+  )
+    throw manualContextChanged();
+  // 主目录与房间入口不一定相同。删除前同步核对两端及有效配置，不能只认 worktree list 第一项。
+  const read = () => {
+    const identity = manualRepository(repository);
+    const origin = linked
+      ? manualInstance(repository, root, checkout.gitDir)
+      : manualRepository({ ...repository, repo: root });
+    // core.worktree 可指向没有 .git 的普通目录。若有 .git，则必须指回同一仓库。
+    const main = manualFolder(primary.top.real);
+    const binding = userFs.lstatSync(path.join(main.real, ".git"), { throwIfNoEntry: false })
+      ? manualRepository({ ...repository, repo: main.real })
+      : undefined;
+    return { identity, origin, main, binding };
+  };
+  const snapshot = read();
+  if (!isDeepStrictEqual(snapshot.main, primary.top)) throw manualContextChanged();
+  return {
+    snapshot,
+    current: () =>
+      sameConfig(checkout.gitDir, primary.top.real) && isDeepStrictEqual(snapshot, read()),
   };
 }
 
@@ -640,7 +717,10 @@ async function branchAmbiguous(repo: string, branch: string): Promise<boolean> {
 }
 
 const commonDirOf = async (repo: string) =>
-  (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+  (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).replace(
+    /\r?\n$/,
+    "",
+  );
 
 /** 有没有目录检出了这条分支，或者正在变基、二分它（这时 HEAD 是分离的，worktree list 看不出来） */
 async function branchInUse(repo: string, branch: string): Promise<boolean> {
@@ -821,7 +901,7 @@ export async function worktreeRepository(workspace: string): Promise<Repository>
       ])
     ).split("\n");
     if (bare?.trim() !== "false") throw new Error("Bare repository");
-    const commonDir = await realpath(gitCommonDir!.trim());
+    const commonDir = await realpath(gitCommonDir!.replace(/\r$/, ""));
     const listed = await checkouts(cwd);
     const repo = await realpath(listed[0]!.path);
     let target: string | undefined;
@@ -1133,7 +1213,7 @@ function manualWorkspace(workspace: string) {
     if (marker) {
       const follow = (file: string, prefix = "") => {
         const link = readManualLink(file, prefix);
-        return { ...manualFolder(path.resolve(path.dirname(file), link.target)), link };
+        return { ...manualFolder(link.real), link };
       };
       const own = follow(dotGit, "gitdir: ");
       const shared = path.join(own.real, "commondir");
@@ -3415,6 +3495,7 @@ export class WorktreeManager {
     beforeRemoval: boolean | "manual" = false,
     deep = true,
     pinned?: PinnedCheckout,
+    manualMain?: string,
   ) {
     const root = pinned ?? identifyCheckout(directory);
     // 暂存删除（D.）仍然挡住清理。
@@ -3450,7 +3531,8 @@ export class WorktreeManager {
       ? await surveyDirectories(directory, ignored)
       : new Map();
     const plain: PlainFiles | undefined = beforeRemoval ? new Map() : undefined;
-    let known: Promise<string> | undefined;
+    // 手工面板已经核对过实际主目录。独立 gitdir 或 core.worktree 下，首项未必是那里。
+    let known = manualMain ? Promise.resolve(manualMain) : undefined;
     const main = () => (known ??= checkouts(directory).then((listed) => listed[0]!.path));
     const deepScan = async () =>
       (
@@ -4641,21 +4723,89 @@ export class WorktreeManager {
     };
   }
 
+  /** 房间工作区可能是软链、仓库子目录或另一个工作树。每次都从工作区找主仓库，核对实际目录。 */
+  private async manualContext(
+    room: ManualRoom,
+    expected: ManualWorktreeListRequest,
+    original?: ManualOrigin,
+  ) {
+    const { roomId, roomCreatedAt, workspace } = room;
+    if (expected.roomCreatedAt !== roomCreatedAt || expected.workspace !== workspace)
+      throw manualContextChanged();
+    try {
+      // 首次执行 Git 前就固定工作区版本和沿途目录。收尾只复核，不能用新版本覆盖原值。
+      const revision = original
+        ? original.revision
+        : this.options.database.manualWorkspaceRevision(roomId);
+      const checkout = original ? original.checkout : manualWorkspace(workspace);
+      const root = checkout.folders.at(-1)!.real;
+      const repository = await worktreeRepository(workspace);
+      if (checkout.common.real !== repository.commonDir) throw manualContextChanged();
+      const panel = await manualPanelCheckout(repository, checkout.folders[0]!.real, root);
+      const repositoryId = createHash("sha256")
+        .update(
+          JSON.stringify([roomId, roomCreatedAt, workspace, revision, checkout, panel.snapshot]),
+        )
+        .digest("hex");
+      const context = {
+        roomId,
+        roomCreatedAt,
+        workspace,
+        repo: panel.snapshot.main.real,
+        repositoryId,
+      };
+      const origin = { revision, checkout, context, panel };
+      if (
+        (expected.repositoryId !== undefined && expected.repositoryId !== repositoryId) ||
+        !this.sameManualRoom(origin) ||
+        (original && !original.panel.current())
+      )
+        throw manualContextChanged();
+      return { repository, context, origin };
+    } catch (error) {
+      if (error instanceof HiveError && error.code === "WORKTREE_GIT_LIMIT") throw error;
+      throw manualContextChanged();
+    }
+  }
+
+  async manualList(
+    room: ManualRoom,
+    expected: ManualWorktreeListRequest,
+  ): Promise<ManualWorktreeList> {
+    const { repository, context, origin } = await this.manualContext(room, expected);
+    if (expected.checkOnly) return { context };
+    try {
+      const worktrees = await this.manualRows(repository, expected.fresh, context);
+      return { context, worktrees };
+    } finally {
+      // 迁移可能让扫描本身报错。即使没拿到清单，也要让旧面板知道仓库已变。
+      await this.manualContext(room, context, origin);
+    }
+  }
+
   /** 仓库里不是 Hive 建的工作树。只读，不登记、不接管；目录已经不在的不列 */
   async manual(workspace: string, options: { fresh?: boolean } = {}): Promise<ManualWorktree[]> {
-    const repository = await worktreeRepository(workspace);
+    return this.manualRows(await worktreeRepository(workspace), options.fresh);
+  }
+
+  private async manualRows(
+    repository: Repository,
+    fresh?: boolean,
+    context?: ManualWorktreeContext,
+  ) {
     const [items, targets, occupied] = await Promise.all([
       this.manualCheckouts(repository),
       mergeTargets(repository.repo, repository.target),
       this.occupiedDirectories(),
     ]);
+    if (context) occupied.push(context.repo);
     const statuses: ManualWorktree[] = [];
     let next = 0;
     const worker = async () => {
       while (next < items.length) {
         const index = next++;
         const item = items[index]!;
-        const status = await this.manualStatus(repository, item, targets, options.fresh);
+        const status = await this.manualStatus(repository, item, targets, fresh, context);
         const inUse = occupied.some((directory) => containsWorkspace(item.path, directory));
         statuses[index] = inUse ? { ...status, blocked: "workspace", removable: false } : status;
       }
@@ -4673,8 +4823,9 @@ export class WorktreeManager {
     item: Checkout & { otherHive?: true },
     targets: MergeTarget[],
     fresh = false,
+    context?: ManualWorktreeContext,
   ): Promise<ManualWorktree> {
-    const fingerprint = JSON.stringify([item, targets]);
+    const fingerprint = JSON.stringify([context?.repositoryId, item, targets]);
     if (!fresh) {
       // 正在刷新的话，等新的，不拿之前的
       const pending = this.manualInflight.get(item.path);
@@ -4684,7 +4835,10 @@ export class WorktreeManager {
       if (cached?.fingerprint === fingerprint && Date.now() - cached.at < ttl) return cached.status;
     }
     // 点「刷新」要看现在的样子，早先开始的那次可能已经看过去了，所以另核对一次，后来的都等这一次
-    const running = { status: this.inspectManual(repository, item, targets), fingerprint };
+    const running = {
+      status: this.inspectManual(repository, item, targets, context?.repo),
+      fingerprint,
+    };
     this.manualInflight.set(item.path, running);
     try {
       const status = await running.status;
@@ -4693,6 +4847,15 @@ export class WorktreeManager {
       return status;
     } finally {
       if (this.manualInflight.get(item.path) === running) this.manualInflight.delete(item.path);
+    }
+  }
+
+  private async manualMarker(directory: string) {
+    try {
+      const link = readManualLink(path.join(directory, ".git"), "gitdir: ");
+      return await readFile(path.join(link.real, "superhive-id"), "utf8");
+    } catch {
+      return undefined;
     }
   }
 
@@ -4706,10 +4869,7 @@ export class WorktreeManager {
         item,
         real: await realpath(item.path).catch(() => undefined),
         // 任务目录被 git worktree move 挪走后路径对不上，建目录时写的标记还在
-        id: await readFile(path.join(item.path, ".git"), "utf8")
-          .then((link) => path.resolve(item.path, link.replace(/^gitdir: /, "").trim()))
-          .then((gitDir) => readFile(path.join(gitDir, "superhive-id"), "utf8"))
-          .catch(() => undefined),
+        id: await this.manualMarker(item.path),
       })),
     );
     const records = this.records(repository.repo);
@@ -4777,30 +4937,16 @@ export class WorktreeManager {
     }
   }
 
-  private manualOrigin(source: string | ManualRoom): ManualOrigin | undefined {
-    if (typeof source === "string") return undefined;
-    try {
-      return {
-        ...source,
-        revision: this.options.database.manualWorkspaceRevision(source.roomId),
-        checkout: manualWorkspace(source.workspace),
-      };
-    } catch {
-      throw new HiveError(
-        "WORKTREE_UNSAFE",
-        serverText("error.worktree.manualChanged", { path: source.workspace }),
-      );
-    }
-  }
-
   private sameManualRoom(origin: ManualOrigin | undefined) {
     if (!origin) return true;
-    const current = this.options.database.getRoom(origin.roomId);
+    const { roomId, roomCreatedAt, workspace } = origin.context;
+    const current = this.options.database.getRoom(roomId);
     return (
-      current?.createdAt === origin.roomCreatedAt &&
-      current.workspace === origin.workspace &&
-      this.options.database.manualWorkspaceRevision(origin.roomId) === origin.revision &&
-      isDeepStrictEqual(manualWorkspace(origin.workspace), origin.checkout)
+      current?.createdAt === roomCreatedAt &&
+      current.workspace === workspace &&
+      this.options.database.manualWorkspaceRevision(roomId) === origin.revision &&
+      isDeepStrictEqual(manualWorkspace(workspace), origin.checkout) &&
+      origin.panel.current()
     );
   }
 
@@ -4808,6 +4954,7 @@ export class WorktreeManager {
     repository: Repository,
     item: Checkout & { otherHive?: true },
     targets: MergeTarget[],
+    manualMain?: string,
   ): Promise<ManualWorktree> {
     const base = {
       path: item.path,
@@ -4824,6 +4971,8 @@ export class WorktreeManager {
         undefined,
         false,
         false,
+        undefined,
+        manualMain,
       );
       const { status: merged } = await this.merged(
         { ...repository, path: item.path, branch: item.branch },
@@ -4890,10 +5039,11 @@ export class WorktreeManager {
       removing ? "manual" : false,
       true,
       checkout,
+      room?.context.repo,
     );
     if (
       duplicate ||
-      (room && room.checkout.common.real !== repository.commonDir) ||
+      (room && !isDeepStrictEqual(room.panel.snapshot.identity, instance.repository)) ||
       !changes.matches(item.branch ?? "(detached)", head)
     )
       throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
@@ -4901,6 +5051,7 @@ export class WorktreeManager {
       item.locked ||
       changes.dirty ||
       changes.untracked ||
+      (room && containsWorkspace(instance.root.real, room.context.repo)) ||
       manualOccupied(this.configuredDirectories(), directory, instance.root.real)
     )
       throw new HiveError(
@@ -4962,7 +5113,7 @@ export class WorktreeManager {
       .update(
         JSON.stringify([
           directory,
-          room,
+          room?.context,
           instance,
           storage.identity,
           item.branch ?? null,
@@ -5056,14 +5207,41 @@ export class WorktreeManager {
     };
   }
 
-  async manualPreview(
-    source: string | ManualRoom,
+  manualRoomPreview(
+    room: ManualRoom,
     directory: string,
+    expected: ManualWorktreeContext,
   ): Promise<ManualWorktreePreview> {
-    const room = this.manualOrigin(source);
-    const repository = await worktreeRepository(
-      typeof source === "string" ? source : source.workspace,
-    );
+    return this.previewFromRoom(room, directory, expected);
+  }
+
+  async manualPreview(source: string | ManualRoom, directory: string) {
+    return typeof source === "string"
+      ? this.reviewManual(await worktreeRepository(source), directory)
+      : this.previewFromRoom(source, directory);
+  }
+
+  private async previewFromRoom(
+    room: ManualRoom,
+    directory: string,
+    expected?: ManualWorktreeContext,
+  ): Promise<ManualWorktreePreview> {
+    const { repository, context, origin } = await this.manualContext(room, expected ?? room);
+    if (expected && (expected.roomId !== room.roomId || expected.repo !== context.repo))
+      throw manualContextChanged();
+    try {
+      const preview = await this.reviewManual(repository, directory, origin);
+      return { context, ...preview };
+    } finally {
+      await this.manualContext(room, context, origin);
+    }
+  }
+
+  private async reviewManual(
+    repository: Repository,
+    directory: string,
+    room?: ManualOrigin,
+  ): Promise<Omit<ManualWorktreePreview, "context">> {
     const scope = await this.manualScope(repository, directory, room);
     return {
       path: directory,
@@ -5087,17 +5265,19 @@ export class WorktreeManager {
     input: { path: string; confirmation: string; roomId: string; by: string },
   ): Promise<RemovalResult & { branch?: string }> {
     this.assertWritable();
-    const room = this.manualOrigin(source);
     const changed = () =>
       new HiveError(
         "WORKTREE_UNSAFE",
         serverText("error.worktree.manualChanged", { path: input.path }),
       );
-    if (room && input.roomId !== room.roomId) throw changed();
-    const repository = await worktreeRepository(
-      typeof source === "string" ? source : source.workspace,
+    if (typeof source !== "string" && input.roomId !== source.roomId) throw changed();
+    const { repository, origin: room } = await (
+      typeof source === "string"
+        ? worktreeRepository(source).then((repository) => ({ repository, origin: undefined }))
+        : this.manualContext(source, source)
     ).catch((error: unknown) => {
-      throw error instanceof HiveError && error.code === "WORKTREE_REPOSITORY_INVALID"
+      throw error instanceof HiveError &&
+        (error.code === "WORKTREE_REPOSITORY_INVALID" || error.code === "WORKTREE_CONTEXT_CHANGED")
         ? changed()
         : error;
     });
@@ -5208,7 +5388,7 @@ export class WorktreeManager {
         ),
         {
           roomId: input.roomId,
-          ...(room ? { roomCreatedAt: room.roomCreatedAt } : {}),
+          ...(room ? { roomCreatedAt: room.context.roomCreatedAt } : {}),
           repo: repository.repo,
           commonDir: repository.commonDir,
           repositoryId: scope.instance.repository.common.id,
