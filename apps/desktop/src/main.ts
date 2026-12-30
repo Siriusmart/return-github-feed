@@ -22,6 +22,7 @@ import {
   screen,
   session,
   shell,
+  systemPreferences,
   Tray,
   utilityProcess,
   WebContentsView,
@@ -80,6 +81,11 @@ import {
 } from "./ipc-contract.js";
 import { imageContextMenu } from "./image-context-menu.js";
 import { PagePrompts } from "./page-prompts.js";
+import {
+  isMicrophoneOnly,
+  pagePermissionAllowed,
+  type PermissionScope,
+} from "./page-permissions.js";
 import { parseRemoteErrorAction, remoteErrorHtml, retryTarget } from "./remote-error.js";
 import { dockBounds, dockVisible, isCornerDockOpen, parseDockRect } from "./corner-dock.js";
 import {
@@ -1254,14 +1260,10 @@ function runApp(): void {
     });
   });
 
-  const allowedPermissions = new Set([
-    "clipboard-read",
-    "clipboard-sanitized-write",
-    "notifications",
-    "fullscreen",
-  ]);
-  const permissionOk = (permission: string, origin: string | undefined) =>
-    allowedPermissions.has(permission) && Boolean(origin) && originOf(origin!) === allowedOrigin;
+  const permissionOk = (permission: string, origin: string | undefined, scope: PermissionScope) =>
+    pagePermissionAllowed(permission, scope) &&
+    Boolean(origin) &&
+    originOf(origin!) === allowedOrigin;
   /** 别人的服务器只给通知、写剪贴板和全屏；读剪贴板这类不给 */
   const remotePermissions = new Set(["clipboard-sanitized-write", "notifications", "fullscreen"]);
   const remotePermissionOk = (permission: string, origin: string | undefined) => {
@@ -3914,11 +3916,25 @@ function runApp(): void {
     });
     session.defaultSession.setPermissionRequestHandler(
       (contents, permission, callback, details) => {
-        callback(permissionOk(permission, details.requestingUrl ?? contents.getURL()));
+        const scope = {
+          media: "mediaTypes" in details ? details.mediaTypes : undefined,
+          isMainFrame: details.isMainFrame,
+        };
+        const ok = permissionOk(permission, details.requestingUrl ?? contents.getURL(), scope);
+        if (!ok || process.platform !== "darwin" || !isMicrophoneOnly(permission, scope)) {
+          callback(ok);
+          return;
+        }
+        // Mac 上先让系统问人：不先问的话，第一次录到的全是静音
+        systemPreferences.askForMediaAccess("microphone").then(callback, () => callback(false));
       },
     );
-    session.defaultSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
-      permissionOk(permission, requestingOrigin),
+    session.defaultSession.setPermissionCheckHandler(
+      (_contents, permission, requestingOrigin, details) =>
+        permissionOk(permission, requestingOrigin, {
+          media: [details.mediaType],
+          isMainFrame: details.isMainFrame,
+        }),
     );
     remoteServers = loadRemoteServers(remoteFile());
     const remoteSession = session.fromPartition(REMOTE_PARTITION);

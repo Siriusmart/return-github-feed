@@ -1,0 +1,120 @@
+/* 语音输入：附件旁边的麦克风按钮，和输入框里、工具条上面的一条状态 */
+.composer-mic {
+  margin-left: -4px;
+}
+
+.composer-mic[aria-pressed="true"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.composer-mic.unavailable,
+.composer-mic:disabled {
+  color: var(--text-tertiary);
+  opacity: 0.6;
+}
+
+.voice-strip {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 12px 6px;
+  padding: 4px 4px 4px 10px;
+  min-height: 36px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 20px;
+}
+
+.voice-strip.failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* 说话时回车是结束语音，不是发送：先把「↵ 发送」的提示收起来 */
+.voice-strip.speaking + .composer-footer > .composer-hint {
+  visibility: hidden;
+}
+
+.voice-strip > svg {
+  flex: none;
+}
+
+.voice-strip-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 连着说时，最近一段（最长约 20 秒）要等后面的话听清了才进草稿：露四行，放不下时看到的是最新的那一头 */
+.voice-strip-text.partial {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  max-height: 80px;
+  overflow: hidden;
+  color: var(--text);
+}
+
+@media (max-height: 480px) {
+  .voice-strip-text.partial {
+    max-height: 40px;
+  }
+}
+
+.voice-strip-progress {
+  position: absolute;
+  inset: auto 10px 0;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: var(--border-light);
+}
+
+.voice-strip-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 0.4s linear;
+}
+
+.voice-level {
+  --voice-level: 0;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+}
+
+.voice-level > i {
+  width: 3px;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--danger);
+  transform: scaleY(calc(0.2 + var(--voice-level) * var(--reach, 0.5)));
+  transition: transform 80ms linear;
+}
+
+.voice-level > i:nth-child(2) {
+  --reach: 0.8;
+}
+
+.voice-level > i:nth-child(3) {
+  --reach: 0.7;
+}
+
+.voice-level > i:nth-child(4) {
+  --reach: 0.4;
+}
+
+/* 3D 房间有自己的一套暖色，状态条跟着走 */
+.composer[data-studio] .voice-strip:not(.failed) {
+  background: color-mix(in srgb, var(--studio-copy) 10%, transparent);
+}

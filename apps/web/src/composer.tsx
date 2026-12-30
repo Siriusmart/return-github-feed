@@ -18,6 +18,7 @@ import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { TextArea } from "./input";
 import { Pressable } from "./pressable";
+import { VoiceButton, VoiceStrip, useVoicePhase } from "./voice/voice-ui";
 
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
@@ -154,7 +155,12 @@ export function Composer({
     updateMentionContext,
     handleComposerKey,
     chooseMention,
+    voice,
   } = composer;
+  const voicePhase = useVoicePhase(voice);
+  // 说话时先别发：最后几个字可能还没出来
+  const speaking =
+    voicePhase === "starting" || voicePhase === "listening" || voicePhase === "finishing";
   const studioRef = useStudioComposer(studio);
   const mentionMenuRef = useMentionPosition(mentionContext, studio);
   const composerPlaceholder =
@@ -171,7 +177,8 @@ export function Composer({
     !attachmentQueue.items.length &&
     !attachmentNotice &&
     !dragActive &&
-    !steerTargets.length;
+    !steerTargets.length &&
+    voicePhase === "idle";
   const plainComposerInput = (
     <>
       <div
@@ -512,6 +519,7 @@ export function Composer({
             plainComposerInput
           )}
         </div>
+        <VoiceStrip voice={voice} />
         <div className={`composer-footer${fingerTyping ? " finger-typing" : ""}`}>
           <Tooltip content={t("添加图片或文件（也可以粘贴截图、拖入文件）")}>
             <Pressable
@@ -522,6 +530,14 @@ export function Composer({
               <PaperclipIcon />
             </Pressable>
           </Tooltip>
+          <VoiceButton
+            voice={voice}
+            phase={voicePhase}
+            onStart={() => {
+              // 光标留在输入框里，回车、Esc 就能结束；手机上不主动弹键盘
+              if (!fingerTyping) textareaRef.current?.focus({ preventScroll: true });
+            }}
+          />
           <input
             ref={fileInputRef}
             type="file"
@@ -639,21 +655,21 @@ export function Composer({
                 <Pressable
                   className="composer-steer"
                   onClick={() => sendMessage(true)}
-                  disabled={!canSend || connectionState !== "online"}
+                  disabled={!canSend || speaking || connectionState !== "online"}
                 >
                   {t("引导")}
                 </Pressable>
               </Tooltip>
             )}
             <Tooltip
-              content={answerNotice ?? t("发送")}
+              content={answerNotice ?? (speaking ? t("说完再发送") : t("发送"))}
               shortcut={sendShortcut === "modifier-enter" ? ["Mod", "Enter"] : ["Enter"]}
             >
               <Pressable
                 className="composer-send"
                 aria-label={t("发送")}
                 onClick={() => sendMessage()}
-                disabled={!canSend || connectionState !== "online"}
+                disabled={!canSend || speaking || connectionState !== "online"}
               >
                 <Icon name="arrow-up" size={18} />
               </Pressable>

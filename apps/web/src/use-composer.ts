@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
+import { flushSync } from "react-dom";
 import { sessionReadKey } from "@superhive/protocol";
 import type { ChatMessage, Invocation, Participant } from "@superhive/protocol";
 import {
@@ -31,6 +32,8 @@ import { buildQuoteBlock, draftQuotes, insertQuote } from "./message-quote";
 import { isFingerTyping } from "./touch-input";
 import { STEERABLE_PROVIDERS, waitingInvocationForQuestion } from "./invocations";
 import type { PendingMessages, PendingPayload } from "./pending-messages";
+import { useVoiceInput } from "./voice/use-voice-input";
+import { insertSpoken } from "./voice/voice-text";
 
 function answerTargetKey(username: string, room: string) {
   return `superhive.answer-target.${username.toLocaleLowerCase()}.${room}`;
@@ -186,6 +189,34 @@ export function useComposer({
       // 桌面端这条路走不通（比如来源校验没过）：退回网页自己的选文件
       .catch(() => fileInputRef.current?.click());
   }
+  /** 语音输入：定下来的话放到光标处，和自己打的字一样留在草稿里，由人看过再发 */
+  const voice = useVoiceInput({
+    token: authToken,
+    place: `${username}:${draftRoom}`,
+    hotwords: () => ({
+      names: [currentRoomName, ...participants.map((participant) => participant.username)],
+      messages: messages.slice(-60).map((message) => message.content),
+    }),
+    insert: (text) => {
+      const target = textareaRef.current;
+      if (target?.insertSpoken) return target.insertSpoken(text);
+      if (!(target instanceof HTMLTextAreaElement)) {
+        setDraft((current) => insertSpoken(current, current.length, current.length, text).value);
+        return true;
+      }
+      if (composingRef.current) return false;
+      const { value, selectionStart, selectionEnd } = target;
+      // 没点过输入框时光标停在最前面：接在草稿末尾
+      const untouched = document.activeElement !== target && selectionEnd === 0;
+      const next = untouched
+        ? insertSpoken(value, value.length, value.length, text)
+        : insertSpoken(value, selectionStart, selectionEnd, text);
+      // 马上画出来：紧接着的下一句要按新草稿和新光标来插
+      flushSync(() => setDraft(next.value));
+      target.setSelectionRange(next.cursor, next.cursor);
+      return true;
+    },
+  });
   const recentMentions = useMemo(
     () => recentMentionOrder(messages, username),
     [messages, username],
@@ -340,6 +371,11 @@ export function useComposer({
     !attachmentsBlocking;
 
   function sendMessage(steer = false) {
+    // 还在说话：只结束语音，最后几个字可能还没出来，由人看过再发
+    if (voice.active) {
+      voice.finish();
+      return;
+    }
     if (!canSend || (answerId && steer)) return;
     const content = draft.trim();
     const socket = socketRef.current;
@@ -466,6 +502,10 @@ export function useComposer({
     }
     if (mentionContext && event.key === "Escape") {
       setMentionContext(undefined);
+      return true;
+    }
+    if (event.key === "Escape" && voice.active) {
+      voice.finish();
       return true;
     }
     if (
@@ -619,6 +659,7 @@ export function useComposer({
     steerTargets,
     canSend,
     sendMessage,
+    voice,
     restorePending,
     answerQuestion,
     visibleMention,

@@ -4288,6 +4288,7 @@ export * from "./cli-effort.js";
 export * from "./agent-avatar.js";
 export * from "./claude-context.js";
 export * from "./workspace-files.js";
+export * from "./voice.js";
 export * from "./attachment-open.js";
 export * from "./server-text.js";
 export * from "./mail.js";

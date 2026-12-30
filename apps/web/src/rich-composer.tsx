@@ -5,6 +5,7 @@ import { EditorContent, useEditor } from "@tiptap/react";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { findMentionContext, type MentionContext } from "./mention-autocomplete";
 import { editorMarkdown, richComposerExtensions } from "./rich-markdown";
+import { padSpoken } from "./voice/voice-text";
 
 /** App 用来控制输入框的方法；HTMLTextAreaElement 本身也满足，纯文本模式直接用它 */
 export type ComposerHandle = {
@@ -12,6 +13,8 @@ export type ComposerHandle = {
   setSelectionRange: (start: number, end: number) => void;
   /** 用选中的成员替换正在输入的 @xx */
   applyMention?: (username: string) => void;
+  /** 语音输入：把说的话插到光标处；输入法正在组字时不插，返回 false */
+  insertSpoken?: (text: string) => boolean;
 };
 
 export type ComposerKeyInfo = {
@@ -355,6 +358,26 @@ export default function RichComposer(props: Props) {
           .run();
         if (/\s/u.test(next)) editor.commands.setTextSelection(mention.from + text.length + 1);
         mentionRef.current = undefined;
+      },
+      insertSpoken: (text) => {
+        if (editor.view.composing) return false;
+        // 没点过输入框时光标停在最前面：接在草稿末尾
+        if (
+          !editor.view.hasFocus() &&
+          editor.state.selection.eq(Selection.atStart(editor.state.doc))
+        )
+          editor.commands.setTextSelection(Selection.atEnd(editor.state.doc).from);
+        const { $from, $to, from, to } = editor.state.selection;
+        const before = $from.parent.textBetween(0, $from.parentOffset, undefined, "\n");
+        const after = $to.parent.textBetween(
+          $to.parentOffset,
+          $to.parent.content.size,
+          undefined,
+          "\n",
+        );
+        const spoken = padSpoken(text, [...before].at(-1) ?? "", [...after][0] ?? "");
+        editor.view.dispatch(editor.state.tr.insertText(spoken, from, to).scrollIntoView());
+        return true;
       },
     };
     props.handleRef(handle);
