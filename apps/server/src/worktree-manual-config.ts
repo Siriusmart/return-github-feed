@@ -29,12 +29,12 @@ async function config(git: Git, cwd: string, file: string, type: "--bool" | "--p
   return value;
 }
 
-/** 从逐段展开后的终点找最近的 Git 入口。归档后末几层可能已经不存在。 */
-function workspaceRoot(workspace: string) {
+/** 归档后末几层可能已经不存在。 */
+function workspaceFolder(workspace: string) {
   let current = workspace;
   for (;;) {
     try {
-      if (userFs.statSync(current, { throwIfNoEntry: false })?.isDirectory()) break;
+      if (userFs.statSync(current, { throwIfNoEntry: false })?.isDirectory()) return current;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
     }
@@ -42,58 +42,82 @@ function workspaceRoot(workspace: string) {
     if (parent === current) return;
     current = parent;
   }
-  for (;;) {
-    const has = (file: string) =>
-      userFs.lstatSync(path.join(current, file), { throwIfNoEntry: false });
-    if (has(".git")) return current;
-    const parent = path.dirname(current);
-    if (
-      parent === current ||
-      (has("HEAD") && (has("commondir") || (has("objects") && has("refs"))))
-    )
-      return;
-    current = parent;
-  }
 }
 
-/** 同仓其他房间和 Agent 也依赖自己工作树的正反向关联。保留原始基准和软链，不在其他仓库执行 Git。 */
-function workspaceLinks(commonDir: string, workspaces: string[]) {
-  const roots = new Set<string>();
-  for (const workspace of new Set(workspaces)) {
-    if (!workspace) continue;
-    const root = workspaceRoot(workspace);
-    if (root) roots.add(root);
+/** 保留 .git 及正反向关联的原始入口，不能提前折叠软链后的 ..。 */
+function workspaceLink(commonDir: string, root: string) {
+  const paths: string[] = [];
+  const entryOf = (file: string, prefix = "") => {
+    const stat = userFs.statSync(file, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (userFs.lstatSync(file).isSymbolicLink()) paths.push(file);
+    if (stat.isDirectory()) return file;
+    if (!stat.isFile() || stat.size > 64 * 1024) return;
+    const text = userFs.readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
+    if (!text.startsWith(prefix) || text.length === prefix.length) return;
+    const entry = gitPath(path.dirname(file), text.slice(prefix.length));
+    paths.push(entry);
+    return entry;
+  };
+  const entry = entryOf(path.join(root, ".git"), "gitdir: ");
+  if (!entry) return;
+  const own = userFs.realpathSync.native(entry);
+  if (own !== commonDir && path.dirname(own) === path.join(commonDir, "worktrees")) {
+    entryOf(path.join(own, "commondir"));
+    entryOf(path.join(own, "gitdir"));
   }
+  return { root, own, paths };
+}
+
+/** 只让 Git 已确认的内层仓库遮住外层工作树。同步复查时还要能核对这些标志。 */
+function boundary(directory: string) {
+  const head = path.join(directory, "HEAD");
+  if (!userFs.statSync(head, { throwIfNoEntry: false })?.isFile()) return;
+  const file = path.join(directory, "commondir");
+  const local = userFs.statSync(file, { throwIfNoEntry: false });
+  let common = directory;
+  if (local) {
+    if (!local.isFile() || local.size > 64 * 1024) return;
+    const value = userFs.readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
+    if (!value) return;
+    common = gitPath(directory, value);
+  }
+  if (
+    !["objects", "refs"].every((name) =>
+      userFs.statSync(gitPath(common, name), { throwIfNoEntry: false })?.isDirectory(),
+    )
+  )
+    return;
+  return { directory, head: stamp(head), common: userFs.realpathSync.native(common) };
+}
+
+function workspaceLinks(commonDir: string, workspaces: string[]) {
   const links = [];
-  for (const root of [...roots].sort()) {
-    const paths: string[] = [];
-    const entryOf = (file: string, prefix = "") => {
-      const stat = userFs.statSync(file, { throwIfNoEntry: false });
-      if (!stat) return;
-      if (userFs.lstatSync(file).isSymbolicLink()) paths.push(file);
-      if (stat.isDirectory()) return file;
-      if (!stat.isFile() || stat.size > 64 * 1024) return;
-      const text = userFs.readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
-      if (!text.startsWith(prefix) || text.length === prefix.length) return;
-      const entry = gitPath(path.dirname(file), text.slice(prefix.length));
-      paths.push(entry);
-      return entry;
-    };
-    let own: string | undefined;
-    try {
-      const entry = entryOf(path.join(root, ".git"), "gitdir: ");
-      if (entry) own = userFs.realpathSync.native(entry);
-    } catch {
-      // 无法进入的其他仓库不应阻止本仓清理。工作区字符串本身仍由占用检查保护。
-      continue;
+  for (const workspace of [...new Set(workspaces)].sort()) {
+    if (!workspace) continue;
+    let current = workspaceFolder(workspace);
+    const inner = [];
+    while (current && current !== commonDir) {
+      try {
+        const link = workspaceLink(commonDir, current);
+        if (
+          link &&
+          (link.own === commonDir || path.dirname(link.own) === path.join(commonDir, "worktrees"))
+        ) {
+          if (link.paths.length) links.push({ ...link, inner });
+          break;
+        }
+        const nested = (link && boundary(link.own)) ?? boundary(current);
+        if (nested) inner.push(nested);
+      } catch (error) {
+        // 断开的 .git 或指向普通文件的 commondir 都不能遮住真正的工作树。
+        if (!["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? ""))
+          throw error;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
-    if (!own) continue;
-    if (own !== commonDir) {
-      if (path.dirname(own) !== path.join(commonDir, "worktrees")) continue;
-      entryOf(path.join(own, "commondir"));
-      entryOf(path.join(own, "gitdir"));
-    }
-    if (paths.length) links.push({ root, own, paths });
   }
   return links;
 }
@@ -107,7 +131,24 @@ export async function checkoutConfig(
 ) {
   const readLinks = (directories: string[]) =>
     workspaceLinks(commonDir, [repo, root, ...directories]);
-  const links = readLinks(configured);
+  const observed = readLinks(configured);
+  const links = [];
+  const roots = new Set<string>();
+  for (const link of observed) {
+    if (roots.has(link.root)) continue;
+    let nested = false;
+    for (const { directory } of link.inner) {
+      // 只从本仓核实有歧义的标记，不在其他工作区执行 Git。
+      if ((await git(repo, ["rev-parse", "--resolve-git-dir", directory])).code === 0) {
+        nested = true;
+        break;
+      }
+    }
+    if (!nested) {
+      roots.add(link.root);
+      links.push(link);
+    }
+  }
   let gitDir = commonDir;
   if (root !== repo) {
     const own = await git(root, ["rev-parse", "--absolute-git-dir"]);
@@ -137,14 +178,21 @@ export async function checkoutConfig(
   if (linked && !mainPath) throw new Error("Cannot identify primary checkout");
   // 相对路径以该工作区的 Git 目录为基准。保留生效的入口，真实终点相同也可能依赖不同的软链。
   const primaryEntry = mainPath && gitPath(commonDir, mainPath);
+  // 实际主工作区可以在存放 .git 的仓库目录之外，也可以有自己的 gitfile。
+  const primaryRoot = primaryEntry ? userFs.realpathSync.native(primaryEntry) : repo;
+  const readPrimary = () =>
+    primaryRoot === repo ? undefined : workspaceLink(commonDir, primaryRoot);
+  const binding = readPrimary();
   // 其他房间的占用随刷新更新，不改变打开面板的房间及主仓库身份。
   const origin: string[] = [];
   const peers: string[] = [];
   for (const link of links) {
+    if (binding && link.root === primaryRoot) continue;
     const paths = link.root === root || link.root === repo ? origin : peers;
     paths.push(...link.paths);
   }
   if (primaryEntry) origin.push(primaryEntry);
+  if (binding) origin.push(...binding.paths);
   let ownEntry: string | undefined;
   if (perWorktree) {
     for (const dir of others) {
@@ -169,7 +217,8 @@ export async function checkoutConfig(
     }),
     unchanged: (directories: string[]) =>
       files.every((file, i) => stamp(file) === before[i]) &&
-      isDeepStrictEqual(links, readLinks(directories)),
+      isDeepStrictEqual(binding, readPrimary()) &&
+      isDeepStrictEqual(observed, readLinks(directories)),
     matches: (own: string, main: string) =>
       gitDir === own &&
       (!primaryEntry || userFs.realpathSync.native(primaryEntry) === main) &&

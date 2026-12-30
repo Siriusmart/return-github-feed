@@ -321,7 +321,23 @@ async function manualPanelLocation(cwd: string, commonDir: string) {
 
 /** 删分支时 Git 还会逐层清掉空的引用和日志目录。入口可能经其中一层再用 .. 折返。 */
 function checkoutUsesBranch(commonDir: string, branch: string, routes: WorkspaceRoute[]) {
-  const used = new Set(routes.flatMap((route) => route ?? []));
+  // Git 以分支名访问日志，但磁盘上的大小写、Unicode 拼写甚至日志根目录都可能不同。
+  const identity = (file: string) => {
+    try {
+      const stat = userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat) return;
+      if (!stat.ino) throw new Error("Cannot identify Git entry");
+      return `${stat.dev}/${stat.ino}`;
+    } catch (error) {
+      // reftable 的 refs/heads 是占位文件，下面没有散落的引用文件。
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+    }
+  };
+  const used = new Set<string>();
+  for (const entry of new Set(routes.flatMap((route) => route ?? []))) {
+    const id = identity(entry);
+    if (id) used.add(id);
+  }
   return ["refs/heads", "logs/refs/heads"].some((prefix) => {
     let file = path.join(commonDir, prefix);
     const parents = [file];
@@ -331,13 +347,18 @@ function checkoutUsesBranch(commonDir: string, branch: string, routes: Workspace
     }
     // 只检查入口实际经过的最深一层。路径上另有登记时，删掉这条分支也不会让它消失。
     let end = parents.length - 1;
-    while (end >= 0 && !used.has(parents[end]!)) end--;
+    while (end >= 0 && !used.has(identity(parents[end]!) ?? "")) end--;
     if (end < 0) return false;
     for (let index = parents.length - 1; index > end; index--) {
-      const name = path.basename(parents[index]!);
-      const files = userFs.readdirSync(parents[index - 1]!);
+      const parent = parents[index - 1]!;
+      const child = identity(parents[index]!);
       // 引用事务结束时锁文件会消失，不能用它证明父目录还会存在。
-      if (files.some((item) => item !== name && !item.endsWith(".lock"))) return false;
+      const files = userFs.readdirSync(parent).filter((name) => !name.endsWith(".lock"));
+      if (files.length > 1) return false;
+      if (files.length === 1) {
+        const remaining = identity(path.join(parent, files[0]!));
+        if (remaining && remaining !== child) return false;
+      }
     }
     return true;
   });
@@ -376,6 +397,11 @@ async function readCheckoutAccess(
   return {
     originRoutes: routes.origin,
     routes: entries,
+    managedRoutes: [...entries, ...initial],
+    managedCurrent: () => {
+      const now = workspaces();
+      return isDeepStrictEqual(initial, now) && unchanged(now);
+    },
     protectedRegistration,
     protectsParent: (gitDir: string) =>
       routes.viaParent && (protectedRegistration === gitDir || lastRegistration() === gitDir),
@@ -1482,8 +1508,8 @@ function manualOccupancy(access: CheckoutAccess, resolved: WorkspaceRoute[]) {
 function checkPrimaryEntry(access: CheckoutAccess, directory: string, gitDir: string) {
   if (
     access.protectsParent(gitDir) ||
-    access.routes.some((route) => occupiesCheckout(route, { path: directory, gitDir })) ||
-    !access.current()
+    access.managedRoutes.some((route) => occupiesCheckout(route, { path: directory, gitDir })) ||
+    !access.managedCurrent()
   )
     throw new ProtectedCheckout(
       "WORKTREE_UNSAFE",
@@ -3978,7 +4004,7 @@ export class WorktreeManager {
         const record = records[index]!;
         const fingerprint = [
           repository.target,
-          JSON.stringify(snapshot.access.routes),
+          JSON.stringify(snapshot.access.managedRoutes),
           snapshot.access.protectedRegistration ?? "",
           tips.get(`refs/heads/${record.branch}`) ?? "",
           ...targetsFrom(tips, repository.target).map(
@@ -4332,7 +4358,7 @@ export class WorktreeManager {
         /** 登记、批次和自动清理的条件还都成立。都是同步的，放在动手前最后一步 */
         const allowed = (final = false) =>
           this.stillRegistered(record) &&
-          access.current() &&
+          access.managedCurrent() &&
           !access.protectsParent(gitDir) &&
           (!input.batchId || !!this.cleanupBatch(input.batchId)) &&
           (!paths || this.canAutoRemove(record, tip, gitDir, final ? undefined : paths));
@@ -4481,7 +4507,7 @@ export class WorktreeManager {
 
   private async checkPreviewEntry(record: ManagedWorktree) {
     const access = await this.checkoutAccess(record);
-    if (access.routes.length || access.protectedRegistration)
+    if (access.managedRoutes.length || access.protectedRegistration)
       checkPrimaryEntry(access, record.path, (await this.identity(record)).gitDir);
     return access;
   }
@@ -4506,7 +4532,7 @@ export class WorktreeManager {
       ? await this.leftoversOf(record.path, changes)
       : undefined;
     const detail = await this.describeReview(record.repo, hashes, review);
-    if (!access.current()) throw manualContextChanged();
+    if (!access.managedCurrent()) throw manualContextChanged();
     return {
       headCommit,
       total: hashes.length,
@@ -4626,7 +4652,7 @@ export class WorktreeManager {
     const headCommit = await commit(record.repo, `refs/heads/${record.branch}`);
     const changes = await this.changes(record.path);
     const { leftovers } = await this.leftoversOf(record.path, changes);
-    if (!access.current()) throw manualContextChanged();
+    if (!access.managedCurrent()) throw manualContextChanged();
     return { headCommit, leftovers };
   }
 
@@ -4869,7 +4895,7 @@ export class WorktreeManager {
           throw reviewLegacy(record);
         const idle = () =>
           this.stillRegistered(record) &&
-          access.current() &&
+          access.managedCurrent() &&
           !access.protectsParent(gitDir) &&
           !this.dependencyJobs.has(record.id) &&
           this.options.activeInvocations(record).length === 0;
