@@ -1,14 +1,15 @@
 /**
  * 飞书私聊免切房间：开头写去处、回复哪条进哪、智能分配（含优先级、拿不准、超时退回、改投、开关、群不受影响）
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { ChatMessage, ServerEvent } from "@superhive/protocol";
+import { AGENT_FEATURES, type ChatMessage, type ServerEvent } from "@superhive/protocol";
 import WebSocket from "ws";
 import { buildApp } from "./app.js";
+import type { HiveDatabase } from "./database.js";
 import type { RoomGuess } from "./im/im-auto-route.js";
 import type { RoomGuessInput } from "./im/im-room-guess.js";
 import type {
@@ -73,6 +74,11 @@ type Sent = { chatId: string; text: string; replyTo?: string; rich?: ImRich; ext
 /** 假的飞书：发出的文字、卡片都记下平台消息 ID，入站消息和卡片点击由测试注入 */
 class FakeFeishu {
   sent: Sent[] = [];
+  updates = new Map<string, ImRich>();
+  updateRich = vi.fn(async (id: string, rich: ImRich) => {
+    this.updates.set(id, rich);
+  });
+  download = vi.fn(async () => ({ name: "report.txt", data: Buffer.from("test") }));
   events: ImTransportEvents | undefined;
   resolveLogin: ((owner: string) => void) | undefined;
   private counter = 0;
@@ -106,13 +112,14 @@ class FakeFeishu {
         start: async (events) => {
           this.events = events;
         },
+        download: this.download,
         sendText: async (chatId, text, replyTo) =>
           record({ chatId, text, ...(replyTo ? { replyTo } : {}) }),
         ...(this.cards
           ? {
               sendRich: async (chatId: string, rich: ImRich, text: string, replyTo?: string) =>
                 record({ chatId, text, rich, ...(replyTo ? { replyTo } : {}) }),
-              updateRich: async () => {},
+              updateRich: this.updateRich,
               react: async () => undefined,
               unreact: async () => {},
             }
@@ -187,7 +194,9 @@ describe("飞书私聊免切房间", () => {
    * 房主 rd 在四个房间里：general（helper，飞书接在这里）、proj「项目」（rd-omp）、zwork（rd-codex）、zdocs「Z 文档」。
    * guesser.answer 决定小模型怎么答，guesser.calls 记下问了什么
    */
-  async function setup(options: { cards?: boolean; answer?: Answer; local?: boolean } = {}) {
+  async function setup(
+    options: { cards?: boolean; answer?: Answer; local?: boolean; sessions?: boolean } = {},
+  ) {
     const fake = new FakeFeishu(options.cards ?? false);
     const clock = { offset: 0 };
     const guesser = {
@@ -257,6 +266,7 @@ describe("飞书私聊免切房间", () => {
         participantType: type,
         roomId,
         token: "test-token",
+        ...(options.sessions ? { features: [AGENT_FEATURES.roomSessions] } : {}),
       });
       await peer.next((event) => event.type === "room.snapshot");
       return peer;
@@ -349,6 +359,7 @@ describe("飞书私聊免切房间", () => {
       return { message, card };
     };
     return {
+      db: (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase,
       api,
       local,
       join,
@@ -718,6 +729,206 @@ describe("飞书私聊免切房间", () => {
     expect(fake.click(card, target.value)).toMatchObject({
       toast: { text: expect.stringContaining("不能改投") },
     });
+  });
+
+  /** 模型先分到 zwork，有主 Agent 时推送进度卡，否则发分房通知。general 已选子会话和 helper。 */
+  async function prepareMove({
+    withFile = false,
+    notification = false,
+  }: {
+    withFile?: boolean;
+    notification?: boolean;
+  }) {
+    const ctx = await setup({
+      cards: true,
+      sessions: true,
+      answer: async () => ({ roomId: "zwork", confidence: 0.9, by: "model" }),
+    });
+    const { api, fake, db, join, clock, posted } = ctx;
+    await join("writer", "agent", "general");
+    if (!notification) await api("PATCH", "/api/rooms/zwork", { leadAgent: "rd-codex" });
+    const session = db.createSession("general", "目标一");
+    const command = async (text: string) => {
+      const id = fake.emit({ text });
+      await until(() => fake.sent.find((item) => item.replyTo === id));
+    };
+    await command(`/session ${session}`);
+    await command("/to helper");
+    await command("/auto on");
+    clock.offset += 16 * 60_000;
+    const text = "订单接口又超时了，帮我看下";
+    const input = fake.emit({
+      text,
+      ...(withFile ? { files: [{ kind: "file", key: "report" }] } : {}),
+    });
+    const original = await posted("zwork", text);
+    const notice = await until(() =>
+      fake.sent.find((item) =>
+        (notification ? item.rich?.actions : item.rich?.menu)?.some(
+          (entry) => entry.value.message === original.id && entry.value.do === "reroute",
+        ),
+      ),
+    );
+    fake.click(notice, { do: "reroute", message: original.id });
+    const choice = await until(() =>
+      fake.sent.find((item) => item.rich?.title === "改投到哪个房间？"),
+    );
+    const target = choice.rich!.actions!.find((action) => action.value.room === "general")!;
+    expect(target.value.session).toBe(session);
+    const deleteSession = async () => {
+      const result = await api("DELETE", `/api/rooms/general/sessions/${session}`, {
+        confirm: true,
+        latestSeq: db.latestSeq("general", session),
+      });
+      expect(result.status).toBe(200);
+    };
+    const move = () => fake.click(choice, target.value);
+    return { ctx, move, command, session, input, text, original, notice, choice, deleteSession };
+  }
+
+  it.each([
+    ["进度卡", "正常"],
+    ["进度卡", "归档"],
+    ["进度卡", "删除"],
+    ["分房通知", "正常"],
+    ["分房通知", "归档"],
+  ])("改投后引用旧%s、结果卡或原输入，目标子会话%s时不误派", async (kind, state) => {
+    const { ctx, move, command, session, input, text, notice, choice, deleteSession } =
+      await prepareMove({ notification: kind === "分房通知" });
+    const { db, api, fake, posted, agents } = ctx;
+    expect(move()?.rich?.resolved?.text).toContain("目标一");
+    const moved = await posted("general", `@helper ${text}`);
+    expect(moved.sessionId).toBe(session);
+
+    await agents.helper.next(
+      (event) => event.type === "agent.mentioned" && event.message.id === moved.id,
+    );
+    agents.helper.send({ type: "invocation.report", messageId: moved.id, status: "completed" });
+    await until(() => db.invocationsForMessage(moved.id)[0]?.status === "completed");
+    await command("/session main");
+    await command("/to writer");
+    if (state === "归档") {
+      expect(
+        (await api("POST", "/api/rooms/general/sessions", { id: session, archived: true })).status,
+      ).toBe(200);
+    } else if (state === "删除") {
+      await deleteSession();
+    }
+    expect.soft(fake.updates.get(notice.externalId)?.resolved).toMatchObject({
+      ok: true,
+      text: expect.stringContaining("已改投"),
+    });
+    // 飞书可能仅提供 parent_id，也可能只给出话题根消息。
+    const followups = [
+      { replyToExternalId: input },
+      { replyToExternalId: notice.externalId, rootExternalId: input },
+      { replyToExternalId: notice.externalId, rootExternalId: notice.externalId },
+      { replyToExternalId: choice.externalId },
+      { rootExternalId: choice.externalId, threadId: "topic" },
+    ];
+    for (const [index, ref] of followups.entries()) {
+      const suffix = `改投后追问${index}`;
+      const incoming = fake.emit({ text: suffix, ...ref });
+      const follow = () =>
+        ["general", "zwork"]
+          .flatMap((room) => db.getMessages(room))
+          .find((item) => item.content.endsWith(suffix));
+      await until(() => !!follow() || fake.sent.some((item) => item.replyTo === incoming));
+      const message = follow();
+      if (state === "正常") {
+        expect.soft(message, suffix).toMatchObject({ roomId: "general", sessionId: session });
+        expect
+          .soft(
+            message && db.invocationsForMessage(message.id).map((task) => task.agentName),
+            suffix,
+          )
+          .toEqual(["helper"]);
+      } else {
+        expect.soft(message, suffix).toBeUndefined();
+        expect
+          .soft(fake.sent.find((item) => item.replyTo === incoming)?.text ?? "", suffix)
+          .toMatch(/会话/);
+      }
+    }
+  });
+
+  it("旧任务进度更新迟到也不会盖掉改投结果，引用仍进目标子会话并允许点名换人", async () => {
+    const { ctx, move, command, session, original, notice } = await prepareMove({});
+    const { fake, agents, db } = ctx;
+    // 已展开改投选项，原任务恰好完成，飞书还没应用这次更新。
+    let resume!: () => void;
+    let applied = false;
+    fake.updateRich.mockImplementationOnce(async (id, rich) => {
+      await new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      fake.updates.set(id, rich);
+      applied = true;
+    });
+    agents.codex.send({ type: "invocation.report", messageId: original.id, status: "completed" });
+    await until(() => !!resume);
+    try {
+      expect(fake.updateRich).toHaveBeenCalledWith(
+        notice.externalId,
+        expect.objectContaining({ steps: [expect.objectContaining({ state: "done" })] }),
+      );
+      expect(move()?.rich?.resolved?.text).toContain("目标一");
+    } finally {
+      resume();
+    }
+    await vi.waitFor(() => {
+      expect(applied).toBe(true);
+      expect(fake.updates.get(notice.externalId)?.resolved).toMatchObject({
+        ok: true,
+        text: expect.stringContaining("已改投"),
+      });
+    });
+    await command("/session main");
+    for (const [selected, text, agent] of [
+      ["writer", "跟进订单", "helper"],
+      ["helper", "writer 看看", "writer"],
+    ] as const) {
+      await command(`/to ${selected}`);
+      fake.emit({ replyToExternalId: notice.externalId, text });
+      const message = await until(() =>
+        db.getMessages("general").find((item) => item.content.endsWith(text)),
+      );
+      expect(message.sessionId).toBe(session);
+      expect(db.invocationsForMessage(message.id).map((task) => task.agentName)).toEqual([agent]);
+    }
+  });
+
+  it("改投期间目标子会话被删，重下附件完成后两张卡都更新为未发送", async () => {
+    const { ctx, notice, choice, move, text, deleteSession } = await prepareMove({
+      withFile: true,
+    });
+    const { db, fake } = ctx;
+    expect(fake.download).toHaveBeenCalledTimes(1);
+    let resume!: () => void;
+    fake.download.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      return { name: "report.txt", data: Buffer.from("test") };
+    });
+    const result = move();
+    await until(() => !!resume);
+    try {
+      expect(result?.toast?.text).toContain("正在处理");
+      expect(result?.rich).toBeUndefined();
+      await deleteSession();
+    } finally {
+      resume();
+    }
+    await vi.waitFor(() => {
+      for (const card of [notice, choice]) {
+        expect(fake.updates.get(card.externalId)?.resolved, card.externalId).toMatchObject({
+          ok: false,
+          text: expect.stringContaining("没发出"),
+        });
+      }
+    });
+    expect(db.getMessages("general").some((message) => message.content.endsWith(text))).toBe(false);
   });
 
   it("小模型超时、失败：按关键词匹配，再对不上进当前房间；连续失败两次先只用关键词", async () => {

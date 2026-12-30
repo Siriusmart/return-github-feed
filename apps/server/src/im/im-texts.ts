@@ -167,8 +167,8 @@ export const imTexts = {
     en: "No unique match. Choose a session in Switch session.",
   },
   "im.session.changed": {
-    zh: "发送前会话已切换，这条没发出。请确认会话后重发。",
-    en: "Your session changed before sending. Check the session and send again.",
+    zh: "发送前会话或对话对象已切换，这条没发出。请确认后重发。",
+    en: "Your session or agent changed before sending. Check the destination and send again.",
   },
   "im.session.ambiguous": {
     zh: "有其他会话的提问在等你回答。请点对应卡片的选项，或引用那条提问作答。",
@@ -179,16 +179,16 @@ export const imTexts = {
     en: "Message not sent. Check the notice in your direct chat.",
   },
   "im.session.uploading": {
-    zh: "正在处理发往「{room}」的附件",
-    en: "Processing attachments for {room}",
+    zh: "正在处理附件，完成后会更新这张卡片。",
+    en: "Processing attachments. This card will update when done.",
   },
   "im.session.digest": {
     zh: "这张卡片有多位发言人。请在对应的回复旁点「继续问它」，或引用时写明要问的 Agent。",
     en: "There are several senders on this card. Tap “Ask it more” beside a reply or mention the agent when replying.",
   },
   "im.session.quote": {
-    zh: "无法确定原会话，这条没发出。请选择会话后重发。",
-    en: "The original session is unclear. Select a session and resend.",
+    zh: "无法确定原会话，这条没发出。请等原消息发出后再引用，或选好会话重新发送。",
+    en: "The original session is unclear. Wait for the original message to send before replying, or choose a session and resend.",
   },
   "im.session.note": {
     zh: "选好后暂停自动分房。引用回复仅发到原会话。",
@@ -484,6 +484,11 @@ export const imTexts = {
     en: "This message can't be moved anymore: it was recalled, already moved, or is more than a day old",
   },
   "im.route.sameRoom": { zh: "已经在这个房间了", en: "It's already in that room" },
+  "im.route.receipt": { zh: "消息去向", en: "Message destination" },
+  "im.route.moveFailed": {
+    zh: "原消息已撤回，新消息没发出。请选好会话后重发。",
+    en: "The original was recalled, but the new message was not sent. Select a session and resend.",
+  },
   "im.route.moved": { zh: "已改投到「{room}」", en: 'Moved to "{room}"' },
   "im.route.pickToast": { zh: "选一个房间", en: "Pick a room" },
   "im.auto.statusOn": {

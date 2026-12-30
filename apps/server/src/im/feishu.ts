@@ -638,10 +638,12 @@ class FeishuTransport implements ImTransport {
       open.version === version &&
       Date.now() <= open.until &&
       inbound.text &&
-      !inbound.text.startsWith("/") &&
+      !inbound.text.trimStart().startsWith("/") &&
+      !/^(切换会话|会话|菜单|控制面板|menu|待处理|pending)$/i.test(inbound.text.trim()) &&
       !inbound.files?.length &&
       !inbound.unsupported &&
       !inbound.replyToExternalId &&
+      !inbound.rootExternalId &&
       !inbound.threadId &&
       !content.mergeForward
     ) {
@@ -649,12 +651,17 @@ class FeishuTransport implements ImTransport {
       open.comment = inbound;
       return;
     }
-    const request =
-      inbound.replyToExternalId || inbound.threadId ? events.contextWanted?.(inbound) : undefined;
+    const previous = this.chains.get(chatId);
+    const hasRef =
+      inbound.replyToExternalId ||
+      inbound.threadId ||
+      (inbound.chatType === "p2p" && inbound.rootExternalId);
+    // 私聊里前一条可能正是被引用的原件。等它交给中枢并登记后，再判断是否需要补全。
+    const deferContext = previous && inbound.chatType === "p2p" && hasRef;
+    let request = hasRef && !deferContext ? events.contextWanted?.(inbound) : undefined;
     const pending = Boolean(
       content.mergeForward || content.rawCard || content.shareChatId || request || nameWanted,
     );
-    const previous = this.chains.get(chatId);
     if (!pending && !previous) {
       events.onMessage(inbound);
       return;
@@ -666,11 +673,13 @@ class FeishuTransport implements ImTransport {
     if (forwardWindow) this.openForwards.set(chatId, forwardWindow);
     const next = (previous ?? Promise.resolve())
       .then(async () => {
-        let complete = pending
-          ? await timeout(this.complete(inbound, content, request), COMPLETE_TIMEOUT_MS, () =>
-              this.degraded(inbound, content, request),
-            )
-          : inbound;
+        if (deferContext) request = events.contextWanted?.(inbound);
+        let complete =
+          pending || request
+            ? await timeout(this.complete(inbound, content, request), COMPLETE_TIMEOUT_MS, () =>
+                this.degraded(inbound, content, request),
+              )
+            : inbound;
         if (forwardWindow) {
           const wait = forwardWindow.until - Date.now();
           if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
@@ -678,9 +687,10 @@ class FeishuTransport implements ImTransport {
           const comment = forwardWindow.comment;
           if (comment && !complete.unsupported) {
             complete = {
-              ...comment,
+              ...complete,
+              externalId: comment.externalId,
+              mergedForwardId: complete.externalId,
               text: `${comment.text}\n\n${complete.text}`,
-              ...(complete.files?.length ? { files: complete.files } : {}),
             };
           } else if (comment) {
             // 记录没读出来：留言照常单独交出
@@ -773,7 +783,9 @@ class FeishuTransport implements ImTransport {
       const context = await this.readContext(result, request);
       result = {
         ...result,
-        ...(context.context.items.length || context.context.unavailable
+        ...(context.context.items.length ||
+        context.context.unavailable ||
+        (inbound.chatType === "p2p" && (request.parent || request.root))
           ? { context: context.context }
           : {}),
         ...(context.files.length
@@ -915,7 +927,8 @@ class FeishuTransport implements ImTransport {
     const one = async (id: string, relation: ImContextItem["relation"]) => {
       try {
         const item = (await this.getMessage(id)).find((entry) => entry.message_id === id);
-        if (item) items.push(await toItem(item, relation));
+        if (item?.deleted && inbound.chatType === "p2p") unavailable ??= "deleted";
+        else if (item) items.push(await toItem(item, relation));
       } catch (error) {
         unavailable ??= unavailableOf(error);
       }

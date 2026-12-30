@@ -351,6 +351,51 @@ describe("飞书转发的聊天记录", () => {
       /^帮我总结一下\n\n\*\*转发的聊天记录（1 条，11-30）\*\*\n> \*\*张三\*\* 09:01：记录$/,
     );
   });
+  it("私聊引用转发并附留言，合并后保留原引用和两条输入的 ID，紧随的引用等登记后再查", async () => {
+    messages.set("om_records", [
+      { message_id: "om_records", msg_type: "merge_forward" },
+      {
+        message_id: "om_piece",
+        upper_message_id: "om_records",
+        msg_type: "text",
+        sender: user("ou_a", "甲"),
+        body: text("记录"),
+      },
+    ]);
+    const received: ImInbound[] = [];
+    const { emit } = await started({
+      onMessage: (message) => {
+        received.push(message);
+      },
+      contextWanted: (message) =>
+        message.replyToExternalId === "om_records" && !received.length
+          ? { parent: true }
+          : undefined,
+    });
+    const p2p = { chat_type: "p2p" };
+    emit(
+      event({
+        ...p2p,
+        message_id: "om_records",
+        message_type: "merge_forward",
+        parent_id: "om_original",
+        content: "{}",
+      }),
+    );
+    emit(
+      event({ ...p2p, message_id: "om_comment", content: JSON.stringify({ text: "归纳一下" }) }),
+    );
+    emit(event({ ...p2p, message_id: "om_reply", parent_id: "om_records" }));
+    await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 3000 });
+    expect(received[0]).toMatchObject({
+      externalId: "om_comment",
+      mergedForwardId: "om_records",
+      replyToExternalId: "om_original",
+    });
+    expect(received[1]?.context).toBeUndefined();
+    expect(getCalls()).toHaveLength(1);
+  });
+
   it("记录里机器人发的文字（卡片被拒后 Hive 改发的纯文字）去掉登录票；人发的带参数链接照原样", async () => {
     messages.set("om_fw", [
       { message_id: "om_fw", msg_type: "merge_forward" },
@@ -472,6 +517,22 @@ describe("飞书新版卡片、群名片", () => {
 });
 
 describe("飞书回复和话题的上下文", () => {
+  it.each(["parent", "root"] as const)("私聊仅有 %s 时保留补全接口的空结果", async (key) => {
+    const { received, emit } = await started({ contextWanted: () => ({ [key]: true }) });
+    emit(event({ chat_type: "p2p", message_id: "om_reply", [`${key}_id`]: "om_missing" }));
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(getCalls()).toHaveLength(1);
+    expect(received[0]!.context).toEqual({ items: [] });
+  });
+
+  it("私聊补全只有已删除标志时不把原消息当普通上下文", async () => {
+    messages.set("om_gone", [{ message_id: "om_gone", deleted: true }]);
+    const { received, emit } = await started({ contextWanted: () => ({ parent: true }) });
+    emit(event({ chat_type: "p2p", message_id: "om_reply", parent_id: "om_gone" }));
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    expect(received[0]?.context).toEqual({ items: [], unavailable: "deleted" });
+  });
+
   it("中枢不要上下文时不调接口，直接交出", async () => {
     const contextWanted = vi.fn(() => undefined);
     const { received, emit } = await started({ contextWanted });

@@ -34,6 +34,8 @@ export const USER_TARGET = "user:";
 export type ImInbound = {
   /** 平台给的消息 ID，用于去重和回复引用 */
   externalId: string;
+  /** 飞书私聊转发记录附了留言：外层使用留言 ID，转发记录本身也能被引用。 */
+  mergedForwardId?: string;
   chatId: string;
   chatType: "p2p" | "group";
   senderId: string;

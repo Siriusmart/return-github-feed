@@ -375,6 +375,9 @@ export class ImStore {
       );
       CREATE INDEX IF NOT EXISTS im_external_rooms_age ON im_external_rooms(created_at);
     `);
+    const inboundColumns = db.pragma("table_info(im_inbound)") as Array<{ name: string }>;
+    if (!inboundColumns.some((column) => column.name === "merged_into"))
+      db.exec("ALTER TABLE im_inbound ADD COLUMN merged_into TEXT");
     const externalColumns = db.pragma("table_info(im_external_rooms)") as Array<{ name: string }>;
     if (!externalColumns.some((column) => column.name === "session_id"))
       db.exec("ALTER TABLE im_external_rooms ADD COLUMN session_id TEXT");
@@ -407,6 +410,8 @@ export class ImStore {
       CREATE INDEX IF NOT EXISTS im_deliveries_copy ON im_deliveries(connection_id, copy_of);
       -- 按保留设置删消息时找推这些消息的记录（forgetMessages），不用每批扫一遍整张表
       CREATE INDEX IF NOT EXISTS im_deliveries_message ON im_deliveries(message_id);
+      CREATE INDEX IF NOT EXISTS im_deliveries_input ON im_deliveries(connection_id, reply_to_external_id)
+        WHERE message_id IS NULL AND reply_to_external_id IS NOT NULL;
     `);
     const groupColumns = db.pragma("table_info(im_groups)") as Array<{ name: string }>;
     if (!groupColumns.some((column) => column.name === "sync_all")) {
@@ -551,13 +556,23 @@ export class ImStore {
   /* ---------- 入站去重 ---------- */
 
   /** 第一次见到这条 IM 消息时返回 true；平台重推的同一条消息返回 false */
-  claimInbound(connectionId: string, externalId: string): boolean {
+  claimInbound(connectionId: string, externalId: string, mergedInto?: string): boolean {
     const result = this.db
       .prepare(
-        "INSERT OR IGNORE INTO im_inbound(connection_id, external_id, received_at) VALUES(?, ?, ?)",
+        "INSERT OR IGNORE INTO im_inbound(connection_id, external_id, received_at, merged_into) VALUES(?, ?, ?, ?)",
       )
-      .run(connectionId, externalId, new Date().toISOString());
+      .run(connectionId, externalId, new Date().toISOString(), mergedInto ?? null);
     return result.changes === 1;
+  }
+
+  /** 入站去重已经登记，但尚未选定去处、附件仍在下载或投递失败时，不一定有 im_links。 */
+  inboundId(connectionId: string, externalId: string): string | undefined {
+    return this.db
+      .prepare(
+        "SELECT COALESCE(merged_into,external_id) FROM im_inbound WHERE connection_id = ? AND external_id = ?",
+      )
+      .pluck()
+      .get(connectionId, externalId) as string | undefined;
   }
 
   /* ---------- 消息与会话的对应 ---------- */
@@ -975,6 +990,37 @@ export class ImStore {
         "UPDATE im_deliveries SET rich_json = ?, text = COALESCE(?, text), updated_at = ? WHERE id = ?",
       )
       .run(JSON.stringify(rich), text ?? null, new Date().toISOString(), id);
+  }
+
+  /** 找出与同一条私聊输入有关的旧进度卡、自动分房提示和已处理的选择卡。 */
+  cardsForInput(connectionId: string, inputId: string): SentDelivery[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM im_deliveries WHERE connection_id = ? AND reply_to_external_id = ? AND message_id IS NULL AND status IN ('pending', 'sent')",
+      )
+      .all(connectionId, inputId) as DeliveryRow[];
+    return rows.map((row) => this.mapDelivery(row));
+  }
+
+  /** 改投后卡片、原输入共用同一条入站关联。同步替换老卡的短期去向，不能留下旧房间。 */
+  setRouteResult(card: SentDelivery, inputId: string, rich: ImRich): void {
+    this.db
+      .prepare(
+        "UPDATE im_deliveries SET reply_to_external_id = ?, room_id = ?, rich_json = ?, text = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(
+        inputId,
+        rich.source?.roomId ?? null,
+        JSON.stringify(rich),
+        rich.summary,
+        new Date().toISOString(),
+        card.id,
+      );
+    if (card.externalId) {
+      this.db
+        .prepare("DELETE FROM im_external_rooms WHERE connection_id = ? AND external_id = ?")
+        .run(card.connectionId, card.externalId);
+    }
   }
 
   /** 还没发出的合并项改为立即发送（它其实是交给房主的最终结果） */
