@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { createReadStream, createWriteStream, type Stats } from "node:fs";
+import { mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -54,6 +54,9 @@ const STALL_MS = 30_000;
 /** 上次没下完留下的临时文件，放了这么久才清：可能是另一个 Server 正在下 */
 const STALE_PART_MS = 60 * 60_000;
 
+/** 核对过的文件有没有再变过：只看这几样，不用每次都把 50 MB 重新算一遍 */
+const fingerprint = (info: Stats) => `${info.ino}:${info.size}:${info.mtimeMs}`;
+
 class CorruptError extends Error {}
 class DiskError extends Error {}
 
@@ -70,8 +73,10 @@ export class VoiceModel {
   #failed: "network" | "corrupt" | "disk" | undefined;
   /** 两个文件都在、内容核对过 */
   #ready = false;
-  /** 启动后第一次用到时核对一遍磁盘上的文件 */
+  /** 启动后第一次用到时核对一遍磁盘上的文件；之后文件变过再核对 */
   #checked: Promise<void> | undefined;
+  /** 核对通过时每个文件的样子 */
+  readonly #verified = new Map<string, string>();
 
   constructor(options: {
     dir: string;
@@ -109,6 +114,12 @@ export class VoiceModel {
   }
 
   async status(): Promise<VoiceModelStatus> {
+    const checked = this.#checked;
+    if (this.#ready && !(await this.#unchanged()) && this.#checked === checked) {
+      // 下好以后被删了、改了、截短了：重新核对，坏的下次重新下
+      this.#ready = false;
+      this.#checked = undefined;
+    }
     this.#checked ??= this.#check();
     await this.#checked;
     return this.#status();
@@ -144,14 +155,14 @@ export class VoiceModel {
   async open(name: string): Promise<{ stream: Readable; bytes: number } | undefined> {
     const file = this.#files.find((item) => item.name === name);
     if (!file || (await this.status()).state !== "ready") return undefined;
-    const target = this.#path(file);
-    const info = await stat(target).catch(() => undefined);
-    if (!info) {
-      // 下好以后又被删了：下次重新下
-      this.#ready = false;
+    const handle = await open(this.#path(file)).catch(() => undefined);
+    const info = await handle?.stat().catch(() => undefined);
+    // 刚问完状态就变了：这次不给，下次问状态时会重新核对
+    if (!handle || !info || fingerprint(info) !== this.#verified.get(file.name)) {
+      await handle?.close();
       return undefined;
     }
-    return { stream: createReadStream(target), bytes: info.size };
+    return { stream: handle.createReadStream(), bytes: info.size };
   }
 
   async close(): Promise<void> {
@@ -171,8 +182,20 @@ export class VoiceModel {
     this.#ready = intact.every(Boolean);
   }
 
+  async #unchanged(): Promise<boolean> {
+    const same = await Promise.all(
+      this.#files.map(async (file) => {
+        const info = await stat(this.#path(file)).catch(() => undefined);
+        return info && fingerprint(info) === this.#verified.get(file.name);
+      }),
+    );
+    return same.every(Boolean);
+  }
+
   /** 解压后的内容和官方的一字不差才算 */
   async #verify(file: VoiceModelFile, target: string): Promise<void> {
+    // 先记样子再算：算的时候被改了，下次一比就知道。改名不影响这几样，临时文件核对完再改名也对得上
+    const seen = fingerprint(await stat(target));
     const hash = createHash("sha256");
     let size = 0;
     await pipeline(
@@ -188,6 +211,7 @@ export class VoiceModel {
     );
     if (size !== file.size || hash.digest("hex") !== file.sha256)
       throw new CorruptError(`${file.source} 内容和官方的对不上`);
+    this.#verified.set(file.name, seen);
   }
 
   async #download(): Promise<void> {

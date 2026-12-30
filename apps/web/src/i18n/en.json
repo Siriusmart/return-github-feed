@@ -4737,6 +4737,8 @@
   "下载语音模型": "Speech model download",
   "正在打开麦克风…": "Opening the microphone…",
   "正在写完最后一句…": "Finishing the last sentence…",
+  "不等了": "Stop waiting",
+  "没写完的几句不要了": "Discards what hasn't been written yet",
   "一直没有声音，检查一下麦克风有没有静音、选对了没有": "No sound yet. Check that the right microphone is selected and not muted",
   "请说话，说完点「完成」": "Start talking, then click Done"
 }

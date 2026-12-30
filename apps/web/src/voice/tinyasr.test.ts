@@ -11,8 +11,15 @@ describe("TinyASR", () => {
     const sha256 = createHash("sha256").update(wasm).digest("hex");
     expect(sha256).toBe("feaf674f85b66ff80243397f3c10f103d5eef92ffae277490601ea45af2eb0e7");
     expect(readFileSync(path.join(import.meta.dirname, "README.md"), "utf8")).toContain(sha256);
-    const license = path.join(import.meta.dirname, "../../public/licenses/tinyasr.txt");
-    expect(existsSync(license) && readFileSync(license, "utf8")).toContain("Apache License");
+    const license = (name: string) => {
+      const file = path.join(import.meta.dirname, "../../public/licenses", name);
+      return existsSync(file) ? readFileSync(file, "utf8") : "";
+    };
+    expect(license("tinyasr.txt")).toContain("Apache License");
+    // 人声检测的模型是另一家的，MIT 要求带上版权声明和全文
+    expect(license("silero-vad.txt")).toMatch(
+      /MIT License[\s\S]*Copyright \(c\) 2020-present Silero Team[\s\S]*THE SOFTWARE IS PROVIDED "AS IS"/,
+    );
   });
 
   it("接口版本对得上；模型不对时报出原因，不会崩", async () => {

@@ -44,6 +44,7 @@ function answerTargetKey(username: string, room: string) {
  * 界面在 Composer 组件里
  */
 export function useComposer({
+  active = true,
   username,
   sessionId,
   currentRoomId,
@@ -63,6 +64,8 @@ export function useComposer({
   interceptCommand,
   onSent,
 }: {
+  /** 这块房间正显示着；藏起来时停下语音输入 */
+  active?: boolean;
   username: string;
   currentRoomId: string;
   sessionId?: string | undefined;
@@ -193,6 +196,7 @@ export function useComposer({
   const voice = useVoiceInput({
     token: authToken,
     place: `${username}:${draftRoom}`,
+    active,
     hotwords: () => ({
       names: [currentRoomName, ...participants.map((participant) => participant.username)],
       messages: messages.slice(-60).map((message) => message.content),
@@ -200,11 +204,8 @@ export function useComposer({
     insert: (text) => {
       const target = textareaRef.current;
       if (target?.insertSpoken) return target.insertSpoken(text);
-      if (!(target instanceof HTMLTextAreaElement)) {
-        setDraft((current) => insertSpoken(current, current.length, current.length, text).value);
-        return true;
-      }
-      if (composingRef.current) return false;
+      // 编辑器正在换（刚加载完、切换样式）：等它出来再放
+      if (!(target instanceof HTMLTextAreaElement) || composingRef.current) return false;
       const { value, selectionStart, selectionEnd } = target;
       // 没点过输入框时光标停在最前面：接在草稿末尾
       const untouched = document.activeElement !== target && selectionEnd === 0;
@@ -217,6 +218,13 @@ export function useComposer({
       return true;
     },
   });
+  /** 回车或 Esc 这一下已经用来结束说话，或是在麦克风按钮上按的：没松手前的连发都不算，不能接着把草稿发出去 */
+  const keyUsedByVoice = useRef(false);
+  /** 点了麦克风或状态条上的按钮以后：光标回到输入框，回车、Esc 就能结束；手机上不主动弹键盘 */
+  function focusAfterVoice() {
+    keyUsedByVoice.current = true;
+    if (!isFingerTyping()) textareaRef.current?.focus({ preventScroll: true });
+  }
   const recentMentions = useMemo(
     () => recentMentionOrder(messages, username),
     [messages, username],
@@ -482,6 +490,22 @@ export function useComposer({
   /** 输入框的按键：发送、选 @ 成员、翻历史。返回 true 表示已处理，调用方阻止默认行为 */
   function handleComposerKey(event: KeyboardEvent, caret: ComposerKeyInfo): boolean {
     if (event.isComposing || event.keyCode === 229) return false;
+    if (event.key === "Enter" || event.key === "Escape") {
+      const ends = voice.active && !event.shiftKey;
+      if (event.repeat && (keyUsedByVoice.current || ends)) return true;
+      // @ 成员的候选开着时先归它
+      const choosing =
+        mentionContext &&
+        (event.key === "Escape" ||
+          (mentionSuggestions[activeMentionIndex] && !event.metaKey && !event.ctrlKey));
+      // 说话时不管回车平时是发送还是换行，都是说完了；要换行用 Shift + 回车
+      keyUsedByVoice.current = ends && !choosing;
+      if (keyUsedByVoice.current) {
+        if (event.key === "Escape") voice.escape();
+        else voice.finish();
+        return true;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) {
       sendMessage();
       return true;
@@ -502,10 +526,6 @@ export function useComposer({
     }
     if (mentionContext && event.key === "Escape") {
       setMentionContext(undefined);
-      return true;
-    }
-    if (event.key === "Escape" && voice.active) {
-      voice.finish();
       return true;
     }
     if (
@@ -660,6 +680,7 @@ export function useComposer({
     canSend,
     sendMessage,
     voice,
+    focusAfterVoice,
     restorePending,
     answerQuestion,
     visibleMention,

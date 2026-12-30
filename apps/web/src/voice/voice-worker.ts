@@ -1,4 +1,5 @@
 import wasmUrl from "./tinyasr.wasm?url";
+import { fetchBytes } from "./fetch-bytes";
 import { Recognizer, type RecognizerEvent, type RecognizerSession } from "./tinyasr";
 import { trimUnfinished, wordsText } from "./voice-text";
 
@@ -36,21 +37,13 @@ const post = (reply: WorkerReply) => self.postMessage(reply);
 const failed = (error: unknown) =>
   post({ type: "failed", message: error instanceof Error ? error.message : String(error) });
 
-async function bytes(url: string, token?: string): Promise<Uint8Array> {
-  const response = await fetch(url, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
-}
-
 async function load(request: Extract<WorkerRequest, { type: "load" }>) {
   const [wasm, asr, vad] = await Promise.all([
-    bytes(wasmUrl),
-    bytes(request.asr, request.token),
-    bytes(request.vad, request.token),
+    fetchBytes(wasmUrl),
+    fetchBytes(request.asr, request.token),
+    fetchBytes(request.vad, request.token),
   ]);
-  const next = await Recognizer.create(wasm as BufferSource);
+  const next = await Recognizer.create(wasm);
   next.load(asr, vad);
   recognizer = next;
   schedule();

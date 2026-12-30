@@ -156,8 +156,11 @@ export function Composer({
     handleComposerKey,
     chooseMention,
     voice,
+    focusAfterVoice,
   } = composer;
   const voicePhase = useVoicePhase(voice);
+  // 输入框没了（会话在别处被归档、房间只能看了）就停下：麦克风按钮都不见了，不能还在录
+  useLayoutEffect(() => () => voice.cancel(), [voice]);
   // 说话时先别发：最后几个字可能还没出来
   const speaking =
     voicePhase === "starting" || voicePhase === "listening" || voicePhase === "finishing";
@@ -290,6 +293,8 @@ export function Composer({
       ref={studioRef}
       className="composer"
       data-studio={studio ? (compact ? "compact" : "editing") : undefined}
+      // 输入法组字时听出来的话先等着；组完了、编辑器收拾好（富文本要 20 毫秒）就放进去
+      onCompositionEnd={() => window.setTimeout(voice.flush, 30)}
     >
       {showJumpToBottom && !mentionContext && (
         <Tooltip content={t("回到最新消息")}>
@@ -519,7 +524,7 @@ export function Composer({
             plainComposerInput
           )}
         </div>
-        <VoiceStrip voice={voice} />
+        <VoiceStrip voice={voice} onAction={focusAfterVoice} />
         <div className={`composer-footer${fingerTyping ? " finger-typing" : ""}`}>
           <Tooltip content={t("添加图片或文件（也可以粘贴截图、拖入文件）")}>
             <Pressable
@@ -530,14 +535,7 @@ export function Composer({
               <PaperclipIcon />
             </Pressable>
           </Tooltip>
-          <VoiceButton
-            voice={voice}
-            phase={voicePhase}
-            onStart={() => {
-              // 光标留在输入框里，回车、Esc 就能结束；手机上不主动弹键盘
-              if (!fingerTyping) textareaRef.current?.focus({ preventScroll: true });
-            }}
-          />
+          <VoiceButton voice={voice} phase={voicePhase} onAction={focusAfterVoice} />
           <input
             ref={fileInputRef}
             type="file"

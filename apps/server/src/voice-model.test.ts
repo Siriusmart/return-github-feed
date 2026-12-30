@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
@@ -151,6 +159,34 @@ describe("语音模型下载", () => {
     expect((await settled(voice)).state).toBe("ready");
     expect(fetch.mock.calls.map(([url]) => url)).toEqual(["https://first.test/vad.bin.gz"]);
     expect(readdirSync(dir).sort()).toEqual(["new.part", "vad.bin.gz", "zh.bin.gz"]);
+  });
+
+  it("下好以后文件被截短、删掉：不再当作可用，也不发出去；再点一次只补坏的", async () => {
+    const fetch = origin(good);
+    const voice = model(fetch);
+    await voice.start();
+    await settled(voice);
+    truncateSync(path.join(dir, "zh.bin.gz"), 20);
+    expect(await voice.open("zh.bin")).toBeUndefined();
+    expect((await voice.status()).state).toBe("missing");
+    await voice.start();
+    expect((await settled(voice)).state).toBe("ready");
+    expect(await content(voice, "zh.bin")).toEqual(BODY["zh.bin.gz"]);
+    rmSync(path.join(dir, "vad.bin.gz"));
+    const [state, again] = await Promise.all([voice.status(), voice.status()]);
+    expect([state.state, again.state]).toEqual(["missing", "missing"]);
+    await voice.start();
+    await settled(voice);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/zh.bin.gz",
+      "/vad.bin.gz",
+      "/zh.bin.gz",
+      "/vad.bin.gz",
+    ]);
+    // 只是改了修改时间、内容没变：核对一遍照常用，不重新下
+    utimesSync(path.join(dir, "zh.bin.gz"), 1, 1);
+    expect((await voice.status()).state).toBe("ready");
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 
   it("关闭 Server 时停下没下完的，不留临时文件", async () => {

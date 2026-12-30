@@ -16,9 +16,9 @@ function setup(overrides: Partial<VoiceDeps> = {}) {
   const deps: VoiceDeps = {
     blocked: () => undefined,
     model: vi.fn(async () => READY),
-    openMic: vi.fn(async (handlers: MicHandlers) => {
+    openMic: vi.fn((handlers: MicHandlers) => {
       mic = handlers;
-      return { close: closeMic };
+      return { opened: Promise.resolve(), close: closeMic };
     }),
     startEngine: vi.fn((_files: { asr: string; vad: string }, handlers: EngineHandlers) => {
       engine = handlers;
@@ -40,9 +40,12 @@ function setup(overrides: Partial<VoiceDeps> = {}) {
     get engine() {
       return engine;
     },
-    /** 录进来这么多秒 */
+    /** 录进来这么多秒，时间也跟着走 */
     speak: (seconds: number, peak = 0.2) => {
-      for (let i = 0; i < seconds * 25; i += 1) mic.onSamples(new Float32Array(640), peak);
+      for (let i = 0; i < seconds * 25; i += 1) {
+        vi.advanceTimersByTime(40);
+        mic.onSamples(new Float32Array(640), peak);
+      }
     },
     interrupt: () => mic.onEnded(),
     listen: async () => {
@@ -91,16 +94,42 @@ describe("语音输入", () => {
     expect(run.voice.getState()).toEqual({ phase: "idle" });
   });
 
-  it("麦克风还没打开就取消：打开后马上关掉", async () => {
-    let open!: (mic: Mic) => void;
-    const close = vi.fn();
-    const run = setup({ openMic: vi.fn(() => new Promise<Mic>((done) => (open = done))) });
+  it("麦克风还没开好就取消、点完成：当场关掉，不等它开好", async () => {
+    for (const stop of ["toggle", "finish", "cancel", "escape"] as const) {
+      let opened!: () => void;
+      const close = vi.fn();
+      const mic: Mic = { opened: new Promise((done) => (opened = done)), close };
+      const run = setup({ openMic: vi.fn(() => mic) });
+      run.voice.toggle();
+      await vi.waitFor(() => expect(run.deps.openMic).toHaveBeenCalled());
+      run.voice[stop]();
+      expect(close).toHaveBeenCalledOnce();
+      expect(run.voice.getState()).toEqual({ phase: "idle" });
+      opened();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(run.voice.getState()).toEqual({ phase: "idle" });
+    }
+  });
+
+  it("还没开好麦克风就断了、识别线程起不来：说明原因，不会停在「正在打开」", async () => {
+    const run = setup({
+      openMic: (handlers) => {
+        queueMicrotask(handlers.onEnded);
+        return { opened: new Promise(() => undefined), close: run.closeMic };
+      },
+    });
     run.voice.toggle();
-    await vi.waitFor(() => expect(run.deps.openMic).toHaveBeenCalled());
-    run.voice.toggle();
-    open({ close });
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
-    expect(run.voice.getState()).toEqual({ phase: "idle" });
+    await vi.waitFor(() => expect(run.voice.getState()).toMatchObject({ notice: "mic-busy" }));
+    expect(run.closeMic).toHaveBeenCalled();
+
+    const broken = setup({
+      startEngine: () => {
+        throw new DOMException("", "SecurityError");
+      },
+    });
+    broken.voice.toggle();
+    await vi.waitFor(() => expect(broken.voice.getState()).toMatchObject({ notice: "failed" }));
+    expect(broken.deps.openMic).not.toHaveBeenCalled();
   });
 
   it("输入法正在组字时先等着，按先后顺序放进去", async () => {
@@ -116,12 +145,86 @@ describe("语音输入", () => {
     await run.listen();
     run.engine.onHeard("一", "");
     run.engine.onHeard("二", "");
+    run.voice.finish();
     run.engine.onFinished();
     await vi.advanceTimersByTimeAsync(400);
     expect(inserted).toEqual([]);
+    // 话还没进草稿：这时发送会把一段话拆成两条，所以仍算在收尾
+    expect(run.voice.active).toBe(true);
+    expect(run.voice.getState().phase).toBe("finishing");
+    composing = false;
+    run.voice.flush();
+    expect(inserted).toEqual(["一", "二"]);
+    expect(run.voice.getState()).toEqual({ phase: "idle" });
+  });
+
+  it("等输入法时识别出错、说满时长：话进了草稿再说明原因；换了房间就不要了", async () => {
+    let composing = true;
+    const inserted: string[] = [];
+    const insert = (text: string) => {
+      if (!composing) inserted.push(text);
+      return !composing;
+    };
+    const run = setup({ insert });
+    await run.listen();
+    run.engine.onHeard("前半句", "");
+    run.engine.onFailed("x");
+    expect(run.voice.getState().phase).toBe("finishing");
     composing = false;
     await vi.advanceTimersByTimeAsync(200);
-    expect(inserted).toEqual(["一", "二"]);
+    expect(inserted).toEqual(["前半句"]);
+    expect(run.voice.getState()).toEqual({ phase: "notice", notice: "failed" });
+
+    composing = true;
+    const left = setup({ insert });
+    await left.listen();
+    left.engine.onHeard("别的房间的", "");
+    left.voice.finish();
+    left.engine.onFinished();
+    left.voice.cancel();
+    composing = false;
+    left.voice.flush();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(inserted).toEqual(["前半句"]);
+    expect(left.voice.getState()).toEqual({ phase: "idle" });
+  });
+
+  it("收尾卡住：几秒后可以不等，线程也换掉；连按两下 Esc 不会丢最后一句", async () => {
+    const run = setup();
+    await run.listen();
+    run.engine.onHeard("", "最后一句");
+    run.voice.escape();
+    run.voice.escape();
+    expect(run.voice.getState()).toEqual({
+      phase: "finishing",
+      partial: "最后一句",
+      slow: false,
+    });
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(run.voice.getState()).toMatchObject({ phase: "finishing", slow: true });
+    run.voice.escape();
+    expect(run.job.cancel).toHaveBeenCalledWith(true);
+    expect(run.voice.getState()).toEqual({ phase: "idle" });
+    run.engine.onHeard("晚到的", "");
+    expect(run.inserted).toEqual([]);
+  });
+
+  it("麦克风开着却一段声音都不送来：先提醒，十秒后自己关掉", async () => {
+    const run = setup();
+    await run.listen();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(run.voice.getState()).toMatchObject({ phase: "listening", silent: true });
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(run.closeMic).toHaveBeenCalledOnce();
+    expect(run.voice.getState()).toEqual({ phase: "notice", notice: "mic-busy" });
+
+    const cut = setup();
+    await cut.listen();
+    cut.speak(2);
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(cut.job.finish).toHaveBeenCalledOnce();
+    cut.engine.onFinished();
+    expect(cut.voice.getState()).toEqual({ phase: "notice", notice: "interrupted" });
   });
 
   it("第一次用：先下模型、显示进度；下好不自动开录", async () => {
@@ -168,7 +271,12 @@ describe("语音输入", () => {
     ["NotReadableError", "mic-busy"],
     ["TypeError", "failed"],
   ])("麦克风打不开（%s）说明原因，识别也停掉", async (name, notice) => {
-    const run = setup({ openMic: () => Promise.reject(new DOMException("", name)) });
+    const run = setup({
+      openMic: () => ({
+        opened: Promise.reject(new DOMException("", name)),
+        close: () => undefined,
+      }),
+    });
     run.voice.toggle();
     await vi.waitFor(() => expect(run.voice.getState()).toEqual({ phase: "notice", notice }));
     expect(run.job.cancel).toHaveBeenCalledOnce();
@@ -207,9 +315,9 @@ describe("语音输入", () => {
   it("开着却没声音：提醒检查麦克风；有声音了提醒就收起", async () => {
     const run = setup();
     await run.listen();
-    run.speak(3.9, 0);
+    run.speak(3.5, 0);
     expect(run.voice.getState()).toMatchObject({ silent: false });
-    run.speak(0.2, 0);
+    run.speak(0.7, 0);
     expect(run.voice.getState()).toMatchObject({ silent: true });
     run.speak(0.1);
     expect(run.voice.getState()).toMatchObject({ silent: false });

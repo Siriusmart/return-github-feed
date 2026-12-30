@@ -2,12 +2,19 @@
 
 输入框附件旁边的麦克风：点一下开始说，说完点「完成」、再点一次麦克风，或按 `Enter` / `Esc`。识别结果放进草稿的光标处，**不会自己发送**。
 
+改这里时守住三条：
+
+- **看不见麦克风按钮就不能在录**。`Mic.close()` 在打开过程的任何一步都能马上停掉音轨；换房间、换子会话、输入框卸载、房间藏到后面都会 `cancel()`。
+- **听出来的话没全进草稿就不能发送**。输入法组字时先等着，这期间一直是 `finishing`。
+- **结束说话的那一下回车，松手前的连发都不算**，不能接着把草稿发出去。
+
 录音和识别都在浏览器里做（Web Worker 里的 WebAssembly），声音不经过 Hive Server，也不发到任何地方。
 
 ## 识别引擎：TinyASR
 
 - 来源：<https://github.com/dkaraush/tinyasr>，提交 `c2e03f26442ab2e4b9e14c3919a85eede2f86d84`；模型同时发布在 <https://huggingface.co/TelegramMessenger/TinyASR>。
-- 许可证：Apache-2.0，全文在 `apps/web/public/licenses/tinyasr.txt`，随网页一起发布。人声检测用的 Silero VAD 是 MIT。
+- 许可证：Apache-2.0，全文在 `apps/web/public/licenses/tinyasr.txt`，随网页一起发布。
+- 人声检测用 Silero VAD（<https://github.com/snakers4/silero-vad>，MIT），和识别模型一起下载；版权声明和许可全文在 `apps/web/public/licenses/silero-vad.txt`。
 - `tinyasr.wasm`：仓库里 `web/tinyasr.wasm` 原样复制，没有改动。SHA-256 `feaf674f85b66ff80243397f3c10f103d5eef92ffae277490601ea45af2eb0e7`（`tinyasr.test.ts` 会核对）。
   官方另有一份 relaxed SIMD 版，实测只快约一成，旧一点的 Safari 用不了，没有收。
 - 模型约 39 MB，不进仓库也不进安装包：第一次点麦克风时由 Hive Server 下载到数据目录的 `voice/`，核对 SHA-256 后发给网页，之后离线可用（`apps/server/src/voice-model.ts`）。

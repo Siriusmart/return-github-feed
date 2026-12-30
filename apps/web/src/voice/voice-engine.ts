@@ -13,8 +13,8 @@ export type EngineJob = {
   push: (samples: Float32Array) => void;
   /** 说完了：把剩下的识别完，再回 onFinished */
   finish: () => void;
-  /** 不要了：之后什么都不回 */
-  cancel: () => void;
+  /** 不要了：之后什么都不回。reset 时连线程一起关掉：它可能卡住了，下次用新的 */
+  cancel: (reset?: boolean) => void;
 };
 export type EngineStart = {
   asr: string;
@@ -42,7 +42,6 @@ export class VoiceEngine {
   start(options: EngineStart, handlers: EngineHandlers): EngineJob {
     clearTimeout(this.#idle);
     const id = ++this.#id;
-    this.#handlers = handlers;
     if (!this.#worker) {
       const worker = this.create();
       this.#worker = worker;
@@ -53,6 +52,7 @@ export class VoiceEngine {
       };
       this.#send({ type: "load", asr: options.asr, vad: options.vad, token: options.token });
     }
+    this.#handlers = handlers;
     this.#send({ type: "start", id, lang: options.lang, hotwords: options.hotwords });
     const current = () => this.#id === id && this.#handlers === handlers;
     return {
@@ -62,8 +62,9 @@ export class VoiceEngine {
       finish: () => {
         if (current()) this.#send({ type: "finish", id });
       },
-      cancel: () => {
+      cancel: (reset = false) => {
         if (!current()) return;
+        if (reset) return this.#terminate();
         this.#send({ type: "cancel", id });
         this.#release();
       },
@@ -78,9 +79,7 @@ export class VoiceEngine {
     const handlers = this.#handlers;
     if (reply.type === "failed") {
       // 出过错的线程不再用，下次重新启动
-      this.#worker?.terminate();
-      this.#worker = undefined;
-      this.#handlers = undefined;
+      this.#terminate();
       handlers?.onFailed(reply.message);
       return;
     }
@@ -95,10 +94,14 @@ export class VoiceEngine {
   #release() {
     this.#handlers = undefined;
     clearTimeout(this.#idle);
-    this.#idle = setTimeout(() => {
-      this.#worker?.terminate();
-      this.#worker = undefined;
-    }, IDLE_MS);
+    this.#idle = setTimeout(() => this.#terminate(), IDLE_MS);
+  }
+
+  #terminate() {
+    this.#handlers = undefined;
+    clearTimeout(this.#idle);
+    this.#worker?.terminate();
+    this.#worker = undefined;
   }
 }
 

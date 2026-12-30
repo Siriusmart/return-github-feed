@@ -30,6 +30,8 @@ export function useVoiceInput(options: {
   token: string | undefined;
   /** 现在这份草稿是谁的、哪个房间的：换了就停下，话不会说到别的房间里去 */
   place: string;
+  /** 这块房间正显示着：桌面端切到别人的房间时它只是藏起来，输入框还在，也要停下 */
+  active: boolean;
   hotwords: () => { names: string[]; messages: string[] };
   insert: (text: string) => boolean;
 }): VoiceInput {
@@ -59,6 +61,7 @@ export function useVoiceInput(options: {
         insert: (text) => latest.current.insert(text),
       }),
   );
-  useLayoutEffect(() => () => voice.cancel(), [voice, options.place]);
+  // 输入框自己没了（会话被归档、只能看了）由 Composer 停
+  useLayoutEffect(() => () => voice.cancel(), [voice, options.place, options.active]);
   return voice;
 }

@@ -67,11 +67,11 @@ function noticeText(notice: VoiceNotice): string {
 export function VoiceButton({
   voice,
   phase,
-  onStart,
+  onAction,
 }: {
   voice: VoiceInput;
   phase: VoiceState["phase"];
-  onStart: () => void;
+  onAction: () => void;
 }) {
   const recording = phase === "starting" || phase === "listening";
   // 用不了时变灰；照样能点，点了在输入框里写明原因（手机上没有悬停提示）
@@ -90,13 +90,13 @@ export function VoiceButton({
         className={`composer-attach composer-mic${blocked ? " unavailable" : ""}`}
         aria-label={recording ? t("结束语音输入") : t("语音输入")}
         aria-pressed={recording}
-        // 收尾只要一两秒，等它把话写完
+        // 收尾多半只要一两秒，等它把话写完；等久了状态条上可以选不等
         disabled={phase === "finishing"}
         // 不抢输入框的焦点：手机上键盘开着就开着
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           voice.toggle();
-          if (voice.active) onStart();
+          onAction();
         }}
       >
         <Icon name="mic" size={18} />
@@ -108,8 +108,13 @@ export function VoiceButton({
 const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(0);
 
 /** 输入框里、工具条上面的一条：下载进度、正在听到的话、出错的原因 */
-export function VoiceStrip({ voice }: { voice: VoiceInput }) {
+export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: () => void }) {
   const state = useSyncExternalStore(voice.subscribe, voice.getState);
+  // 点完这些按钮多半就没了，焦点要交回输入框，不然接着按回车、Esc 没反应
+  const act = (action: () => void) => () => {
+    action();
+    onAction();
+  };
   if (state.phase === "idle") return null;
   if (state.phase === "notice") {
     const calm = CALM.has(state.notice);
@@ -120,11 +125,11 @@ export function VoiceStrip({ voice }: { voice: VoiceInput }) {
           {noticeText(state.notice)}
         </span>
         {RETRYABLE.has(state.notice) && (
-          <Button size="sm" variant="ghost" onClick={() => voice.toggle()}>
+          <Button size="sm" variant="ghost" onClick={act(() => voice.toggle())}>
             {t("重试")}
           </Button>
         )}
-        <IconButton size="sm" label={t("关闭")} onClick={() => voice.cancel()}>
+        <IconButton size="sm" label={t("关闭")} onClick={act(() => voice.cancel())}>
           <Icon name="close" size={14} />
         </IconButton>
       </div>
@@ -145,7 +150,7 @@ export function VoiceStrip({ voice }: { voice: VoiceInput }) {
           size="sm"
           label={t("关闭")}
           tooltip={t("先不等了，会在后台下载完")}
-          onClick={() => voice.cancel()}
+          onClick={act(() => voice.cancel())}
         >
           <Icon name="close" size={14} />
         </IconButton>
@@ -189,10 +194,22 @@ export function VoiceStrip({ voice }: { voice: VoiceInput }) {
           size="sm"
           variant="ghost"
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => voice.finish()}
+          onClick={act(() => voice.finish())}
         >
           {t("完成")}
         </Button>
+      )}
+      {state.phase === "finishing" && state.slow && (
+        <Tooltip content={t("没写完的几句不要了")}>
+          <Button
+            size="sm"
+            variant="ghost"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={act(() => voice.abandon())}
+          >
+            {t("不等了")}
+          </Button>
+        </Tooltip>
       )}
     </div>
   );

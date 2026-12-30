@@ -3,13 +3,14 @@
 import { useRef, useState } from "react";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChatMessage, MetaResponse, Participant } from "@superhive/protocol";
+import type { ChatMessage, MetaResponse, Participant, RoomSummary } from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
 import {
   LOCAL_SOURCE_ID,
   RoomWorkspace,
   useRoomWorkspace,
   type RoomSource,
+  type RoomWorkspaceOptions,
 } from "./room-workspace";
 import { useRoomConnection, type RoomConnectionScope } from "./use-room-connection";
 import { useRoomData } from "./use-room-data";
@@ -152,10 +153,12 @@ function Workspace({
   source,
   roomId,
   out,
+  options,
 }: {
   source: RoomSource;
   roomId: string;
   out: { current: Harness | undefined };
+  options?: Partial<RoomWorkspaceOptions>;
 }) {
   // 本机的连接管全局事件；别人的房间另开的只管这个房间
   const scope: RoomConnectionScope = source.id === LOCAL_SOURCE_ID ? "all" : "room";
@@ -187,6 +190,7 @@ function Workspace({
     closeMobilePanel: noOp,
     setMobilePanel: noOp,
     setMembersCollapsed: noOp,
+    ...options,
   });
   useRoomConnection({
     scope,
@@ -295,6 +299,32 @@ async function settle() {
 }
 
 describe("RoomWorkspace", () => {
+  it("录音时会话在别处被归档、切到别人的房间：输入框不见了，语音马上停", () => {
+    const sessionNav = { id: "s1", select: noOp, browse: noOp, create: noOp };
+    const room = (archived: boolean) =>
+      ({
+        id: "general",
+        name: "general",
+        sessions: [{ id: "s1", title: "校对", archived }],
+      }) as unknown as RoomSummary;
+    const out: { current: Harness | undefined } = { current: undefined };
+    const show = (options: Partial<RoomWorkspaceOptions>) => (
+      <Workspace source={LOCAL} roomId="general" out={out} options={{ sessionNav, ...options }} />
+    );
+    const view = render(show({ currentRoom: room(false) }));
+    const cancel = vi.spyOn(out.current!.workspace.composer.voice, "cancel");
+    const mic = () => view.queryByRole("button", { name: "语音输入" });
+    expect(mic()).not.toBeNull();
+    view.rerender(show({ currentRoom: room(true) }));
+    expect(mic()).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    view.rerender(show({ currentRoom: room(false) }));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    // 本机这块只是藏起来，输入框还在
+    view.rerender(show({ currentRoom: room(false), active: false }));
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
   let fetchMock: ReturnType<typeof vi.fn>;
   beforeEach(() => {
     FakeSocket.instances = [];

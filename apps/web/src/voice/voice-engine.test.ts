@@ -71,6 +71,25 @@ describe("识别线程", () => {
     expect(workers[0]!.sent.map((item) => item.type)).toEqual(["load", "start", "cancel", "start"]);
   });
 
+  it("线程起不来时报错，下次照样能重新启动；不等了就连线程一起关掉", () => {
+    let broken = true;
+    const flaky = new VoiceEngine(() => {
+      if (broken) throw new Error("blocked");
+      const worker = new FakeWorker();
+      workers.push(worker);
+      return worker as unknown as Worker;
+    });
+    expect(() => flaky.start(START, handlers())).toThrow("blocked");
+    broken = false;
+    const stuck = handlers();
+    flaky.start(START, stuck).cancel(true);
+    expect(workers[0]!.terminate).toHaveBeenCalledOnce();
+    workers[0]!.reply({ type: "heard", id: 2, text: "晚到的", partial: "" });
+    expect(stuck.onHeard).not.toHaveBeenCalled();
+    flaky.start(START, handlers());
+    expect(workers).toHaveLength(2);
+  });
+
   it("出错后这个线程不再用，下次换新的", () => {
     const failing = handlers();
     engine.start(START, failing);
