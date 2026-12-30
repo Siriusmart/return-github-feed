@@ -190,6 +190,7 @@ export function useRoomConnection({
     socketRef,
     retryRef,
     latestSeqRef,
+    behindRef,
     participantStatusRef,
     activeRoomIdRef,
     roomEpochRef,
@@ -285,10 +286,8 @@ export function useRoomConnection({
       pendingRoomId = undefined;
       switchSocketRef.current = () => {
         if (socket.readyState !== WebSocket.OPEN || !joinedRoomId || pendingRoomId) return;
-        if (joinedRoomId === activeRoomIdRef.current) {
-          socketRef.current = socket;
-          return;
-        }
+        // 要去的房间没进成，又退回来了：连接还在这个房间，但离开时的撤回、清理、新消息都没收，也要重新取一次快照
+        if (joinedRoomId === activeRoomIdRef.current) socketRef.current = socket;
         if (!supportsSwitch) {
           switchReconnect = true;
           socket.close();
@@ -325,6 +324,7 @@ export function useRoomConnection({
         }
         const event = localizeServerPayload(raw);
         if (event.type === "room.snapshot") {
+          const returned = joinedRoomId === event.self.roomId;
           joinedRoomId = event.self.roomId;
           pendingRoomId = undefined;
           supportsSwitch = event.features?.includes("room.switch") ?? false;
@@ -344,6 +344,7 @@ export function useRoomConnection({
             (event.invocations ?? []).filter((item) => item.messageRecalled).map((item) => item.id),
           );
           const beforeReconnect = latestSeqRef.current;
+          const behind = behindRef.current ?? beforeReconnect;
           const hadMessages = messagesLoadedRef.current;
           participantStatusRef.current = new Map(
             event.participants.map((participant) => [participant.id, participant.status]),
@@ -354,7 +355,12 @@ export function useRoomConnection({
           setParticipants(sortParticipantsByLastSeen(event.participants));
           sessionsRef.current = event.features?.includes("room-sessions") === true;
           if (missesBetween(beforeReconnect, event.messages)) viewRef.current?.holdPlace();
-          applySnapshot(event, hadMessages || beforeReconnect > 0 ? beforeReconnect : undefined);
+          applySnapshot(
+            event,
+            hadMessages || beforeReconnect > 0 ? beforeReconnect : undefined,
+            behind,
+          );
+          behindRef.current = missesBetween(behind, event.messages) ? behind : undefined;
           setFirstSeq(event.firstSeq);
           setPrunedThrough(event.prunedThrough);
           setMessagesLoaded(true);
@@ -392,7 +398,8 @@ export function useRoomConnection({
           setConnectionState("online");
           // 断线前没确认的消息按原来的 clientMessageId 重发：已经发出去的 Server 只回原消息，不会重复
           pendingRef?.current?.resend(event.self.roomId);
-          setError(undefined);
+          // 没进成别的房间、退回来时，为什么没进成要留着给人看
+          if (!returned) setError(undefined);
           if (handlesGlobal) {
             void callbacksRef.current.refreshRooms().catch(() => undefined);
             globalEventsRef.current.onSnapshot();
@@ -419,6 +426,7 @@ export function useRoomConnection({
           setPendingNewMessages(0);
           setRecallCandidateId(undefined);
           latestSeqRef.current = Math.max(latestSeqRef.current, event.message.seq);
+          behindRef.current = undefined;
         } else if (event.type === "attachments.space") {
           if (event.space.roomId === currentRoomId)
             callbacksRef.current.onAttachmentSpace?.(event.space);
@@ -446,7 +454,8 @@ export function useRoomConnection({
           if (event.message.roomId !== currentRoomId) return;
           updateLoaded(event.message);
         } else if (event.type === "message.created") {
-          if (event.message.roomId !== currentRoomId) return;
+          // 刚退回这个房间、快照还没到：离开时可能漏了几条，先放进来会看不出中间缺了。快照里也有它
+          if (event.message.roomId !== currentRoomId || pendingRoomId) return;
           changes.record(event.message);
           setMessages((current) => mergeMessages(current, [event.message]));
           if (event.message.attachments?.length) setArtifactsEpoch((current) => current + 1);
@@ -749,9 +758,10 @@ export function useRoomConnection({
             pendingRef?.current?.fail(event.clientMessageId, event.message)
           )
             return;
+          const switching = pendingRoomId !== undefined && pendingRoomId !== joinedRoomId;
           if (
             joinedRoomId &&
-            joinedRoomId !== currentRoomId &&
+            (switching || joinedRoomId !== currentRoomId) &&
             [
               "ROOM_NOT_FOUND",
               "ROOM_ARCHIVED",

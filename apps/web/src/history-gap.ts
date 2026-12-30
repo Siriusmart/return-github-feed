@@ -253,13 +253,14 @@ export type HistoryCheck = UncheckedRange & { count?: number };
  * 收到房间快照（最近一段，各会话的都在里面）：并进断线前载入的消息，并列出还要向服务器取的几段。
  * through 是断线前收到了哪条，它到快照之间可能漏了一段，先记成断档，补上之前不和后面的连在一起；
  * 头一次进房间时不给，没有要核对的。inUse 是界面上还在用的几段，要紧的在前：按这个先后核对，其余的旧消息去掉，
- * 免得每次重连都核对一遍；不给就都留着
+ * 免得每次重连都核对一遍；不给就都留着。behind 是上次断线漏掉的还没补完时补到了哪条，这次从那里接着补
  */
 export function addSnapshot(
   history: LoadedHistory,
   { messages: rows, firstSeq = 0 }: { messages: ChatMessage[]; firstSeq?: number | undefined },
   through: number | undefined,
   inUse?: readonly UsedRange[],
+  behind = through ?? 0,
 ): { history: LoadedHistory; checks: HistoryCheck[] } {
   const low = rows[0]?.seq ?? Infinity;
   const high = rows.at(-1)?.seq ?? Infinity;
@@ -306,7 +307,7 @@ export function addSnapshot(
     .map(({ check }) => check);
   return {
     history: next,
-    checks: [{ key: ALL_SESSIONS, from: through + 1, to: Infinity }, ...checks],
+    checks: [{ key: ALL_SESSIONS, from: behind + 1, to: Infinity }, ...checks],
   };
 }
 

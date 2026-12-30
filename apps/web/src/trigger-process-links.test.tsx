@@ -586,6 +586,7 @@ describe("jumpToProcess", () => {
       bottomAnimationRef: { current: 0 },
       detachAnimationCancelRef: { current: undefined },
       nearBottomRef: { current: true },
+      releasePlace: vi.fn(),
     };
     const { result } = renderHook(() =>
       useMessageJump({

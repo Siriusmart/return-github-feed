@@ -7,6 +7,7 @@ import type { ChatMessage } from "@superhive/protocol";
 import { useShareSelection } from "./share-bar";
 import type { RoomScrollPosition } from "./room-cache";
 import { useMessageScroll } from "./use-message-scroll";
+import { buildTimeline } from "./timeline";
 
 let resize: ResizeObserverCallback;
 let observed: Element[];
@@ -61,15 +62,81 @@ describe("正在看跳转去的旧消息", () => {
     const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
       initialProps: { messages: [], username: "rd", timeline: [] } as Props,
     });
-    const show = (messages: ChatMessage[], historyThrough: number) =>
-      rerender({ messages, username: "rd", timeline: [], historyThrough });
-    show([message(1), message(2)], 2);
+    const show = (...seqs: number[]) => {
+      rerender({ messages: seqs.map(message), username: "rd", timeline: [], historyThrough: 103 });
+      return result.current.pendingNewMessages;
+    };
+    show(1, 2);
     act(() => result.current.releaseBottomPin());
-    const filled = [1, 2, 101, 102, 103].map(message);
-    show(filled, 103);
-    expect(result.current.pendingNewMessages).toBe(0);
-    show([...filled, message(104)], 103);
-    expect(result.current.pendingNewMessages).toBe(1);
+    expect(show(1, 2, 101, 102, 103)).toBe(0);
+    expect(show(1, 2, 101, 102, 103, 104)).toBe(1);
+    // 看过了；重连后最近的没留着，往下翻又取回来，还是不算
+    act(() => result.current.setPendingNewMessages(0));
+    expect(show(1, 2)).toBe(0);
+    expect(show(1, 2, 101, 102, 103, 104)).toBe(0);
+    expect(show(1, 2, 101, 102, 103, 104, 105)).toBe(1);
+  });
+
+  it("往下翻先取到断线期间漏掉的：不管哪边先取到，都算新消息", () => {
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, index) => message(from + index));
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: { messages: [], username: "rd", timeline: [] } as Props,
+    });
+    const show = (...rows: ChatMessage[][]) => {
+      rerender({ messages: rows.flat(), username: "rd", timeline: [], historyThrough: 540 });
+      return result.current.pendingNewMessages;
+    };
+    const seen = range(150, 300);
+    show(seen, range(441, 540));
+    act(() => result.current.releaseBottomPin());
+    expect(show(seen, range(611, 710))).toBe(100);
+    // 往下翻：先是早就有的，再是漏掉的
+    expect(show(range(150, 500), range(611, 710))).toBe(100);
+    expect(show(range(150, 710))).toBe(170);
+    expect(show(range(150, 711))).toBe(171);
+  });
+
+  it("换到另一个来源的房间：序号比原来的小，来了新消息照样贴底、照样算", () => {
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: { messages: [], username: "rd", timeline: [] } as Props,
+    });
+    const show = (historyThrough: number, ...seqs: number[]) => {
+      rerender({ messages: seqs.map(message), username: "rd", timeline: [], historyThrough });
+      return result.current.pendingNewMessages;
+    };
+    show(9000, 8999, 9000);
+    act(() => result.current.releaseBottomPin());
+    expect(show(9000, 8999, 9000, 9001)).toBe(1);
+    act(() => result.current.setPendingNewMessages(0));
+    expect(show(50, 49, 50)).toBe(0);
+    expect(show(50, 49, 50, 51)).toBe(1);
+  });
+
+  it("打开会话之前房间里已经收到的，后来翻到也不算新消息", () => {
+    const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+      initialProps: {
+        messages: [message(540)],
+        username: "rd",
+        timeline: [],
+        historyThrough: 540,
+      } as Props,
+    });
+    act(() =>
+      result.current.restoreRoomScroll({ scrollTop: 0, nearBottom: false, visibleLimit: 25 }, 600),
+    );
+    Object.assign(result.current.messageListRef, { current: setup().list });
+    const content = document.createElement("div");
+    document.body.append(content);
+    act(() => result.current.setScrollContentElement(content));
+    const show = (...seqs: number[]) => {
+      rerender({ messages: seqs.map(message), username: "rd", timeline: [], historyThrough: 540 });
+      return result.current.pendingNewMessages;
+    };
+    show(150);
+    expect(show(150, 590)).toBe(0);
+    expect(show(150, 590, 601)).toBe(1);
+    content.remove();
   });
 
   it("断线漏掉的分几批补上：后补的在前面也算新消息，去掉过的、补过的不重复算；看过就重新数", () => {
@@ -110,29 +177,40 @@ describe("正在看跳转去的旧消息", () => {
       box.scrollTop = top!;
     }) as typeof list.scrollTo;
     /** 每条 100px 高，从 first 开始往下排 */
-    const mount = (first: number, last: number) =>
+    const mount = (first: number, last: number) => {
+      const heights = Array.from({ length: last - first + 1 }, () => 100);
       content.replaceChildren(
-        ...Array.from({ length: last - first + 1 }, (_, index) => {
+        ...heights.map((_, index) => {
           const row = document.createElement("div");
           row.setAttribute("data-message-id", String(first + index));
-          row.getBoundingClientRect = () => new DOMRect(0, index * 100 - box.scrollTop, 300, 100);
+          row.getBoundingClientRect = () => {
+            const top = heights.slice(0, index).reduce((sum, height) => sum + height, 0);
+            return new DOMRect(0, top - box.scrollTop, 300, heights[index]);
+          };
           return row;
         }),
       );
+      return heights;
+    };
     Object.assign(result.current.messageListRef, { current: list });
     Object.assign(result.current.messageScrollContentRef, { current: content });
     act(() => result.current.setScrollContentElement(content));
+    const range = (first: number, last: number) =>
+      Array.from({ length: last - first + 1 }, (_, index) => message(first + index));
+    const show = (messages: ChatMessage[]) =>
+      rerender({ messages, username: "rd", timeline: buildTimeline(messages) });
     const back = (first: number, last: number, position: RoomScrollPosition) => {
       act(() => result.current.restoreRoomScroll(position));
       mount(first, last);
-      const rows = Array.from({ length: last - first + 1 }, (_, index) => message(first + index));
-      rerender({ messages: rows, username: "rd", timeline: [] });
+      show(range(first, last));
       return result.current.rowsInView()[0];
     };
     mount(182, 251);
     box.scrollTop = 1330;
-    const rows = result.current.rowsInView();
-    expect(rows[0]).toEqual({ id: "195", offset: -30 });
+    expect(result.current.rowsInView()[0]).toEqual({ id: "195", offset: -30 });
+    // 要紧的在前：屏幕中间的，再往两头，只露出半截的排在看得全的后面
+    const rows = result.current.currentPlace();
+    expect(rows.slice(0, 5).map(({ id }) => id)).toEqual(["197", "196", "198", "199", "195"]);
     const position = {
       scrollTop: 1330,
       nearBottom: false,
@@ -148,7 +226,84 @@ describe("正在看跳转去的旧消息", () => {
     back(900, 940, position);
     expect(box.scrollTop).toBe(4000);
     expect(result.current.nearBottomRef.current).toBe(true);
+    // 正好清理到这一段的最后一条，留下的那行提示用的是它的序号，不算还在
+    const notice = { ...message(251), id: "notice", kind: "notice" } as ChatMessage;
+    back(251, 251, position);
+    expect(result.current.nearBottomRef.current).toBe(false);
+    act(() => result.current.restoreRoomScroll(position));
+    show([notice, ...range(900, 940)]);
+    expect(box.scrollTop).toBe(4000);
+    expect(result.current.nearBottomRef.current).toBe(true);
+    // 跳过来还停在目标上就切走：屏幕下面的也记着，眼前的都清理了就停在它们中还在的第一条
+    act(() => result.current.restoreRoomScroll(position));
+    mount(182, 251);
+    show(range(182, 251));
+    act(() => result.current.releaseBottomPin());
+    box.scrollTop = 1700;
+    act(() => result.current.holdTarget("201"));
+    const jumped = { ...position, scrollTop: 1700, rows: result.current.currentPlace() };
+    expect(jumped.rows[0]).toEqual({ id: "201", offset: 200 });
+    expect(back(251, 251, jumped)).toMatchObject({ id: "251" });
+    expect(box.scrollTop).toBeLessThanOrEqual(0);
+    // 没切走，当着面清理掉也一样
+    back(182, 251, position);
+    expect(result.current.nearBottomRef.current).toBe(false);
+    show([notice, ...range(900, 940)]);
+    expect(result.current.nearBottomRef.current).toBe(true);
     list.remove();
+  });
+
+  it("停在原处以后正文才排好：目标不被挤走，人自己滚动了就不再管", () => {
+    const { result, box, content, list } = setup();
+    Object.assign(result.current.messageScrollContentRef, { current: content });
+    const heights = [1000, 100, 1000];
+    heights.forEach((_, index) => {
+      const row = document.createElement("div");
+      row.setAttribute("data-message-id", `m${index}`);
+      row.getBoundingClientRect = () => {
+        const top = heights.slice(0, index).reduce((sum, height) => sum + height, 0);
+        return new DOMRect(0, top - box.scrollTop, 300, heights[index]);
+      };
+      content.append(row);
+    });
+    const settle = (height: number) => {
+      heights[0] = height;
+      box.scrollHeight = height + 1100;
+      act(() => resize([], {} as ResizeObserver));
+      return heights[0] - box.scrollTop;
+    };
+    box.scrollHeight = 2100;
+    box.scrollTop = 800;
+    act(() => result.current.releaseBottomPin());
+    // 没有要停住的：交给浏览器
+    expect(settle(600)).toBe(-200);
+    box.scrollTop = 400;
+    act(() => result.current.holdTarget("m1"));
+    expect(settle(1500)).toBe(200);
+    // 正文暂时很矮、已经到底了，也不当成人滚到了底
+    act(() => result.current.handleMessageListScroll());
+    expect(result.current.nearBottomRef.current).toBe(false);
+    expect(settle(300)).toBe(200);
+    // 在输入框里打字不算滚动
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    expect(settle(900)).toBe(200);
+    input.remove();
+    for (const stop of [
+      () => list.dispatchEvent(new Event("wheel")),
+      () => list.dispatchEvent(new Event("touchstart")),
+      () => list.dispatchEvent(new Event("pointerdown")),
+      () => document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true })),
+      () => result.current.releaseBottomPin(),
+      () => result.current.releasePlace(),
+    ]) {
+      box.scrollTop = heights[0]! - 200;
+      act(() => result.current.holdTarget("m1"));
+      expect(settle(700)).toBe(200);
+      act(stop);
+      expect(settle(900)).toBe(400);
+    }
   });
 
   it("停在这一段的末尾、没有滚动事件时也接着往下取，离末尾还远就不取", () => {

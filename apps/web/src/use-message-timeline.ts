@@ -28,6 +28,7 @@ import { compactReceiptMeta, isTurnProcessMessage } from "./turn-fold";
 import { EARLIER_PAGE_SIZE } from "./use-earlier-messages";
 import type { MessageScroll } from "./use-message-scroll";
 import type { ReadingWindow } from "./room-cache";
+import { isTypingTarget } from "./shortcuts";
 import {
   ALL_SESSIONS,
   gapKey,
@@ -378,7 +379,14 @@ export function useMessageJump({
   /** 按保留设置删到了哪条（见 useRoomData） */
   prunedThrough?: number | undefined;
 }) {
-  const { messageListRef, bottomAnimationRef, detachAnimationCancelRef, releaseBottomPin } = scroll;
+  const {
+    messageListRef,
+    bottomAnimationRef,
+    detachAnimationCancelRef,
+    releaseBottomPin,
+    holdTarget,
+    releasePlace,
+  } = scroll;
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const [pendingJump, setPendingJump] = useState<JumpTarget>();
   const instantJumpRef = useRef(false);
@@ -757,9 +765,16 @@ export function useMessageJump({
     };
     let observer: ResizeObserver | undefined;
     let frame = 0;
+    let moved = false;
     const stop = () => {
       observer?.disconnect();
       cancelAnimationFrame(frame);
+    };
+    const stopForUserInput = (event: Event) => {
+      // 在输入框里打字不会滚动列表
+      if (event.type === "keydown" && isTypingTarget(event.target)) return;
+      moved = true;
+      stop();
     };
     if (list && target) {
       if (anchor) align();
@@ -782,19 +797,22 @@ export function useMessageJump({
           if (target.parentElement) observer.observe(target.parentElement);
         }
       }
-      list.addEventListener("wheel", stop, { passive: true });
-      list.addEventListener("touchstart", stop, { passive: true });
-      list.addEventListener("pointerdown", stop);
-      document.addEventListener("keydown", stop);
+      list.addEventListener("wheel", stopForUserInput, { passive: true });
+      list.addEventListener("touchstart", stopForUserInput, { passive: true });
+      list.addEventListener("pointerdown", stopForUserInput);
+      document.addEventListener("keydown", stopForUserInput);
     }
-    const timer = window.setTimeout(() => setHighlightedMessageId(undefined), 2200);
+    const timer = window.setTimeout(() => {
+      if (!moved) holdTarget(highlightedMessageId);
+      setHighlightedMessageId(undefined);
+    }, 2200);
     return () => {
       window.clearTimeout(timer);
       stop();
-      list?.removeEventListener("wheel", stop);
-      list?.removeEventListener("touchstart", stop);
-      list?.removeEventListener("pointerdown", stop);
-      document.removeEventListener("keydown", stop);
+      list?.removeEventListener("wheel", stopForUserInput);
+      list?.removeEventListener("touchstart", stopForUserInput);
+      list?.removeEventListener("pointerdown", stopForUserInput);
+      document.removeEventListener("keydown", stopForUserInput);
     };
   }, [highlightedMessageId, decisionId]);
 
@@ -904,6 +922,7 @@ export function useMessageJump({
     cancelAnimationFrame(bottomAnimationRef.current);
     bottomAnimationRef.current = 0;
     detachAnimationCancelRef.current?.();
+    releasePlace();
     const reduce =
       document.documentElement.dataset.reduceMotion === "true" ||
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -961,8 +980,8 @@ export function useMessageJump({
       roomId === currentRoomIdRef.current;
     const latest = currentMessages.at(-1)?.seq;
     let pruned = 0;
-    /** 目标和它附近的几页；目标比已载入的都新时是从最新一条往后补的几页，补的算新消息 */
-    const load = async (): Promise<{ pages: HistoryPage[]; fresh?: boolean }> => {
+    /** 目标和它附近的几页；目标比已载入的都新时是从最新一条往后补的几页 */
+    const load = async (): Promise<HistoryPage[]> => {
       const { messageId, messageSeq } = target;
       if (latest !== undefined && messageSeq !== undefined && messageSeq > latest) {
         // 比已载入的最新一条还新：切回有缓存的房间时，快照和断开期间的补拉还没回来，缓存里还没有它
@@ -980,7 +999,7 @@ export function useMessageJump({
           to = next >= payload.latestSeq || next <= to ? Infinity : next;
         }
         const sessionId = switchSession ? ALL_SESSIONS : undefined;
-        return { pages: [{ sessionId, messages: rows, from: latest + 1, to }], fresh: true };
+        return [{ sessionId, messages: rows, from: latest + 1, to }];
       }
       let seq = messageSeq;
       let sessionId: string | undefined;
@@ -996,7 +1015,7 @@ export function useMessageJump({
         seq = hit?.seq;
         sessionId = hit?.sessionId;
       }
-      if (seq === undefined || !valid()) return { pages: [] };
+      if (seq === undefined || !valid()) return [];
       const around = await fetchAround(
         roomId,
         { seq, sessionId },
@@ -1004,17 +1023,16 @@ export function useMessageJump({
         dialog?.signal,
       );
       pruned = Math.max(pruned, around.prunedThrough);
-      return { pages: around.pages };
+      return around.pages;
     };
     let found: ChatMessage | undefined;
     try {
-      const { result, since } = await changes.fetch(load);
+      const { result: pages, since } = await changes.fetch(load);
       if (!valid()) return;
-      const { pages, fresh } = result;
       const rows = pages.flatMap((page) => page.messages);
       // 等的时候可能刚被撤回或清理掉
       found = changes.apply(rows, since).find(matches);
-      if (found && !addHistory(pages, since, fresh ? { fresh } : undefined)) found = undefined;
+      if (found && !addHistory(pages, since)) found = undefined;
     } catch (reason) {
       if (!valid()) return;
       (dialog?.onError ?? setError)(reason instanceof Error ? reason.message : String(reason));

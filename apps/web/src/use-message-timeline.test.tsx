@@ -62,6 +62,7 @@ let latestMessages: ChatMessage[];
 let latestGaps: HistoryGaps;
 let changes = new MessageChanges();
 const scrollIntoView = vi.fn();
+const holdTarget = vi.fn();
 
 function Harness({
   snapshot,
@@ -108,6 +109,8 @@ function Harness({
     bottomAnimationRef: useRef(0),
     detachAnimationCancelRef: useRef(undefined),
     releaseBottomPin: vi.fn(),
+    releasePlace: vi.fn(),
+    holdTarget,
     releaseWindow: window.releaseWindow,
   } as unknown as MessageScroll;
   jump = useMessageJump({
@@ -832,8 +835,30 @@ describe("locating an old message", () => {
     act(() => resize([], {} as ResizeObserver));
     expect(scrollIntoView.mock.calls).toEqual([[{ block: "center", behavior: "instant" }]]);
     expect(nextFrame).not.toHaveBeenCalled();
+    // 在输入框里打字不滚动列表，接着对准
+    disconnect.mockClear();
+    const input = document.body.appendChild(document.createElement("textarea"));
+    fireEvent.keyDown(input, { key: "a" });
+    input.remove();
+    expect(disconnect).not.toHaveBeenCalled();
     fireEvent.wheel(target);
     expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("高亮结束后接着停在目标上；高亮期间自己滚动过就不停", async () => {
+    vi.useFakeTimers();
+    const history = Array.from({ length: 400 }, (_, index) => message(index + 1));
+    render(<Harness snapshot={history} />);
+    const target = history[99]!.id;
+    act(() => jump.jumpToMessage(target));
+    act(() => vi.advanceTimersByTime(2300));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(holdTarget.mock.calls).toEqual([[target]]);
+    act(() => jump.jumpToMessage(target));
+    fireEvent.wheel(screen.getByText("消息 100"));
+    act(() => vi.advanceTimersByTime(2300));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(holdTarget).toHaveBeenCalledTimes(1);
   });
 
   it("旧服务端不认 beforeSeq：只往后取一页，不拿它从头给的那页当目标之前的", async () => {

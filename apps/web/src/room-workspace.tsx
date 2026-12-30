@@ -500,7 +500,7 @@ export function useRoomWorkspace({
     loadNewer:
       messageWindow.loadNewer ??
       (messageWindow.detachedAt === undefined ? undefined : loadNewerFromServer),
-    historyThrough: room.historyThrough.get(gapKey(sessionId)),
+    historyThrough: room.historyThrough,
   });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
   const closeStudioMessageRef = useRef<(() => void) | undefined>(undefined);
@@ -699,9 +699,10 @@ export function useRoomWorkspace({
       // 往上翻着时固定住眼前这一段：离开期间来了新消息、断线漏了一段，回来看到的还是它
       reading: nearBottom ? messageWindow.reading : messageWindow.heldWindow(true),
       mounted,
-      rows: scroll.rowsInView(),
+      rows: scroll.currentPlace(),
     };
   };
+  const received = () => room.behindRef.current ?? room.latestSeqRef.current;
   const rememberScroll = () =>
     positions.current.set(sessionReadKey(sourceRoomKey, sessionId), {
       ...currentPosition(),
@@ -716,7 +717,7 @@ export function useRoomWorkspace({
     if (!sessionNav || (id === sessionId && nextRoom === currentRoomId)) return;
     if (nextRoom === currentRoomId) rememberScroll();
     const saved = positions.current.get(sessionReadKey(nextRoom, id));
-    scroll.restoreRoomScroll(saved);
+    scroll.restoreRoomScroll(saved, received());
     messageWindow.restoreReading(saved?.reading);
     setVisibleLimit(saved?.visibleLimit ?? 25);
     setExpandedTopicId(undefined);
@@ -1083,7 +1084,7 @@ export function useRoomWorkspace({
       }
       const cachedScroll = room.activateRoom(roomId, currentPosition(), nextSourceId);
       const mainScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
-      scroll.restoreRoomScroll(mainScroll);
+      scroll.restoreRoomScroll(mainScroll, received());
       messageWindow.restoreReading(mainScroll?.reading);
       setProgressPage("summary");
       setHighlightedMessageId(undefined);

@@ -586,6 +586,59 @@ describe("single connection room navigation", () => {
     expect(FakeSocket.instances).toHaveLength(1);
   });
 
+  it.each(["USERNAME_TAKEN", "ROOM_FORBIDDEN", "ROOM_ARCHIVED", "ROOM_NOT_FOUND"])(
+    "没进成别的房间（%s）退回来：重新取一次快照，核对完才算数，为什么没进成一直写着",
+    async (code) => {
+      const seqs = (from: number, to: number) =>
+        Array.from({ length: to - from + 1 }, (_, index) => message("general", from + index));
+      const { result, socket } = start(["room.switch"], seqs(1, 3));
+      const room = () => result.current.room;
+      const recalled = { ...message("general", 2), content: "", deletedAt: "now" };
+      const server = [message("general", 1), recalled, ...seqs(3, 6)];
+      vi.mocked(fetch).mockImplementation(
+        async () => new Response(JSON.stringify({ messages: server.slice(3), latestSeq: 6 })),
+      );
+      act(() => result.current.switchRoom("taken"));
+      // 切房期间撤回的、新来的都不归这边收
+      act(() => socket.receive({ type: "error", code, message: "进不去" }));
+      expect(result.current.currentRoomId).toBe("general");
+      expect(result.current.state).toBe("online");
+      expect(result.current.error).toBe("进不去");
+      expect(socket.sent.at(-1)).toEqual({ type: "room.switch", roomId: "general" });
+      expect(room().socketRef.current).toBe(socket);
+      expect(room().checks).toBeUndefined();
+      // 快照还没到，这时来的先不放：中间缺的 4、5 还没补
+      act(() => socket.receive({ type: "message.created", message: message("general", 6) }));
+      expect(room().messages.map((item) => item.seq)).toEqual([1, 2, 3]);
+      await act(async () => {
+        socket.receive(snapshot("general", server));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(room().messages.map((item) => item.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(room().messages[1]?.deletedAt).toBe("now");
+      expect(room().checks).toBeDefined();
+      expect(room().unchecked).toEqual([]);
+      expect(result.current.error).toBe("进不去");
+      expect(FakeSocket.instances).toHaveLength(1);
+      act(() => socket.receive({ type: "message.created", message: message("general", 7) }));
+      expect(room().messages).toHaveLength(7);
+    },
+  );
+
+  it("还没等到被拒就自己点回来了：照样重新取快照，不当成这个房间也进不去；一直没等到就重连", async () => {
+    const { result, socket } = start();
+    act(() => result.current.switchRoom("taken"));
+    act(() => result.current.switchRoom("general"));
+    act(() => socket.receive({ type: "error", code: "USERNAME_TAKEN", message: "占用" }));
+    expect(result.current.state).toBe("online");
+    expect(result.current.error).toBeUndefined();
+    expect(socket.sent.at(-1)).toEqual({ type: "room.switch", roomId: "general" });
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(FakeSocket.instances).toHaveLength(2);
+    act(() => FakeSocket.instances[1]!.open());
+    expect(FakeSocket.instances[1]!.sent[0]).toMatchObject({ roomId: "general" });
+  });
+
   it("drops a deleted room from the list and moves off it when it was the open one", () => {
     removeRoom.mockClear();
     roomDeleted.mockClear();
@@ -855,12 +908,13 @@ describe("single connection room navigation", () => {
       act(() => void room().addHistory([page(201, 250), page(401, 450)], since));
       let server = range(1, 600);
       const queries: string[] = [];
-      const failing = new Set<string>();
+      const failing = new Map<string, number>();
       vi.mocked(fetch).mockImplementation(async (input) => {
         const query = new URL(String(input), "http://hive.test").searchParams;
         const after = Number(query.get("afterSeq"));
         queries.push(`${after}/${query.get("limit")}`);
-        if (failing.has(String(after))) return new Response("{}", { status: 503 });
+        const status = failing.get(String(after));
+        if (status) return new Response("{}", { status });
         const messages = server
           .filter((item) => item.seq > after)
           .slice(0, Number(query.get("limit")));
@@ -933,7 +987,7 @@ describe("single connection room navigation", () => {
       change((rows) =>
         rows.map((item) => ([205, 405].includes(item.seq) ? recalled(item.seq) : item)),
       );
-      failing.add("200");
+      failing.set("200", 503);
       await reconnect();
       expect(find(405)?.deletedAt).toBeTruthy();
       expect(find(205)?.deletedAt).toBeUndefined();
@@ -953,10 +1007,10 @@ describe("single connection room navigation", () => {
       expect(queries).toHaveLength(2);
     });
 
-    it("断线期间漏掉的没取到：留着断档，不和后面的连在一起，自动再试时补上；又重连一次也还记得", async () => {
+    it("断线期间漏掉的没取到：留着断档，不和后面的连在一起，自动再试时补上；又断线几次也从那里接着补", async () => {
       const { room, seqs, reconnect, change, failing, queries } = offline();
       change((rows) => [...rows, ...range(601, 770)]);
-      failing.add("600");
+      failing.set("600", 503);
       await reconnect();
       expect(seqs().slice(-101)).toEqual([600, ...range(671, 770).map((item) => item.seq)]);
       expect(room().gaps.get("main")).toEqual([250, 450, 600]);
@@ -965,12 +1019,15 @@ describe("single connection room navigation", () => {
       failing.clear();
       change((rows) => [...rows, ...range(771, 900)]);
       await reconnect();
-      // 这次漏的是 771–800，上次没补上的照旧留着断档，翻到那里时再取
-      expect(room().gaps.get("main")).toEqual([250, 450, 600]);
-      expect(seqs().slice(-230)).toEqual(range(671, 900).map((item) => item.seq));
+      // 这次漏了 771–800，上次的 601–670 也还没补上，一起补
+      expect(room().gaps.get("main")).toEqual([250, 450]);
+      expect(seqs().slice(-301)).toEqual(range(600, 900).map((item) => item.seq));
       queries.length = 0;
       await act(() => vi.advanceTimersByTimeAsync(60_000));
       expect(queries).toEqual([]);
+      // 补完了，下次只从收到的最后一条补
+      await reconnect();
+      expect(queries).toContain("900/500");
     });
 
     it("只核对还在用的旧段，其余的去掉；旧段攒得太多时也只留还在用的", async () => {
@@ -1030,7 +1087,7 @@ describe("single connection room navigation", () => {
 
     it("两段都没取到时，先恢复的那段不收起提示，都取到了才收起；人关掉的不再弹出来", async () => {
       const { result, room, reconnect, failing, queries } = offline();
-      failing.add("200").add("400");
+      failing.set("200", 503).set("400", 503);
       await reconnect();
       expect(result.current.error).toContain("503");
       failing.delete("400");
@@ -1044,9 +1101,30 @@ describe("single connection room navigation", () => {
       expect(queries.filter((query) => query === "200/51")).toHaveLength(3);
     });
 
+    it.each([
+      [500, 503],
+      [503, 500],
+    ])(
+      "两段因为不同的原因没取到（%s、%s）：好了一段，提示换成另一段的，都好了才收起",
+      async (...codes) => {
+        const { result, room, reconnect, failing } = offline();
+        failing.set("200", codes[0]).set("400", codes[1]);
+        await reconnect();
+        expect(result.current.error).toContain(String(codes[0]));
+        failing.delete("200");
+        await act(() => vi.advanceTimersByTimeAsync(2000));
+        expect(room().unchecked).toEqual([{ key: "main", from: 401, to: 450 }]);
+        expect(result.current.error).toContain(String(codes[1]));
+        failing.clear();
+        await act(() => vi.advanceTimersByTimeAsync(4000));
+        expect(room().unchecked).toEqual([]);
+        expect(result.current.error).toBeUndefined();
+      },
+    );
+
     it("一断线就算没核对过，正在取的停下；连上、收到快照后才重新核对", async () => {
       const { room, reconnect, queries, failing, socket } = offline();
-      failing.add("200");
+      failing.set("200", 503);
       await reconnect();
       expect(room().checks).toBeDefined();
       queries.length = 0;

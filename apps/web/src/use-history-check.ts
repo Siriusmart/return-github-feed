@@ -25,7 +25,7 @@ function pause(ms: number, signal: AbortSignal) {
  * 哪一段没取到就自己隔一会再试，不影响别的段。又断线了、换了房间就停下，等下一次快照。
  */
 export function useHistoryCheck({
-  room: { checks, changes, addHistory, latestSeqRef },
+  room: { checks, changes, addHistory, latestSeqRef, behindRef },
   roomId,
   base,
   authToken,
@@ -46,7 +46,17 @@ export function useHistoryCheck({
     const { signal } = controller;
     /** 还没取到的几段各是因为什么 */
     const failures = new Map<HistoryCheck, string>();
-    const failing = (text: string) => [...failures.values()].includes(text);
+    /** 提示里现在写的是哪个原因。没取到时只说一次；这一段好了就换成还没好的，都好了才收起。人关掉的不再弹出来 */
+    let shown: string | undefined;
+    const report = () => {
+      const reasons = [...failures.values()];
+      if (shown !== undefined && reasons.includes(shown)) return;
+      const previous = shown;
+      shown = reasons[0];
+      const next = shown;
+      if (previous === undefined) setError(next);
+      else setError((current) => (current === previous ? next : current));
+    };
     const run = async (check: HistoryCheck) => {
       const { key, from, to, count = Infinity } = check;
       const all = key === ALL_SESSIONS;
@@ -80,32 +90,30 @@ export function useHistoryCheck({
           // 越过这一段末尾的还在断档里，不能放进列表
           const messages = payload.messages.filter((message) => message.seq <= to);
           const sessionId = key === gapKey(undefined) ? undefined : key;
-          if (!addHistory([{ sessionId, messages, from: next, to: end }], since, { fresh: all }))
-            return;
-          if (all) latestSeqRef.current = Math.max(latestSeqRef.current, last ?? 0);
-          const recovered = failures.get(check);
-          failures.delete(check);
-          // 别的段还因为同样的原因没取到，提示就留着
-          if (recovered !== undefined && !failing(recovered))
-            setError((current) => (current === recovered ? undefined : current));
+          if (!addHistory([{ sessionId, messages, from: next, to: end }], since)) return;
+          if (all) {
+            latestSeqRef.current = Math.max(latestSeqRef.current, last ?? 0);
+            if (behindRef.current !== undefined) behindRef.current = reachesEnd ? undefined : last;
+          }
+          if (failures.delete(check)) report();
           if (reachesEnd) return;
           next = last + 1;
           left -= messages.length;
           wait = RETRY_MS;
         } catch (reason) {
           if (signal.aborted) return;
-          // 一直没取到时只说一次，不在人关掉提示后又弹出来
-          if (!failures.has(check)) {
-            const text = String(reason);
-            if (!failing(text)) setError(text);
-            failures.set(check, text);
-          }
+          failures.set(check, String(reason));
+          report();
           await pause(wait, signal);
           wait = Math.min(wait * 2, RETRY_MAX_MS);
         }
       }
     };
     for (const check of checks) void run(check);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // 这一轮不再取了，下一轮从头说起
+      if (shown !== undefined) setError((current) => (current === shown ? undefined : current));
+    };
   }, [checks, roomId, base, authToken, changes, addHistory]);
 }
