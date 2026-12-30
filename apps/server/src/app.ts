@@ -2606,10 +2606,10 @@ async function configureApp(
     return { workspace, record };
   }
 
-  function roomRepository(roomId: string): string {
-    const workspace = database.getRoom(roomId)?.workspace;
-    if (!workspace) throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
-    return workspace;
+  function roomRepository(roomId: string) {
+    const room = database.getRoom(roomId);
+    if (!room?.workspace) throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+    return { roomId, roomCreatedAt: room.createdAt, workspace: room.workspace };
   }
 
   /** 我以访客身份加入的别人的房间（网页版侧栏列出）：沙箱、内存数据库默认不记 */
@@ -2993,8 +2993,9 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.leftoversPreview(workspace, record.path);
       },
-      manual: async (roomId, options) => worktrees.manual(roomRepository(roomId), options),
-      manualPreview: async (roomId, path) => worktrees.manualPreview(roomRepository(roomId), path),
+      manual: (roomId, input) => worktrees.manualList(roomRepository(roomId), input),
+      manualPreview: (roomId, path, context) =>
+        worktrees.manualRoomPreview(roomRepository(roomId), path, context),
       removeManual: async (roomId, input) =>
         worktrees.removeManual(roomRepository(roomId), { ...input, roomId }),
       discard: async (roomId, id, { headCommit, by, legacyCheckout, confirmation, leftovers }) => {

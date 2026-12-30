@@ -1,11 +1,32 @@
 import { describe, expect, it } from "vitest";
 import {
   createWorktreeRequestSchema,
+  manualWorktreeListRequestSchema,
+  manualWorktreePreviewRequestSchema,
   removeWorktreeRequestSchema,
   worktreeClaimSchema,
 } from "./worktree.js";
 
 describe("worktree requests", () => {
+  it("pins the room and workspace before listing and requires the verified repository for preview", () => {
+    const room = { roomCreatedAt: "2026-02-01T00:00:00.000Z", workspace: "/repo/src" };
+    const context = { ...room, roomId: "general", repo: "/repo", repositoryId: "a".repeat(64) };
+    const preview = { path: "/manual", context };
+    expect(manualWorktreeListRequestSchema.parse(room)).toEqual(room);
+    expect(manualWorktreePreviewRequestSchema.parse(preview)).toEqual(preview);
+    for (const input of [{}, { ...room, workspace: "" }, { ...room, repositoryId: "invalid" }])
+      expect(manualWorktreeListRequestSchema.safeParse(input).success).toBe(false);
+    for (const invalid of [
+      undefined,
+      room,
+      { ...context, repo: "" },
+      { ...context, repositoryId: "" },
+    ])
+      expect(
+        manualWorktreePreviewRequestSchema.safeParse({ ...preview, context: invalid }).success,
+      ).toBe(false);
+  });
+
   it("accepts stable task-line slugs and optional base/branch", () => {
     expect(
       createWorktreeRequestSchema.parse({

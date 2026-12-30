@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import type { BigIntStats, Dirent } from "node:fs";
 import { userFs, userFsPromises } from "./user-fs.js";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -13,6 +14,9 @@ import {
   type CreateWorktreeRequest,
   type ManagedWorktree,
   type ManualWorktree,
+  type ManualWorktreeContext,
+  type ManualWorktreeList,
+  type ManualWorktreeListRequest,
   type ManualWorktreePreview,
   type Participant,
   type ServerText,
@@ -25,6 +29,7 @@ import {
   type WorktreeUnmatched,
 } from "@superhive/protocol";
 import { HiveDatabase, HiveError } from "./database.js";
+import { gitPath, realGitPath } from "./git-branch.js";
 import { branchName, foldName } from "./git-names.js";
 import { gitOperationName, slowOps } from "./slow-ops.js";
 import { unmatchedOnTarget } from "./worktree-content.js";
@@ -35,7 +40,6 @@ import {
   assertRemaining,
   identify,
   ignoredBlockers,
-  linkedGitDir,
   NOTHING_REVIEWED,
   nestedRepositories,
   preciousDependencies,
@@ -51,6 +55,8 @@ import {
 } from "./worktree-leftovers.js";
 import { MergeHistory, shallowUsesBranch, type MergeCheck } from "./worktree-merge.js";
 import { pinRegistration } from "./worktree-registration.js";
+import { checkoutConfig, readGitPointer } from "./worktree-manual-config.js";
+import { manualRefStore, type ManualRefStore } from "./worktree-manual-refs.js";
 import { aliased, removalBranchState } from "./worktree-refs.js";
 import {
   dependencyPlan,
@@ -90,15 +96,15 @@ export class WorktreeIdentityError extends HiveError {
 /** 仅供后台批次区分已被替换的目录与暂时无法核对的工作树，不通过接口传递。 */
 class ReplacedCheckout extends WorktreeIdentityError {}
 class CheckoutUnavailable extends WorktreeIdentityError {}
-/** 登记在主分支上的目录：不清理，也不用重试 */
+/** 受保护的分支或工作区入口：不清理，也不用重试 */
 class ProtectedCheckout extends HiveError {}
 /** 没锁住目标分支：正被别的 Git 占用，或已经移动。还没有删除任何东西。 */
 class TargetUnavailable extends HiveError {}
 const cleanupIssue = Symbol("cleanupIssue");
-const legacyGitDir = Symbol("legacyGitDir");
+const checkoutGitDir = Symbol("checkoutGitDir");
 type InspectedStatus = WorktreeStatus & {
   [cleanupIssue]?: "replaced" | "retry" | "uncertain";
-  [legacyGitDir]?: string;
+  [checkoutGitDir]?: string;
 };
 
 /** 没沿用「上次用的任务目录」的原因，交给 Bridge 写进这次开工的提示和任务卡片 */
@@ -107,11 +113,17 @@ export type FocusDropped = {
 };
 type Checkout = {
   path: string;
+  /** Git 实际操作的登记路径。即使解析后指向同一目录，也不能丢掉末级软链。 */
+  listed: string;
   branch: string | undefined;
   head: string | undefined;
   locked: boolean;
 };
-type ManualCheckout = Checkout & { gitDir: string | undefined; otherHive?: true };
+type ManualCheckout = Checkout & {
+  gitDir: string | undefined;
+  backId: string | undefined;
+  otherHive?: true;
+};
 
 /** 任务目录里进行到一半的 git 操作：变基、git am、二分查找 */
 type GitOperation = NonNullable<WorktreeStatus["operation"]>;
@@ -164,11 +176,422 @@ async function gitOperation(
 /** 列一次任务线时整个仓库只读一遍的东西：仓库元数据、所有 checkout、所有分支的提交 */
 type RepositorySnapshot = {
   repository: Repository;
+  access: CheckoutAccess;
   checkouts: Checkout[];
   tips: Map<string, string>;
   protected: ReadonlySet<string>;
 };
 type Repository = { repo: string; commonDir: string; target: string };
+type CheckoutAccess = Awaited<ReturnType<typeof readCheckoutAccess>>;
+/** 房主从房间打开的手工目录清单还要认原房间。只供仓库内部直接调用时可只给工作区路径。 */
+type ManualRoom = { roomId: string; roomCreatedAt: string; workspace: string };
+type ManualOrigin = {
+  revision: string | undefined;
+  checkout: ReturnType<typeof manualWorkspace>;
+  context: ManualWorktreeContext;
+  panel: Awaited<ReturnType<typeof manualPanelCheckout>>;
+};
+
+function manualContextChanged() {
+  return new HiveError(
+    "WORKTREE_CONTEXT_CHANGED",
+    serverText("error.worktree.manualContextChanged"),
+  );
+}
+
+/** 目录的时间戳会随清理变化，只认真实路径和目录本身。缺少文件号时无法区分同路径重建。 */
+function manualFolder(directory: string) {
+  const real = userFs.realpathSync.native(directory);
+  const stat = userFs.lstatSync(real, { bigint: true });
+  if (!stat.isDirectory() || !stat.ino) throw new Error("Cannot identify worktree directory");
+  return { real, id: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}` };
+}
+
+/** 相对指向加上绝对前缀后，拼接结果可能完全相同。确认要认拼接前的原文及文件本身。 */
+function pointerVersion(entry: BigIntStats, source: string, prefix: string) {
+  const linked = entry.isSymbolicLink();
+  const stat = linked ? userFs.lstatSync(source, { bigint: true, throwIfNoEntry: false }) : entry;
+  if (!stat?.isFile()) return;
+  if (!stat.ino) throw new Error("Cannot identify worktree link");
+  const text = readGitPointer(source, stat.size);
+  const target = text.slice(prefix.length);
+  if (!text.startsWith(prefix) || !target) return;
+  return {
+    target,
+    id:
+      `${stat.dev}/${stat.ino}/${stat.birthtimeNs}/${stat.ctimeNs}` +
+      (linked ? `/${entry.dev}/${entry.ino}/${entry.ctimeNs}/${source}` : ""),
+  };
+}
+
+function readManualLink(file: string, prefix = "") {
+  const entry = userFs.lstatSync(file, { bigint: true });
+  // 工作树的 .git 必须是普通文件。私有登记里的两个指针可以是软链，
+  // 但要同时绑定链接和实际文件，内容中的相对路径仍以登记目录为基准。
+  if (prefix && !entry.isFile()) throw new Error("Invalid worktree link");
+  const source = entry.isSymbolicLink() ? userFs.realpathSync.native(file) : file;
+  const pointer = pointerVersion(entry, source, prefix);
+  if (!pointer) throw new Error("Invalid worktree link");
+  return { ...pointer, real: realGitPath(path.dirname(file), pointer.target) };
+}
+
+/** Git repair 可以原地改写指向。正向、反向都核对实际指向，兼容相对路径。 */
+function manualLink(file: string, destination: string, prefix = "") {
+  const link = readManualLink(file, prefix);
+  if (link.real !== destination) throw new Error("Worktree link mismatch");
+  return link;
+}
+
+/** 删掉工作树后，还能独立核对的是主工作区和共享 Git 目录。 */
+function manualRepository({ repo, commonDir }: Repository) {
+  const main = manualFolder(repo);
+  const common = manualFolder(commonDir);
+  // 即便 .git 本身没换，新增 commondir 也会把下一次 git -C repo 的写操作转到另一仓库。
+  const dotGit = path.join(repo, ".git");
+  if (
+    main.real !== repo ||
+    common.real !== commonDir ||
+    userFs.lstatSync(path.join(commonDir, "commondir"), { throwIfNoEntry: false }) ||
+    (repo === commonDir && userFs.lstatSync(dotGit, { throwIfNoEntry: false }))
+  )
+    throw new Error("Repository moved");
+  if (repo !== commonDir && userFs.realpathSync.native(dotGit) !== commonDir)
+    return { main, common, link: manualLink(dotGit, commonDir, "gitdir: ") };
+  return { main, common };
+}
+
+/** Git 会沿登记路径清空内容，再尝试移除目录。末级软链会让后一步失败，必须在删除任何文件前拒绝。 */
+function checkCheckoutDirectory(listed: string, expected: string) {
+  const directory = listed.replace(path.sep === "/" ? /\/+$/ : /[\\/]+$/, "");
+  const last = path.basename(directory);
+  if (
+    !last ||
+    last === "." ||
+    last === ".." ||
+    !userFs.lstatSync(directory).isDirectory() ||
+    userFs.realpathSync.native(directory) !== expected
+  )
+    throw new Error("Invalid registered worktree directory");
+  if (directory !== expected) {
+    // 登记本身经由工作树里的文件再绕回来时，Git 清到一半就会失去入口。
+    const parents = workspacePathNow(path.dirname(directory));
+    if (!parents || parents.some((entry) => entry !== expected && routeInside(expected, entry)))
+      throw new Error("Worktree registration depends on its contents");
+  }
+}
+
+/** 反向 gitdir 写相对路径时，Git 列表可能只给解析后的路径，还要核对文件原文。 */
+function checkBackDirectory(gitDir: string, target: string, expected: string, listed?: string) {
+  const raw = gitPath(gitDir, target);
+  if (path.basename(raw) !== ".git") throw new Error("Invalid worktree backlink");
+  const directory = path.dirname(raw);
+  checkCheckoutDirectory(directory, expected);
+  if (listed !== undefined && listed !== directory) checkCheckoutDirectory(listed, expected);
+}
+
+/** 最后一次要在所有异步核对之后、动手之前同步比，避免用等待期间已被替换的目录。 */
+function manualInstance(
+  repository: Repository,
+  directory: string,
+  gitDir: string,
+  listed?: string,
+) {
+  const root = manualFolder(directory);
+  const own = manualFolder(gitDir);
+  const dotGit = path.join(root.real, ".git");
+  if (own.real !== gitDir || path.dirname(gitDir) !== path.join(repository.commonDir, "worktrees"))
+    throw new Error("Worktree gitdir moved");
+  const back = manualLink(path.join(gitDir, "gitdir"), dotGit);
+  if (listed !== undefined) checkBackDirectory(gitDir, back.target, directory, listed);
+  return {
+    repository: manualRepository(repository),
+    root,
+    own,
+    link: manualLink(dotGit, gitDir, "gitdir: "),
+    back,
+    common: manualLink(path.join(gitDir, "commondir"), repository.commonDir),
+  };
+}
+
+async function manualPanelLocation(cwd: string, commonDir: string) {
+  const lines = (
+    await git(cwd, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+      "--git-dir",
+      "--show-toplevel",
+    ])
+  )
+    .replace(/\r?\n$/, "")
+    .split(/\r?\n/);
+  const [common, own, top] = lines;
+  if (
+    lines.length !== 3 ||
+    !common ||
+    !own ||
+    !top ||
+    userFs.realpathSync.native(common) !== commonDir
+  )
+    throw manualContextChanged();
+  return { gitDir: userFs.realpathSync.native(own), top: manualFolder(top) };
+}
+
+/** 删分支时 Git 还会逐层清掉空的引用和日志目录。入口可能经其中一层再用 .. 折返。 */
+function checkoutUsesBranch(commonDir: string, branch: string, routes: WorkspaceRoute[]) {
+  // Git 以分支名访问日志，但磁盘上的大小写、Unicode 拼写甚至日志根目录都可能不同。
+  const identity = (file: string) => {
+    try {
+      const stat = userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat) return;
+      if (!stat.ino) throw new Error("Cannot identify Git entry");
+      return `${stat.dev}/${stat.ino}`;
+    } catch (error) {
+      // reftable 的 refs/heads 是占位文件，下面没有散落的引用文件。
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+    }
+  };
+  const used = new Map<string, string[]>();
+  for (const entry of new Set(routes.flatMap((route) => route ?? []))) {
+    const id = identity(entry);
+    if (id) {
+      const names = used.get(id);
+      if (names) names.push(entry);
+      else used.set(id, [entry]);
+    }
+  }
+  const inUse = (file: string) => {
+    const entries = used.get(identity(file) ?? "");
+    if (!entries) return false;
+    const info = userFs.lstatSync(file);
+    if (info.isDirectory() || info.nlink === 1) return true;
+    // 同一文件的另一条硬链接可以独立保留。大小写不同但只列出一个名字的仍按同一项保护。
+    const parent = path.dirname(file);
+    const parentId = (dir: string) => {
+      const stat = userFs.statSync(dir, { bigint: true });
+      return `${stat.dev}/${stat.ino}`;
+    };
+    const name = (entry: string) =>
+      path.basename(info.isFile() ? userFs.realpathSync.native(entry) : entry);
+    return entries.some((entry) => {
+      if (parentId(parent) !== parentId(path.dirname(entry))) return false;
+      const a = name(file);
+      const b = name(entry);
+      if (a === b) return true;
+      const names = userFs.readdirSync(parent);
+      return !names.includes(a) || !names.includes(b);
+    });
+  };
+  return ["refs/heads", "logs/refs/heads"].some((prefix) => {
+    let file = path.join(commonDir, prefix);
+    // Git 清理空目录到 heads 为止，引用和日志的 heads 根目录本身都会留下。
+    const parents: string[] = [];
+    for (const part of branch.split("/")) {
+      file = path.join(file, part);
+      parents.push(file);
+    }
+    // 只检查入口实际经过的最深一层。路径上另有登记时，删掉这条分支也不会让它消失。
+    let end = parents.length - 1;
+    while (end >= 0 && !inUse(parents[end]!)) end--;
+    if (end < 0) return false;
+    for (let index = parents.length - 1; index > end; index--) {
+      const parent = parents[index - 1]!;
+      // 打包后松散引用的目录可能已不存在，仍须核对剩下的上层目录和日志。
+      if (!userFs.statSync(parent, { throwIfNoEntry: false })) continue;
+      const child = identity(parents[index]!);
+      // 引用事务结束时锁文件会消失，不能用它证明父目录还会存在。
+      const files = userFs.readdirSync(parent).filter((name) => !name.endsWith(".lock"));
+      if (files.length > 1) return false;
+      if (files.length === 1) {
+        const remaining = identity(path.join(parent, files[0]!));
+        if (remaining && remaining !== child) return false;
+      }
+    }
+    return true;
+  });
+}
+
+function registrationDirectories(parent: string) {
+  if (!userFs.lstatSync(parent, { throwIfNoEntry: false })) return [];
+  return userFs
+    .readdirSync(parent, { withFileTypes: true })
+    .filter((item) => item.isDirectory() || item.isSymbolicLink())
+    .map((item) => path.join(parent, item.name))
+    .sort();
+}
+
+/** 主仓从 worktrees/<id> 反查工作树，工作树又从 .git 和 commondir 找回主仓。
+ * 文件本身、文件里写的路径都可能借道另一棵工作树。没有房间使用的登记也要保留。 */
+function registrationLinks(gitDir: string, entry?: string) {
+  const routes: WorkspaceRoute[] = [];
+  const pointers: { file: string; target: string; id: string }[] = [];
+  let indirect = false;
+  let marker: string | undefined;
+  const add = (file: string, base?: string) => {
+    const route = workspacePathNow(file);
+    routes.push(route);
+    const real = route?.at(-1);
+    // Git 的原生相对登记要从私有目录走 .. 再进入工作树，反向同理。
+    // 先完整解析并保留沿途占用，仅在原文正好是到实际终点的直达相对路径时免于绑定其他项。
+    if (route?.length !== 1) {
+      const direct = base && real && gitPath(base, path.relative(base, real));
+      if (!direct || direct.split(pathSeparator).join("/") !== file.split(pathSeparator).join("/"))
+        indirect = true;
+    }
+    return real;
+  };
+  const read = (file: string, prefix = "") => {
+    const link = userFs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!link) return;
+    const source = link.isSymbolicLink() ? add(file) : file;
+    if (!source) return;
+    const pointer = pointerVersion(link, source, prefix);
+    if (!pointer) return;
+    pointers.push({ file, ...pointer });
+    return gitPath(path.dirname(file), pointer.target);
+  };
+  try {
+    const own = add(gitDir);
+    const back = read(path.join(gitDir, "gitdir"));
+    const common = read(path.join(gitDir, "commondir"));
+    // 常规的 ../.. 只从私有目录回到公共目录，没有额外依赖。
+    if (common && (own !== gitDir || common !== gitPath(gitDir, "../.."))) add(common, gitDir);
+    if (back) {
+      marker = add(back, gitDir);
+      if (marker && path.basename(back) === ".git") {
+        const forward = read(back, "gitdir: ");
+        if (forward) add(forward, path.dirname(back));
+      }
+    }
+    const config = path.join(gitDir, "config.worktree");
+    if (userFs.lstatSync(config, { throwIfNoEntry: false })?.isSymbolicLink()) add(config);
+    if (entry) add(entry, gitDir);
+  } catch {
+    // 超限、循环、不可读等情况不能证明删除不会破坏现有登记。
+    routes.push(undefined);
+    indirect = true;
+  }
+  return { gitDir, routes, pointers, indirect, marker };
+}
+
+/** 主工作区和关联房间都可能经待删目录进入外部目录。保留最初的配置和路径，动手前再同步解析。 */
+async function readCheckoutAccess(
+  repository: Pick<Repository, "repo" | "commonDir">,
+  configured: () => string[],
+  root = repository.repo,
+) {
+  const workspaces = () => [...new Set(configured())].map(workspacePathNow);
+  const endpoints = (routes: WorkspaceRoute[]) => routes.flatMap((route) => route?.slice(-1) ?? []);
+  const initial = workspaces();
+  const parent = path.join(repository.commonDir, "worktrees");
+  const dirs = registrationDirectories(parent);
+  const config = await checkoutConfig(repository, root, worktreeGit, endpoints(initial), dirs);
+  const registration = (dir: string) => registrationLinks(dir, config.privateEntry(dir));
+  const registrations = dirs.map(registration);
+  // 自己的正反向入口始终绑定。其他登记仅绑定绕行路径，同批删掉独立的前一项不影响后续确认。
+  const aliases = (directory: string) => {
+    const dotGit = path.join(directory, ".git");
+    return registrations.filter(({ indirect, marker }) => indirect || marker === dotGit);
+  };
+  const others = (removed?: string) =>
+    removed ? registrations.filter((item) => item.gitDir !== removed) : registrations;
+  const read = (paths: WorkspaceRoute[]) => {
+    const entries = config.entries();
+    const origin = entries.origin.map(workspacePathNow);
+    const peers = entries.peers.map(workspacePathNow);
+    if (userFs.lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink())
+      peers.push(workspacePathNow(parent));
+    // 和无法解析的工作区路径一样，不能确认哪些目录会切断入口，就不能清理。
+    if (entries.uncertain) peers.push(undefined);
+    const viaParent = [...paths, ...origin, ...peers].some((route) => route?.includes(parent));
+    return { origin, peers, viaParent };
+  };
+  const routes = read(initial);
+  // Git 会顺带删除空的 worktrees 父目录。最后一份登记影响占用，但登记数量不是仓库身份。
+  const lastRegistration = () => {
+    if (!routes.viaParent || !userFs.statSync(parent, { throwIfNoEntry: false })?.isDirectory())
+      return;
+    const names = userFs.readdirSync(parent);
+    return names.length === 1 ? path.join(parent, names[0]!) : undefined;
+  };
+  const protectedRegistration = lastRegistration();
+  const entries = [...routes.origin, ...routes.peers];
+  const unchanged = (now: WorkspaceRoute[], removed?: string) =>
+    config.unchanged(endpoints(now), removed) &&
+    isDeepStrictEqual(routes, read(now)) &&
+    isDeepStrictEqual(others(removed), registrationDirectories(parent).map(registration));
+  return {
+    originRoutes: routes.origin,
+    routes: entries,
+    aliases,
+    registrations,
+    managedRoutes: [...entries, ...initial],
+    managedCurrent: () => {
+      const now = workspaces();
+      return isDeepStrictEqual(initial, now) && unchanged(now);
+    },
+    protectedRegistration,
+    protectsParent: (gitDir: string) =>
+      routes.viaParent && (protectedRegistration === gitDir || lastRegistration() === gitDir),
+    matches: config.matches,
+    current: (removed?: string) => unchanged(workspaces(), removed),
+    protectsBranch: (branch: string, removed: string) => {
+      const now = workspaces();
+      return (
+        !unchanged(now, removed) ||
+        checkoutUsesBranch(repository.commonDir, branch, [
+          ...entries,
+          ...initial,
+          ...now,
+          ...others(removed).flatMap((item) => item.routes),
+        ])
+      );
+    },
+  };
+}
+
+/** worktree list 首项可能是独立的 Git 目录，也不反映 core.worktree。主工作区只认 Git 实际解析的根目录。 */
+async function manualPanelCheckout(
+  repository: Repository,
+  workspace: string,
+  root: string,
+  access: CheckoutAccess,
+) {
+  const { repo, commonDir } = repository;
+  const checkout = await manualPanelLocation(workspace, commonDir);
+  const linked = checkout.gitDir !== commonDir;
+  // 关联工作树只知道自己的根。若独立 Git 目录无法反查主工作区，拒绝把元数据目录当成主目录。
+  const primary = linked ? await manualPanelLocation(repo, commonDir) : checkout;
+  if (
+    primary.gitDir !== commonDir ||
+    containsWorkspace(commonDir, primary.top.real) ||
+    (linked && checkout.top.real !== root)
+  )
+    throw manualContextChanged();
+  // 主目录与房间入口不一定相同。删除前同步核对两端及有效配置，不能只认 worktree list 第一项。
+  const read = () => {
+    const identity = manualRepository(repository);
+    const origin = linked
+      ? manualInstance(repository, root, checkout.gitDir)
+      : manualRepository({ ...repository, repo: root });
+    // core.worktree 可指向没有 .git 的普通目录。若有 .git，则必须指回同一仓库。
+    const main = manualFolder(primary.top.real);
+    const binding = userFs.lstatSync(path.join(main.real, ".git"), { throwIfNoEntry: false })
+      ? manualRepository({ ...repository, repo: main.real })
+      : undefined;
+    return { identity, origin, main, binding };
+  };
+  const snapshot = read();
+  if (!isDeepStrictEqual(snapshot.main, primary.top)) throw manualContextChanged();
+  return {
+    snapshot: { ...snapshot, routes: access.originRoutes },
+    access,
+    current: (removed?: string) =>
+      access.matches(checkout.gitDir, primary.top.real) &&
+      access.current(removed) &&
+      isDeepStrictEqual(snapshot, read()),
+  };
+}
 
 /** 判断合入时比对的主分支：远端跟踪分支在前，本机分支在后。内容在哪一个上都不会丢 */
 type MergeTarget = { ref: string; name: string; commit: string };
@@ -250,7 +673,22 @@ type DiscardReview = {
   unproven?: true;
 };
 
-type RemovalResult = { removed: true; branchDeleted: boolean; branchError?: string };
+type BranchResult = { branchDeleted: boolean; branchError?: string; branchErrorText?: ServerText };
+type RemovalResult = BranchResult & { removed: true };
+
+function branchWarning(branchErrorText: ServerText): BranchResult {
+  return { branchDeleted: false, branchError: zhText(branchErrorText), branchErrorText };
+}
+
+/** 能在放锁后删掉时以重试结果为准；普通的保留提示不能盖掉已经查明的原因。 */
+function afterBranchRetry(first: BranchResult, retry: BranchResult) {
+  return !retry.branchDeleted &&
+    retry.branchErrorText?.key === "error.worktree.branchRetained" &&
+    first.branchError &&
+    first.branchErrorText?.key !== "error.worktree.branchRetained"
+    ? first
+    : retry;
+}
 
 function successfulRemoval(path: string, result: RemovalResult) {
   return {
@@ -515,6 +953,21 @@ function gitOutput(result: GitResult): string {
   return result.stdout;
 }
 
+const pathSeparator = path.sep === "/" ? "/" : /[\\/]/;
+const hasParentStep = (value: string) =>
+  value.includes("..") && value.split(pathSeparator).includes("..");
+
+/** Git 有时会原样返回反向 gitdir 里的绝对路径。先解析软链，再走 ..，不能猜成另一个同名目录。 */
+function checkoutPath(listed: string) {
+  if (!hasParentStep(listed)) return path.normalize(listed);
+  try {
+    return userFs.realpathSync.native(listed);
+  } catch {
+    // 不在磁盘上的工作树仍要保留分支和锁的信息。
+    return listed;
+  }
+}
+
 async function checkouts(repo: string): Promise<Checkout[]> {
   const output = await git(repo, ["worktree", "list", "--porcelain", "-z"]);
   return output
@@ -522,8 +975,10 @@ async function checkouts(repo: string): Promise<Checkout[]> {
     .filter(Boolean)
     .map((block) => {
       const fields = block.split("\0");
+      const listed = fields.find((field) => field.startsWith("worktree "))!.slice(9);
       return {
-        path: path.normalize(fields.find((field) => field.startsWith("worktree "))!.slice(9)),
+        listed,
+        path: checkoutPath(listed),
         branch: branchName(fields.find((field) => field.startsWith("branch "))?.slice(7)),
         head: fields.find((field) => field.startsWith("HEAD "))?.slice(5),
         locked: fields.some((field) => field === "locked" || field.startsWith("locked ")),
@@ -663,6 +1118,8 @@ async function withVerifiedTarget<T>(
   targets: MergeTarget[],
   run: (held: () => boolean, commit: () => Promise<boolean>) => Promise<T>,
   branch?: Pick<MergeTarget, "ref" | "commit">,
+  checkout?: { gitDir: string; verifyHead: string | undefined },
+  storage?: ManualRefStore,
 ): Promise<T> {
   const unsafe = () =>
     new TargetUnavailable(
@@ -677,6 +1134,8 @@ async function withVerifiedTarget<T>(
   )
     throw unsafe();
   const child = gitProcess(record.repo, [
+    // 让 HEAD 指向待删工作树。进程的当前目录仍是主工作区，避免在 Windows 占住待删目录。
+    ...(checkout ? [`--git-dir=${checkout.gitDir}`] : []),
     "-c",
     "core.filesRefLockTimeout=0",
     "update-ref",
@@ -720,10 +1179,25 @@ async function withVerifiedTarget<T>(
     clearTimeout(timer);
     return !failed;
   };
+  let guard: ReturnType<ManualRefStore["transaction"]> | undefined;
+  let committed = false;
+  const intact = () => held() && (!guard || guard.intact());
   try {
-    const verify = targets.map(({ ref, commit }) => `verify ${ref}\0${commit}\0`).join("");
+    try {
+      guard = storage?.transaction(branch?.ref);
+    } catch {
+      throw unsafe();
+    }
+    const verify =
+      targets.map(({ ref, commit }) => `verify ${ref}\0${commit}\0`).join("") +
+      (checkout?.verifyHead ? `verify HEAD\0${checkout.verifyHead}\0` : "");
     const remove = branch ? `option no-deref\0delete ${branch.ref}\0${branch.commit}\0` : "";
     if (!(await ask(`start\0${verify}${remove}prepare\0`, ["start", "prepare"]))) throw unsafe();
+    try {
+      guard?.prepared();
+    } catch {
+      throw unsafe();
+    }
     // 锁住以后再认一遍：加锁前刚被换成符号引用的，verify 看不出来
     const locked = targets.length
       ? await readRefs(
@@ -731,13 +1205,28 @@ async function withVerifiedTarget<T>(
           targets.map(({ ref }) => ref),
         )
       : new Map<string, string>();
-    if (!held() || targets.some(({ ref, commit }) => locked.get(ref) !== commit)) throw unsafe();
-    return await run(held, () => ask("commit\0", ["commit"]));
+    if (!intact() || targets.some(({ ref, commit }) => locked.get(ref) !== commit)) throw unsafe();
+    return await run(intact, async () => {
+      if (!intact()) throw unsafe();
+      committed = await ask("commit\0", ["commit"]);
+      return committed;
+    });
   } finally {
-    child.stdin.end("abort\0");
-    const timeout = setTimeout(() => child.kill(), GIT_TIMEOUT_MS);
-    await closed;
-    clearTimeout(timeout);
+    // 路径已改向时，abort、断开管道和 SIGTERM 都会让 Git 按新路径撤锁。
+    const displaced = !committed && guard && !guard.intact(true);
+    try {
+      if (displaced) child.kill("SIGKILL");
+      else child.stdin.end(committed ? "" : "abort\0");
+      const timeout = setTimeout(
+        () => child.kill(displaced ? "SIGKILL" : "SIGTERM"),
+        GIT_TIMEOUT_MS,
+      );
+      await closed;
+      clearTimeout(timeout);
+      if (displaced) guard?.discard();
+    } finally {
+      guard?.close();
+    }
   }
 }
 
@@ -815,42 +1304,55 @@ export async function worktreeRepository(workspace: string): Promise<Repository>
 async function deleteVerifiedBranch(
   record: Pick<ManagedWorktree, "repo" | "path" | "branch" | "target">,
   tip: string,
-  targets: MergeTarget[] | undefined,
+  access: CheckoutAccess,
+  removedGitDir: string,
   sameDepth: () => boolean,
-): Promise<{ branchDeleted: boolean; branchError?: string }> {
+  targets: MergeTarget[] = [],
+  verifyRepository?: (commonDir?: string, deleted?: boolean) => void,
+  storage?: ManualRefStore,
+): Promise<BranchResult> {
   const { repo, branch } = record;
-  const busy = zhText(serverText("error.worktree.branchRetained", { branch }));
-  const retained = (text = busy) => ({ branchDeleted: false, branchError: text });
+  const busy = serverText("error.worktree.branchRetained", { branch });
   const ref = `refs/heads/${branch}`;
-  // 锁前和 prepare 后都要看，期间同级最后一个引用或日志也可能被移走。
-  const neededForHistory = (commonDir: string) =>
-    shallowUsesBranch(commonDir, ref)
-      ? retained(zhText(serverText("error.worktree.branchShallowBoundary", { branch })))
-      : undefined;
+  const warning = (branchDeleted: boolean, branchError: string, text?: ServerText) => ({
+    branchDeleted,
+    branchError,
+    ...(text ? { branchErrorText: text } : {}),
+  });
+  const retained = (text = busy) => warning(false, zhText(text), text);
   /** 有没有理由留着它。git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个 */
   const kept = async (commonDir: string) => {
     if (isProtected(await protectedBranches(repo, record.target), branch))
-      return retained(zhText(serverText("error.worktree.branchProtected", { branch })));
-    return (await branchAmbiguous(repo, branch)) ||
+      return retained(serverText("error.worktree.branchProtected", { branch }));
+    const inUse =
+      (await branchAmbiguous(repo, branch)) ||
       (await branchInUse(repo, branch)) ||
-      (await aliased(commonDir, branch))
-      ? retained()
-      : undefined;
+      (await aliased(commonDir, branch));
+    // 锁前和 prepare 后都要看，最后一条同级引用或日志消失时，Git 会连父目录一起删。
+    if (shallowUsesBranch(commonDir, ref))
+      return retained(serverText("error.worktree.branchShallowBoundary", { branch }));
+    return inUse || access.protectsBranch(branch, removedGitDir) ? retained() : undefined;
   };
   let deleted = false;
   try {
+    verifyRepository?.();
     const commonDir = await commonDirOf(repo);
-    let reason = (await kept(commonDir)) ?? neededForHistory(commonDir);
+    let reason = await kept(commonDir);
     if (reason) return reason;
+    verifyRepository?.(commonDir);
     deleted = await withVerifiedTarget(
       record,
-      targets ?? [],
-      async (_, commit) => {
+      targets,
+      async (_, finish) => {
         // 目录一删，这条分支就空出来了，刚才看的时候可能正有人切过来。锁住以后再认一遍
-        reason = (await kept(commonDir)) ?? neededForHistory(commonDir);
-        return !reason && sameDepth() && (await commit());
+        reason = await kept(commonDir);
+        if (storage && !reason && (await commit(repo, ref)) !== tip) return false;
+        verifyRepository?.(commonDir);
+        return !reason && sameDepth() && (await finish());
       },
       { ref, commit: tip },
+      undefined,
+      storage,
     );
     if (!deleted) return reason ?? retained();
     // 切到一条分支、给它起个别名都不用锁它，删的那一刻仍可能刚被用上。查不清楚也一样，补回同一个提交，什么都没丢
@@ -859,19 +1361,30 @@ async function deleteVerifiedBranch(
     );
     if (needed.includes(true)) {
       const create = ["update-ref", "--no-deref", ref, tip, "0".repeat(tip.length)];
+      verifyRepository?.(commonDir, true);
       const restored = await worktreeGit(repo, create);
       if (restored.code === 0 || (await branchExists(repo, branch))) return retained();
       return { branchDeleted: true, branchError: restored.stderr.trim() };
     }
+    // 放锁后同名分支可能已经重建，不能再清它的配置或告诉房主分支已删。
+    if (storage && (await branchExists(repo, branch))) return retained();
     // 和 git branch -d 一样，把这条分支的上游配置也清掉；没配置过会报错，不用管
+    verifyRepository?.(commonDir, true);
     await worktreeGit(repo, ["config", "--local", "--remove-section", `branch.${branch}`]).catch(
       () => undefined,
     );
     return { branchDeleted: true };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    if (deleted) return { branchDeleted: true, branchError: reason };
-    return retained(error instanceof TargetUnavailable ? busy : `${busy} ${reason}`);
+    const detail = error instanceof HiveError ? error.text : undefined;
+    if (deleted) return warning(true, reason, detail);
+    return error instanceof TargetUnavailable
+      ? retained()
+      : warning(
+          false,
+          `${zhText(busy)} ${reason}`,
+          serverText("error.worktree.branchDeleteFailed", { branch, reason: detail ?? reason }),
+        );
   }
 }
 
@@ -1043,24 +1556,198 @@ function leftoverNames(leftovers: WorktreeLeftovers): string {
   );
 }
 
-/** 旧工作区路径可能保留了输入的大小写。按文件系统解析，末尾目录已不存在时核对其现存祖先。 */
-async function workspacePath(workspace: string): Promise<string | undefined> {
-  let current = workspace;
-  for (;;) {
-    try {
-      return path.resolve(await realpath(current), path.relative(current, workspace));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const parent = path.dirname(current);
-      if (parent === current || (code !== "ENOENT" && code !== "ENOTDIR")) return undefined;
-      current = parent;
+type WorkspaceRoute = readonly string[] | undefined;
+
+/** 终点可能在工作树外，但进入它还要用到工作树里的软链或目录。保留实际经过的路径，缺失的后缀也按顺序走。 */
+function workspaceRoute(workspace: string, real?: string): WorkspaceRoute {
+  // 常见的无别名路径只需核对终点与它的祖先。
+  if (real === workspace) return [workspace];
+  const route = new Set([workspace]);
+  let current = path.parse(workspace).root || process.cwd();
+  const pending: string[] = [];
+  const expand = (value: string) => {
+    const root = path.parse(value).root;
+    if (root) current = path.resolve(root);
+    const parts = value.slice(root.length).split(pathSeparator);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i]!;
+      if (part && part !== ".") pending.push(part);
     }
+  };
+  expand(workspace);
+  let links = 0;
+  let missing = 0;
+  while (pending.length) {
+    const part = pending.pop()!;
+    if (part === "..") {
+      current = path.dirname(current);
+      if (missing) missing--;
+      continue;
+    }
+    const next = path.join(current, part);
+    const stat = missing ? undefined : userFs.lstatSync(next, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      route.add(next);
+      if (++links > 40) throw new Error("Too many workspace links");
+      expand(userFs.readlinkSync(next));
+      continue;
+    }
+    // 走出缺失的部分后，还要继续核对已有路径的大小写和软链。
+    if (!stat?.isDirectory()) missing++;
+    current = stat ? userFs.realpathSync.native(next) : next;
+    route.add(current);
+  }
+  if (real !== undefined && current !== real) return undefined;
+  // 最后一项供查找工作区所属的仓库。即使经 .. 回到已经走过的目录，也要保留真正的终点。
+  route.delete(current);
+  route.add(current);
+  return [...route];
+}
+
+function workspaceFallback(workspace: string, error: unknown): WorkspaceRoute {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+  try {
+    return workspaceRoute(workspace);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 扫描时异步核对工作区，删除前还要同步按同一规则重查。无法核实的路径必须保留。 */
+async function workspacePath(workspace: string): Promise<WorkspaceRoute> {
+  try {
+    return workspaceRoute(workspace, await realpath(workspace));
+  } catch (error) {
+    return workspaceFallback(workspace, error);
+  }
+}
+
+function workspacePathNow(workspace: string): WorkspaceRoute {
+  try {
+    return workspaceRoute(workspace, userFs.realpathSync.native(workspace));
+  } catch (error) {
+    return workspaceFallback(workspace, error);
   }
 }
 
 function containsWorkspace(directory: string, workspace: string): boolean {
   const relative = path.relative(directory, workspace);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/** 房间可设在主工作区或另一个工作树的子目录。中间新建仓库时，配置和真实路径都可以没变。 */
+function manualWorkspace(workspace: string) {
+  const folders = [];
+  let folder = manualFolder(workspace);
+  for (;;) {
+    folders.push(folder);
+    const at = folder.real;
+    const dotGit = path.join(at, ".git");
+    const marker = userFs.lstatSync(dotGit, { throwIfNoEntry: false });
+    if (marker?.isDirectory()) return { folders, common: manualFolder(dotGit) };
+    if (marker) {
+      const follow = (file: string, prefix = "") => {
+        const link = readManualLink(file, prefix);
+        return { ...manualFolder(link.real), link };
+      };
+      const own = follow(dotGit, "gitdir: ");
+      const shared = path.join(own.real, "commondir");
+      const common = userFs.lstatSync(shared, { throwIfNoEntry: false }) ? follow(shared) : own;
+      return { folders, own, common };
+    }
+    const parent = path.dirname(at);
+    const has = (name: string) => userFs.lstatSync(path.join(at, name), { throwIfNoEntry: false });
+    if (parent === at || (has("HEAD") && (has("commondir") || (has("objects") && has("refs")))))
+      throw new Error("Unexpected workspace repository");
+    folder = manualFolder(parent);
+  }
+}
+
+/** 带 .. 的原始路径已按实际顺序逐段记录，不能再用 relative 折叠到无关的同名目录。 */
+function routeInside(directory: string, entry: string) {
+  return !hasParentStep(entry) && containsWorkspace(directory, entry);
+}
+
+/** Git 会一起移除工作树和私有登记目录。入口依赖其中任一处都要保留。 */
+function occupiesCheckout(
+  route: WorkspaceRoute,
+  {
+    path: directory,
+    listed = directory,
+    gitDir,
+  }: { path: string; listed?: string; gitDir: string | undefined },
+) {
+  return (
+    !route ||
+    route.some(
+      (entry) =>
+        entry === listed ||
+        entry.startsWith(listed + path.sep) ||
+        routeInside(directory, entry) ||
+        (gitDir !== undefined && routeInside(gitDir, entry)),
+    )
+  );
+}
+
+/** 只排除目标自己的登记。房间、Agent 和其余登记使用同一路径仍然算占用。 */
+function registrationInUse(access: CheckoutAccess, item: Pick<ManualCheckout, "path" | "gitDir">) {
+  if (!item.gitDir) return false; // 身份核对未通过的行保留原来的错误。
+  const marker = path.join(item.path, ".git");
+  return access.registrations.some(({ gitDir, routes }) => {
+    if (gitDir !== item.gitDir) return routes.some((route) => occupiesCheckout(route, item));
+    // 自身的反向登记必然到达 .git，但不能靠待删的文件或软链才能读到登记。
+    return routes.some(
+      (route) =>
+        !route ||
+        route.some(
+          (entry) => entry !== item.path && entry !== marker && routeInside(item.path, entry),
+        ),
+    );
+  });
+}
+
+/** 列表、预览和删除前都按同一规则核对，配置没改也要重新解析软链。 */
+function manualOccupancy(access: CheckoutAccess, resolved: WorkspaceRoute[]) {
+  const routes = [...access.routes, ...resolved];
+  return (item: ManualCheckout) =>
+    (item.gitDir !== undefined && access.protectsParent(item.gitDir)) ||
+    registrationInUse(access, item) ||
+    routes.some((route) => occupiesCheckout(route, item));
+}
+
+function checkPrimaryEntry(access: CheckoutAccess, directory: string, gitDir: string) {
+  if (
+    access.protectsParent(gitDir) ||
+    registrationInUse(access, { path: directory, gitDir }) ||
+    access.managedRoutes.some((route) => occupiesCheckout(route, { path: directory, gitDir })) ||
+    !access.managedCurrent()
+  )
+    throw new ProtectedCheckout(
+      "WORKTREE_UNSAFE",
+      serverText("error.worktree.unsafe", { path: directory }),
+    );
+}
+
+/** Git 不会保护新来的忽略文件。核对完最深一层时，先读过的目录也必须仍是读清单时的版本。 */
+function checkManualContents(directory: string, contents: ReadonlyMap<string, Dirent[]>) {
+  const version = (relative: string) => {
+    const info = userFs.lstatSync(path.join(directory, relative), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (!info?.isDirectory() || !info.ino) throw new UnexpectedFile(relative);
+    return [info.dev, info.ino, info.birthtimeNs, info.ctimeNs, info.mtimeNs, info.size].join("/");
+  };
+  // 按快照从根向下走。先记版本再读，父目录的条目有变就不再进入它的子目录。
+  const versions = new Map<string, string>();
+  for (const [relative, before] of contents) {
+    versions.set(relative, version(relative));
+    const now = userFs.readdirSync(path.join(directory, relative), { withFileTypes: true });
+    if (!isDeepStrictEqual(before, now)) throw new UnexpectedFile(relative);
+  }
+  for (const [relative, before] of versions)
+    if (version(relative) !== before) throw new UnexpectedFile(relative);
 }
 
 function identifyCheckout(directory: string): PinnedCheckout {
@@ -1198,7 +1885,7 @@ export class WorktreeManager {
        * 免得副本里的记录把真实的任务目录删掉。
        */
       readOnly?: boolean;
-      /** 本机 Agent 的工作目录：不是 Hive 建的工作树里有它们就不给删 */
+      /** 手工目录和自动清理都要保护本机 Agent 的工作目录。 */
       agentDirectories?: () => string[];
       /** 新任务目录自动准备依赖；省略或 false 不准备 */
       dependencies?: DependencySettings | false;
@@ -1279,9 +1966,7 @@ export class WorktreeManager {
 
   /** 归档房间也可能重新打开。只在一次扫描中共用，执行清理前再解析。 */
   private async workspacePaths() {
-    const paths = new Set(
-      this.options.database.listRoomWorkspaces(true).map((room) => room.workspace),
-    );
+    const paths = new Set(this.configuredDirectories());
     return new Map(
       await Promise.all([...paths].map(async (p) => [p, await workspacePath(p)] as const)),
     );
@@ -1290,9 +1975,11 @@ export class WorktreeManager {
   private canAutoRemove(
     record: ManagedWorktree,
     headCommit: string,
-    paths: ReadonlyMap<string, string | undefined>,
+    gitDir: string | undefined,
+    paths?: ReadonlyMap<string, WorkspaceRoute>,
   ): boolean {
     if (
+      !gitDir ||
       !record.checkoutMarked ||
       headCommit === record.baseCommit ||
       !this.autoCleanup(record.roomId)
@@ -1300,15 +1987,13 @@ export class WorktreeManager {
       return false;
     if (record.phase !== "ready" && !record.clearing && !interruptedRemoval(record, headCommit))
       return false;
-    // 最后一次异步检查期间新设的工作区还没解析，保留到下次扫描。
-    return !this.options.database.listRoomWorkspaces(true).some(({ workspace }) => {
-      const resolved = paths.get(workspace);
-      return (
-        !resolved ||
-        containsWorkspace(record.path, workspace) ||
-        containsWorkspace(record.path, resolved)
-      );
-    });
+    // 扫描时没解析过的新路径先保留。最终检查不用快照，软链的指向可能已经改变。
+    return !this.configuredDirectories().some((workspace) =>
+      occupiesCheckout(paths ? paths.get(workspace) : workspacePathNow(workspace), {
+        path: record.path,
+        gitDir,
+      }),
+    );
   }
 
   /** 写锁只串行化 Git 操作。删房、转交、改名等可以在等待 Git 时改变或撤销登记。 */
@@ -1544,12 +2229,13 @@ export class WorktreeManager {
 
   private async buildSnapshot(repository: Repository): Promise<RepositorySnapshot> {
     // 一次读出所有分支的提交和所有 checkout：用来判断缓存是否还对得上，也省掉每条任务线各自的 rev-parse、worktree list
-    const [tips, listed, kept] = await Promise.all([
+    const [tips, listed, kept, access] = await Promise.all([
       readRefs(repository.repo, ["refs/heads/", targetRefs(repository.target)[0]!.ref]),
       checkouts(repository.repo),
       protectedBranches(repository.repo, repository.target),
+      this.checkoutAccess(repository),
     ]);
-    return { repository, checkouts: listed, tips, protected: kept };
+    return { repository, checkouts: listed, tips, protected: kept, access };
   }
 
   private async scanInner(): Promise<void> {
@@ -1602,7 +2288,9 @@ export class WorktreeManager {
     const candidates = statuses.filter(
       (status) => status.worktree.checkoutMarked && status.removable && status.headCommit,
     );
-    const paths = candidates.length ? await this.workspacePaths() : new Map<string, string>();
+    const paths = candidates.length
+      ? await this.workspacePaths()
+      : new Map<string, WorkspaceRoute>();
     const groups = new Map<string, WorktreeCleanupBatch>();
     const interrupted: ManagedWorktree[] = [];
     for (const status of candidates) {
@@ -1610,7 +2298,10 @@ export class WorktreeManager {
       if (!status.headCommit || !this.stillRegistered(record) || this.writes.has(record.id))
         continue;
       if (record.phase !== "ready") {
-        if (record.pendingRemoval && this.canAutoRemove(record, status.headCommit, paths))
+        if (
+          record.pendingRemoval &&
+          this.canAutoRemove(record, status.headCommit, status[checkoutGitDir], paths)
+        )
           interrupted.push(record);
         continue;
       }
@@ -1621,7 +2312,11 @@ export class WorktreeManager {
       if (notice?.head_commit === status.headCommit) continue;
       const key = `${record.roomId}\0${record.ownerName}`;
       const automatic = this.autoCleanup(record.roomId);
-      if (automatic && !this.canAutoRemove(record, status.headCommit, paths)) continue;
+      if (
+        automatic &&
+        !this.canAutoRemove(record, status.headCommit, status[checkoutGitDir], paths)
+      )
+        continue;
       const batch = groups.get(key) ?? {
         id: randomUUID(),
         roomId: record.roomId,
@@ -2950,9 +3645,9 @@ export class WorktreeManager {
     try {
       const own = await realpath(gitDir);
       if (path.dirname(own) !== path.join(record.commonDir, "worktrees")) throw unverified();
-      const link = await readFile(path.join(own, "gitdir"), "utf8");
-      if (path.resolve(own, link.replace(/\r?\n$/, "")) !== path.join(record.path, ".git"))
-        throw unverified();
+      const link = (await readFile(path.join(own, "gitdir"), "utf8")).replace(/\r?\n$/, "");
+      if (path.resolve(own, link) !== path.join(record.path, ".git")) throw unverified();
+      checkBackDirectory(own, link, record.path);
       const marker = path.join(own, "superhive-id");
       if (install) {
         // 只有本次 git worktree add 新建的目录才写标记，复用、扫描、清理都不能补写。
@@ -3015,20 +3710,19 @@ export class WorktreeManager {
     // Git 已移除工作树但还未写回执，原路径可能已换成普通目录或独立仓库。
     // linked worktree 的 .git 必须是文件。若整个路径消失，仍交给 reconcileRemoval 核实；
     // 无权读取等错误不能当成缺失。
-    if (record.pendingRemoval) {
-      const link = await lstat(path.join(record.path, ".git")).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-          return undefined;
-        },
-      );
-      if (!link && (await pathMissing(record.path)))
-        throw new WorktreeIdentityError(serverText("error.worktree.missingDirectory", params));
-      if (!link?.isFile())
-        throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
-    } else if (!checkout) {
+    if (!record.pendingRemoval && !checkout)
       throw new WorktreeIdentityError(serverText("error.worktree.notCheckout", params));
-    }
+    const link = await lstat(path.join(record.path, ".git")).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      },
+    );
+    if (record.pendingRemoval && !link && (await pathMissing(record.path)))
+      throw new WorktreeIdentityError(serverText("error.worktree.missingDirectory", params));
+    // 独立仓库的 .git 目录留给下面的仓库归属核对，以保留原有的具体错误。
+    if (!link?.isFile() && (record.pendingRemoval || !link?.isDirectory()))
+      throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
     // 一条 rev-parse 同时问两件事，按参数顺序各输出一行：仓库共用的 .git，和这个目录自己的 gitdir
     const [commonDir, gitDir] = await git(record.path, [
       "rev-parse",
@@ -3049,6 +3743,7 @@ export class WorktreeManager {
       });
     if (commonDir !== record.commonDir)
       throw new ReplacedCheckout(serverText("error.worktree.otherRepository", params));
+    if (!link.isFile()) throw new ReplacedCheckout(serverText("error.worktree.replaced", params));
     // 恢复时，另一仓库的工作树也有 .git 文件。只用仓库归属确认替换，不因原仓库的列表漏项而继续删除。
     if (!checkout)
       throw new WorktreeIdentityError(serverText("error.worktree.notCheckout", params));
@@ -3145,9 +3840,10 @@ export class WorktreeManager {
     record: ManagedWorktree,
     expectedTarget = record.target,
     snapshot?: RepositorySnapshot,
+    access = snapshot?.access,
   ): Promise<InspectedStatus> {
     const status = await slowOps.track("worktrees.status", { repo: record.path }, () =>
-      this.inspect(record, expectedTarget, snapshot),
+      this.inspect(record, expectedTarget, snapshot, access),
     );
     const dependencies = this.dependencies(record.id);
     const settled = !this.dependencyJobs.has(record.id);
@@ -3165,6 +3861,7 @@ export class WorktreeManager {
     record: ManagedWorktree,
     expectedTarget: string,
     snapshot?: RepositorySnapshot,
+    access?: CheckoutAccess,
   ): Promise<InspectedStatus> {
     const activeInvocationIds = this.options.activeInvocations(record);
     try {
@@ -3185,6 +3882,7 @@ export class WorktreeManager {
           removable: activeInvocationIds.length === 0,
         };
       const { operation, gitDir } = await this.identity(record, snapshot?.checkouts);
+      checkPrimaryEntry(access ?? (await this.checkoutAccess(record)), record.path, gitDir);
       const kept = snapshot?.protected ?? (await protectedBranches(record.repo, record.target));
       if (isProtected(kept, record.branch))
         throw new ProtectedCheckout(
@@ -3224,7 +3922,8 @@ export class WorktreeManager {
       return {
         worktree: record,
         dirty,
-        ...(legacyCheckout ? { legacyCheckout, [legacyGitDir]: gitDir } : {}),
+        [checkoutGitDir]: gitDir,
+        ...(legacyCheckout ? { legacyCheckout } : {}),
         untracked,
         ...(hidden ? { hidden } : {}),
         ignored,
@@ -3278,9 +3977,10 @@ export class WorktreeManager {
   private async changes(
     directory: string,
     leftoverDeletions?: string,
-    beforeRemoval = false,
+    beforeRemoval: boolean | "manual" = false,
     deep = true,
     pinned?: PinnedCheckout,
+    manualMain?: string,
   ) {
     const root = pinned ?? identifyCheckout(directory);
     // 暂存删除（D.）仍然挡住清理。
@@ -3318,7 +4018,8 @@ export class WorktreeManager {
       ? await surveyDirectories(directory, ignored)
       : new Map();
     const plain: PlainFiles | undefined = beforeRemoval ? new Map() : undefined;
-    let known: Promise<string> | undefined;
+    // 手工面板已经核对过实际主目录。独立 gitdir 或 core.worktree 下，首项未必是那里。
+    let known = manualMain ? Promise.resolve(manualMain) : undefined;
     const main = () => (known ??= checkouts(directory).then((listed) => listed[0]!.path));
     const deepScan = async () =>
       (
@@ -3340,6 +4041,7 @@ export class WorktreeManager {
       }
     };
     const changedDuringScan = beforeRemoval && !(await settled());
+    const contents = beforeRemoval === "manual" ? new Map<string, Dirent[]>() : undefined;
 
     // 缺的正好是清理停下时缺的那些，才是它删的。多一个少一个，或者补回来又删掉，都有别人动过
     const leftover = snapshot.key !== undefined && snapshot.key === leftoverDeletions;
@@ -3370,6 +4072,16 @@ export class WorktreeManager {
         ),
       /** 还是核对过的那个目录。同步的，放在动手前最后一步 */
       assertInPlace: () => assertInPlace(root),
+      /** 手工工作树还要遍历目录。遍历前后都核对工作区、占用和锁，最后直接交给 Git。 */
+      confirmRemoval: (confirm: () => void) => {
+        if (contents) {
+          confirm();
+          assertInPlace(root);
+          checkManualContents(directory, contents);
+        }
+        confirm();
+        assertInPlace(root);
+      },
       /**
        * 忽略文件删完以后再看一遍：应该一个都不剩，别的和核对时一样。不一样就抛 UnexpectedFile。
        * 要走遍整个目录的先做，离动手最近的只留 ready 和这一次 git status
@@ -3379,7 +4091,7 @@ export class WorktreeManager {
         ready: () => Promise<() => void>,
       ) => {
         const versions: RemainingVersions = new Map();
-        const [nested] = await nestedRepositories(directory, [], versions);
+        const [nested] = await nestedRepositories(directory, [], versions, contents);
         if (nested) throw new UnexpectedFile(nested);
         const {
           value: [confirm, now, hidden],
@@ -3433,8 +4145,7 @@ export class WorktreeManager {
       if (!current()) throw removalInterrupted(directory);
       await changes.removeIgnored(reviewed, () => sameDepth() && registration.linked());
       const { confirm, checkFiles } = await changes.cleared(registration, ready);
-      confirm();
-      changes.assertInPlace();
+      changes.confirmRemoval(confirm);
       if (!current()) throw removalInterrupted(directory);
       // 登记清理进度可能在等待数据库写锁。登记后、启动 Git 前最后核对一次。
       started();
@@ -3553,6 +4264,9 @@ export class WorktreeManager {
     const snapshot = await this.buildSnapshot(repository);
     const { tips } = snapshot;
     const shallow = this.history.snapshot(repository).listKey;
+    const registrationKey = createHash("sha256")
+      .update(JSON.stringify(snapshot.access.registrations))
+      .digest("hex");
     const statuses: Array<WorktreeStatus | undefined> = Array.from({ length: records.length });
     let next = 0;
     const worker = async () => {
@@ -3562,6 +4276,9 @@ export class WorktreeManager {
         const fingerprint = [
           repository.target,
           shallow ?? "",
+          JSON.stringify(snapshot.access.managedRoutes),
+          registrationKey,
+          snapshot.access.protectedRegistration ?? "",
           tips.get(`refs/heads/${record.branch}`) ?? "",
           ...targetsFrom(tips, repository.target).map(
             (target) => `${target.name}=${target.commit}`,
@@ -3654,7 +4371,7 @@ export class WorktreeManager {
     if (cached && cached.fingerprint === fingerprint && Date.now() - cached.at < ttl) {
       if (record.checkoutMarked) return this.live(cached.status, record);
       // 旧登记同名重建后两个提交号都可能不变。用上次验证过的 gitdir 核对当前实例，不重跑 Git。
-      const gitDir = cached.status[legacyGitDir];
+      const gitDir = cached.status[checkoutGitDir];
       if (gitDir && cached.status.legacyCheckout) {
         const current = await this.checkoutMarker(record, gitDir).catch(() => undefined);
         if (current === cached.status.legacyCheckout) return this.live(cached.status, record);
@@ -3848,7 +4565,8 @@ export class WorktreeManager {
           this.save(record);
         }
         const checkout = pinCheckout(record.path, record.commonDir);
-        const status = await this.status(record, repository.target);
+        const access = await this.checkoutAccess(repository);
+        const status = await this.status(record, repository.target, undefined, access);
         if (status.operation) throw operationInProgress(record.path, status.operation);
         const automaticBatch = input.automatic && input.batchId && record.phase === "ready";
         if (
@@ -3914,11 +4632,13 @@ export class WorktreeManager {
         const occupied = () =>
           this.dependencyJobs.has(record.id) || this.options.activeInvocations(record).length !== 0;
         /** 登记、批次和自动清理的条件还都成立。都是同步的，放在动手前最后一步 */
-        const allowed = (current = paths) =>
+        const allowed = (final = false) =>
           sameDepth() &&
           this.stillRegistered(record) &&
+          access.managedCurrent() &&
+          !access.protectsParent(gitDir) &&
           (!input.batchId || !!this.cleanupBatch(input.batchId)) &&
-          (!current || this.canAutoRemove(record, tip, current));
+          (!paths || this.canAutoRemove(record, tip, gitDir, final ? undefined : paths));
         // 在申请目标锁前先确认文件状态，避免让耗时的合入计算、工作区解析阻塞主仓写入。
         // 申请期间也可能出现 .env 等 Git 默认可删的文件，拿到锁后连同当前登记再查一遍。
         const recheck = async (final = false) => {
@@ -3979,12 +4699,9 @@ export class WorktreeManager {
           const interrupted = () =>
             automaticBatch && occupied() ? new CleanupDeferred() : removalInterrupted(record.path);
           const ready = async () => {
-            const [same, current] = await Promise.all([
-              this.sameCheckout(record, gitDir, input.legacyCheckout),
-              paths && this.workspacePaths(),
-            ]);
+            const same = await this.sameCheckout(record, gitDir, input.legacyCheckout);
             return () => {
-              if (!same || occupied() || !allowed(current) || !held()) throw interrupted();
+              if (!same || occupied() || !allowed(true) || !held()) throw interrupted();
             };
           };
           // 所有复查通过才记为清理中，避免下轮把复查未通过的目录当成中断的清理继续删。
@@ -4015,30 +4732,27 @@ export class WorktreeManager {
           if (!deleteBranch)
             return {
               removed: true as const,
-              branchDeleted: false,
               ...(input.deleteBranch === false
-                ? {}
-                : {
-                    branchError: zhText(
-                      serverText("error.worktree.branchKept", { branch: record.branch }),
-                    ),
-                  }),
+                ? { branchDeleted: false }
+                : branchWarning(
+                    serverText("error.worktree.branchKept", { branch: record.branch }),
+                  )),
             };
           return {
             removed: true as const,
             ...(held() && this.stillRegistered(record)
-              ? await deleteVerifiedBranch(record, tip, [], sameDepth)
-              : {
-                  branchDeleted: false,
-                  branchError: zhText(serverText("error.worktree.identity", { path: record.path })),
-                }),
+              ? await deleteVerifiedBranch(record, tip, access, gitDir, sameDepth)
+              : branchWarning(serverText("error.worktree.identity", { path: record.path }))),
           };
         });
         // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过。
         if (deleteBranch && !result.branchDeleted && this.stillRegistered(record))
           result = {
             removed: true,
-            ...(await deleteVerifiedBranch(record, tip, [evidence], sameDepth)),
+            ...afterBranchRetry(
+              result,
+              await deleteVerifiedBranch(record, tip, access, gitDir, sameDepth, [evidence]),
+            ),
           };
         if (this.stillRegistered(record)) this.finishRemoval(record, false, result);
         // 提交号不在主分支上的分支删了就只能靠提交号找回；残留文件删了找不回来。两种都留个底
@@ -4066,6 +4780,13 @@ export class WorktreeManager {
     });
   }
 
+  private async checkPreviewEntry(record: ManagedWorktree) {
+    const access = await this.checkoutAccess(record);
+    if (access.managedRoutes.length || access.registrations.length || access.protectedRegistration)
+      checkPrimaryEntry(access, record.path, (await this.identity(record)).gitDir);
+    return access;
+  }
+
   /** 「丢弃并删除」前给房主看：这条分支上有、目标分支上没有的提交 */
   async discardPreview(workspace: string, path: string): Promise<WorktreeDiscardPreview> {
     const repository = await worktreeRepository(workspace);
@@ -4075,10 +4796,11 @@ export class WorktreeManager {
         "WORKTREE_UNREGISTERED",
         serverText("error.worktree.unregistered", { path }),
       );
+    const access = await this.checkPreviewEntry(record);
     const headCommit = await commit(record.repo, `refs/heads/${record.branch}`);
     const targets = await mergeTargets(record.repo, record.target);
     const [{ hashes, review, confirmation, history }, changes] = await Promise.all([
-      this.discardScope(record, headCommit, targets),
+      this.discardScope(record, headCommit, targets, access),
       this.changes(record.path),
     ]);
     const kept = changes.ignoredFiles.length
@@ -4086,6 +4808,7 @@ export class WorktreeManager {
       : undefined;
     const details = await this.describeReview(record.repo, hashes, review);
     history.check();
+    if (!access.managedCurrent()) throw manualContextChanged();
     return {
       headCommit,
       total: hashes.length,
@@ -4231,10 +4954,12 @@ export class WorktreeManager {
         "WORKTREE_UNREGISTERED",
         serverText("error.worktree.unregistered", { path }),
       );
+    const access = await this.checkPreviewEntry(record);
     const headCommit = await commit(record.repo, `refs/heads/${record.branch}`);
     const changes = await this.changes(record.path);
     const { leftovers } = await this.leftoversOf(record.path, changes);
     await this.managedBoundary(record);
+    if (!access.managedCurrent()) throw manualContextChanged();
     return { headCommit, leftovers };
   }
 
@@ -4403,12 +5128,14 @@ export class WorktreeManager {
    * 丢弃会丢掉哪些提交，以及对应的确认凭据。绑定提交清单，也绑定给房主看的核对结果：
    * 主分支退回去以后，原来说「主分支上有一模一样的」那些就真的会丢，提交清单却看不出变化。
    * 不绑定主分支的提交号，主分支照常前进、结果没变时，房主看过的确认仍然有效。
+   * 即使终点相同，进入工作区的路径发生变化也需要重新确认。
    * 也绑定「保留分支」：丢弃会连分支一起删，打开确认框以后又有人选了保留，就要重新看一遍。
    */
   private async discardScope(
     record: ManagedWorktree,
     tip: string,
     targets: MergeTarget[],
+    access: CheckoutAccess,
     checkout = pinCheckout(record.path, record.commonDir),
   ) {
     if (!checkout)
@@ -4440,6 +5167,8 @@ export class WorktreeManager {
           record.branch,
           registration.key,
           record.discardRevision ?? null,
+          access.routes,
+          access.aliases(record.path),
           record.keepBranch ?? null,
           tip,
           hashes,
@@ -4471,19 +5200,15 @@ export class WorktreeManager {
       /** 看过的残留文件清单的凭据；目录里有忽略文件时必须对得上 */
       leftovers?: string | undefined;
     },
-  ): Promise<{
-    removed: true;
-    branchDeleted: boolean;
-    branchError?: string;
-    discarded: string[];
-  }> {
+  ): Promise<RemovalResult & { discarded: string[] }> {
     this.assertWritable();
     const repository = await worktreeRepository(workspace);
+    const access = await this.checkoutAccess(repository);
     // 逐行核对可能要几秒，先在写锁外算好记住，别让选任务目录的任务排在后面等
     await mergeTargets(repository.repo, repository.target)
       .then(async (targets) => {
         const record = this.records(repository.repo).find((item) => item.path === input.path);
-        if (record) await this.discardScope(record, input.expectedCommit, targets);
+        if (record) await this.discardScope(record, input.expectedCommit, targets, access);
       })
       .catch(() => undefined);
     return this.serial(repository.repo, "discard", async () => {
@@ -4506,7 +5231,7 @@ export class WorktreeManager {
       return this.writing(record.id, async () => {
         if (input.expected && !isDeepStrictEqual(input.expected, record)) throw unsafe();
         const checkout = pinCheckout(record.path, record.commonDir);
-        const status = await this.status(record, repository.target);
+        const status = await this.status(record, repository.target, undefined, access);
         if (status.operation) throw operationInProgress(record.path, status.operation);
         if (!checkout || !status.discardable || status.headCommit !== input.expectedCommit)
           throw unsafe();
@@ -4523,7 +5248,7 @@ export class WorktreeManager {
           hashes: discarded,
           confirmation,
           history,
-        } = await this.discardScope(record, tip, targets, checkout);
+        } = await this.discardScope(record, tip, targets, access, checkout);
         history.check();
         if (input.confirmation !== confirmation) throw changed();
         const { operation, gitDir } = await this.identity(record);
@@ -4540,6 +5265,8 @@ export class WorktreeManager {
           throw reviewLegacy(record);
         const idle = () =>
           this.stillRegistered(record) &&
+          access.managedCurrent() &&
+          !access.protectsParent(gitDir) &&
           !this.dependencyJobs.has(record.id) &&
           this.options.activeInvocations(record).length === 0;
         if (changes.dirty || changes.untracked || !changes.matches(record.branch, tip) || !idle())
@@ -4547,16 +5274,13 @@ export class WorktreeManager {
         await refuseSubmodules(record, gitDir);
         const deleteBranch = async (unlocked?: MergeTarget[]) =>
           this.stillRegistered(record)
-            ? deleteVerifiedBranch(record, tip, unlocked, history.sameDepth)
-            : {
-                branchDeleted: false,
-                branchError: zhText(serverText("error.worktree.identity", { path: record.path })),
-              };
+            ? deleteVerifiedBranch(record, tip, access, gitDir, history.sameDepth, unlocked)
+            : branchWarning(serverText("error.worktree.identity", { path: record.path }));
         // 核对范围之后主分支还可能回退，那样会多丢没预览过的提交。锁住它再删，锁不住就什么都不删。
-        let { branchDeleted, branchError } = await withVerifiedTarget(
+        let result = await withVerifiedTarget(
           record,
           targets,
-          async (held): Promise<{ branchDeleted: boolean; branchError?: string }> => {
+          async (held): Promise<BranchResult> => {
             if (!(await this.settled(record, gitDir, changes, input.legacyCheckout)) || !idle())
               throw unsafe();
             if (!held() || !history.sameDepth()) throw changed();
@@ -4584,10 +5308,11 @@ export class WorktreeManager {
           throw error instanceof TargetUnavailable ? changed() : error;
         });
         // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过。
-        if (!branchDeleted) ({ branchDeleted, branchError } = await deleteBranch(targets));
-        branchError ??= branchDeleted
-          ? undefined
-          : zhText(serverText("error.worktree.branchRetained", { branch: record.branch }));
+        if (!result.branchDeleted) result = afterBranchRetry(result, await deleteBranch(targets));
+        if (!result.branchDeleted && !result.branchError && !result.branchErrorText)
+          result = branchWarning(
+            serverText("error.worktree.branchRetained", { branch: record.branch }),
+          );
         if (this.stillRegistered(record)) this.finishRemoval(record);
         this.options.audit?.(
           zhText(
@@ -4611,8 +5336,7 @@ export class WorktreeManager {
         );
         return {
           removed: true,
-          branchDeleted,
-          ...(branchError ? { branchError } : {}),
+          ...result,
           discarded,
         };
       });
@@ -4658,24 +5382,94 @@ export class WorktreeManager {
     };
   }
 
+  /** 房间工作区可能是软链、仓库子目录或另一个工作树。每次都从工作区找主仓库，核对实际目录。 */
+  private async manualContext(
+    room: ManualRoom,
+    expected: ManualWorktreeListRequest,
+    original?: ManualOrigin,
+  ) {
+    const { roomId, roomCreatedAt, workspace } = room;
+    if (expected.roomCreatedAt !== roomCreatedAt || expected.workspace !== workspace)
+      throw manualContextChanged();
+    try {
+      // 首次执行 Git 前就固定工作区版本和沿途目录。收尾只复核，不能用新版本覆盖原值。
+      const revision = original
+        ? original.revision
+        : this.options.database.manualWorkspaceRevision(roomId);
+      const checkout = original ? original.checkout : manualWorkspace(workspace);
+      const root = checkout.folders.at(-1)!.real;
+      const repository = await worktreeRepository(workspace);
+      if (checkout.common.real !== repository.commonDir) throw manualContextChanged();
+      const access = await this.checkoutAccess(repository, root);
+      const panel = await manualPanelCheckout(repository, checkout.folders[0]!.real, root, access);
+      const repositoryId = createHash("sha256")
+        .update(
+          JSON.stringify([roomId, roomCreatedAt, workspace, revision, checkout, panel.snapshot]),
+        )
+        .digest("hex");
+      const context = {
+        roomId,
+        roomCreatedAt,
+        workspace,
+        repo: panel.snapshot.main.real,
+        repositoryId,
+      };
+      const origin = { revision, checkout, context, panel };
+      if (
+        (expected.repositoryId !== undefined && expected.repositoryId !== repositoryId) ||
+        !this.sameManualRoom(origin) ||
+        (original && !original.panel.current())
+      )
+        throw manualContextChanged();
+      return { repository, context, origin };
+    } catch (error) {
+      if (error instanceof HiveError && error.code === "WORKTREE_GIT_LIMIT") throw error;
+      throw manualContextChanged();
+    }
+  }
+
+  async manualList(
+    room: ManualRoom,
+    expected: ManualWorktreeListRequest,
+  ): Promise<ManualWorktreeList> {
+    const { repository, context, origin } = await this.manualContext(room, expected);
+    if (expected.checkOnly) return { context };
+    try {
+      const worktrees = await this.manualRows(repository, expected.fresh, origin);
+      return { context, worktrees };
+    } finally {
+      // 迁移可能让扫描本身报错。即使没拿到清单，也要让旧面板知道仓库已变。
+      await this.manualContext(room, context, origin);
+    }
+  }
+
   /** 仓库里不是 Hive 建的工作树。只读，不登记、不接管；目录已经不在的不列 */
   async manual(workspace: string, options: { fresh?: boolean } = {}): Promise<ManualWorktree[]> {
-    const repository = await worktreeRepository(workspace);
-    const [items, targets, occupied, shallow] = await Promise.all([
+    return this.manualRows(await worktreeRepository(workspace), options.fresh);
+  }
+
+  private async manualRows(repository: Repository, fresh?: boolean, room?: ManualOrigin) {
+    const context = room?.context;
+    const access = room?.panel.access ?? (await this.checkoutAccess(repository));
+    const configured = this.configuredDirectories();
+    if (context) configured.push(context.repo);
+    const [items, targets, resolved, shallow] = await Promise.all([
       this.manualCheckouts(repository),
       mergeTargets(repository.repo, repository.target),
-      this.occupiedDirectories(),
+      Promise.all(configured.map(workspacePath)),
       this.history.snapshot(repository).listKey,
     ]);
+    const occupied = manualOccupancy(access, resolved);
     const statuses: ManualWorktree[] = [];
     let next = 0;
     const worker = async () => {
       while (next < items.length) {
         const index = next++;
         const item = items[index]!;
-        const status = await this.manualStatus(repository, item, targets, shallow, options.fresh);
-        const inUse = occupied.some((directory) => containsWorkspace(item.path, directory));
-        statuses[index] = inUse ? { ...status, blocked: "workspace", removable: false } : status;
+        const status = await this.manualStatus(repository, item, targets, shallow, fresh, context);
+        statuses[index] = occupied(item)
+          ? { ...status, blocked: "workspace", removable: false }
+          : status;
       }
     };
     await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, items.length) }, worker));
@@ -4683,6 +5477,7 @@ export class WorktreeManager {
     for (const key of this.manualCache.keys())
       if (!present.has(key) && containsWorkspace(path.dirname(repository.repo), key))
         this.manualCache.delete(key);
+    if (!room && !access.current()) throw manualContextChanged();
     return statuses;
   }
 
@@ -4692,8 +5487,9 @@ export class WorktreeManager {
     targets: MergeTarget[],
     shallow: string | undefined,
     fresh = false,
+    context?: ManualWorktreeContext,
   ): Promise<ManualWorktree> {
-    const fingerprint = JSON.stringify([item, targets, shallow]);
+    const fingerprint = JSON.stringify([context?.repositoryId, item, targets, shallow]);
     if (!fresh) {
       // 正在刷新的话，等新的，不拿之前的
       const pending = this.manualInflight.get(item.path);
@@ -4703,7 +5499,10 @@ export class WorktreeManager {
       if (cached?.fingerprint === fingerprint && Date.now() - cached.at < ttl) return cached.status;
     }
     // 点「刷新」要看现在的样子，早先开始的那次可能已经看过去了，所以另核对一次，后来的都等这一次
-    const running = { status: this.inspectManual(repository, item, targets), fingerprint };
+    const running = {
+      status: this.inspectManual(repository, item, targets, context?.repo),
+      fingerprint,
+    };
     this.manualInflight.set(item.path, running);
     try {
       const status = await running.status;
@@ -4715,36 +5514,57 @@ export class WorktreeManager {
     }
   }
 
+  /** 列表即使命中缓存，也要分辨 Git 已展开为同一路径的反向登记。 */
+  private async manualRegistration(directory: string, listed: string) {
+    let id: string | undefined;
+    try {
+      const dotGit = path.join(directory, ".git");
+      const { real: own } = readManualLink(dotGit, "gitdir: ");
+      id = await readFile(path.join(own, "superhive-id"), "utf8").catch(() => undefined);
+      const back = manualLink(path.join(own, "gitdir"), dotGit);
+      checkBackDirectory(own, back.target, directory, listed);
+      return { id, gitDir: own, backId: back.id };
+    } catch {
+      return { id, gitDir: undefined, backId: undefined };
+    }
+  }
+
   private async manualCheckouts(repository: Repository): Promise<ManualCheckout[]> {
     // 第一个永远是主工作区。登记的都是真实路径，手工建的可能带着软链，两种写法都比
     const [, ...linked] = await checkouts(repository.repo);
     const present = await Promise.all(
       linked.map(async (item) => {
-        const [real, gitDir] = await Promise.all([
-          realpath(item.path).catch(() => undefined),
-          linkedGitDir(item.path),
-        ]);
+        const real = await realpath(item.listed).catch(() => undefined);
         // 任务目录被 git worktree move 挪走后路径对不上，建目录时写的标记还在
-        const id = gitDir
-          ? await readFile(path.join(gitDir, "superhive-id"), "utf8").catch(() => undefined)
-          : undefined;
-        return { item: { ...item, gitDir }, real, id };
+        const registration = real ? await this.manualRegistration(real, item.listed) : undefined;
+        return {
+          item,
+          real,
+          id: registration?.id,
+          gitDir: registration?.gitDir,
+          backId: registration?.backId,
+        };
       }),
     );
     const records = this.records(repository.repo);
     const paths = new Set(records.map((record) => record.path));
     const branches = new Set(records.map((record) => foldName(record.branch)));
     const ids = new Set(this.allRecords().map((record) => record.id));
-    return present.flatMap(({ item, real, id }) =>
+    return present.flatMap(({ item, real, id, gitDir, backId }) =>
       real &&
       !paths.has(real) &&
+      !paths.has(item.listed) &&
       !paths.has(item.path) &&
       !(id && ids.has(id)) &&
       !(item.branch && branches.has(foldName(item.branch)))
         ? // 有 Hive 的标记却不在这里的登记里：可能是另一个 Hive 建的，占用情况这边看不到
-          [{ ...item, ...(id ? { otherHive: true as const } : {}) }]
+          [{ ...item, path: real, gitDir, backId, ...(id ? { otherHive: true as const } : {}) }]
         : [],
     );
+  }
+
+  private checkoutAccess(repository: Pick<Repository, "repo" | "commonDir">, root?: string) {
+    return readCheckoutAccess(repository, () => this.configuredDirectories(), root);
   }
 
   /** 各房间（含归档的）和本机 Agent 设置的工作目录，原样 */
@@ -4755,58 +5575,66 @@ export class WorktreeManager {
     ];
   }
 
-  /** 原样和解析过软链的都算 */
-  private async occupiedDirectories(configured = this.configuredDirectories()): Promise<string[]> {
-    const resolved = await Promise.all(configured.map((directory) => workspacePath(directory)));
-    return [...configured, ...resolved].filter((directory): directory is string =>
-      Boolean(directory),
-    );
-  }
-
-  /** 确实是这个仓库的一个 linked worktree。instance 认的是这一次建的目录，同路径重建过就不一样 */
+  /** 既要是 Git 当前认的工作树，也要和主工作区、私有 gitdir 的记录互相指回去。 */
   private async manualIdentity(
     repository: Repository,
-    { path: directory, gitDir: original }: ManualCheckout,
-  ): Promise<{ gitDir: string; instance: string; operation: GitOperation | undefined }> {
-    const mismatch = () =>
-      new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
-    const link = await lstat(path.join(directory, ".git"), { bigint: true }).catch(() => undefined);
-    if (!original || !link?.isFile()) throw mismatch();
-    const [common, own, top, extra] = gitLines(
-      await git(directory, [
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-        "--git-dir",
-        "--show-toplevel",
-      ]),
+    { path: directory, listed, gitDir: original, backId }: ManualCheckout,
+  ) {
+    try {
+      if (!backId || !(await lstat(path.join(directory, ".git"))).isFile())
+        throw new Error("Invalid gitfile");
+      const [common, own, top, format, extra] = gitLines(
+        await git(directory, [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-common-dir",
+          "--git-dir",
+          "--show-toplevel",
+          "--show-ref-format",
+        ]),
+      );
+      if (
+        !common ||
+        !own ||
+        !top ||
+        !format ||
+        extra !== undefined ||
+        (await realpath(common)) !== repository.commonDir
+      )
+        throw new Error("Unexpected worktree repository");
+      const gitDir = await realpath(own);
+      const instance = manualInstance(repository, directory, gitDir, listed);
+      if (
+        gitDir !== original ||
+        instance.back.id !== backId ||
+        (await realpath(top)) !== instance.root.real
+      )
+        throw new Error("Unexpected worktree root");
+      return { gitDir, instance, format, operation: (await gitOperation(gitDir))?.kind };
+    } catch (error) {
+      if (error instanceof HiveError && error.code === "WORKTREE_GIT_LIMIT") throw error;
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
+    }
+  }
+
+  private sameManualRoom(origin: ManualOrigin | undefined, removed?: string) {
+    if (!origin) return true;
+    const { roomId, roomCreatedAt, workspace } = origin.context;
+    const current = this.options.database.getRoom(roomId);
+    return (
+      current?.createdAt === roomCreatedAt &&
+      current.workspace === workspace &&
+      this.options.database.manualWorkspaceRevision(roomId) === origin.revision &&
+      isDeepStrictEqual(manualWorkspace(workspace), origin.checkout) &&
+      origin.panel.current(removed)
     );
-    if (!common || !own || !top || extra !== undefined) throw mismatch();
-    const gitDir = await realpath(own);
-    if (
-      (await realpath(common)) !== repository.commonDir ||
-      path.dirname(gitDir) !== path.join(repository.commonDir, "worktrees") ||
-      original !== gitDir ||
-      (await realpath(top)) !== (await realpath(directory))
-    )
-      throw mismatch();
-    const registration = await lstat(gitDir, { bigint: true });
-    if (!registration.isDirectory()) throw mismatch();
-    return {
-      gitDir,
-      instance: JSON.stringify([
-        `${link.dev}/${link.ino}/${link.birthtimeNs}`,
-        gitDir,
-        `${registration.dev}/${registration.ino}/${registration.birthtimeNs}`,
-      ]),
-      operation: (await gitOperation(gitDir))?.kind,
-    };
   }
 
   private async inspectManual(
     repository: Repository,
     item: ManualCheckout,
     targets: MergeTarget[],
+    manualMain?: string,
   ): Promise<ManualWorktree> {
     const base = {
       path: item.path,
@@ -4823,6 +5651,8 @@ export class WorktreeManager {
         undefined,
         false,
         false,
+        undefined,
+        manualMain,
       );
       const { status: merged } = await this.merged(
         { ...repository, path: item.path, branch: item.branch },
@@ -4864,9 +5694,17 @@ export class WorktreeManager {
   }
 
   /** 预览和删除前（removing）各算一遍：目录、分支、提交、会丢什么、分支留不留、残留文件，都绑进同一个凭据 */
-  private async manualScope(repository: Repository, directory: string, removing = false) {
+  private async manualScope(
+    repository: Repository,
+    directory: string,
+    access: CheckoutAccess,
+    room?: ManualOrigin,
+    removing = false,
+  ) {
     const checkout = pinCheckout(directory, repository.commonDir);
-    const item = (await this.manualCheckouts(repository)).find((entry) => entry.path === directory);
+    const [item, duplicate] = (await this.manualCheckouts(repository)).filter(
+      (entry) => entry.path === directory,
+    );
     if (!item?.head)
       throw new HiveError(
         "WORKTREE_UNREGISTERED",
@@ -4875,18 +5713,33 @@ export class WorktreeManager {
     if (!checkout)
       throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
     const head = item.head;
-    const { gitDir, instance, operation } = await this.manualIdentity(repository, item);
+    const { gitDir, instance, format, operation } = await this.manualIdentity(repository, item);
     const { registration } = checkout;
     if (gitDir !== registration.gitDir || !registration.current())
       throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
     if (operation) throw operationInProgress(directory, operation);
-    const occupied = await this.occupiedDirectories();
-    const changes = await this.changes(directory, undefined, removing, true, checkout);
+    const changes = await this.changes(
+      directory,
+      undefined,
+      removing ? "manual" : false,
+      true,
+      checkout,
+      room?.context.repo,
+    );
+    if (
+      duplicate ||
+      (room && !isDeepStrictEqual(room.panel.snapshot.identity, instance.repository)) ||
+      !changes.matches(item.branch ?? "(detached)", head)
+    )
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
+    const occupied = manualOccupancy(access, this.configuredDirectories().map(workspacePathNow));
     if (
       item.locked ||
       changes.dirty ||
       changes.untracked ||
-      occupied.some((entry) => containsWorkspace(directory, entry))
+      !access.current() ||
+      (room && containsWorkspace(instance.root.real, room.context.repo)) ||
+      occupied(item)
     )
       throw new HiveError(
         "WORKTREE_UNSAFE",
@@ -4918,6 +5771,24 @@ export class WorktreeManager {
     const holder =
       hashes.length && !deletesBranch ? await this.holder(repository.repo, head) : undefined;
     if (holder) hashes = [];
+    const locks = holder ? [...targets, holder] : targets;
+    const lockedRefs = new Set(locks.map(({ ref }) => ref));
+    // 主分支可能是符号引用。Git 会连它的实际分支一起锁住，不能在同一事务里重复锁 HEAD。
+    const aliases = await git(repository.repo, [
+      "for-each-ref",
+      "--format=%(symref)",
+      ...lockedRefs,
+    ]);
+    for (const name of aliases.split("\n")) if (name) lockedRefs.add(name);
+    const checkedOut = item.branch && `refs/heads/${item.branch}`;
+    const verifyHead = checkedOut && lockedRefs.has(checkedOut) ? undefined : head;
+    if (checkedOut) lockedRefs.add(checkedOut);
+    let storage: ManualRefStore;
+    try {
+      storage = manualRefStore(repository.commonDir, gitDir, format, [...lockedRefs]);
+    } catch {
+      throw new WorktreeIdentityError(serverText("error.worktree.identity", { path: directory }));
+    }
     // 已合入的、或者提交在别的分支上还有的，没什么会丢，不用列
     const review: DiscardReview =
       merge.merged || !hashes.length
@@ -4931,8 +5802,13 @@ export class WorktreeManager {
       .update(
         JSON.stringify([
           directory,
+          item.listed,
+          room?.context ?? null,
+          access.routes,
+          access.aliases(directory),
           instance,
           registration.key,
+          storage.identity,
           item.branch ?? null,
           item.otherHive ?? null,
           branchKept,
@@ -4951,12 +5827,16 @@ export class WorktreeManager {
       .digest("hex");
     return {
       item,
+      room,
+      access,
       head,
       instance,
       registration,
       history,
+      storage,
+      locks,
+      checkoutLock: { gitDir, verifyHead },
       targets,
-      holder,
       merge,
       branchKept,
       hashes,
@@ -4993,34 +5873,86 @@ export class WorktreeManager {
    */
   private async manualUnchanged(
     repository: Repository,
-    { item, instance }: Awaited<ReturnType<WorktreeManager["manualScope"]>>,
+    { item, instance, room, storage, access }: Awaited<ReturnType<WorktreeManager["manualScope"]>>,
   ): Promise<() => boolean> {
     const configured = this.configuredDirectories();
-    const [listed, identity, occupied] = await Promise.all([
+    const [listed, identity] = await Promise.all([
       this.manualCheckouts(repository),
-      this.manualIdentity(repository, item),
-      this.occupiedDirectories(configured),
+      this.manualIdentity(repository, item).catch(() => undefined),
     ]);
     const same =
       isDeepStrictEqual(
-        listed.find((entry) => entry.path === item.path),
-        item,
+        listed.filter((entry) => entry.path === item.path),
+        [item],
       ) &&
-      identity.instance === instance &&
-      !identity.operation &&
-      !occupied.some((entry) => containsWorkspace(item.path, entry));
-    return () => same && isDeepStrictEqual(this.configuredDirectories(), configured);
+      identity !== undefined &&
+      identity.format === storage.format &&
+      isDeepStrictEqual(identity.instance, instance) &&
+      !identity.operation;
+    return () => {
+      try {
+        storage.checkCheckout();
+        const occupied = manualOccupancy(access, configured.map(workspacePathNow));
+        return (
+          same &&
+          isDeepStrictEqual(this.configuredDirectories(), configured) &&
+          !occupied(item) &&
+          (room ? this.sameManualRoom(room) : access.current()) &&
+          storage.locked() &&
+          isDeepStrictEqual(
+            manualInstance(repository, item.path, instance.own.real, item.listed),
+            instance,
+          )
+        );
+      } catch {
+        return false;
+      }
+    };
   }
 
-  async manualPreview(workspace: string, directory: string): Promise<ManualWorktreePreview> {
-    const repository = await worktreeRepository(workspace);
-    const scope = await this.manualScope(repository, directory);
+  manualRoomPreview(
+    room: ManualRoom,
+    directory: string,
+    expected: ManualWorktreeContext,
+  ): Promise<ManualWorktreePreview> {
+    return this.previewFromRoom(room, directory, expected);
+  }
+
+  async manualPreview(source: string | ManualRoom, directory: string) {
+    return typeof source === "string"
+      ? this.reviewManual(await worktreeRepository(source), directory)
+      : this.previewFromRoom(source, directory);
+  }
+
+  private async previewFromRoom(
+    room: ManualRoom,
+    directory: string,
+    expected?: ManualWorktreeContext,
+  ): Promise<ManualWorktreePreview> {
+    const { repository, context, origin } = await this.manualContext(room, expected ?? room);
+    if (expected && (expected.roomId !== room.roomId || expected.repo !== context.repo))
+      throw manualContextChanged();
+    try {
+      const preview = await this.reviewManual(repository, directory, origin);
+      return { context, ...preview };
+    } finally {
+      await this.manualContext(room, context, origin);
+    }
+  }
+
+  private async reviewManual(
+    repository: Repository,
+    directory: string,
+    room?: ManualOrigin,
+  ): Promise<Omit<ManualWorktreePreview, "context">> {
+    const access = room?.panel.access ?? (await this.checkoutAccess(repository));
+    const scope = await this.manualScope(repository, directory, access, room);
     const details =
       scope.review.remaining.length || scope.review.unmatched || scope.review.unproven
         ? await this.describeReview(repository.repo, scope.hashes, scope.review)
         : { commits: [] };
     scope.history.check();
-    return {
+    const preview = {
       path: directory,
       ...(scope.item.branch ? { branch: scope.item.branch } : {}),
       headCommit: scope.head,
@@ -5032,80 +5964,151 @@ export class WorktreeManager {
       ...(scope.item.otherHive ? { otherHive: true as const } : {}),
       ...(scope.leftovers ? { leftovers: scope.leftovers } : {}),
     };
+    if (!room && !access.current()) throw manualContextChanged();
+    return preview;
   }
 
-  /** 房主看过清单、确认后删掉一个不是 Hive 建的工作树，分支一起删。不加 --force：有没提交的改动 git 会拒绝 */
+  /** 房主确认后删除手工工作树，另行核实分支结果。不加 --force：有没提交的改动 git 会拒绝 */
   async removeManual(
-    workspace: string,
+    source: string | ManualRoom,
     input: { path: string; confirmation: string; roomId: string; by: string },
   ): Promise<RemovalResult & { branch?: string }> {
     this.assertWritable();
-    const repository = await worktreeRepository(workspace);
     const changed = () =>
       new HiveError(
         "WORKTREE_UNSAFE",
         serverText("error.worktree.manualChanged", { path: input.path }),
       );
+    if (typeof source !== "string" && input.roomId !== source.roomId) throw changed();
+    const { repository, origin: room } = await (
+      typeof source === "string"
+        ? worktreeRepository(source).then((repository) => ({ repository, origin: undefined }))
+        : this.manualContext(source, source)
+    ).catch((error: unknown) => {
+      throw error instanceof HiveError &&
+        (error.code === "WORKTREE_REPOSITORY_INVALID" || error.code === "WORKTREE_CONTEXT_CHANGED")
+        ? changed()
+        : error;
+    });
+    const access = room?.panel.access ?? (await this.checkoutAccess(repository));
+    const recheck = (removing = false) =>
+      this.manualScope(repository, input.path, access, room, removing).catch((error: unknown) => {
+        throw error instanceof WorktreeIdentityError ? changed() : error;
+      });
     // 逐行核对可能要几秒，先在写锁外算好记住
-    await this.manualScope(repository, input.path);
+    if ((await recheck()).confirmation !== input.confirmation) throw changed();
     return this.serial(repository.repo, "remove manual", async () => {
-      const scope = await this.manualScope(repository, input.path, true);
+      const scope = await recheck(true);
       scope.history.check();
       if (scope.confirmation !== input.confirmation) throw changed();
-      const { targets, holder } = scope;
-      const locks = holder ? [...targets, holder] : targets;
+      const { targets, locks, storage, checkoutLock } = scope;
       const record = { repo: repository.repo, path: input.path, target: repository.target };
-      const removed = await withVerifiedTarget(record, locks, async (held) => {
-        // 主分支锁住了，合入情况不会再变；目录、提交、文件和占用可能在核对期间变过，最后再看一眼
-        const [unchanged, settled] = await Promise.all([
-          this.manualUnchanged(repository, scope),
-          scope.changes.settled(),
-        ]);
-        if (!settled || !unchanged() || !held() || !scope.history.sameDepth()) throw changed();
-        const { changes, reviewed } = scope;
-        await this.removeCheckout(
-          { repo: repository.repo, registration: scope.registration },
-          input.path,
-          changes,
-          reviewed,
-          async () => {
-            const still = await this.manualUnchanged(repository, scope);
-            return () => {
-              if (!still() || !held() || !scope.history.sameDepth())
-                throw removalInterrupted(input.path);
-            };
-          },
-          undefined,
-          scope.history.sameDepth,
+      // 锁仍在旧仓库里，不能证明按路径重新打开的还是它，引用目录也可能已指向别处。
+      const verifyRepository = (commonDir?: string, deleted = false) => {
+        try {
+          storage.verify(deleted);
+          if (
+            (deleted || this.sameManualRoom(room, checkoutLock.gitDir)) &&
+            (commonDir === undefined ||
+              userFs.realpathSync.native(commonDir) === repository.commonDir) &&
+            isDeepStrictEqual(manualRepository(repository), scope.instance.repository)
+          )
+            return;
+        } catch {
+          // 认不出也要保留分支。
+        }
+        throw new WorktreeIdentityError(
+          serverText("error.worktree.identity", { path: input.path }),
         );
-        this.manualCache.delete(input.path);
-        this.manualInflight.delete(input.path);
-        const branch = scope.branchKept ? undefined : scope.item.branch;
-        return {
-          branch,
-          result:
-            branch && held()
-              ? await deleteVerifiedBranch(
-                  { ...record, branch },
-                  scope.head,
-                  [],
-                  scope.history.sameDepth,
-                )
-              : { branchDeleted: false },
-        };
-      }).catch((error: unknown) => {
+      };
+      try {
+        storage.checkCheckout();
+        if (
+          !this.sameManualRoom(room) ||
+          !isDeepStrictEqual(
+            manualInstance(repository, input.path, checkoutLock.gitDir, scope.item.listed),
+            scope.instance,
+          )
+        )
+          throw changed();
+      } catch {
+        throw changed();
+      }
+      await withVerifiedTarget(
+        record,
+        locks,
+        async (held) => {
+          // 主分支锁住了，合入情况不会再变；目录、提交、文件和占用可能在核对期间变过，最后再看一眼
+          const [unchanged, settled] = await Promise.all([
+            this.manualUnchanged(repository, scope),
+            scope.changes.settled(),
+          ]);
+          if (!settled || !unchanged() || !held() || !scope.history.sameDepth()) throw changed();
+          const { changes, reviewed } = scope;
+          await this.removeCheckout(
+            { repo: repository.repo, registration: scope.registration },
+            input.path,
+            changes,
+            reviewed,
+            async () => {
+              const still = await this.manualUnchanged(repository, scope);
+              return () => {
+                if (!still() || !held() || !scope.history.sameDepth())
+                  throw removalInterrupted(input.path);
+              };
+            },
+            undefined,
+            scope.history.sameDepth,
+          );
+          this.manualCache.delete(input.path);
+          this.manualInflight.delete(input.path);
+        },
+        undefined,
+        checkoutLock,
+        storage,
+      ).catch((error: unknown) => {
         throw error instanceof TargetUnavailable ? changed() : error;
       });
-      const { branch } = removed;
-      let result: { branchDeleted: boolean; branchError?: string } = removed.result;
-      // reftable 持锁时不能删任何分支。放开后再删一次，同一个事务里核对主分支没动过
-      if (branch && !result.branchDeleted)
-        result = await deleteVerifiedBranch(
-          { ...record, branch },
-          scope.head,
-          targets,
-          scope.history.sameDepth,
-        );
+      // 工作树 HEAD 和它指向的分支一直锁到目录移除。放开后只用一次新事务，同时核对主分支和待删分支。
+      const branch = scope.branchKept ? undefined : scope.item.branch;
+      const result: BranchResult = branch
+        ? await deleteVerifiedBranch(
+            { ...record, branch },
+            scope.head,
+            access,
+            checkoutLock.gitDir,
+            scope.history.sameDepth,
+            targets,
+            verifyRepository,
+            storage,
+          )
+        : { branchDeleted: false };
+      // 清配置等收尾工作也要等 Git。返回前只读核实当前分支状态，不再尝试删除同名分支。
+      if (branch && result.branchDeleted) {
+        let state = await removalBranchState(repository.repo, branch, null, worktreeGit);
+        try {
+          if (!isDeepStrictEqual(manualRepository(repository), scope.instance.repository))
+            state = "unknown";
+        } catch {
+          state = "unknown";
+        }
+        if (state !== "absent") {
+          result.branchDeleted = false;
+          // 收尾只能补充缺失的提示，不能盖掉恢复分支或核对仓库时的具体错误。
+          if (!result.branchError && !result.branchErrorText) {
+            result.branchErrorText = serverText(
+              state === "retained"
+                ? "error.worktree.branchRetained"
+                : "error.worktree.branchStateUnknown",
+              { branch },
+            );
+            result.branchError =
+              state === "retained"
+                ? zhText(result.branchErrorText)
+                : `${branch} ${zhText(serverText("invocation.outcomeUnknown"))}`;
+          }
+        }
+      }
       this.options.audit?.(
         zhText(
           serverText("worktree.manualRemoved", {
@@ -5117,6 +6120,10 @@ export class WorktreeManager {
         ),
         {
           roomId: input.roomId,
+          ...(room ? { roomCreatedAt: room.context.roomCreatedAt } : {}),
+          repo: repository.repo,
+          commonDir: repository.commonDir,
+          repositoryId: scope.instance.repository.common.id,
           by: input.by,
           branch: branch ?? "",
           headCommit: scope.head,

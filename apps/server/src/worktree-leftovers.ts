@@ -1,4 +1,4 @@
-import type { BigIntStats, Stats } from "node:fs";
+import type { BigIntStats, Dirent, Stats } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -538,6 +538,7 @@ export async function nestedRepositories(
   checkout: string,
   ignored: string[],
   versions?: RemainingVersions,
+  contents?: Map<string, Dirent[]>,
 ): Promise<string[]> {
   const bare = (entry: string) => entry.replace(/\/$/, "");
   const skipped = new Set(ignored.filter((entry) => entry.endsWith("/")).map(bare));
@@ -567,6 +568,7 @@ export async function nestedRepositories(
       }),
     );
     for (const { relative, children } of batch) {
+      contents?.set(relative, children);
       const names = children.map((child) => child.name);
       // 根目录的 .git 是任务目录自己的。整个提交在外层里的裸仓库（测试用的样例）丢不了，有忽略文件的才算
       if (

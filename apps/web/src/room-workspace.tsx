@@ -393,22 +393,32 @@ export function useRoomWorkspace({
     [workspaceRequest],
   );
   // 「任务目录」面板：从「⎇ 分支」下拉底部打开，和「代码」「产物」一样是大面板，同时只开一个
-  const [worktreesOpen, setWorktreesOpen] = useState(false);
+  // 工作区切换后立即卸载原面板，不能让它以新房间或新工作区的名义再读一次清单。
+  const worktreeKey = JSON.stringify([currentRoomId, currentRoom?.createdAt, currentRoomWorkspace]);
+  const [worktreesFor, setWorktreesFor] = useState<string>();
+  const worktreesOpen = worktreesFor === worktreeKey;
+  const setWorktreesOpen = useCallback(
+    (open: boolean) => setWorktreesFor(open ? worktreeKey : undefined),
+    [worktreeKey],
+  );
   const worktreesTriggerRef = useRef<HTMLButtonElement | null>(null);
   const canManageWorktrees = !remote && isOwner && local.enabled && Boolean(currentRoomWorkspace);
-  const openWorktrees = useCallback((trigger: HTMLButtonElement) => {
-    worktreesTriggerRef.current = trigger;
-    setArtifactsOpen(false);
-    setWorkspaceOpen(false);
-    setWorktreesOpen(true);
-  }, []);
+  const openWorktrees = useCallback(
+    (trigger: HTMLButtonElement) => {
+      worktreesTriggerRef.current = trigger;
+      setArtifactsOpen(false);
+      setWorkspaceOpen(false);
+      setWorktreesOpen(true);
+    },
+    [setWorktreesOpen],
+  );
   useEffect(() => {
     if (workspaceOpen || artifactsOpen) setWorktreesOpen(false);
-  }, [workspaceOpen, artifactsOpen]);
+  }, [workspaceOpen, artifactsOpen, setWorktreesOpen]);
   // 换房间、或这个房间不再满足条件（不是本机房主、仓库被去掉）时收起
   useEffect(() => {
     setWorktreesOpen(false);
-  }, [currentRoomId, canManageWorktrees]);
+  }, [setWorktreesOpen, canManageWorktrees]);
   const openWorkspaceSource = useCallback((source: string) => {
     setArtifactsOpen(false);
     setWorkspaceFocus({ source, nonce: Date.now() });
@@ -1834,9 +1844,9 @@ export function RoomWorkspace({
 
       {worktreesOpen && canManageWorktrees && currentRoom && (
         <WorktreePanel
-          key={JSON.stringify([currentRoomId, currentRoom.createdAt])}
           roomId={currentRoomId}
           roomCreatedAt={currentRoom.createdAt}
+          roomWorkspace={currentRoomWorkspace}
           roomName={currentRoomName}
           api={local}
           onClose={() => {

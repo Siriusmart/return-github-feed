@@ -56,6 +56,7 @@ describe("removalBranchState", () => {
       await commit();
       await git("branch", "-f", "task", "HEAD");
       expect(await state(head)).toBe("unknown");
+      expect(await removalBranchState(repo, "task", null, worktreeGit)).toBe("retained");
       await git("branch", "-d", "task");
       expect(await state(head)).toBe("absent");
       await git("symbolic-ref", ref, "refs/heads/missing");

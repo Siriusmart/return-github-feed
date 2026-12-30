@@ -91,12 +91,14 @@ function remoteNote(remote: NonNullable<Remote>): string {
 export function WorktreePanel({
   roomId,
   roomCreatedAt,
+  roomWorkspace,
   roomName,
   api,
   onClose,
 }: {
   roomId: string;
   roomCreatedAt?: string;
+  roomWorkspace?: string;
   roomName?: string;
   api: WorktreeApi;
   onClose: () => void;
@@ -591,12 +593,17 @@ export function WorktreePanel({
             </div>
           </div>
         )}
-        <ManualWorktrees
-          roomId={roomId}
-          api={api}
-          version={manualVersion}
-          disabled={actionsDisabled}
-        />
+        {roomCreatedAt && roomWorkspace && (
+          <ManualWorktrees
+            key={JSON.stringify([roomId, roomCreatedAt, roomWorkspace])}
+            roomId={roomId}
+            roomCreatedAt={roomCreatedAt}
+            workspace={roomWorkspace}
+            api={api}
+            version={manualVersion}
+            disabled={actionsDisabled}
+          />
+        )}
         {error && (
           <p role="alert" className="room-dialog-error">
             {error}

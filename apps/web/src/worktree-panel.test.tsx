@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { manualWorktreeSchema, serverText, worktreeStatusSchema } from "@superhive/protocol";
 import type {
   ManualWorktree,
+  ManualWorktreeList,
   ManualWorktreePreview,
   WorktreeDiscardPreview,
   WorktreeLeftovers,
@@ -67,7 +68,18 @@ const manual = (name: string, extra: Partial<ManualWorktree> = {}): ManualWorktr
   removable: true,
   ...extra,
 });
+const roomCreatedAt = "2026-02-01T00:00:00.000Z";
+const manualRoom = { roomCreatedAt, roomWorkspace: "/repo" };
+const context = {
+  roomId: "general",
+  roomCreatedAt,
+  workspace: "/repo",
+  repo: "/repo",
+  repositoryId: "a".repeat(64),
+};
+const inventory = (worktrees: ManualWorktree[]): ManualWorktreeList => ({ context, worktrees });
 const manualPreview = (path: string): ManualWorktreePreview => ({
+  context,
   path,
   branch: `fix/${path.split("/").at(-1)}`,
   headCommit: "a".repeat(40),
@@ -119,7 +131,7 @@ const api = (canManage = true) => {
       discarded: Array.from({ length: 22 }, () => "e".repeat(40)),
     })),
     worktreeLeftovers: vi.fn(async () => ({ headCommit: "b".repeat(40), leftovers: leftovers() })),
-    manualWorktrees: vi.fn(async (): Promise<ManualWorktree[]> => []),
+    manualWorktrees: vi.fn(async () => inventory([])),
     manualWorktreePreview: vi.fn(async (_roomId: string, path: string) => manualPreview(path)),
     removeManualWorktree: vi.fn(async () => ({ branchDeleted: true })),
   };
@@ -567,17 +579,21 @@ describe("WorktreePanel", () => {
     it("lists them separately and stays out of the way when there are none", async () => {
       const client = api();
       const { unmount } = render(
-        <WorktreePanel roomId="general" api={client} onClose={() => undefined} />,
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
       );
       await screen.findByText("feat/clean");
       await waitFor(() => expect(screen.queryByText(/不是 Hive 建的目录/)).toBeNull());
       unmount();
-      client.manualWorktrees.mockResolvedValue([
-        manual("merged"),
-        manual("busy", { removable: false, blocked: "workspace" }),
-        manual("loose", { removable: false, dirty: true, merged: false, branch: undefined }),
-      ]);
-      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      client.manualWorktrees.mockResolvedValue(
+        inventory([
+          manual("merged"),
+          manual("busy", { removable: false, blocked: "workspace" }),
+          manual("loose", { removable: false, dirty: true, merged: false, branch: undefined }),
+        ]),
+      );
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+      );
       await screen.findByText("不是 Hive 建的目录（3）");
       expect(screen.getByText("是房间或 Agent 的工作目录")).toBeTruthy();
       expect(screen.getByText("不在分支上（aaaaaaa）")).toBeTruthy();
@@ -585,7 +601,12 @@ describe("WorktreePanel", () => {
       expect(screen.getByLabelText("选择目录 /repo-wt/busy")).toHaveProperty("disabled", true);
       fireEvent.click(screen.getByRole("button", { name: "刷新" }));
       await waitFor(() =>
-        expect(client.manualWorktrees).toHaveBeenLastCalledWith("general", { fresh: true }),
+        expect(client.manualWorktrees).toHaveBeenLastCalledWith("general", {
+          roomCreatedAt,
+          workspace: "/repo",
+          repositoryId: context.repositoryId,
+          fresh: true,
+        }),
       );
     });
 
@@ -600,10 +621,12 @@ describe("WorktreePanel", () => {
               finish = () =>
                 outcome === "fails"
                   ? reject(new Error("读不出来"))
-                  : resolve(outcome === "finds some" ? [manual("one")] : []);
+                  : resolve(inventory(outcome === "finds some" ? [manual("one")] : []));
             }),
         );
-        render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+        render(
+          <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+        );
         await screen.findByText("feat/clean");
         const looking = "正在看有没有不是 Hive 建的目录…";
         expect(screen.getByText(looking).getAttribute("role")).toBe("status");
@@ -625,14 +648,16 @@ describe("WorktreePanel", () => {
     it("previews every selected one, then removes exactly what was shown", async () => {
       const client = api();
       let rows = [manual("one"), manual("two"), manual("unmerged", { merged: false })];
-      client.manualWorktrees.mockImplementation(async () => rows);
+      client.manualWorktrees.mockImplementation(async () => inventory(rows));
       client.removeManualWorktree
         .mockImplementationOnce(async () => {
           rows = rows.slice(1);
           return { branchDeleted: true };
         })
         .mockRejectedValueOnce(new Error("没有删除：有变化"));
-      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+      );
       // 只挑已合入的，没合入的要单独看
       fireEvent.click(await screen.findByText("选择已合入的（2）"));
       fireEvent.click(screen.getByText("查看并删除选中（2）"));
@@ -652,8 +677,10 @@ describe("WorktreePanel", () => {
     it("drops a selected one that is no longer merged when the list is refreshed", async () => {
       const client = api();
       let rows = [manual("one"), manual("two")];
-      client.manualWorktrees.mockImplementation(async () => rows);
-      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      client.manualWorktrees.mockImplementation(async () => inventory(rows));
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+      );
       fireEvent.click(await screen.findByText("选择已合入的（2）"));
       rows = [manual("one"), manual("two", { merged: false, headCommit: "b".repeat(40) })];
       fireEvent.click(screen.getByRole("button", { name: "刷新" }));
@@ -671,13 +698,15 @@ describe("WorktreePanel", () => {
     ])("leaves out a selected one whose preview %s", async (_, change) => {
       const client = api();
       let rows = [manual("one"), manual("two")];
-      client.manualWorktrees.mockImplementation(async () => rows);
+      client.manualWorktrees.mockImplementation(async () => inventory(rows));
       client.manualWorktreePreview.mockImplementation(async (_roomId, path) => {
         // 列表还是旧的，取预览时才发现变了
         rows = [manual("one"), manual("two", change)];
         return { ...manualPreview(path), ...(path.endsWith("two") ? change : {}) };
       });
-      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+      );
       fireEvent.click(await screen.findByText("选择已合入的（2）"));
       fireEvent.click(screen.getByText("查看并删除选中（2）"));
       await screen.findByText("确认删除这 1 个目录？");
@@ -691,15 +720,16 @@ describe("WorktreePanel", () => {
 
     it("points out one that another Hive may be using and keeps it out of batches", async () => {
       const client = api();
-      client.manualWorktrees.mockResolvedValue([
-        manual("mine"),
-        manual("theirs", { otherHive: true }),
-      ]);
+      client.manualWorktrees.mockResolvedValue(
+        inventory([manual("mine"), manual("theirs", { otherHive: true })]),
+      );
       client.manualWorktreePreview.mockImplementation(async (_roomId, path) => ({
         ...manualPreview(path),
         otherHive: true,
       }));
-      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+      );
       await screen.findByText("可能是别的 Hive 建的");
       expect(screen.getByLabelText("选择目录 /repo-wt/theirs")).toHaveProperty("disabled", true);
       expect(screen.getByText("选择已合入的（1）")).toBeTruthy();
@@ -711,12 +741,14 @@ describe("WorktreePanel", () => {
 
     it("asks about local settings separately for each one", async () => {
       const client = api();
-      client.manualWorktrees.mockResolvedValue([manual("one"), manual("two")]);
+      client.manualWorktrees.mockResolvedValue(inventory([manual("one"), manual("two")]));
       client.manualWorktreePreview.mockImplementation(async (_roomId, path) => ({
         ...manualPreview(path),
         leftovers: leftovers({ sensitive: [".env"] }),
       }));
-      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
+      );
       fireEvent.click(await screen.findByText("选择已合入的（2）"));
       fireEvent.click(screen.getByText("查看并删除选中（2）"));
       const confirm = await screen.findByRole("button", { name: "确认删除" });
@@ -730,7 +762,7 @@ describe("WorktreePanel", () => {
 
     it("lists the commits an unmerged one would lose, and leaves devices without control read-only", async () => {
       const client = api();
-      client.manualWorktrees.mockResolvedValue([manual("unmerged", { merged: false })]);
+      client.manualWorktrees.mockResolvedValue(inventory([manual("unmerged", { merged: false })]));
       client.manualWorktreePreview.mockImplementation(async (_roomId, path) => ({
         ...manualPreview(path),
         merged: false,
@@ -738,7 +770,7 @@ describe("WorktreePanel", () => {
         commits: [{ hash: "e".repeat(40), subject: "only here" }],
       }));
       const { unmount } = render(
-        <WorktreePanel roomId="general" api={client} onClose={() => undefined} />,
+        <WorktreePanel {...manualRoom} roomId="general" api={client} onClose={() => undefined} />,
       );
       fireEvent.click(await screen.findByRole("button", { name: /^查看并删除 / }));
       await screen.findByText("only here");
@@ -748,8 +780,10 @@ describe("WorktreePanel", () => {
       expect(client.removeManualWorktree).not.toHaveBeenCalled();
       unmount();
       const device = api(false);
-      device.manualWorktrees.mockResolvedValue([manual("unmerged")]);
-      render(<WorktreePanel roomId="general" api={device} onClose={() => undefined} />);
+      device.manualWorktrees.mockResolvedValue(inventory([manual("unmerged")]));
+      render(
+        <WorktreePanel {...manualRoom} roomId="general" api={device} onClose={() => undefined} />,
+      );
       await screen.findByText("fix/unmerged");
       expect(screen.queryByRole("button", { name: /^查看并删除 / })).toBeNull();
     });

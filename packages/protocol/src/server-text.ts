@@ -304,6 +304,10 @@ export const serverTexts = {
     zh: "找不到这个工作树，可能已经删掉了，或者已经由 Hive 登记。请刷新列表。{path}",
     en: "This worktree wasn't found. It may have been removed, or Hive may have registered it. Refresh the list. {path}",
   },
+  "error.worktree.manualContextChanged": {
+    zh: "无法核对原房间、工作区或仓库，已停用手工目录操作。请刷新整个页面，核对工作区后从顶栏分支菜单重新打开「管理任务目录」。如果当前工作区是关联工作树，且 Git 未明确指定主目录，请在使用仓库主目录的房间里打开。",
+    en: "The original room, workspace or repository could not be verified. Manual worktree actions are disabled. Reload the page, check the workspace and reopen Manage task directories from the branch menu in the header. If this is a linked worktree and Git has no explicit main checkout path, open the panel in a room that uses the main checkout.",
+  },
   "error.worktree.onProtectedBranch": {
     zh: "这个目录停在主分支 {branch}（或主分支的别名）上，不会清理。要清理，先在目录里切回任务分支。",
     en: "This directory is on the main branch {branch} or an alias of it, so it won't be cleaned up. Switch it back to a task branch first.",
@@ -317,12 +321,20 @@ export const serverTexts = {
     en: "The checkout was removed. {branch} is the main branch or has an alias pointing at it, so it was kept.",
   },
   "error.worktree.manualUnsafe": {
-    zh: "没有删除：里面有没提交的改动或文件、被 git 锁住，或者是某个房间、Agent 的工作目录。{path}",
-    en: "Not removed: it has uncommitted changes or files, is locked by git, or is the working directory of a room or an agent. {path}",
+    zh: "{path} 未删除。这个目录里有没提交的改动或文件、被 Git 锁住，或者正用作房间或 Agent 的工作目录。",
+    en: "{path} was not removed. It has uncommitted changes or files, is locked by Git, or is the working directory of a room or an agent.",
   },
   "error.worktree.manualChanged": {
-    zh: "没有删除：你看过清单之后，这个目录、分支或主分支有变化。请刷新后重新核对再确认。{path}",
-    en: "Nothing was removed: the directory, its branch or the main branch changed after you reviewed it. Refresh, review it again and confirm. {path}",
+    zh: "{path} 未删除。你看过清单之后，这个目录、它的分支或主分支有变化。请刷新后重新核对再确认。",
+    en: "{path} was not removed. This directory, its branch or the main branch changed after you reviewed it. Refresh the list and review this directory again before confirming.",
+  },
+  "error.worktree.branchDeleteFailed": {
+    zh: "目录已清理，Hive 未能删除分支 {branch}。{reason}",
+    en: "The directory was removed, but Hive couldn't delete branch {branch}. {reason}",
+  },
+  "error.worktree.branchStateUnknown": {
+    zh: "目录已清理，但无法确认分支 {branch} 是否已删除。请核对分支状态。",
+    en: "The directory was removed. Hive couldn't confirm whether branch {branch} was deleted. Check its status.",
   },
   "worktree.manualRemoved": {
     zh: "{by} 删除了不是 Hive 建的工作树 {path}（分支 {branch}，最后提交 {commit}）",
