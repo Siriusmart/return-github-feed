@@ -108,20 +108,39 @@ function isRepository(names: string[]): boolean {
 /** SQLite、DuckDB 放在数据库旁边的几个文件 */
 const DATABASE_COMPANIONS = ["-wal", "-shm", "-journal", ".wal"];
 
-/** 这个文件属于哪个数据库；不是旁边那几个文件时就是它自己 */
-function databaseName(name: string): string {
+/** 去掉一层后缀：它要是数据库旁边的文件，数据库就叫这个名字 */
+function companionOf(name: string): string | undefined {
   const suffix = DATABASE_COMPANIONS.find((item) => name.endsWith(item));
-  return suffix ? name.slice(0, -suffix.length) : name;
+  const base = suffix && name.slice(0, -suffix.length);
+  return base && !base.endsWith("/") ? base : undefined;
 }
 
-/** 同一个数据库的几个文件，不管现在有没有 */
+/**
+ * 这个文件可能属于哪个数据库；不是旁边那几个文件时就是它自己。数据库自己也可以叫 Cache.wal，旁边就有 Cache.wal-wal，
+ * 光看名字分不出谁是谁的，所以后缀一层层都去掉，归到一起
+ */
+function databaseName(name: string): string {
+  let base = name;
+  for (let next = companionOf(base); next !== undefined; next = companionOf(base)) base = next;
+  return base;
+}
+
+/** 名字是 base 的数据库，它的几个文件，不管现在有没有 */
 const databaseFiles = (base: string) => [
   base,
   ...DATABASE_COMPANIONS.map((suffix) => base + suffix),
 ];
 
+/** 和这个文件可能是同一个数据库的，不管现在有没有 */
+function relatedFiles(name: string): Set<string> {
+  const related = new Set(databaseFiles(name));
+  for (let base = companionOf(name); base !== undefined; base = companionOf(base))
+    for (const file of databaseFiles(base)) related.add(file);
+  return related;
+}
+
 /** 数据库和它旁边的文件算一份，只留下其中一个等于毁了它。旁边有这些文件的，不管叫什么都当成数据库 */
-function byDatabase(names: string[]): Map<string, string[]> {
+function byDatabase(names: Iterable<string>): Map<string, string[]> {
   const groups = new Map<string, string[]>();
   for (const name of names) {
     const base = databaseName(name);
@@ -299,7 +318,8 @@ export type Main = () => Promise<string>;
 
 /**
  * 主工作区同一个位置有一模一样的一份：依赖包自带的文件，删了也还有。那一份得实实在在放在主工作区里：
- * 中间隔着软链的，可能指回来就是要删的这一份
+ * 中间隔着软链的，可能指回来就是要删的这一份。哪边旁边有数据库的日志都不行：新内容先写在日志里，主文件一样，
+ * 里面的数据也可能不一样
  */
 async function keptInMain(checkout: string, main: Main, relative: string): Promise<boolean> {
   try {
@@ -314,11 +334,26 @@ async function keptInMain(checkout: string, main: Main, relative: string): Promi
     )
       return false;
     const files = [path.join(checkout, relative), copy];
-    const [own, other] = await Promise.all(files.map((file) => userFsPromises.lstat(file)));
+    const look = () =>
+      Promise.all(files.map((file) => userFsPromises.lstat(file, { bigint: true })));
+    const [own, other] = await look();
     if (!own!.isFile() || !other!.isFile() || own!.size !== other!.size) return false;
     if (own!.size > SAME_FILE_LIMIT) return false;
     const [left, right] = await Promise.all(files.map((file) => userFsPromises.readFile(file)));
-    return left!.equals(right!);
+    if (!left!.equals(right!)) return false;
+    // 比完内容再看：比的时候可能正好有人打开了它。也可能正好关掉，日志写回了主文件，所以最后再看一眼内容变没变
+    const beside = files.flatMap((file) => [...relatedFiles(file)].filter((it) => it !== file));
+    const found = await Promise.all(
+      beside.map((file) =>
+        userFsPromises.lstat(file).then(
+          () => true,
+          (error: NodeJS.ErrnoException) => !gone(error),
+        ),
+      ),
+    );
+    if (found.includes(true)) return false;
+    const now = await look();
+    return stampOf(now[0]!) === stampOf(own!) && stampOf(now[1]!) === stampOf(other!);
   } catch {
     return false;
   }
@@ -589,8 +624,8 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
   if (unsure.length) return { ok: false, reason: "changing", path: unsure.sort()[0]! };
   for (const file of databases) local.add(file);
   // 数据库和它旁边的文件是一份，有一个要确认就都列出来
-  for (const base of new Set(Array.from(local, databaseName)))
-    for (const file of databaseFiles(base)) if (reviewed.has(file)) local.add(file);
+  for (const group of byDatabase(reviewed.keys()).values())
+    if (group.some((file) => local.has(file))) for (const file of group) local.add(file);
   const sensitive = [...local].sort();
   return {
     ok: true,
@@ -902,7 +937,7 @@ class Remover {
     // 能重新生成的按名字删，数据库不行。旁边还有同一个数据库的别的文件时也算：可能刚刚才打开，所以现看，不用列目录
     // 时的。内容打开看过以后没动过的，不用再打开
     const alone = () =>
-      databaseFiles(base).every((other) => other === name || !has(parent.at, other)) &&
+      [...relatedFiles(name)].every((other) => other === name || !has(parent.at, other)) &&
       (this.plain.get(file.relative) === stampOf(file.info) ||
         !isDatabase(path.join(parent.at, name), file.info));
     // Finder 随时会重写它自己的那个，变过也照删
@@ -941,9 +976,18 @@ class Remover {
     return this.reviewed.get(relative) === stampOf(info);
   }
 
-  /** 这个数据库现在的几个文件；普通文件就是它自己 */
+  /** 这个数据库现在的几个文件；普通文件就是它自己。base 见 databaseName，它自己可能不在，数据库叫的是 base.wal */
   private group(parent: Place, base: string): Found[] {
-    return databaseFiles(base).flatMap((name) => this.look(parent, name) ?? []);
+    const found: Found[] = [];
+    const names = new Set(databaseFiles(base));
+    // 加进去的接着也会看到
+    for (const name of names) {
+      const file = this.look(parent, name);
+      if (!file) continue;
+      found.push(file);
+      for (const other of databaseFiles(name)) names.add(other);
+    }
+    return found;
   }
 
   /**
@@ -981,14 +1025,35 @@ class Remover {
       userFs.unlinkSync(file);
     } catch (error) {
       if (codeOf(error) === "ENOENT") return true;
-      // Windows 删不掉只读文件，目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身
       if (process.platform !== "win32" || codeOf(error) !== "EPERM")
         throw this.readable(error, parent);
+      return this.unlinkOnWindows(parent, file, info);
+    }
+    return true;
+  }
+
+  /**
+   * Windows 删不掉只读文件，要先改成可写；目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身。
+   * 刚才没删掉的工夫里可能又换成了别的，所以每动一次手之前都再看一眼
+   */
+  private unlinkOnWindows(parent: Place, file: string, info: BigIntStats): boolean {
+    const now = () => this.attempt(parent, () => lstatSync(file));
+    const same = now();
+    if (!same) return true;
+    if (stampOf(same) !== stampOf(info)) return false;
+    try {
       if (info.isSymbolicLink()) userFs.rmdirSync(file);
       else {
         userFs.chmodSync(file, 0o666);
+        // 改过权限，ctime 会变，别的不会
+        const writable = now();
+        if (!writable) return true;
+        const kept = (item: BigIntStats) => [identityOf(item), item.size, item.mtimeNs].join("/");
+        if (kept(writable) !== kept(info)) return false;
         userFs.unlinkSync(file);
       }
+    } catch (error) {
+      if (codeOf(error) !== "ENOENT") throw this.readable(error, parent);
     }
     return true;
   }
