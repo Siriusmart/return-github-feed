@@ -1,5 +1,6 @@
 import path from "node:path";
 import { userFs } from "./user-fs.js";
+import { manualTransaction } from "./worktree-manual-transaction.js";
 
 /** 手工工作树的分支和日志可能在另一仓库。要认的是每一级目录，不能跟着软链去认它指向的目录。 */
 export function manualRefStore(commonDir: string, gitDir: string, format: string, refs: string[]) {
@@ -43,23 +44,33 @@ export function manualRefStore(commonDir: string, gitDir: string, format: string
     return info;
   };
   // 引用后端由仓库配置决定。核对和提交之间若换了后端，不能继续按旧格式认路径。
-  const config = path.join(commonDir, "config");
-  const configId = () => {
-    const info = ordinary(config);
-    return info && `${info.dev}/${info.ino}/${info.ctimeNs}/${info.size}`;
+  const version = (file: string) => {
+    const info = ordinary(file);
+    return info && `${info.dev}/${info.ino}/${info.birthtimeNs}/${info.ctimeNs}/${info.size}`;
   };
-  const initialConfig = configId();
+  const config = path.join(commonDir, "config");
+  const initialConfig = version(config);
+  const reftable = format === "reftable";
+  const loose = refs.map((ref) => path.join(commonDir, ref));
+  const packed = path.join(commonDir, "packed-refs");
+  const tables = path.join(commonDir, "reftable", "tables.list");
+  // 准备事务后仍可能有人绕过 Git 直接写引用，或在打包引用上新建同名松散引用。
+  const versions = (reftable ? [tables] : [...loose, packed]).map(
+    (file) => [file, version(file)] as const,
+  );
   const identity = [...directories].map(
     (directory) => [directory, directoryId(directory)] as const,
   );
   const verify = (deleted = false) => {
-    if (configId() !== initialConfig) throw new Error("Repository configuration changed");
+    if (version(config) !== initialConfig) throw new Error("Repository configuration changed");
     for (const [directory, before] of identity) {
       const now = directoryId(directory);
       // 打包过的引用没有松散文件，Git 加锁会逐层建目录，删除成功后也可能收走空目录。
       if (before && before !== now && !(deleted && !now)) throw new Error("Ref directory changed");
     }
     for (const file of files) ordinary(file);
+    if (!deleted && versions.some(([file, before]) => version(file) !== before))
+      throw new Error("Ref changed");
   };
   const privateTable = path.join(gitDir, "reftable");
   const table = format === "reftable" ? directoryId(privateTable) : undefined;
@@ -90,5 +101,26 @@ export function manualRefStore(commonDir: string, gitDir: string, format: string
     verify,
     checkCheckout,
     locked: () => stat(lock)?.isFile() === true,
+    transaction(branch?: string) {
+      const paths = reftable ? [tables + ".lock"] : loose.map((file) => file + ".lock");
+      if (!branch) paths.push(lock);
+      else if (!reftable) {
+        const main = path.join(commonDir, "HEAD");
+        if (
+          refs.includes(
+            userFs
+              .readFileSync(main, "utf8")
+              .trim()
+              .replace(/^ref: +/, ""),
+          )
+        )
+          paths.push(main + ".lock");
+        paths.push(packed + ".new", packed + ".lock");
+      }
+      const required = branch ? (reftable ? tables : path.join(commonDir, branch)) + ".lock" : lock;
+      return manualTransaction(paths, required, branch ? undefined : lock);
+    },
   };
 }
+
+export type ManualRefStore = ReturnType<typeof manualRefStore>;

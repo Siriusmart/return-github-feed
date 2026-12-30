@@ -1,4 +1,4 @@
-import type { BigIntStats, Stats } from "node:fs";
+import type { BigIntStats, Dirent, Stats } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -457,7 +457,11 @@ async function linkedGitDir(directory: string): Promise<string | undefined> {
  * 两种都看不出那是另一个仓库，里面的提交会跟着目录一起没了，所以自己走一遍。不跟随软链；
  * ignored 里整个被忽略的目录另外有地方看，不重复走。登记过的子模块不算，git 自己就不让删，另有说明。
  */
-export async function nestedRepositories(checkout: string, ignored: string[]): Promise<string[]> {
+export async function nestedRepositories(
+  checkout: string,
+  ignored: string[],
+  contents?: Map<string, Dirent[]>,
+): Promise<string[]> {
   const bare = (entry: string) => entry.replace(/\/$/, "");
   const skipped = new Set(ignored.filter((entry) => entry.endsWith("/")).map(bare));
   const listed = new Set(ignored.map((entry) => path.posix.dirname(bare(entry))));
@@ -476,6 +480,7 @@ export async function nestedRepositories(checkout: string, ignored: string[]): P
       })),
     );
     for (const { relative, children } of batch) {
+      contents?.set(relative, children);
       const names = children.map((child) => child.name);
       // 根目录的 .git 是任务目录自己的。整个提交在外层里的裸仓库（测试用的样例）丢不了，有忽略文件的才算
       if (

@@ -247,6 +247,118 @@ describe("the identity of a reviewed manual worktree", () => {
     expect(await git(repo, "branch", "--list", branch)).toBe("");
   });
 
+  describe("room workspace boundaries", () => {
+    async function reviewFrom(workspace: string) {
+      const room = database.createRoom({ id: "dev", workspace });
+      const source = { roomId: room.id, roomCreatedAt: room.createdAt, workspace };
+      const { confirmation } = await manager.manualPreview(source, directory);
+      return () =>
+        manager.removeManual(source, {
+          roomId: room.id,
+          by: "Alice",
+          path: directory,
+          confirmation,
+        });
+    }
+
+    it.each([1, 2])("stops if the workspace gains a closer repository at check %i", async (at) => {
+      const project = path.join(repo, "project");
+      const workspace = path.join(project, "src");
+      mkdirSync(workspace, { recursive: true });
+      const apply = await reviewFrom(workspace);
+      atCheck(at, () => {
+        execFileSync("git", ["init", "-q", project]);
+      });
+      await expect(apply()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it("rejects an identical replacement of the reviewed workspace subdirectory", async () => {
+      const workspace = path.join(repo, "subdir");
+      mkdirSync(workspace);
+      const apply = await reviewFrom(workspace);
+      replace(workspace);
+      await expect(apply()).rejects.toThrow("重新核对");
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it("rejects a room workspace link moved to a sibling in the same repository", async () => {
+      const alias = path.join(root, "workspace");
+      const first = path.join(repo, "one");
+      const second = path.join(repo, "two");
+      mkdirSync(first);
+      mkdirSync(second);
+      symlinkSync(first, alias, "junction");
+      const apply = await reviewFrom(alias);
+      unlinkSync(alias);
+      symlinkSync(second, alias, "junction");
+      await expect(apply()).rejects.toThrow("重新核对");
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it("checks the gitfile of the room's own linked checkout", async () => {
+      const home = path.join(root, "sibling");
+      await git(repo, "worktree", "add", "--detach", "-q", home);
+      const apply = await reviewFrom(home);
+      const dotGit = path.join(home, ".git");
+      atCheck(2, () => {
+        const old = path.join(root, "saved");
+        renameSync(dotGit, old);
+        writeFileSync(dotGit, readFileSync(old));
+      });
+      await expect(apply()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it.each(["main", "linked"])(
+      "allows a subdirectory of the original %s checkout despite an unrelated archived broken link",
+      async (kind) => {
+        const home = kind === "main" ? repo : path.join(root, "sibling");
+        if (home !== repo) await git(repo, "worktree", "add", "--detach", "-q", home);
+        const workspace = path.join(home, "subdir");
+        mkdirSync(workspace);
+        const alias = path.join(root, "alias");
+        symlinkSync(path.join(root, "missing"), alias, "junction");
+        database.createRoom({ id: "old", workspace: path.join(alias, "folder") });
+        database.updateRoom("old", { archived: true });
+        const apply = await reviewFrom(workspace);
+        expect(await apply()).toMatchObject({ removed: true, branchDeleted: true });
+        expect(existsSync(workspace)).toBe(true);
+      },
+    );
+
+    it("protects a missing subdirectory reached by a broken workspace link", async () => {
+      const alias = path.join(root, "alias");
+      symlinkSync(path.join(directory, "missing"), alias, "junction");
+      database.createRoom({ id: "old", workspace: path.join(alias, "folder") });
+      database.updateRoom("old", { archived: true });
+      await expect(preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+
+    it("notices a broken workspace link retargeted during the final check", async () => {
+      const alias = path.join(root, "alias");
+      symlinkSync(path.join(root, "missing"), alias, "junction");
+      database.createRoom({ id: "old", workspace: alias });
+      database.updateRoom("old", { archived: true });
+      const { confirmation } = await preview();
+      const change = vi.fn(() => {
+        unlinkSync(alias);
+        symlinkSync(path.join(directory, "missing"), alias, "junction");
+      });
+      atCheck(2, change);
+      await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(change).toHaveBeenCalledOnce();
+      expect(existsSync(directory)).toBe(true);
+      expect(await tip()).toBe(head);
+    });
+  });
+
   describe("reference storage and the final check", () => {
     const redirect = (relative: string, other: string) => {
       const at = path.join(repo, ".git", relative);
@@ -413,6 +525,27 @@ describe("the identity of a reviewed manual worktree", () => {
       await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
       expect(await git(directory, "rev-parse", "HEAD")).toBe(next);
     });
+
+    it.each([".env", "src/deep/.env", "dist/new/.env"])(
+      "keeps an ignored file created during the final check (%s)",
+      async (relative) => {
+        const deep = path.join(directory, "src/deep");
+        mkdirSync(deep, { recursive: true });
+        writeFileSync(path.join(deep, "source"), "saved");
+        await git(directory, "add", "src");
+        await git(directory, "commit", "-qm", "tracked folder");
+        const before = await tip();
+        const { confirmation } = await preview();
+        const file = path.join(directory, relative);
+        atCheck(2, () => {
+          mkdirSync(path.dirname(file), { recursive: true });
+          writeFileSync(file, "local");
+        });
+        await expect(remove(confirmation)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(readFileSync(file, "utf8")).toBe("local");
+        expect(await tip()).toBe(before);
+      },
+    );
 
     it("allows an ordinary packed branch with no loose parent directory", async () => {
       await git(repo, "pack-refs", "--all", "--prune");
