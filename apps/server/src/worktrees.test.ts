@@ -3970,6 +3970,40 @@ describe("managed worktrees", () => {
       expect(existsSync(second.path)).toBe(true);
       expect(manager.roomBatches("general")).toMatchObject([{ items: [{ id: second.id }] }]);
     });
+
+    it("withdraws locked and replaced checkouts but keeps a batch across transient read failures", async () => {
+      manager.setAutoCleanup("general", false);
+      const { worktree } = await create();
+      const marker = path.join(
+        await git(worktree.path, "rev-parse", "--absolute-git-dir"),
+        "superhive-id",
+      );
+      const notice = () => manager.roomCleanupNotice("general").cleanupBatch;
+      await manager.scan();
+      const original = notice();
+      expect(original?.count).toBe(1);
+      vi.spyOn(
+        manager as unknown as { changes: () => Promise<unknown> },
+        "changes",
+      ).mockRejectedValueOnce(new Error("temporary read failure"));
+      await manager.scan();
+      expect(notice()).toEqual(original);
+      await manager.scan();
+      expect(notice()).toEqual(original);
+      await git(repo, "worktree", "lock", worktree.path);
+      await manager.scan();
+      expect(notice()).toBeNull();
+      await git(repo, "worktree", "unlock", worktree.path);
+      await manager.scan();
+      const next = notice();
+      expect(next?.count).toBe(1);
+      expect(manager.requestCleanup(original!.id, "Alice")).toBe(false);
+      writeFileSync(marker, randomUUID());
+      await manager.scan();
+      expect(notice()).toBeNull();
+      expect(manager.requestCleanup(next!.id, "Alice")).toBe(false);
+      expect(existsSync(worktree.path)).toBe(true);
+    });
   });
 
   it("reads cleanup notices from SQLite without spawning git and refreshes cache when fresh=true", async () => {

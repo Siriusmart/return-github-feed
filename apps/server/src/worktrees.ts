@@ -1233,13 +1233,12 @@ export class WorktreeManager {
     checkout: Checkout | undefined,
   ): Promise<"ineligible" | "retry" | undefined> {
     if (record.phase !== "ready" || record.pendingRemoval) return;
-    // checkout 不在本轮清单里时既不能通知合入也不能删除。核销登记须由列表或删除另行查实。
-    if (!checkout) return "ineligible";
+    // 缺席或被 Git 明确锁定的目录不能通知合入或清理。不能据此核销登记。
+    if (!checkout || checkout.locked) return "ineligible";
     const tip = snapshot.tips.get(`refs/heads/${record.branch}`);
     const target = snapshot.tips.get(`refs/heads/${record.target}`);
     if (
       checkout.branch !== record.branch ||
-      checkout.locked ||
       record.repo !== snapshot.repository.repo ||
       record.commonDir !== snapshot.repository.commonDir ||
       record.target !== snapshot.repository.target ||
@@ -1292,7 +1291,12 @@ export class WorktreeManager {
           snapshot?.repository.target ?? record.target,
           snapshot,
         );
-        if (status.branchSwitched || (!status.error && !cleanAndMerged(status)))
+        // 已确认被替换的实例不能保留旧清理入口。临时读失败则等下轮复查。
+        if (
+          status.branchSwitched ||
+          status[cleanupIssue] === "replaced" ||
+          (!status.error && !cleanAndMerged(status))
+        )
           ineligible.add(record.id);
         if (
           (status.missing || status.error) &&
