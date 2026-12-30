@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Invocation, Participant, TraceStep } from "@superhive/protocol";
 import AgentRoom from "./agent-room";
 import { drawSeat } from "./agent-room-art";
+import type { OpenBoard } from "./agent-room-extras";
 import type { ActivityHistory } from "./agent-room-history";
 import { floorPlan } from "./agent-room-layout";
 import { roomScene, type RoomSceneData } from "./agent-room-state";
@@ -354,6 +355,7 @@ describe("3D 房间投影", () => {
 });
 
 type RoomInput = RoomSceneData & {
+  onBoard?: OpenBoard;
   traces?: ReadonlyMap<string, TraceStep[]>;
   messageOpen?: boolean;
   activityHistory?: ActivityHistory;
@@ -610,6 +612,39 @@ describe("3D 房间操作与绘制", () => {
     area.scrollLeft = area.scrollTop = 0;
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     check();
+  });
+
+  it("放大后键盘聚焦墙上入口、从房间动态返回时避开浮层", () => {
+    const images = captureImages();
+    const view = renderRoom({ ...data([job("Bot")]), onBoard: vi.fn() });
+    images.forEach((image) => fireEvent.load(image));
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const frame = view.container.querySelector<HTMLElement>(".office-viewfinder")!;
+    Object.defineProperties(area, { clientWidth: { value: 960 }, clientHeight: { value: 562 } });
+    Object.defineProperties(frame, { clientWidth: { value: 658 }, clientHeight: { value: 450 } });
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 50, 658, 450));
+    for (const label of ["电视 · 房间动态", "墙上便签 · 待办", "墙上白板"]) {
+      const control = screen.getByRole("button", { name: label });
+      // 整个按钮仍在场景内，但中心和焦点短线已落入右侧和底部浮层。
+      vi.spyOn(control, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(648 - area.scrollLeft, 490 - area.scrollTop, 60, 48),
+      );
+      const check = () => {
+        expect(document.activeElement).toBe(control);
+        expect(control.getBoundingClientRect().right).toBeLessThanOrEqual(668);
+        expect(control.getBoundingClientRect().bottom).toBeLessThanOrEqual(500);
+      };
+      area.scrollLeft = area.scrollTop = 0;
+      control.focus();
+      check();
+      if (label === "电视 · 房间动态") {
+        fireEvent.click(control);
+        area.scrollLeft = area.scrollTop = 0;
+        fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+        check();
+      }
+    }
   });
 
   function mockPointerFocus(seat: HTMLElement) {

@@ -28,6 +28,36 @@ function setup() {
 }
 
 describe("3D 房间镜头", () => {
+  it("按钮放大按浮层之间的中心取景，边缘捏合仍按指针定位", () => {
+    const { area, house, result, room } = setup();
+    const frame = document.createElement("div");
+    frame.className = "office-viewfinder";
+    room.prepend(frame);
+    Object.defineProperties(frame, { clientWidth: { value: 800 }, clientHeight: { value: 400 } });
+    Object.defineProperties(area, { clientWidth: { value: 1200 }, clientHeight: { value: 600 } });
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue(new DOMRect(60, 40, 800, 400));
+    const box = vi.spyOn(house, "getBoundingClientRect");
+    box
+      .mockReturnValueOnce(new DOMRect(0, 0, 1200, 600))
+      .mockReturnValue(new DOMRect(0, 0, 2400, 1200));
+    act(() => result.current.changeZoom(1));
+    expect(area.scrollLeft).toBeCloseTo(460);
+    expect(area.scrollTop).toBeCloseTo(240);
+    box.mockReturnValueOnce(new DOMRect(0, 0, 1200, 600));
+    fireEvent.wheel(house, { ctrlKey: true, deltaY: -9, clientX: 20, clientY: 10 });
+    expect(area.scrollLeft).toBeCloseTo(480);
+    expect(area.scrollTop).toBeCloseTo(250);
+  });
+  it("竖屏带名单时点放大对准本层中央，不放大到画面下沿", () => {
+    const { area, house, result, room } = setup();
+    room.dataset.directory = "true";
+    Object.defineProperties(area, { clientWidth: { value: 390 }, clientHeight: { value: 654 } });
+    vi.spyOn(house, "getBoundingClientRect")
+      .mockReturnValueOnce(new DOMRect(0, 0, 390, 328))
+      .mockReturnValue(new DOMRect(0, 0, 1200, 1020));
+    act(() => result.current.changeZoom(1));
+    expect([area.scrollLeft, area.scrollTop]).toEqual([405, 183]);
+  });
   it("桌面从全景开始可以双向捏合，缩到下限立即能反向，切到窄屏恢复全景", () => {
     const { house, result, rerender } = setup();
     const shrink = { ctrlKey: true, deltaY: 18 };

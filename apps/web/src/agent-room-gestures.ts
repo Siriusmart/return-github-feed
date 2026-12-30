@@ -4,6 +4,12 @@ import { wheelZoomFactor } from "./attachments";
 type Point = { clientX: number; clientY: number };
 type Anchor = { house: HTMLElement; x: number; y: number; to: Point };
 
+// 按钮缩放和键盘定位以未被浮层遮挡的区域为准。指针手势仍按整张场景的实际落点定位。
+export function roomFrame(area: HTMLElement) {
+  const frame = area.parentElement?.querySelector<HTMLElement>(".office-viewfinder");
+  return frame?.clientWidth ? frame : area;
+}
+
 function pinchPoint(event: TouchEvent, area: HTMLElement) {
   if (event.touches.length !== 2) return;
   const a = event.touches[0]!;
@@ -86,11 +92,18 @@ export function useRoomZoom(
       if (from) {
         anchor.current = origin ?? findAnchor(area, from, to);
       } else {
-        const rect = area.getBoundingClientRect();
-        anchor.current = findAnchor(area, {
-          clientX: rect.left + area.clientWidth / 2,
-          clientY: rect.top + area.clientHeight / 2,
+        const frame = roomFrame(area);
+        const rect = frame.getBoundingClientRect();
+        const target = findAnchor(area, {
+          clientX: rect.left + frame.clientWidth / 2,
+          clientY: rect.top + frame.clientHeight / 2,
         });
+        // 竖屏全景下方还有名单，视口中点可能落在沙发甚至某一行姓名上。
+        // 只有按钮放大时取当前楼层的中心，捏合仍保留指下的工位。
+        anchor.current =
+          target && next > 0 && area.closest('.agent-room[data-directory="true"]')
+            ? { ...target, x: 0.5, y: 0.5 }
+            : target;
       }
       requested.current = next;
       setManualZoom(next);
@@ -117,8 +130,9 @@ export function useRoomZoom(
     area.scrollTop += dy;
     // 画面比视口小时不能滚动，利用剩余留白对齐指针。
     if (levels && minZoom < 0) {
-      const spareX = levels.offsetWidth < area.clientWidth;
-      const spareY = levels.offsetHeight < area.clientHeight;
+      const frame = roomFrame(area);
+      const spareX = levels.offsetWidth < frame.clientWidth;
+      const spareY = levels.offsetHeight < frame.clientHeight;
       if (spareX) levels.style.setProperty("--room-pan-x", -dx + "px");
       if (spareY) levels.style.setProperty("--room-pan-y", -dy + "px");
     }

@@ -64,7 +64,8 @@
   }
 }
 .chat-views.in-room:has(~ .composer[data-studio]) {
-  padding-bottom: calc(60px + var(--studio-bottom));
+  --studio-composer-space: calc(60px + var(--studio-bottom));
+  padding-bottom: var(--studio-composer-space);
   background: var(--studio-chrome);
 }
 /* 保留结果行的原始占位。与输入栏之间留出 6px 间隔和结果行自身的外边距。 */
@@ -81,6 +82,10 @@
   /* 横屏时工作室可能比可视窗口高，附件和发送按钮仍要能同时点到。 */
   max-height: min(80%, 80dvh);
   padding-bottom: var(--studio-bottom);
+  pointer-events: none;
+}
+.composer[data-studio] > * {
+  pointer-events: auto;
 }
 /* 结果行上移量不超过场地高度。横屏外层滚到底时还要给状态栏、结果和间距留位。 */
 .chat-views.in-room:has(.office-replay) ~ .composer[data-studio]:not(:has(> .mention-menu)) {
@@ -174,6 +179,7 @@
   }
 }
 .office-tools,
+.office-actions,
 .office-camera,
 .office-retry {
   display: flex;
@@ -185,6 +191,18 @@
   padding: 8px 12px 0;
   position: relative;
   z-index: 1;
+  pointer-events: none;
+}
+.office-tools > :not(.office-actions, .office-camera),
+.office-actions > *,
+.office-camera > * {
+  pointer-events: auto;
+}
+/* 让工具在明暗两种布景上都能看清，图标之间仍能操作场景。 */
+.agent-room[data-zoomed] :is(.office-camera, .office-actions) {
+  background-color: var(--studio-panel);
+  box-shadow: var(--studio-elevation);
+  border-radius: var(--radius-md);
 }
 .office-tools .control {
   min-width: 96px;
@@ -216,19 +234,36 @@
     gap: 0;
   }
 }
+/* 取景框只量出控件之间的空间，不负责裁剪场景。 */
+.office-viewfinder {
+  flex: 1;
+  min-height: 0;
+  pointer-events: none;
+}
 .office-floor {
+  position: absolute;
+  inset: 0 0 calc(0px - var(--studio-composer-space, 0px));
+  margin: var(--frame-insets, 0px);
   container: floor / size;
   touch-action: pan-x pan-y;
-  flex: 1;
   display: flex;
   min-height: 0;
   overflow: auto;
   overflow-anchor: none;
   contain: layout paint;
 }
-/* 全景滚到边缘后仍能继续滚到输入栏。放大时只移动房间。 */
-.agent-room:not([data-zoom="0"], [data-zoom^="-"]) .office-floor {
-  overscroll-behavior: contain;
+.agent-room[data-directory="false"] .office-floor {
+  scrollbar-width: none;
+}
+.agent-room[data-directory="false"] .office-floor::-webkit-scrollbar {
+  display: none;
+}
+/* 放大时把外边距换成可滚过的内边距，画面能铺到四边，最外侧的工位也能移出浮层。 */
+.agent-room[data-zoomed] .office-floor {
+  margin: 0;
+  padding: var(--frame-insets);
+  scroll-padding: var(--frame-insets);
+  overscroll-behavior: none;
 }
 /* 只在空白范围内补偿居中偏移。窗口缩窄时自动收回，避免把边缘推到滚动区外。 */
 .office-levels {
@@ -245,10 +280,11 @@
     max(66cqw, 635px, calc((100cqh - var(--caption-height)) / var(--room-ratio))),
     var(--studio-limit, 99cqw)
   );
-  --zoom-first: max(140cqw, 660px);
-  --zoom-second: max(185cqw, 920px);
-  --zoom-third: max(240cqw, 1300px);
-  /* 全景仍为 0 档。桌面可以从初始画面继续缩到 75%，原来的放大档位不变。 */
+  /* 全景和 75% 仍按取景框居中。放大按整块场景等比覆盖，竖屏以高度为准。 */
+  --cover: max(var(--stage-width, 100cqw), var(--stage-height, 100cqh) / var(--room-ratio));
+  --zoom-first: max(var(--cover) * 1.4, var(--first-min, 660px));
+  --zoom-second: max(var(--cover) * 1.85, 920px);
+  --zoom-third: max(var(--cover) * 2.4, 1300px);
   width: calc(
     var(--zoom-overview) * (1 + 0.25 * clamp(-1, var(--room-zoom), 0)) +
       clamp(0, var(--room-zoom), 1) * (var(--zoom-first) - var(--zoom-overview)) +
@@ -264,7 +300,7 @@
   --studio-limit: max(min(99cqw, 640px), (100cqh - 24px) / var(--studio-span, 0.01));
 }
 .agent-room[data-dense="true"] .office-levels {
-  --zoom-first: max(140cqw, 820px);
+  --first-min: 820px;
 }
 .office-level {
   display: flex;

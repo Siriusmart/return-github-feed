@@ -17,7 +17,7 @@ import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
-import { useRoomZoom } from "./agent-room-gestures";
+import { roomFrame, useRoomZoom } from "./agent-room-gestures";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { automaticLook, deskLogo, LOOK_COUNT } from "./agent-room-looks";
 import { ProviderLogo } from "./provider-logos";
@@ -927,25 +927,34 @@ function fitOverview(area: HTMLElement) {
       : 0;
 }
 
-function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
+function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canvasAgent?: string) {
   const control = area.ownerDocument.activeElement;
-  if (!(control instanceof HTMLElement) || !area.contains(control)) return;
-  const keyboard = control.matches("button:focus-visible");
-  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原工位是否还点得到。
+  if (!(control instanceof HTMLButtonElement) || !area.contains(control)) return;
+  const keyboard = control.matches(":focus-visible");
+  // 指针按下时不要挪动目标。转屏重新取景或弹窗关闭后，才检查原入口是否还点得到。
   if (!keyboard && reason === "focus") return;
+  // 电视、便签、白板等也在浮层下，和工位一样要把键盘焦点移到可见范围内。
   const station = control.closest(".office-station");
-  if (!station) return;
-  const view = area.getBoundingClientRect();
+  const frame = roomFrame(area);
+  const view = frame.getBoundingClientRect();
   // 窄屏下场景里的电脑和下方名单共用一个按钮，触屏回到实际点开的入口。
   const art =
     !keyboard && canvasAgent && control.dataset.agentId === canvasAgent
       ? control.querySelector(".office-art")?.getBoundingClientRect()
       : undefined;
   const rect = art?.height ? art : control.getBoundingClientRect();
+  // 浮层之间露出的入口可以直接点开。返回时如果原位仍能点到，就不必把它移回取景框。
+  if (!keyboard && frame !== area) {
+    const hit = area.ownerDocument.elementFromPoint(
+      rect.left + rect.width / 2,
+      rect.top + rect.height / 2,
+    );
+    if (hit && (station ?? control).contains(hit)) return;
+  }
   // 原生 Tab 允许只露出一个角。键盘操作时还需保留底部短线和能放下的名牌。
-  const tag = keyboard ? station.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
+  const tag = keyboard ? station?.querySelector(".office-tag")?.getBoundingClientRect() : undefined;
   const top =
-    tag?.height && rect.bottom - tag.top <= area.clientHeight - 8
+    tag?.height && rect.bottom - tag.top <= frame.clientHeight - 8
       ? Math.min(tag.top, rect.top)
       : rect.top;
   const offset = (start: number, end: number, length: number) => {
@@ -956,8 +965,8 @@ function revealStation(area: HTMLElement, reason: "focus" | "restore", canvasAge
     }
     return end > length - 4 || end - start > length - 8 ? end - length + 4 : Math.min(0, start - 4);
   };
-  area.scrollLeft += offset(rect.left - view.left, rect.right - view.left, area.clientWidth);
-  area.scrollTop += offset(top - view.top, rect.bottom - view.top, area.clientHeight);
+  area.scrollLeft += offset(rect.left - view.left, rect.right - view.left, frame.clientWidth);
+  area.scrollTop += offset(top - view.top, rect.bottom - view.top, frame.clientHeight);
 }
 
 // 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
@@ -994,25 +1003,40 @@ function useCamera(
     const area = floor.current;
     if (!area) return;
     const pointer = window.matchMedia?.("(any-pointer: fine)");
-    let width = area.clientWidth;
-    let height = area.clientHeight;
+    const frame = area.parentElement?.querySelector<HTMLElement>(".office-viewfinder");
+    const stage = area.closest(".chat-views") ?? area.parentElement;
+    if (!frame || !stage) return;
+    let width = frame.clientWidth;
+    let height = frame.clientHeight;
     const fit = () => {
-      const short = area.clientHeight < 225;
-      const compact = area.clientWidth < (large ? 640 : 500);
+      const bounds = stage.getBoundingClientRect();
+      const inner = frame.getBoundingClientRect();
+      const edges = [
+        inner.top - bounds.top,
+        bounds.right - inner.right,
+        bounds.bottom - inner.bottom,
+        inner.left - bounds.left,
+      ];
+      area.style.setProperty("--frame-insets", edges.map((n) => Math.max(0, n) + "px").join(" "));
+      area.style.setProperty("--stage-width", bounds.width + "px");
+      area.style.setProperty("--stage-height", bounds.height + "px");
+      const short = frame.clientHeight < 225;
+      const compact = frame.clientWidth < (large ? 640 : 500);
       // 桌面全景两侧都留出缩放空间。小画幅和纯触屏保留原下限，避免缩小工位点击区。
-      setMinZoom(pointer?.matches && !short && area.clientWidth >= 640 ? -1 : 0);
+      setMinZoom(pointer?.matches && !short && frame.clientWidth >= 640 ? -1 : 0);
       setLayout(short ? "short" : compact ? "compact" : "wide");
       if (autoFit) fitOverview(area);
       // 缩放切换名单时会重新订阅，初次回调不能用先前的焦点覆盖手势落点。
-      if (autoFit || width !== area.clientWidth || height !== area.clientHeight) {
-        revealStation(area, "restore", canvasAgent.current);
-        width = area.clientWidth;
-        height = area.clientHeight;
+      if (autoFit || width !== frame.clientWidth || height !== frame.clientHeight) {
+        revealFloorControl(area, "restore", canvasAgent.current);
+        width = frame.clientWidth;
+        height = frame.clientHeight;
       }
     };
     fit();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
-    observer?.observe(area);
+    observer?.observe(frame);
+    observer?.observe(stage);
     pointer?.addEventListener?.("change", fit);
     return () => {
       observer?.disconnect();
@@ -1205,8 +1229,10 @@ export default function AgentRoom(props: RoomProps) {
   }, [id, selected, resultId, result, appearance, editing, menu, member]);
   // AppDialog 可能已经自行还焦点。等两种回焦路径都结束后，按实际焦点检查位置。
   useEffect(() => {
-    if (!id && floor.current) revealStation(floor.current, "restore", canvasAgent.current);
-  }, [floor, canvasAgent, id]);
+    if (!id && !activityOpen && floor.current) {
+      revealFloorControl(floor.current, "restore", canvasAgent.current);
+    }
+  }, [floor, canvasAgent, id, activityOpen]);
 
   // 结果行只能向上借用场地高度，不能越过工具栏。筛选、提醒和终端都会改变可用空间。
   const hasReplay = Boolean(recent || restoring || restoreFailed);
@@ -1214,7 +1240,9 @@ export default function AgentRoom(props: RoomProps) {
     const area = floor.current;
     const main = area?.closest<HTMLElement>(".chat-main");
     if (!hasReplay || !area || !main) return;
-    const measure = () => main.style.setProperty("--studio-floor-height", `${area.clientHeight}px`);
+    const viewport = roomFrame(area);
+    const measure = () =>
+      main.style.setProperty("--studio-floor-height", `${viewport.clientHeight}px`);
     // 首次立即限高。后续调整放在观察回调之外，避免同轮触发更浅层的输入栏观察器。
     measure();
     let frame = 0;
@@ -1223,7 +1251,7 @@ export default function AgentRoom(props: RoomProps) {
       frame = requestAnimationFrame(measure);
     };
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
-    observer?.observe(area);
+    observer?.observe(viewport);
     return () => {
       cancelAnimationFrame(frame);
       observer?.disconnect();
@@ -1352,6 +1380,7 @@ export default function AgentRoom(props: RoomProps) {
       data-dense={dense}
       data-labels={labels}
       data-zoom={zoom}
+      data-zoomed={zoom > 0 ? "" : undefined}
       data-scenery={scene ? "ready" : failed ? "error" : "loading"}
     >
       <style>
@@ -1404,22 +1433,24 @@ export default function AgentRoom(props: RoomProps) {
             onChange={(event) => setQuery(event.target.value)}
           />
         )}
-        <span className="office-counter">
-          <IconButton
-            size="sm"
-            className="office-pulse"
-            ref={activityButton}
-            label={t("房间动态")}
-            aria-haspopup="dialog"
-            onClick={(e) => showActivity(e.currentTarget)}
-          >
-            <Icon name="activity" size={16} />
-          </IconButton>
-          {(completed.length > 0 || badges.size > 0) && (
-            <span className="office-count">{completed.length + badges.size}</span>
-          )}
-        </span>
-        {onLocateMessage && chat.trigger}
+        <div className="office-actions">
+          <span className="office-counter">
+            <IconButton
+              size="sm"
+              className="office-pulse"
+              ref={activityButton}
+              label={t("房间动态")}
+              aria-haspopup="dialog"
+              onClick={(e) => showActivity(e.currentTarget)}
+            >
+              <Icon name="activity" size={16} />
+            </IconButton>
+            {(completed.length > 0 || badges.size > 0) && (
+              <span className="office-count">{completed.length + badges.size}</span>
+            )}
+          </span>
+          {onLocateMessage && chat.trigger}
+        </div>
         {(!failed || scene) && (
           <div className="office-camera">
             <IconButton
@@ -1478,6 +1509,7 @@ export default function AgentRoom(props: RoomProps) {
           {t("正在加载 3D 房间")}
         </span>
       )}
+      <div className="office-viewfinder" aria-hidden="true" />
       <div
         className="office-floor"
         ref={floor}
@@ -1493,7 +1525,7 @@ export default function AgentRoom(props: RoomProps) {
         onPointerCancelCapture={() => {
           hold.current = null;
         }}
-        onFocus={(event) => revealStation(event.currentTarget, "focus")}
+        onFocus={(event) => revealFloorControl(event.currentTarget, "focus")}
         onPointerDown={(event) => {
           if (
             !zoom ||
