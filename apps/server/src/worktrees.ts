@@ -4083,21 +4083,21 @@ export class WorktreeManager {
     return { headCommit, leftovers: (await this.leftoversOf(record.path, changes)).leftovers };
   }
 
-  /** 有别的 Git 仓库、或文件多到没法逐个核对时直接报错：不能靠一句确认就删 */
+  /** 有别的 Git 仓库、文件多到没法逐个核对、或者正在变化时直接报错：不能靠一句确认就删 */
   private async leftoversOf(
     directory: string,
     { ignoredFiles }: { ignoredFiles: string[] },
   ): Promise<{ leftovers: WorktreeLeftovers; reviewed: ReviewedFiles }> {
     const scan = await scanLeftovers(directory, ignoredFiles);
     if (scan.ok) return scan;
+    const texts = {
+      repository: "error.worktree.leftoverRepository",
+      tooMany: "error.worktree.leftoverTooMany",
+      changing: "error.worktree.leftoverChanging",
+    } as const;
     throw new HiveError(
       "WORKTREE_UNSAFE",
-      serverText(
-        scan.reason === "repository"
-          ? "error.worktree.leftoverRepository"
-          : "error.worktree.leftoverTooMany",
-        { path: path.join(directory, scan.path) },
-      ),
+      serverText(texts[scan.reason], { path: path.join(directory, scan.path) }),
     );
   }
 
@@ -4464,11 +4464,12 @@ export class WorktreeManager {
   ): Promise<ManualWorktree> {
     const fingerprint = JSON.stringify([item, targets]);
     if (!fresh) {
+      // 正在刷新的话，等新的，不拿之前的
+      const pending = this.manualInflight.get(item.path);
+      if (pending?.fingerprint === fingerprint) return pending.status;
       const cached = this.manualCache.get(item.path);
       const ttl = this.options.statusCacheMs ?? 60_000;
       if (cached?.fingerprint === fingerprint && Date.now() - cached.at < ttl) return cached.status;
-      const pending = this.manualInflight.get(item.path);
-      if (pending?.fingerprint === fingerprint) return pending.status;
     }
     // 点「刷新」要看现在的样子，早先开始的那次可能已经看过去了，所以另核对一次，后来的都等这一次
     const running = { status: this.inspectManual(repository, item, targets), fingerprint };

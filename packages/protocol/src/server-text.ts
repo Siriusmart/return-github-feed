@@ -280,6 +280,10 @@ export const serverTexts = {
     zh: "不能一起删：{path} 里的文件太多，没法逐个核对。请先自己清掉它。",
     en: "Can't remove this together: {path} contains too many files to check one by one. Please clear it yourself first.",
   },
+  "error.worktree.leftoverChanging": {
+    zh: "没有列出清单：核对的时候 {path} 又变了，可能还在打包、安装或者有程序在写。请等它停下来，再重新打开。",
+    en: "No list this time: {path} changed while it was being checked. A build, an install or another program may still be writing there. Wait for it to finish, then open this again.",
+  },
   "error.worktree.removalStopped": {
     zh: "删到一半停下了：核对之后 {path} 又有变化，已留下。之前删掉的只有依赖、构建产物、截图和你确认过的文件；这个目录还要用的话，重新安装依赖、构建一遍就行。请先看一眼它，再重新核对、清理。",
     en: "Stopped part-way: {path} appeared or changed after the check, so it was kept. Only dependencies, build output, screenshots and files you confirmed had been removed by then; reinstall and rebuild if you still need this directory. Look at it first, then review and clean up again.",

@@ -410,6 +410,29 @@ describe("cleaning up merged worktrees", () => {
       expect((await again)[0]).toMatchObject({ path: one, untracked: true });
     });
 
+    it("waits for a refresh that is under way instead of showing what it saw before", async () => {
+      const one = await add("one", "-b", "fix/one");
+      expect((await listed())[0]).not.toMatchObject({ untracked: true });
+      type Inspect = (...args: unknown[]) => Promise<unknown>;
+      const target = manager as unknown as { inspectManual: Inspect };
+      const original = target.inspectManual.bind(manager);
+      let release = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const inspect = vi.spyOn(target, "inspectManual").mockImplementation(async (...args) => {
+        await held;
+        return original(...args);
+      });
+      writeFileSync(path.join(one, "new.ts"), "export {};\n");
+      const fresh = manager.manual(repo, { fresh: true });
+      await vi.waitFor(() => expect(inspect).toHaveBeenCalledTimes(1));
+      const other = listed();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      release();
+      for (const rows of await Promise.all([fresh, other]))
+        expect(rows).toMatchObject([{ path: one, untracked: true }]);
+      expect(inspect).toHaveBeenCalledTimes(1);
+    });
+
     it("lists them apart from registered ones and removes a reviewed one with its branch", async () => {
       const record = await create();
       const merged = await add("merged", "-b", "fix/merged");

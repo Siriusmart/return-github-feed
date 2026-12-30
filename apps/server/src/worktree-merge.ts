@@ -25,8 +25,24 @@ type Change = { path: string; before: string; after: string };
 /** 一个提交相对第一个父提交改了什么：整组改动的指纹，和每个文件从什么样改到什么样 */
 type Edit = { key: string; changes: ReadonlyMap<string, Omit<Change, "path">> };
 
-/** 一个提交在每个文件里改的每一处的指纹，见 digestOf */
-type Hunks = ReadonlyMap<string, readonly string[]>;
+/** 连着改的一处：去掉和加上的每一行（带 - 或 +），和它紧挨着的前后各一行。在文件开头、结尾的没有 */
+type Hunk = { text: string; before?: string; after?: string };
+/** 分支在一个文件里撤掉过什么 */
+type Taken = {
+  /** 改过的哪几处，后来整个或者部分撤掉了 */
+  hunks: readonly Hunk[];
+  /** 加过的哪几行，最后的文件里已经一行也没有了。不带首尾的空白 */
+  lines: ReadonlySet<string>;
+  /** 看不到逐行怎么改的（二进制的）才有：改过的各个样子，不带最后的 */
+  versions?: ReadonlySet<string>;
+  /** 它最后叫什么。改过名、又认不出是哪个的可能有几个；删掉了的没有 */
+  names: readonly string[];
+};
+/** 分支撤掉过什么。taken 里改名前后算同一个文件；of 是每个名字（改名前的也有）对应其中哪几个 */
+type Undone = {
+  taken: ReadonlyMap<string, Taken>;
+  of: ReadonlyMap<string, readonly string[]>;
+};
 
 /** 最多看多少个提交。只比目录树、不读文件内容，几千个也就零点几秒，还按提交号缓存 */
 const HISTORY_LIMIT = 5_000;
@@ -36,7 +52,7 @@ const MERGE_BATCH = 25;
 /** 逐行比很多文件时，每这么久让出一次，别的请求不用等它比完 */
 const SLICE_MS = 10;
 /** 最多记多少条分支撤掉过什么 */
-const REVERSALS_LIMIT = 500;
+const REVERSALS_LIMIT = 200;
 /** 按提交号最多缓存几条：平均每条一两 KB */
 const CACHE_LIMIT = 10_000;
 /** 空目录树的对象号，SHA-1 和 SHA-256 仓库各一个。Git 自己认得，不用真的存在 */
@@ -56,7 +72,7 @@ const EXACT_DIFF = [
   "--ignore-submodules=none",
 ];
 
-/** 每个文件逐行怎么改的，不带前后没变的行。同样不受用户配置影响 */
+/** 每个文件逐行怎么改的，前后没变的各带一行。改名的只算真正改了的行，记在新名字上。同样不受用户配置影响 */
 const PATCH = [
   "-c",
   "core.quotePath=true",
@@ -64,17 +80,31 @@ const PATCH = [
   "-r",
   "--root",
   "--patch",
-  "--unified=0",
+  "--unified=1",
   "--inter-hunk-context=0",
   "--diff-algorithm=myers",
   "--no-indent-heuristic",
-  "--no-renames",
+  "--find-renames",
+  "-l0",
   "--no-color",
   "--no-ext-diff",
   "--no-textconv",
   "--src-prefix=a/",
   "--dst-prefix=b/",
   "--ignore-submodules=none",
+];
+
+/** 每个提交里哪些文件是改名，从什么名字改成什么。文件再多也找 */
+const RENAMES = [
+  "diff-tree",
+  "-r",
+  "-z",
+  "--root",
+  "--raw",
+  "--no-abbrev",
+  "--find-renames",
+  "-l0",
+  "--diff-filter=R",
 ];
 
 /** 解析 `git diff-tree --raw -z`：提交号单独一段，后面跟着「:模式 模式 对象 对象 状态」和文件名各一段 */
@@ -294,16 +324,62 @@ const MERGED = "merge ";
 /** 哪个提交改的一步。合并时改的另外记，和普通提交改的对不到一起 */
 const besideStep = (revision: Revision, change: Omit<Change, "path">) =>
   `${isMerge(revision) ? MERGED : ""}${step(change)}`;
-/** 改的一处：去掉和加上的是哪几行 */
-const digestOf = (hunk: string) => createHash("sha256").update(hunk, "latin1").digest("base64url");
+/** 只有标点和空白的行到处都是，看不出是哪来的 */
+const telling = (line: string) => /[0-9A-Za-z\x80-\xff]/.test(line);
+/** 一处改动里去掉和加上的每一行 */
+const linesOf = ({ text }: Hunk) => text.split("\n");
+/** 几处改动合起来净多出来的行。只是挪了位置、改了缩进的不算 */
+function gained(hunks: readonly Hunk[]): string[] {
+  const net = new Map<string, number>();
+  for (const line of hunks.flatMap(linesOf)) {
+    const text = line.slice(1).trim();
+    net.set(text, (net.get(text) ?? 0) + (line.startsWith("+") ? 1 : -1));
+  }
+  return [...net].flatMap(([line, count]) => (count > 0 && telling(line) ? [line] : []));
+}
 const distinct = (list: string[]) => new Set(list).size === list.length;
 /** 每一步都有，重复的要有那么多次 */
 function includesAll(steps: string[] = [], needed: readonly string[] = []): boolean {
   const left = [...steps];
   return needed.every((one) => left.includes(one) && left.splice(left.indexOf(one), 1));
 }
+/** 从一大段输出里切出来的，另存一份，不然那一大段一直留着 */
+const copied = (text: string) => Buffer.from(text, "latin1").toString("latin1");
+/**
+ * 目标分支上的一次改动，有没有把撤掉过的又带回来。same：还是同一个文件，不是可能改名来的
+ */
+function returns(
+  { hunks, lines, versions }: Taken,
+  { before, after }: Omit<Change, "path">,
+  edits: readonly Hunk[],
+  same: boolean,
+): boolean {
+  // 改名来的，刚加进来时看不到内容，只能比样子
+  if (versions && (same || versions.has(after) || (!edits.length && !absent(before)))) return true;
+  if (gained(edits).some((line) => lines.has(line))) return true;
+  return edits.some((edit) =>
+    hunks.some((hunk) => (hunk.text === edit.text && telling(edit.text)) || within(edit, hunk)),
+  );
+}
+/** part 是 hunk 的全部或者一部分：去掉和加上的每一行那里都有，前后挨着的也对得上。光是一行 return 到处都是，不能算 */
+function within(part: Hunk, hunk: Hunk): boolean {
+  const lines = linesOf(part);
+  if (!lines.every((line) => hunk.text.includes(line)) || !includesAll(linesOf(hunk), lines))
+    return false;
+  const inside = new Set(linesOf(hunk).map((line) => line.slice(1)));
+  const near = (side: "before" | "after") =>
+    part[side] === hunk[side] || (part[side] !== undefined && inside.has(part[side]));
+  const [before, after] = [near("before"), near("after")];
+  return (
+    (before && after) ||
+    (before && telling(part.before ?? "")) ||
+    (after && telling(part.after ?? ""))
+  );
+}
 /** 没有这个文件 */
 const absent = (version: string) => /^0+ 0+$/.test(version);
+/** 分支最后没有这个文件 */
+const gone = (course: { after: string } | undefined) => !course?.after || absent(course.after);
 
 /**
  * wanted 里的每个文件在一条线上怎么走的，合进来的线也一条条走到底。made 说这个提交对这个文件的改动是不是人动手改的，
@@ -658,6 +734,23 @@ class Landing {
     return missing.reverse();
   }
 
+  /** 目标分支上的 candidate 对应分支上的 hash，它改的内容（list）进了主线 */
+  async landed(
+    candidate: string,
+    hash: string,
+    list: Change[],
+    from: CommitGraph,
+    changes: ReadonlyMap<string, Change[]>,
+  ): Promise<boolean> {
+    return (
+      this.mergedAlike(from.place(hash), this.graph.place(candidate), changes) ||
+      this.arrived(
+        candidate,
+        list.map(({ path }) => path),
+      )
+    );
+  }
+
   /** 两条线各自一路合进主线，每一次合并前后改了什么都一模一样。本来就在主线上的不算 */
   private mergedAlike(
     own: { line: Line } | undefined,
@@ -775,8 +868,10 @@ export class MergeHistory {
   private readonly inflight = new Map<string, Promise<Edit>>();
   /** 合并提交里人手工改过的文件，按提交号缓存 */
   private readonly manual = new Map<string, ReadonlySet<string>>();
-  private readonly edited = new Map<string, Hunks>();
-  private readonly reversals = new Map<string, ReadonlyMap<string, string[][]>>();
+  /** 每条分支撤掉过什么 */
+  private readonly reversals = new Map<string, Undone>();
+  /** 每条分支合进去以后，目标分支已经核对到哪个提交，那时有没有把撤掉的又摘回来 */
+  private readonly verified = new Map<string, { hash: string; redone: boolean }>();
 
   constructor(
     private readonly git: RunGit,
@@ -792,9 +887,11 @@ export class MergeHistory {
     const landed = await work.landing.of(tip, work.work);
     const mergeMethod = await this.method(scope, work, landed);
     // 现在就一样的，之后再怎么改也没关系。别的还要看后来有没有把撤掉的又摘了回来
-    if (!mergeMethod || (landed.exact !== "now" && (await this.redone(scope, work, landed.since))))
-      return { merged: false };
-    return { merged: true, mergeMethod };
+    const undone =
+      mergeMethod !== undefined &&
+      landed.exact !== "now" &&
+      (await this.redone(scope, work, landed.since));
+    return mergeMethod && !undone ? { merged: true, mergeMethod } : { merged: false };
   }
 
   /** 凭内容证明合入的，是哪一种；证明不了时没有 */
@@ -806,19 +903,91 @@ export class MergeHistory {
     if (!exact && !aside) return undefined;
     const { landing, lines, changes, work } = landed;
     const { own } = scope;
-    const plain = own.filter((item) => item.parents.length < 2);
+    const plain = own.filter((item) => !isMerge(item));
+    const merges = await this.mergesFound(scope, landed);
     const patches =
+      merges &&
       plain.some((item) => changes.get(item.hash)?.length) &&
       !(await landing.unmatched(plain, changes)).length;
     if (patches && (work.net.size || plain.length === own.length)) return "patches";
     // 混到一起的内容对不出来，全改回去的最后什么都没剩下：这两种都要每个提交都对得上才算
     if (!exact || !work.net.size) return undefined;
-    // 走到最后是按整个文件的样子看的：合进来的线上，一个提交撤掉一处、又改了另一处，或者接着分叉点以前的往下改，
-    // 样子都对不出少了什么。所以分支合并过自己别的线时，不能还有哪个提交在目标分支上找不到
-    const branched = plain.some(({ hash }) => lines.place(hash)?.line !== lines.main);
-    if (exact === "steps" && branched && !(await this.accounted(scope, landed, plain)))
-      return undefined;
-    return "squash";
+    if (exact !== "steps") return "squash";
+    // 一步步走到最后是按整个文件的样子看的，看不出少了哪个提交
+    const missing = merges && (await landing.unmatched(plain, changes, { from: lines }));
+    return missing && (await this.taken(scope, landed, missing)) ? "squash" : undefined;
+  }
+
+  /**
+   * 这些提交是不是都从目标分支上摘来的，后来分支又合并过目标分支：那边早就有，分叉以后不会再有一遍。
+   * 它改的文件最后得和分叉点上一样，不然可能那边早撤掉了、这边还留着
+   */
+  private async taken(
+    { repository, fork }: Awaited<ReturnType<MergeHistory["scope"]>>,
+    { lines, changes, work }: Awaited<ReturnType<MergeHistory["landing"]>>,
+    hashes: string[],
+  ): Promise<boolean> {
+    if (!hashes.length) return true;
+    const lists = hashes.map((hash) => changes.get(hash)!);
+    if (lists.some((list) => list.some(({ path }) => work.net.has(path)))) return false;
+    const earlier = await this.beforeFork(repository, lines, fork);
+    const edits = earlier && (await this.targetEdits(repository, earlier));
+    const had = new Set(edits && [...edits.values()].map(({ key }) => key));
+    return lists.every((list) => had.has(changeKey(list)));
+  }
+
+  /** 分支最早分出来以后、到现在的分叉点为止，目标分支上的提交。太多就不找了 */
+  private async beforeFork(
+    { repo }: Repository,
+    lines: CommitGraph,
+    fork: string | undefined,
+  ): Promise<Revision[] | undefined> {
+    const start = lines.main.commits[0]?.parents[0];
+    if (!fork) return undefined;
+    const earlier = await this.revisions(repo, fork, ...(start ? [start] : []));
+    return earlier.length > HISTORY_LIMIT ? undefined : earlier;
+  }
+
+  /**
+   * 分支自己的合并里人手工改过的（解冲突、顺手改的、整个不要的），目标分支上都有一模一样的合并：
+   * 和每个父提交比，改了什么都相同。提交里看不出这部分，所以单独对。认不出有没有人改过的，当成改过
+   */
+  private async mergesFound(
+    { repository, own, history }: Awaited<ReturnType<MergeHistory["scope"]>>,
+    { landing, lines, changes, manual }: Awaited<ReturnType<MergeHistory["landing"]>>,
+  ): Promise<boolean> {
+    const edited = own.filter((item) => isMerge(item) && (manual?.get(item.hash)?.size ?? 1) > 0);
+    if (!edited.length) return true;
+    const edits = await this.targetEdits(repository, history);
+    const others = async ({ hash, parents }: Revision) =>
+      Promise.all(
+        parents
+          .slice(1)
+          .map(async (parent) =>
+            changeKey([...(await this.between(repository.repo, parent, hash)).values()]),
+          ),
+      );
+    const left = history.filter(isMerge);
+    for (const merge of edited) {
+      const list = changes.get(merge.hash) ?? [];
+      const key = changeKey(list);
+      let sides: string[] | undefined;
+      let match = -1;
+      for (const [index, candidate] of left.entries()) {
+        if (edits.get(candidate.hash)!.key !== key) continue;
+        sides ??= await others(merge);
+        if (
+          (await others(candidate)).join() === sides.join() &&
+          (await landing.landed(candidate.hash, merge.hash, list, lines, changes))
+        ) {
+          match = index;
+          break;
+        }
+      }
+      if (match < 0) return false;
+      left.splice(match, 1);
+    }
+    return true;
   }
 
   /**
@@ -859,78 +1028,70 @@ export class MergeHistory {
   }
 
   /**
-   * 分支的每个提交在目标分支上都找得到。同一个改动做了两遍、中间没撤过的，有一个就够：合到一起也只算一次。
-   * 从目标分支摘来、后来才合并目标分支的，原来那个也算，只要没被撤掉过
-   */
-  private async accounted(
-    { repository, chain, fork }: Awaited<ReturnType<MergeHistory["scope"]>>,
-    { landing, lines, changes }: Awaited<ReturnType<MergeHistory["landing"]>>,
-    plain: Revision[],
-  ): Promise<boolean> {
-    const missing = new Set(await landing.unmatched(plain, changes, { from: lines }));
-    if (!missing.size) return true;
-    const keyOf = (hash: string) => changeKey(changes.get(hash) ?? []);
-    const present = new Set(plain.flatMap(({ hash }) => (missing.has(hash) ? [] : [keyOf(hash)])));
-    const restored = (lists: Iterable<Iterable<Change>>) => {
-      const result = new Set<string>();
-      for (const list of lists) for (const { path, after } of list) result.add(`${path}\0${after}`);
-      return result;
-    };
-    const undone = (list: Change[], back: ReadonlySet<string>) =>
-      list.some(({ path, before }) => back.has(`${path}\0${before}`));
-    const own = restored(chain.map(({ hash }) => changes.get(hash) ?? []));
-    for (const hash of missing) {
-      const list = changes.get(hash)!;
-      if (undone(list, own)) return false;
-      if (present.has(keyOf(hash))) continue;
-      const earlier = await this.revisions(repository.repo, fork!, hash);
-      if (earlier.length > HISTORY_LIMIT) return false;
-      const edits = [...(await this.targetEdits(repository, earlier)).values()];
-      const back = restored(
-        edits.map((edit) => Array.from(edit.changes, ([path, change]) => ({ path, ...change }))),
-      );
-      if (undone(list, back) || !edits.some(({ key }) => key === keyOf(hash))) return false;
-    }
-    return true;
-  }
-
-  /**
-   * 分支合进去以后，目标分支是不是又摘了一遍分支后来撤掉的改动：看着是合过，分支的最后一步却没了。同一个文件里还有
-   * 别的改动时，整个文件的样子对不上，所以逐处比去掉和加上的是哪几行，不管在第几行、前后是什么。
+   * 分支合进去以后（since），目标分支是不是又摘了一遍分支后来撤掉的改动：看着是合过，分支的最后一步却没了。
+   *
+   * 同一个文件里还有别的改动时，整个文件的样子对不上，所以逐行看：目标分支改的一处，是撤掉过的那处的全部或者一部分；
+   * 或者加了一行，分支加过、最后的文件里已经没有了。看不到逐行改动的，动过就算。
+   * 目标分支上不在了的，可能改了名，在它后来新加的文件里也找
    */
   private async redone(
     scope: Awaited<ReturnType<MergeHistory["scope"]>>,
-    { changes, manual }: Awaited<ReturnType<MergeHistory["landing"]>>,
+    landed: Awaited<ReturnType<MergeHistory["landing"]>>,
     since: Revision[],
   ): Promise<boolean> {
-    const { repository, chain } = scope;
+    if (!since.length) return false;
+    const { repository, tip, fork } = scope;
+    const { taken, of } = await this.undone(scope, landed);
+    if (!taken.size) return false;
+    const id = [repository.commonDir, fork, tip, since[0]!.hash].join("\0");
+    const known = this.verified.get(id);
+    const at = known ? since.findIndex(({ hash }) => hash === known.hash) : -1;
+    if (known?.redone && at >= 0) return true;
+
     const later = await this.targetEdits(repository, since);
-    const touching = (paths: { has(path: string): boolean }) =>
-      since.filter(({ hash }) => [...later.get(hash)!.changes.keys()].some((it) => paths.has(it)));
-    // 合并时手工改过的，那边的改动可能整个没要，提交里看不出来
-    const byHand = new Set([...(manual?.values() ?? [])].flatMap((paths) => [...paths]));
-    // 只改过一次、合并时也没动过的，没有撤掉过什么
-    const times = new Map<string, number>();
-    for (const { hash } of chain)
-      for (const { path } of changes.get(hash) ?? []) times.set(path, (times.get(path) ?? 0) + 1);
-    const again = new Set(
-      [...times].flatMap(([path, count]) =>
-        count > 1 || !manual || byHand.has(path) ? [path] : [],
-      ),
-    );
-    if (!touching(again).length) return false;
-    const undone = await this.undone(scope, again, manual && byHand);
-    const suspects = await this.hunks(repository, touching(undone));
-    return [...suspects.values()].some((files) =>
-      [...files].some(([path, list]) =>
-        undone.get(path)?.some((edit) => edit.every((hunk) => list.includes(hunk))),
-      ),
-    );
+    /** 后来不在了的，和可能是它们改名来的 */
+    const lost = new Set<string>();
+    const added = new Set<string>();
+    /** 每个提交里要看哪些文件，各自可能摘回了哪些文件里撤掉过的 */
+    const suspects = new Map<string, ReadonlyMap<string, readonly string[]>>();
+    for (const [position, { hash }] of since.entries()) {
+      const { changes } = later.get(hash)!;
+      for (const [path, { before, after }] of changes) {
+        if (absent(before)) added.add(path);
+        for (const one of of.get(path) ?? [])
+          if (taken.get(one)!.names.includes(path)) lost[absent(after) ? "add" : "delete"](one);
+      }
+      if (position <= at) continue;
+      const files = [...changes.keys()].flatMap((path) => {
+        const from = new Set([...(of.get(path) ?? []), ...(added.has(path) ? lost : [])]);
+        return from.size ? [[path, [...from]] as const] : [];
+      });
+      if (files.length) suspects.set(hash, new Map(files));
+    }
+
+    let redone = false;
+    const revisions = since.filter(({ hash }) => suspects.has(hash));
+    for (let start = 0; start < revisions.length && !redone; start += MERGE_BATCH)
+      await this.patches(
+        repository.repo,
+        revisions.slice(start, start + MERGE_BATCH),
+        (hash, path, hunks) => {
+          const from = suspects.get(hash)!.get(path) ?? [];
+          const change = later.get(hash)!.changes.get(path)!;
+          redone ||= from.some((one) =>
+            returns(taken.get(one)!, change, hunks, of.get(path)?.includes(one) ?? false),
+          );
+        },
+      );
+    if (this.verified.size >= REVERSALS_LIMIT)
+      this.verified.delete(this.verified.keys().next().value!);
+    this.verified.set(id, { hash: since.at(-1)!.hash, redone });
+    return redone;
   }
 
   /**
-   * 分支在 paths 里的哪些改动，后来又整个或者部分撤掉了：别的提交把它加的行去掉了，或者把它去掉的行加了回来。
-   * byHand 里的可能是合并时没要，看不出来，都算；没有 byHand 就是不知道哪些手工改过。按分支缓存
+   * 分支在每个文件里撤掉过什么。合并时手工改过的文件，那边的改动可能整个没要，提交里看不出来，所以改过的每一处都算；
+   * 不知道哪些手工改过的时候也一样。按分支缓存
    */
   private async undone(
     {
@@ -939,110 +1100,227 @@ export class MergeHistory {
       fork,
       chain,
     }: Awaited<ReturnType<MergeHistory["scope"]>>,
-    paths: ReadonlySet<string>,
-    byHand: ReadonlySet<string> | undefined,
-  ): Promise<ReadonlyMap<string, string[][]>> {
+    { changes, manual, work: { wanted } }: Awaited<ReturnType<MergeHistory["landing"]>>,
+  ): Promise<Undone> {
     const id = `${commonDir}\0${fork}\0${tip}`;
     const known = this.reversals.get(id);
     if (known) return known;
-    const edits = new Map<string, string[][]>();
-    await this.patches(repo, chain, (_, path, hunks) => {
-      if (paths.has(path)) edits.set(path, [...(edits.get(path) ?? []), hunks]);
-    });
-    const result = new Map<string, string[][]>();
+    // 自动合出来的只是把别处的改动带过来
+    const made = ({ hash, parents }: Revision, path: string) =>
+      wanted.has(path) && (parents.length < 2 || (manual?.get(hash)?.has(path) ?? true));
+    const byHand = new Set([...(manual?.values() ?? [])].flatMap((paths) => [...paths]));
+    const names = await this.renames(repo, chain, changes, wanted);
+    const nameOf = (path: string) => (names.get(path)?.length === 1 ? names.get(path)![0]! : path);
+    /** 每个文件用过的名字，和改过的各个样子 */
+    type File = { paths: Set<string>; versions: string[]; edits: Map<string, Hunk[]> };
+    const files = new Map<string, File>();
+    for (const revision of chain)
+      for (const { path, after } of changes.get(revision.hash) ?? []) {
+        if (!made(revision, path)) continue;
+        const name = nameOf(path);
+        const file: File = files.get(name) ?? { paths: new Set(), versions: [], edits: new Map() };
+        files.set(name, file);
+        file.paths.add(path);
+        file.versions.push(after);
+      }
+    // 只改过一次、合并时也没动过的，没有撤掉过什么
+    const byHandAt = ({ paths }: File) => !manual || [...paths].some((path) => byHand.has(path));
+    for (const [name, file] of files)
+      if (file.versions.length < 2 && !byHandAt(file)) files.delete(name);
+    const revisions = new Map(chain.map((revision) => [revision.hash, revision]));
+    if (files.size)
+      await this.patches(repo, chain, (hash, path, hunks) => {
+        const file = made(revisions.get(hash)!, path) ? files.get(nameOf(path)) : undefined;
+        file?.edits.set(hash, [...(file.edits.get(hash) ?? []), ...hunks]);
+      });
+    const last = (name: string): string[] =>
+      (names.get(name) ?? [name]).map((path) => wanted.get(path)?.after ?? "");
+    const finals = await this.contents(repo, [...files.keys()].flatMap(last));
+    const taken = new Map<string, Taken>();
+    const of = new Map<string, string[]>();
     let until = performance.now() + SLICE_MS;
-    for (const [path, list] of edits) {
+    for (const [name, file] of files) {
       if (performance.now() > until) {
         await setImmediate(undefined);
         until = performance.now() + SLICE_MS;
       }
-      const lines = new Map<string, Set<string[]>>();
-      for (const edit of list)
-        for (const line of edit.flatMap((hunk) => hunk.split("\n")))
-          lines.set(line, (lines.get(line) ?? new Set()).add(edit));
-      const reversed = (edit: string[], line: string) => {
-        const others = lines.get((line.startsWith("-") ? "+" : "-") + line.slice(1));
+      const every = byHandAt(file);
+      const edits = [...file.edits.values()];
+      const seen = new Map<string, Set<Hunk[]>>();
+      for (const edit of edits)
+        for (const line of edit.flatMap(linesOf))
+          seen.set(line, (seen.get(line) ?? new Set()).add(edit));
+      // 别的提交把它加的行去掉了，或者把它去掉的行加了回来
+      const reversed = (edit: Hunk[], line: string) => {
+        const others = seen.get((line.startsWith("-") ? "+" : "-") + line.slice(1));
         return others !== undefined && (others.size > 1 || !others.has(edit));
       };
-      const back = list.filter(
-        (edit) =>
-          !byHand ||
-          byHand.has(path) ||
-          edit.some((hunk) => hunk.split("\n").some((line) => reversed(edit, line))),
+      const hunks = edits.flatMap((edit) =>
+        edit.filter((hunk) => every || linesOf(hunk).some((line) => reversed(edit, line))),
       );
-      if (back.length)
-        result.set(
-          path,
-          back.map((edit) => edit.map(digestOf)),
-        );
+      const versions = last(name);
+      // 不知道最后是什么样的，加过的都当成没有了
+      const final = new Set(
+        versions.flatMap(
+          (version) =>
+            finals
+              .get(version)
+              ?.split("\n")
+              .map((line) => line.trim()) ?? [],
+        ),
+      );
+      const lines = edits.flatMap(gained).filter((line) => !final.has(line));
+      const old = new Set(file.versions.filter((version) => !versions.includes(version)));
+      const unseen = edits.some((edit) => !edit.length) && (old.size > 0 || every);
+      if (!hunks.length && !lines.length && !unseen) continue;
+      const now = (names.get(name) ?? [name]).filter((path) => !gone(wanted.get(path)));
+      taken.set(name, {
+        hunks: hunks.map(({ text, before, after }) => ({
+          text: copied(text),
+          ...(before === undefined ? {} : { before: copied(before) }),
+          ...(after === undefined ? {} : { after: copied(after) }),
+        })),
+        lines: new Set(lines.map(copied)),
+        ...(unseen ? { versions: old } : {}),
+        names: now,
+      });
+      for (const path of new Set([...file.paths, ...now]))
+        of.set(path, [...(of.get(path) ?? []), name]);
     }
+    const result = { taken, of };
     if (this.reversals.size >= REVERSALS_LIMIT)
       this.reversals.delete(this.reversals.keys().next().value!);
     this.reversals.set(id, result);
     return result;
   }
 
-  /** 这些提交在每个文件里改的每一处，各是一个指纹。按提交号缓存 */
-  private async hunks(
-    { repo, commonDir }: Repository,
-    revisions: Revision[],
-  ): Promise<ReadonlyMap<string, Hunks>> {
-    const result = new Map<string, Hunks>();
-    const missing: Revision[] = [];
-    for (const revision of revisions) {
-      const known = this.edited.get(`${commonDir}\0${revision.hash}`);
-      if (known) result.set(revision.hash, known);
-      else missing.push(revision);
+  /**
+   * 分支上删掉的文件，最后改名成了哪个。认不出是改名的，可能是拆开了、改得太多，删它的那个提交新加的都算。
+   * 最后还在的不用找，真删掉的没有
+   */
+  private async renames(
+    repo: string,
+    chain: Revision[],
+    changes: ReadonlyMap<string, Change[]>,
+    wanted: Wanted,
+  ): Promise<ReadonlyMap<string, readonly string[]>> {
+    const next = new Map<string, readonly string[]>();
+    const moving = new Map<string, { removed: string[]; added: string[] }>();
+    for (const revision of chain) {
+      if (isMerge(revision)) continue;
+      const list = changes.get(revision.hash) ?? [];
+      const removed = list.flatMap(({ path, after }) => (absent(after) ? [path] : []));
+      const added = list.flatMap(({ path, before }) => (absent(before) ? [path] : []));
+      if (added.length && removed.some((path) => gone(wanted.get(path))))
+        moving.set(revision.hash, { removed, added });
     }
-    const added = new Map(missing.map(({ hash }) => [hash, new Map<string, string[]>()]));
-    await this.patches(repo, missing, (hash, path, hunks) =>
-      added.get(hash)!.set(path, hunks.map(digestOf)),
+    if (!moving.size) return next;
+    const output = await this.git(
+      repo,
+      [...RENAMES, "--stdin"],
+      [...moving.keys()].map((hash) => `${hash}\n`).join(""),
+      "latin1",
     );
-    for (const [hash, files] of added) {
-      result.set(hash, files);
-      if (this.edited.size >= CACHE_LIMIT) this.edited.delete(this.edited.keys().next().value!);
-      this.edited.set(`${commonDir}\0${hash}`, files);
+    const renamed = new Map<string, Map<string, string>>();
+    let commit = new Map<string, string>();
+    const parts = output.split("\0");
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index]!;
+      if (part.startsWith(":")) commit.set(parts[++index]!, parts[++index]!);
+      else if (part) renamed.set(part.trim(), (commit = new Map()));
+    }
+    for (const [hash, { removed, added }] of moving)
+      for (const path of removed) {
+        const to = renamed.get(hash)?.get(path);
+        next.set(path, to === undefined ? added : [to]);
+      }
+    const result = new Map<string, readonly string[]>();
+    for (const path of next.keys()) {
+      if (!gone(wanted.get(path))) continue;
+      const ends = new Set<string>();
+      const passed = new Set([path]);
+      // 加进去的接着也会走到
+      for (const one of passed)
+        if (one !== path && !gone(wanted.get(one))) ends.add(one);
+        else for (const to of next.get(one) ?? []) passed.add(to);
+      if (ends.size) result.set(path, [...ends]);
     }
     return result;
   }
 
-  /** 逐个提交、逐个文件看改了哪几处：每一处去掉了哪几行、加上了哪几行。只改了权限的、二进制的没有 */
+  /** 这几个样子（模式 + 对象号）的文件内容，一个字节一个字符。只有普通文件和软链接的 */
+  private async contents(repo: string, versions: string[]): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const wanted = [...new Set(versions)].filter((it) => /^1[02]0\d+ /.test(it));
+    for (let start = 0; start < wanted.length; start += MERGE_BATCH) {
+      const batch = wanted.slice(start, start + MERGE_BATCH);
+      const input = batch.map((version) => `${version.split(" ")[1]}\n`).join("");
+      const output = await this.git(repo, ["cat-file", "--batch"], input, "latin1");
+      let at = 0;
+      for (const version of batch) {
+        const end = output.indexOf("\n", at);
+        const size = Number(output.slice(at, end).split(" ")[2]);
+        if (!Number.isInteger(size)) throw new Error("git cat-file --batch");
+        result.set(version, output.slice(end + 1, end + 1 + size));
+        at = end + 1 + size + 1;
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 逐个提交、逐个文件看改了哪几处：每一处去掉了哪几行、加上了哪几行。二进制的、只改了权限的，一处也没有。
+   * 不认 .gitattributes：普通文本也能设成不显示逐行改动。旧版 Git 没有这个参数，照它的来
+   */
   private async patches(
     repo: string,
     revisions: Revision[],
-    visit: (hash: string, path: string, hunks: string[]) => void,
+    visit: (hash: string, path: string, hunks: Hunk[]) => void,
   ): Promise<void> {
     for (let start = 0; start < revisions.length; start += MERGE_BATCH) {
-      const output = await this.git(
-        repo,
-        [...PATCH, "--stdin"],
-        revisions
-          .slice(start, start + MERGE_BATCH)
-          .map(({ hash, parents }) => `${[hash, ...parents.slice(0, 1)].join(" ")}\n`)
-          .join(""),
-        "latin1",
-      );
+      const batch = revisions.slice(start, start + MERGE_BATCH);
+      const input = batch
+        .map(({ hash, parents }) => `${[hash, ...parents.slice(0, 1)].join(" ")}\n`)
+        .join("");
+      const args = [...PATCH, "--stdin"];
+      const plainly = [`--attr-source=${EMPTY_TREES[batch[0]!.hash.length]}`, ...args];
+      const { code, stdout } = await this.tryGit(repo, plainly, input, "latin1");
+      const output = code === 0 ? stdout : await this.git(repo, args, input, "latin1");
       let commit = "";
       let file = "";
-      let hunks: string[] = [];
-      let hunk: string[] | undefined;
-      const endHunk = () => {
-        if (hunk?.length) hunks.push(hunk.join("\n"));
-        hunk = undefined;
+      let hunks: Hunk[] = [];
+      /** 前后没变的一行；还没走到逐行改动的地方时没有 */
+      let before: string | undefined;
+      let edit: string[] | undefined;
+      const endHunk = (after?: string) => {
+        if (edit?.length)
+          hunks.push({
+            text: edit.join("\n"),
+            ...(before === undefined ? {} : { before }),
+            ...(after === undefined ? {} : { after }),
+          });
+        edit = undefined;
+        before = after;
       };
       const endFile = () => {
         endHunk();
-        if (hunks.length) visit(commit, file, hunks);
+        if (file) visit(commit, file, hunks);
         hunks = [];
+        file = "";
       };
       for (const line of output.split("\n")) {
-        if (hunk && /^[-+]/.test(line)) hunk.push(line);
-        else if (line.startsWith("@@ ")) {
+        if (edit && /^[-+]/.test(line)) edit.push(line);
+        else if (edit && line.startsWith(" ")) {
+          endHunk(line.slice(1));
+          edit = [];
+        } else if (line.startsWith("@@ ")) {
           endHunk();
-          hunk = [];
-        } else if (line.startsWith("diff --git ")) {
+          edit = [];
+        } else if (line.startsWith("rename to "))
+          file = unquoteName(line.slice("rename to ".length));
+        else if (line.startsWith("diff --git ")) {
           endFile();
-          // 没有改名，前后是同一个名字：「a/名字 b/名字」，各占一半
+          // 没改名的，前后是同一个名字：「a/名字 b/名字」，各占一半
           const both = line.slice("diff --git ".length);
           file = unquoteName(both.slice(0, (both.length - 1) / 2)).slice("a/".length);
         } else if (/^[0-9a-f]{40,}$/.test(line)) {
@@ -1174,11 +1452,10 @@ export class MergeHistory {
     wanted: Wanted,
   ): Promise<void> {
     const dropped = [...wanted].filter(([, course]) => course.dropped.length);
-    const start = lines.main.commits[0]?.parents[0];
     if (!dropped.length || !fork) return;
-    const earlier = await this.revisions(repository.repo, fork, ...(start ? [start] : []));
-    // 太多就不找了，都当成撤掉的
-    const edits = earlier.length > HISTORY_LIMIT ? [] : await this.targetEdits(repository, earlier);
+    const earlier = await this.beforeFork(repository, lines, fork);
+    // 没找的，都当成撤掉的
+    const edits = earlier ? await this.targetEdits(repository, earlier) : [];
     const had = new Set<string>();
     for (const [, { changes }] of edits)
       for (const [path, change] of changes) had.add(`${path}\0${step(change)}`);

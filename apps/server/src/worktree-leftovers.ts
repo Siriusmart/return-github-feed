@@ -211,12 +211,18 @@ const REMEMBERED_DIRECTORIES = 200_000;
  * names（相对路径）里哪些是数据库。看不了的说不清，也算。plain 里记下看过不是的。
  *
  * 先看每个文件的样子，再打开看内容，这中间文件夹可能被挪走、换成别的，过后又挪回来。所以打开以后再认一遍是不是同一个，
- * 不是就不能算看过，下次重新看
+ * 不是就不能算看过，下次重新看，这次也当成数据库。
+ *
+ * reviewed 是给房主看的清单里每个文件的样子：看的得正是那一个，不是的、已经不在的记到 unsure 里
  */
 async function databasesAmong(
   checkout: string,
   names: readonly string[],
-  plain?: PlainFiles,
+  {
+    plain,
+    reviewed,
+    unsure,
+  }: { plain?: PlainFiles | undefined; reviewed?: ReviewedFiles; unsure?: string[] } = {},
 ): Promise<Set<string>> {
   type Seen = { relative: string; stamp: string; plain: boolean };
   const found = new Set<string>();
@@ -225,8 +231,10 @@ async function databasesAmong(
   await together(names, (relative, done) =>
     userFs.lstat(path.join(checkout, relative), { bigint: true }, (error, info) => {
       if (error) {
-        if (!gone(error)) found.add(relative);
-      } else if (pageSized(info)) {
+        if (gone(error)) unsure?.push(relative);
+        else found.add(relative);
+      } else if (reviewed && reviewed.get(relative) !== stampOf(info)) unsure?.push(relative);
+      else if (pageSized(info)) {
         const folder = path.posix.dirname(relative);
         const files = folders.get(folder) ?? [];
         const file = { relative, stamp: stampOf(info), plain: false };
@@ -257,16 +265,18 @@ async function databasesAmong(
     const { relative, stamp } = file;
     userFs.open(path.join(checkout, relative), "r", (error, opened) => {
       if (error) {
-        if (!gone(error)) found.add(relative);
+        if (gone(error)) unsure?.push(relative);
+        else found.add(relative);
         return done();
       }
       const finish = () => userFs.close(opened, () => done());
       userFs.fstat(opened, { bigint: true }, (unknown, info) => {
         const head = Buffer.alloc(HEAD_BYTES);
         userFs.read(opened, head, 0, HEAD_BYTES, 0, (failed, size) => {
-          const short = !unknown && pageSized(info) && size < HEAD_BYTES;
-          if (unknown || failed || short || isDatabaseHead(head)) found.add(relative);
-          else file.plain = isSame(stamp, info) && !fresh.has(file);
+          const same = !unknown && isSame(stamp, info);
+          if (!unknown && !same) unsure?.push(relative);
+          if (!same || failed || size < HEAD_BYTES || isDatabaseHead(head)) found.add(relative);
+          else file.plain = !fresh.has(file);
           finish();
         });
       });
@@ -322,7 +332,7 @@ async function precious(
   plain?: PlainFiles,
 ): Promise<string[]> {
   const found: string[] = [];
-  const databases = await databasesAmong(checkout, names, plain);
+  const databases = await databasesAmong(checkout, names, { plain });
   let until = performance.now() + SLICE_MS;
   for (const group of byDatabase(names).values())
     for (const relative of group) {
@@ -477,7 +487,7 @@ async function screenshotBlockers(checkout: string, plain?: PlainFiles): Promise
   try {
     const info = await userFsPromises.lstat(path.join(checkout, SCREENSHOT_DIRECTORY));
     if (!info.isDirectory() || !(await walk(SCREENSHOT_DIRECTORY))) return [SCREENSHOT_DIRECTORY];
-    append(blockers, await databasesAmong(checkout, pictures, plain));
+    append(blockers, await databasesAmong(checkout, pictures, { plain }));
   } catch {
     return [SCREENSHOT_DIRECTORY];
   }
@@ -510,12 +520,15 @@ export type ReviewedFiles = ReadonlyMap<string, string>;
 
 export type LeftoverScan =
   | { ok: true; leftovers: WorktreeLeftovers; reviewed: ReviewedFiles }
-  /** repository：里面还有别的 Git 仓库，可能有没推送的提交；tooMany：文件太多，没法逐个核对 */
-  | { ok: false; reason: "repository" | "tooMany"; path: string };
+  /**
+   * repository：里面还有别的 Git 仓库，可能有没推送的提交；tooMany：文件太多，没法逐个核对；
+   * changing：核对的时候文件被改过、换过或者挪走了，说不清里面是什么
+   */
+  | { ok: false; reason: "repository" | "tooMany" | "changing"; path: string };
 
 /**
  * 逐个走一遍会随任务目录删掉的忽略文件（entries 是 git 给的相对路径，目录带 `/`），不跟随软链。
- * 凭据绑定每个文件的路径和样子：房主看完清单后又冒出来、改过或换过的文件，不会被当成确认过的删掉。
+ * 凭据绑定每个文件的路径和样子，还有哪些要单独确认：房主看完清单后又冒出来、改过或换过的文件，不会被当成确认过的删掉。
  */
 export async function scanLeftovers(checkout: string, entries: string[]): Promise<LeftoverScan> {
   // 截图目录里挡住清理的是逐个文件列的，仓库要从它们的上级目录认
@@ -570,7 +583,11 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
     items.push(item);
   }
   // 数据库多半不叫 .db：只看名字的话，房主不会知道里面有一份
-  for (const file of await databasesAmong(checkout, [...reviewed.keys()])) local.add(file);
+  const unsure: string[] = [];
+  const databases = await databasesAmong(checkout, [...reviewed.keys()], { reviewed, unsure });
+  // 清单上少写一个数据库，房主就不知道自己同意删什么。看不准的时候不给清单，免得凭它就能删
+  if (unsure.length) return { ok: false, reason: "changing", path: unsure.sort()[0]! };
+  for (const file of databases) local.add(file);
   // 数据库和它旁边的文件是一份，有一个要确认就都列出来
   for (const base of new Set(Array.from(local, databaseName)))
     for (const file of databaseFiles(base)) if (reviewed.has(file)) local.add(file);
@@ -585,7 +602,7 @@ export async function scanLeftovers(checkout: string, entries: string[]): Promis
       sensitive: sensitive.slice(0, LIST_LIMIT),
       sensitiveOmitted: Math.max(0, sensitive.length - LIST_LIMIT),
       confirmation: createHash("sha256")
-        .update(JSON.stringify([directories.sort(), [...reviewed].sort()]))
+        .update(JSON.stringify([directories.sort(), [...reviewed].sort(), sensitive]))
         .digest("hex"),
     },
     reviewed,
@@ -822,7 +839,8 @@ class Remover {
     }
     for (const group of groups) {
       yield;
-      for (const file of unchanged(group)) this.unlink(group.parent, file);
+      for (const file of unchanged(group))
+        if (!this.unlink(group.parent, file)) throw new UnexpectedFile(file.relative);
     }
     this.aside.clear();
   }
@@ -868,6 +886,15 @@ class Remover {
   }
 
   private *removeFile(parent: Place, name: string, rule: Rule): Work<boolean> {
+    for (let attempt = 0; attempt < EMPTY_ATTEMPTS; attempt++) {
+      const removed = yield* this.tryRemoveFile(parent, name, rule);
+      if (removed !== undefined) return removed;
+    }
+    throw new UnexpectedFile(join(parent, name));
+  }
+
+  /** 删掉没有；留着没删是 false。刚认完就被换掉了（还在打包）是 undefined，得重新认 */
+  private *tryRemoveFile(parent: Place, name: string, rule: Rule): Work<boolean | undefined> {
     const file = this.look(parent, name);
     if (!file) return true;
     if (file.info.isDirectory()) throw new UnexpectedFile(file.relative);
@@ -885,10 +912,7 @@ class Remover {
         (rule === "screenshots" && file.info.isFile() && disposableScreenshot(file.relative))) &&
         // 给房主看过的不行：它可能是个认不出内容的数据库，正常关掉以后旁边那几个文件会消失
         !this.confirmed.has(confirmedKey(file.relative)));
-    if (disposable && alone()) {
-      this.unlink(parent, file);
-      return true;
-    }
+    if (disposable && alone()) return this.unlink(parent, file) || undefined;
     const key = join(parent, base);
     if (this.aside.has(key)) return false;
     const files = this.group(parent, base);
@@ -909,7 +933,7 @@ class Remover {
     const stamps = (list: Found[]) => list.map((item) => `${item.name}\0${stampOf(item.info)}`);
     if (stamps(now).join("\n") !== stamps(files).join("\n"))
       throw new UnexpectedFile(strange.relative);
-    for (const item of now) this.unlink(parent, item);
+    for (const item of now) if (!this.unlink(parent, item)) throw new UnexpectedFile(item.relative);
     return true;
   }
 
@@ -943,21 +967,30 @@ class Remover {
     assertInPlace(this.root);
   }
 
-  /** 紧接着 look 调用：所在的目录刚认过 */
-  private unlink(parent: Place, { name, info }: Found): void {
+  /**
+   * 紧接着 look 调用：所在的目录刚认过。认的时候打开看的是一个文件，删的是这个名字，中间可能换成了别的，
+   * 所以动手前最后再看一眼，不是认过的那一个就不删，返回 false
+   */
+  private unlink(parent: Place, { name, info }: Found): boolean {
     this.assertOrdinary(parent);
     const file = path.join(parent.at, name);
+    const now = this.attempt(parent, () => lstatSync(file));
+    if (!now) return true;
+    if (stampOf(now) !== stampOf(info)) return false;
     try {
       userFs.unlinkSync(file);
     } catch (error) {
-      if (codeOf(error) === "ENOENT") return;
+      if (codeOf(error) === "ENOENT") return true;
       // Windows 删不掉只读文件，目录联接（pnpm 用它代替软链）要用 rmdir，只删联接本身
       if (process.platform !== "win32" || codeOf(error) !== "EPERM")
         throw this.readable(error, parent);
-      if (info.isSymbolicLink()) return userFs.rmdirSync(file);
-      userFs.chmodSync(file, 0o666);
-      userFs.unlinkSync(file);
+      if (info.isSymbolicLink()) userFs.rmdirSync(file);
+      else {
+        userFs.chmodSync(file, 0o666);
+        userFs.unlinkSync(file);
+      }
     }
+    return true;
   }
 
   /** 里面的一个目录。不是核对之前记下的那一个，或者换成了软链的话，里面就是别处的东西 */
