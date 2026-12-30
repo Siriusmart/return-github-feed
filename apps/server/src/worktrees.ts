@@ -1320,6 +1320,12 @@ async function deleteVerifiedBranch(
     ...(text ? { branchErrorText: text } : {}),
   });
   const retained = (text = busy) => warning(false, zhText(text), text);
+  // 最后一条同级引用或日志消失时，Git 会连父目录一起删。浅克隆的具体原因优先于普通占用。
+  const pathConflict = (commonDir: string, inUse = false) => {
+    if (shallowUsesBranch(commonDir, ref))
+      return retained(serverText("error.worktree.branchShallowBoundary", { branch }));
+    return inUse || access.protectsBranch(branch, removedGitDir) ? retained() : undefined;
+  };
   /** 有没有理由留着它。git worktree add --force、大小写不同的写法都能让两个目录用同一条分支，删了会弄坏另一个 */
   const kept = async (commonDir: string) => {
     if (isProtected(await protectedBranches(repo, record.target), branch))
@@ -1328,10 +1334,7 @@ async function deleteVerifiedBranch(
       (await branchAmbiguous(repo, branch)) ||
       (await branchInUse(repo, branch)) ||
       (await aliased(commonDir, branch));
-    // 锁前和 prepare 后都要看，最后一条同级引用或日志消失时，Git 会连父目录一起删。
-    if (shallowUsesBranch(commonDir, ref))
-      return retained(serverText("error.worktree.branchShallowBoundary", { branch }));
-    return inUse || access.protectsBranch(branch, removedGitDir) ? retained() : undefined;
+    return pathConflict(commonDir, inUse);
   };
   let deleted = false;
   try {
@@ -1347,8 +1350,10 @@ async function deleteVerifiedBranch(
         // 目录一删，这条分支就空出来了，刚才看的时候可能正有人切过来。锁住以后再认一遍
         reason = await kept(commonDir);
         if (storage && !reason && (await commit(repo, ref)) !== tip) return false;
+        // 等 kept 返回和手工 rev-parse 时，同级日志仍可能被移走。末检到 finish 写入 commit 之间不能再让出执行权。
+        reason ??= pathConflict(commonDir);
         verifyRepository?.(commonDir);
-        return !reason && sameDepth() && (await finish());
+        return !reason && sameDepth() && finish();
       },
       { ref, commit: tip },
       undefined,

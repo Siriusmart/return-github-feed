@@ -25,11 +25,14 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   manualWorktreePreviewSchema,
+  serverText,
   worktreeDiscardPreviewSchema,
+  zhText,
   type ManagedWorktree,
   type Participant,
 } from "@superhive/protocol";
 import { HiveDatabase } from "./database.js";
+import { slowOps } from "./slow-ops.js";
 import { userFs, userFsPromises } from "./user-fs.js";
 import * as mergeHistory from "./worktree-merge.js";
 import { WorktreeManager, missingKey, worktreeGit } from "./worktrees.js";
@@ -2766,6 +2769,107 @@ describe("what cleaning up worktrees must never delete", () => {
           });
         },
       );
+
+      it
+        .skipIf(process.platform === "win32")
+        .each(
+          ["manual", "agent", "discard", "automatic"].flatMap((kind) =>
+            ["shallow", "entry"].flatMap((via) =>
+              ["late", "stable", ...(kind === "manual" ? ["rev-parse"] : [])].map(
+                (when) => [kind, via, when] as const,
+              ),
+            ),
+          ),
+        )("protects %s via %s until commit (%s sibling log, #5804)", async (kind, via, when) => {
+        await moveMain();
+        const branch = "fix/topic";
+        const record = await shallow("main", 1, kind === "manual" ? undefined : branch);
+        const directory =
+          kind === "manual" ? await manualWorktree("other", "-b", branch) : record.path;
+        const gitDir = await git(directory, "rev-parse", "--absolute-git-dir");
+        const tip = await commitFile(directory, "done", "done\n");
+        if (kind !== "discard") await git(repo, "merge", "--ff-only", branch);
+        await git(repo, "branch", "fix/second");
+        const common = path.join(repo, ".git");
+        const logs = path.join(common, "logs/refs/heads/fix");
+        if (via === "shallow") {
+          const file = path.join(common, "shallow");
+          renameSync(file, path.join(common, "edge"));
+          symlinkSync("logs/refs/heads/fix/../../../../edge", file);
+        } else {
+          await git(repo, "config", "extensions.worktreeConfig", "true");
+          await git(
+            repo,
+            "config",
+            "--worktree",
+            "core.worktree",
+            logs + "/" + path.relative(logs, repo),
+          );
+        }
+        const history = await git(repo, "rev-list", "HEAD");
+        const list = async () =>
+          (await git(repo, "worktree", "list", "--porcelain", "-z")).split("\0\0");
+        const before = await list();
+        const lock = path.join(common, "refs/heads", branch + ".lock");
+        const keep = when !== "stable";
+        const move = () => renameSync(path.join(logs, "second"), path.join(root, "second"));
+        const original = mergeHistory.shallowUsesBranch;
+        let prepared = false;
+        vi.spyOn(mergeHistory, "shallowUsesBranch").mockImplementation((dir, ref) => {
+          const needed = original(dir, ref);
+          // 旧版在 prepare 后查完两条路径，再等异步函数返回。这时移走最后一份同级日志。
+          if (!prepared && existsSync(lock) && !existsSync(directory)) {
+            prepared = true;
+            if (when === "late") queueMicrotask(move);
+            // 手工删除还得等最后一次提交号查询。单独覆盖查询刚返回的时刻。
+            if (when === "rev-parse") {
+              const spy = vi.spyOn(slowOps, "record").mockImplementation((event) => {
+                if (event.name === "git rev-parse" && event.repo === repo && existsSync(lock)) {
+                  spy.mockRestore();
+                  move();
+                }
+                return false;
+              });
+            }
+          }
+          return needed;
+        });
+        const result = await removeBy(kind, directory, tip);
+        expect(prepared).toBe(true);
+        expect(existsSync(path.join(root, "second"))).toBe(keep);
+        expect(existsSync(lock)).toBe(false);
+        expect(existsSync(directory)).toBe(false);
+        expect(existsSync(gitDir)).toBe(false);
+        const revisions = await worktreeGit(repo, ["rev-list", "HEAD"]);
+        const state = await worktreeGit(repo, ["status", "--porcelain"]);
+        expect({
+          ref: existsSync(path.join(common, "refs/heads", branch)),
+          status: state.code,
+          history: revisions.code,
+        }).toEqual({ ref: keep, status: 0, history: 0 });
+        expect(revisions.stdout.trim()).toBe(history);
+        expect(state.stdout).toBe("");
+        expect(await list()).toEqual(
+          before.filter((item) => !item.startsWith(`worktree ${directory}\0`)),
+        );
+        expect(await git(repo, "branch", "--list", "--format=%(objectname)", branch)).toBe(
+          keep ? tip : "",
+        );
+        expect(await git(repo, "rev-parse", "fix/second")).toBe(history.split("\n")[0]);
+        if (kind !== "automatic") {
+          const text = serverText(
+            via === "shallow"
+              ? "error.worktree.branchShallowBoundary"
+              : "error.worktree.branchRetained",
+            { branch },
+          );
+          expect(result).toMatchObject({
+            removed: true,
+            branchDeleted: !keep,
+            ...(keep ? { branchError: zhText(text), branchErrorText: text } : {}),
+          });
+        }
+      });
 
       it
         .skipIf(process.platform === "win32")
