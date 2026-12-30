@@ -1523,6 +1523,145 @@ describe("worktree MCP permissions and bindings", () => {
   it.each([
     "absolute",
     "relative",
+    "subdirectory",
+    "archived",
+    "private",
+    "stale",
+    "stale private",
+    "configuration file",
+    "gitfile",
+    "gitfile private",
+    "gitfile from sibling",
+    "commondir",
+    "backlink",
+    "unrelated",
+  ] as const)("protects a sibling room's Git entry before manual removal (%s)", async (kind) => {
+    const { app, repo, filename, git } = await start();
+    const root = path.dirname(repo);
+    const branch = "fix/candidate";
+    const work = path.join(root, "candidate");
+    const sibling = path.join(root, "sibling");
+    const common = path.join(repo, ".git");
+    await git(repo, ["worktree", "add", "-qb", branch, work]);
+    await git(repo, ["worktree", "add", "--detach", "-q", sibling]);
+    const own = async (dir: string) =>
+      (await worktreeGit(dir, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+    const targetGit = await own(work);
+    const peerGit = await own(sibling);
+    await git(repo, ["config", "extensions.worktreeConfig", "true"]);
+    await git(repo, ["config", "--worktree", "core.worktree", repo]);
+    const set = (value: string) => git(sibling, ["config", "--worktree", "core.worktree", value]);
+    await set(sibling);
+    const config = path.join(peerGit, "config.worktree");
+    const marker = path.join(sibling, ".git");
+    const destination = kind.startsWith("gitfile")
+      ? peerGit
+      : kind === "commondir"
+        ? common
+        : kind === "configuration file"
+          ? root
+          : sibling;
+    const exit = path.join(kind.endsWith("private") ? targetGit : work, "exit");
+    symlinkSync(destination, exit, "junction");
+    if (!kind.endsWith("private")) {
+      await git(work, ["add", "exit"]);
+      await git(work, ["commit", "-qm", "track entry to sibling"]);
+    }
+    const files = [
+      path.join(work, "test.txt"),
+      path.join(work, ".git"),
+      path.join(targetGit, "gitdir"),
+    ];
+    const contents = () => files.map((file) => readFileSync(file, "utf8"));
+    const original = contents();
+    const db = new HiveDatabase(filename);
+    const workspace = kind === "subdirectory" ? path.join(sibling, "subdir") : sibling;
+    if (workspace !== sibling) mkdirSync(workspace);
+    const other = db.createRoom({ id: "other", workspace });
+    if (kind === "archived") db.updateRoom("other", { archived: true });
+    const fromSibling = kind === "gitfile from sibling";
+    const owner = fromSibling ? other : db.getRoom("general")!;
+    const list = { workspace: owner.workspace, roomCreatedAt: owner.createdAt };
+    db.close();
+    const headers = await ownerSession(app);
+    const post = (suffix: string, payload: object) =>
+      app.inject({
+        method: "POST",
+        url: `/api/local/worktrees/${owner.id}/manual` + suffix,
+        headers,
+        payload,
+      });
+    const before = await post("/preview", {
+      path: work,
+      context: (await post("", list)).json().context,
+    });
+    expect(before.statusCode).toBe(200);
+    const outside = path.join(root, "alias");
+    symlinkSync(destination, outside, "junction");
+    const redirect = async (via: string) => {
+      if (kind.startsWith("gitfile"))
+        writeFileSync(marker, "gitdir: " + path.relative(sibling, via) + "\n");
+      else if (kind === "commondir") writeFileSync(path.join(peerGit, "commondir"), via + "\n");
+      else if (kind === "backlink")
+        writeFileSync(path.join(peerGit, "gitdir"), path.join(via, ".git") + "\n");
+      else if (kind === "configuration file") {
+        const saved = path.join(root, "settings");
+        if (!existsSync(saved)) writeFileSync(saved, readFileSync(config));
+        rmSync(config);
+        symlinkSync(path.join(via, "settings"), config, "file");
+      } else await set(kind === "relative" ? path.relative(peerGit, via) : via);
+    };
+    const safe = kind === "unrelated";
+    await redirect(safe ? outside : exit);
+    const check = () => worktreeGit(sibling, ["status", "--porcelain"]);
+    expect(await check()).toMatchObject({ code: 0, stdout: "" });
+    // 其他房间改变入口只更新占用，原面板还要能刷新出被占用的那一行。
+    const current = (
+      await post("", kind.startsWith("stale") ? before.json().context : list)
+    ).json();
+    const fresh = (await post("", { ...current.context, fresh: true })).json();
+    const preview = await post("/preview", { path: work, context: current.context });
+    const useOld = kind.startsWith("stale") || preview.statusCode !== 200;
+    const result = await post("/remove", (useOld ? before : preview).json());
+    expect(await check()).toMatchObject({ code: 0, stdout: "" });
+    expect((await worktreeGit(repo, ["status", "--porcelain"])).code).toBe(0);
+    for (const rows of [current.worktrees, fresh.worktrees])
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          path: work,
+          removable: safe,
+          ...(!safe && { blocked: "workspace" }),
+        }),
+      );
+    expect(preview.statusCode).toBe(safe ? 200 : 409);
+    expect(result.statusCode).toBe(safe ? 200 : 409);
+    if (!safe) {
+      expect(contents()).toEqual(original);
+      expect((await worktreeGit(repo, ["rev-parse", branch])).stdout.trim()).toBe(
+        before.json().headCommit,
+      );
+      expect(realpathSync.native(exit)).toBe(destination);
+      expect(existsSync(config)).toBe(true);
+      await redirect(outside);
+      const retry = await post("/preview", {
+        path: work,
+        context: (await post("", list)).json().context,
+      });
+      expect(retry.statusCode).toBe(200);
+      expect((await post("/remove", retry.json())).json()).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+    }
+    expect([work, targetGit].map(existsSync)).toEqual([false, false]);
+    expect(await check()).toMatchObject({ code: 0, stdout: "" });
+    expect(await own(sibling)).toBe(peerGit);
+    expect(existsSync(config)).toBe(true);
+  });
+
+  it.each([
+    "absolute",
+    "relative",
     "via/..",
     "config.worktree",
     "alias",

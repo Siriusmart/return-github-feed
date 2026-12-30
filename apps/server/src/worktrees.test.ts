@@ -992,6 +992,184 @@ describe("managed worktrees", () => {
     },
   );
 
+  it.each([
+    ["auto", false],
+    ["auto", true],
+    ["remove", false],
+    ["remove", true],
+    ["discard", false],
+    ["discard", true],
+  ] as const)(
+    "protects a sibling checkout on managed %s (private %s)",
+    async (action, privateDir) => {
+      // 每种操作分别核对任务目录内及私有登记目录内的入口，解除依赖后再删。
+      const sibling = path.join(root, "peer");
+      await git(repo, "worktree", "add", "--detach", "-q", sibling);
+      const peerGit = await git(sibling, "rev-parse", "--absolute-git-dir");
+      await git(repo, "config", "extensions.worktreeConfig", "true");
+      const set = (via: string) =>
+        git(sibling, "config", "--worktree", "core.worktree", path.relative(peerGit, via));
+      await set(sibling);
+      database.createRoom({ id: "peer", workspace: sibling });
+      if (action === "auto") database.updateRoom("peer", { archived: true });
+      const { worktree } = await create();
+      const own = await git(worktree.path, "rev-parse", "--absolute-git-dir");
+      const entry = path.join(privateDir ? own : worktree.path, "entry");
+      symlinkSync(sibling, entry, "junction");
+      if (!privateDir) await git(worktree.path, "add", "entry");
+      await change(worktree, "first.txt", privateDir ? "second change\n" : "first change\n");
+      if (action !== "discard") await git(repo, "merge", "--ff-only", worktree.branch);
+      const head = await git(repo, "rev-parse", worktree.branch);
+      const preview = () => manager.discardPreview(repo, worktree.path);
+      const before = action === "discard" ? await preview() : undefined;
+      const apply = (review?: WorktreeDiscardPreview) =>
+        review
+          ? manager.discard(repo, {
+              path: worktree.path,
+              expectedCommit: head,
+              confirmation: review.confirmation,
+              by: "Alice",
+            })
+          : manager.remove(repo, { path: worktree.path });
+      expect((await manager.list(repo))[0]).toMatchObject(
+        action === "discard" ? { discardable: true } : { removable: true },
+      );
+      await set(entry);
+      expect(await git(sibling, "status", "--porcelain")).toBe("");
+      const [status] = await manager.list(repo);
+      if (action === "auto") await manager.scan();
+      else await expect(apply(before)).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      expect(status).toMatchObject({ removable: false, discardable: false });
+      await expect(
+        action === "discard" ? preview() : manager.leftoversPreview(repo, worktree.path),
+      ).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+      for (const file of ["first.txt", ".git"])
+        expect(existsSync(path.join(worktree.path, file))).toBe(true);
+      expect(existsSync(path.join(own, "gitdir"))).toBe(true);
+      expect(await git(repo, "rev-parse", worktree.branch)).toBe(head);
+      expect(await git(sibling, "status", "--porcelain")).toBe("");
+      await set(sibling);
+      if (action === "auto") await manager.scan();
+      else
+        expect(await apply(before && (await preview()))).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+      expect(existsSync(worktree.path)).toBe(false);
+      expect(await git(sibling, "status", "--porcelain")).toBe("");
+    },
+  );
+
+  it.each(["auto", "remove", "discard"])(
+    "keeps an entry through a branch parent on managed %s",
+    async (kind) => {
+      const { worktree } = await create();
+      await change(worktree);
+      if (kind !== "discard") await git(repo, "merge", "--ff-only", worktree.branch);
+      const head = await git(repo, "rev-parse", worktree.branch);
+      const base = kind === "remove" ? "logs/refs/heads" : "refs/heads";
+      const parent = path.dirname(path.join(worktree.commonDir, base, worktree.branch));
+      const entry = parent + "/" + path.relative(parent, repo);
+      await git(repo, "config", "core.worktree", entry);
+      expect(await git(repo, "status", "--porcelain")).toBe("");
+      if (kind === "auto") await manager.scan();
+      else {
+        const result =
+          kind === "discard"
+            ? await manager.discard(repo, {
+                path: worktree.path,
+                expectedCommit: head,
+                confirmation: (await manager.discardPreview(repo, worktree.path)).confirmation,
+                by: "Alice",
+              })
+            : await manager.remove(repo, { path: worktree.path });
+        expect(result).toMatchObject({ removed: true, branchDeleted: false });
+        expect(result.branchError).toContain(worktree.branch);
+      }
+      expect((await worktreeGit(repo, ["status", "--porcelain"])).code).toBe(0);
+      expect(existsSync(worktree.path)).toBe(false);
+      expect(await git(repo, "rev-parse", worktree.branch)).toBe(head);
+    },
+  );
+
+  it("keeps the last registration parent only when another checkout no longer holds it", async () => {
+    const { worktree } = await create();
+    await change(worktree);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    const head = await git(repo, "rev-parse", worktree.branch);
+    const second = path.join(root, "second");
+    await git(repo, "worktree", "add", "-q", "--detach", second);
+    const parent = path.join(worktree.commonDir, "worktrees");
+    await git(repo, "config", "core.worktree", "worktrees/../..");
+    expect((await manager.list(repo))[0]?.removable).toBe(true);
+    const review = await manager.manualPreview(repo, second);
+    expect(
+      await manager.removeManual(repo, {
+        path: second,
+        confirmation: review.confirmation,
+        roomId: worktree.roomId,
+        by: "Alice",
+      }),
+    ).toMatchObject({ removed: true });
+    expect(await git(repo, "status", "--porcelain")).toBe("");
+    const [last] = await manager.list(repo);
+    await manager.scan();
+    expect((await worktreeGit(repo, ["status", "--porcelain"])).code).toBe(0);
+    expect(last?.removable).toBe(false);
+    expect(existsSync(parent)).toBe(true);
+    expect(await git(repo, "rev-parse", worktree.branch)).toBe(head);
+    await expect(manager.remove(repo, { path: worktree.path })).rejects.toMatchObject({
+      code: "WORKTREE_UNSAFE",
+    });
+    await git(repo, "config", "--unset", "core.worktree");
+    await manager.scan();
+    expect(existsSync(worktree.path)).toBe(false);
+    expect(await git(repo, "status", "--porcelain")).toBe("");
+  });
+
+  it.each(["new alias", "same alias", "unchanged"])(
+    "binds discard to the original primary route (%s)",
+    async (kind) => {
+      const { worktree } = await create();
+      await change(worktree);
+      const first = path.join(root, "first");
+      const second = path.join(root, "second");
+      symlinkSync(repo, first, "junction");
+      symlinkSync(repo, second, "junction");
+      await git(repo, "config", "core.worktree", first);
+      const review = () => manager.discardPreview(repo, worktree.path);
+      const before = await review();
+      if (kind === "new alias") await git(repo, "config", "core.worktree", second);
+      if (kind === "same alias") {
+        rmSync(first);
+        symlinkSync(second, first, "junction");
+      }
+      expect(await git(repo, "rev-parse", "--show-toplevel")).toBe(repo);
+      const after = await review();
+      const discard = (confirmation: string) =>
+        manager.discard(repo, {
+          path: worktree.path,
+          expectedCommit: before.headCommit,
+          confirmation,
+          by: "Alice",
+        });
+      if (kind === "unchanged") expect(after.confirmation).toBe(before.confirmation);
+      else {
+        await expect(discard(before.confirmation)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        expect(after.confirmation).not.toBe(before.confirmation);
+        expect(await git(repo, "rev-parse", worktree.branch)).toBe(before.headCommit);
+        expect(existsSync(path.join(worktree.path, ".git"))).toBe(true);
+      }
+      expect(await discard(after.confirmation)).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      expect(await git(repo, "rev-parse", "--show-toplevel")).toBe(repo);
+    },
+  );
+
   it.each(["checkout", "gitdir", "archived room"])(
     "preserves the primary checkout entry during automatic cleanup and recovers after moving it (%s)",
     async (kind) => {

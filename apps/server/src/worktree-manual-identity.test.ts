@@ -400,6 +400,167 @@ describe("the identity of a reviewed manual worktree", () => {
       },
     );
 
+    it.each([
+      "agent",
+      "missing agent",
+      "missing archived",
+      "gitfile symlink",
+      "disabled",
+      "unrelated",
+    ])("keeps the Git entry of a configured sibling usable across cleanup (%s)", async (kind) => {
+      const sibling = path.join(root, "sibling");
+      await git(repo, "worktree", "add", "-q", "--detach", sibling);
+      const peer = await git(sibling, "rev-parse", "--absolute-git-dir");
+      const alias = path.join(root, "alias");
+      const sub = path.join(sibling, "missing");
+      mkdirSync(sub);
+      symlinkSync(sub, alias, "junction");
+      const exit = path.join(directory, "exit");
+      symlinkSync(kind === "gitfile symlink" ? root : sibling, exit, "junction");
+      await git(directory, "add", "exit");
+      await git(directory, "commit", "-qm", "track sibling entry");
+      if (kind === "missing archived") {
+        database.createRoom({ id: "other", workspace: alias });
+        database.updateRoom("other", { archived: true });
+      } else agentDirectories = [alias];
+      if (kind.startsWith("missing")) rmSync(sub, { recursive: true });
+      const before = await preview();
+      const marker = path.join(sibling, ".git");
+      const safe = kind === "disabled" || kind === "unrelated";
+      if (kind === "gitfile symlink") {
+        renameSync(marker, path.join(root, "marker"));
+        symlinkSync(path.join(exit, "marker"), marker, "file");
+      } else {
+        if (kind !== "disabled") await git(repo, "config", "extensions.worktreeConfig", "true");
+        const via = path.join(root, "via");
+        mkdirSync(path.join(root, "other/inner"), { recursive: true });
+        symlinkSync(path.join(root, "other/inner"), via, "junction");
+        symlinkSync(sibling, path.join(root, "other", path.basename(directory)), "junction");
+        const value = kind === "unrelated" ? via + "/../" + path.basename(directory) : exit;
+        await git(
+          repo,
+          "config",
+          "--file",
+          path.join(peer, "config.worktree"),
+          "core.worktree",
+          value,
+        );
+      }
+      expect(await git(sibling, "status", "--porcelain")).toBe("");
+      const row = (await manager.manual(repo)).find((item) => item.path === directory);
+      if (!safe) {
+        await expect(remove(before.confirmation)).rejects.toMatchObject({
+          code: "WORKTREE_UNSAFE",
+        });
+        await expect(preview()).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(row).toMatchObject({ blocked: "workspace", removable: false });
+        expect(await tip()).toBe(before.headCommit);
+        if (kind === "gitfile symlink") {
+          unlinkSync(marker);
+          renameSync(path.join(root, "marker"), marker);
+        } else await git(sibling, "config", "--worktree", "core.worktree", sibling);
+      } else expect(row?.removable).toBe(true);
+      expect(await remove((await preview()).confirmation)).toMatchObject({
+        removed: true,
+        branchDeleted: true,
+      });
+      expect(await git(sibling, "status", "--porcelain")).toBe("");
+    });
+
+    it.each([
+      ["refs/heads", "primary"],
+      ["logs/refs/heads", "primary"],
+      ["refs/heads", "sibling"],
+      ["logs/refs/heads", "sibling"],
+      ["refs/heads", "shared"],
+      ["logs/refs/heads", "shared"],
+    ] as const)(
+      "keeps an entry through a branch parent when removing a manual directory (%s, %s)",
+      async (prefix, kind) => {
+        if (kind === "shared") await git(repo, "branch", "fix/other");
+        const checkout = kind === "sibling" ? path.join(root, "sibling") : repo;
+        if (checkout !== repo) {
+          await git(repo, "worktree", "add", "-q", "--detach", checkout);
+          database.createRoom({ id: "other", workspace: checkout });
+        }
+        const parent = path.join(repo, ".git", prefix, "fix");
+        const entry = parent + "/" + path.relative(parent, checkout);
+        await git(repo, "config", "extensions.worktreeConfig", "true");
+        await git(checkout, "config", "--worktree", "core.worktree", entry);
+        expect(await git(checkout, "status", "--porcelain")).toBe("");
+        const result = await remove((await preview()).confirmation);
+        expect((await worktreeGit(checkout, ["status", "--porcelain"])).code).toBe(0);
+        expect(realpathSync.native(entry)).toBe(checkout);
+        expect(existsSync(directory)).toBe(false);
+        expect(result).toMatchObject({ removed: true, branchDeleted: kind === "shared" });
+        if (kind !== "shared") {
+          expect(await tip()).toBe(head);
+          expect(result.branchErrorText).toMatchObject({ key: "error.worktree.branchRetained" });
+        } else expect(await git(repo, "rev-parse", "fix/other")).toBe(head);
+      },
+    );
+
+    it.each(["primary", "agent", "archived"])(
+      "keeps the last registration parent used to reach a workspace (%s)",
+      async (kind) => {
+        const parent = path.dirname(await own());
+        const via = parent + "/../..";
+        const direct = (value: string) => git(repo, "config", "core.worktree", value);
+        if (kind === "primary") await direct(via);
+        if (kind === "agent") agentDirectories = [via];
+        if (kind === "archived") {
+          database.createRoom({ id: "peer", workspace: via });
+          database.updateRoom("peer", { archived: true });
+        }
+        expect(await git(repo, "status", "--porcelain")).toBe("");
+        const row = (await manager.manual(repo))[0];
+        const result = await preview().then(
+          (review) => remove(review.confirmation),
+          (error: unknown) => error,
+        );
+        expect((await worktreeGit(repo, ["status", "--porcelain"])).code).toBe(0);
+        expect(realpathSync.native(via)).toBe(repo);
+        expect(row).toMatchObject({ blocked: "workspace", removable: false });
+        expect(result).toMatchObject({ code: "WORKTREE_UNSAFE" });
+        expect(await tip()).toBe(head);
+        if (kind === "primary") await direct(repo);
+        if (kind === "agent") agentDirectories = [repo];
+        if (kind === "archived") database.updateRoom("peer", { workspace: repo });
+        expect(await remove((await preview()).confirmation)).toMatchObject({
+          removed: true,
+          branchDeleted: true,
+        });
+        expect(await git(repo, "status", "--porcelain")).toBe("");
+      },
+    );
+
+    it("keeps a second manual confirmation valid when the first independent checkout is removed", async () => {
+      const sibling = path.join(root, "sibling");
+      const second = path.join(root, "second");
+      await git(repo, "worktree", "add", "-q", "--detach", sibling);
+      await git(repo, "worktree", "add", "-qb", "fix/second", second);
+      await git(repo, "config", "extensions.worktreeConfig", "true");
+      await git(sibling, "config", "--worktree", "core.worktree", sibling);
+      database.createRoom({ id: "peer", workspace: sibling });
+      const owner = database.createRoom({ id: "owner", workspace: repo });
+      const room = { roomId: owner.id, roomCreatedAt: owner.createdAt, workspace: repo };
+      const { context } = await manager.manualList(room, room);
+      const first = await manager.manualRoomPreview(room, directory, context);
+      const next = await manager.manualRoomPreview(room, second, context);
+      for (const item of [first, next]) {
+        await manager.manualList(room, { ...context, checkOnly: true });
+        expect(
+          await manager.removeManual(room, {
+            path: item.path,
+            confirmation: item.confirmation,
+            roomId: owner.id,
+            by: "Alice",
+          }),
+        ).toMatchObject({ removed: true, branchDeleted: true });
+      }
+      expect(await git(sibling, "status", "--porcelain")).toBe("");
+    });
+
     it("protects a missing subdirectory reached by a broken workspace link", async () => {
       const alias = path.join(root, "alias");
       symlinkSync(path.join(directory, "missing"), alias, "junction");
