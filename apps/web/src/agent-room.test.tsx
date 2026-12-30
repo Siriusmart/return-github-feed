@@ -1300,6 +1300,59 @@ describe("3D 房间操作与绘制", () => {
     expect(grow(170)).toEqual([true, false]);
     expect(grow(160)).toEqual([false, true]);
     expect(grow(380)).toEqual([true, false]);
+    // 逐像素缩矮窗口时，窗口上沿会来回差不到 1px，只换一次。
+    expect([168.6, 167.8, 168, 167.2].map((n) => grow(n)[0])).toEqual([true, false, false, false]);
+    expect(grow(176)).toEqual([true, false]);
+  });
+  it("键盘选好工位后，工位或对话窗口挪动而被挡住时收稿，鼠标点的不收", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    let [top, seat] = [500, 300];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains("studio-chat")) return new DOMRect(14, top, 460, 680 - top);
+      if (this.classList.contains("office-dock")) return new DOMRect(14, 500, 460, 180);
+      if (this.classList.contains("office-screen")) return new DOMRect(300, seat, 120, 120);
+      return new DOMRect(0, 0, 1200, 700);
+    });
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(el: Element) {
+          if (el.matches(".studio-chat")) resize = this.notify;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const view = renderRoom(workingRoom(2));
+    view.container.classList.add("chat-main");
+    const composer = document.createElement("div");
+    composer.className = "composer";
+    composer.dataset.studio = "editing";
+    view.container.append(composer);
+    const covered = () => {
+      const on = composer.hasAttribute("data-floor-focus");
+      composer.removeAttribute("data-floor-focus");
+      return on;
+    };
+    const desk = view.container.querySelector<HTMLElement>(".office-screen")!;
+    const keyboard = vi.spyOn(desk, "matches").mockReturnValue(true);
+    act(() => desk.focus());
+    act(() => resize());
+    expect(covered()).toBe(false);
+    top = 400;
+    act(() => resize());
+    expect(covered()).toBe(true);
+    [top, seat] = [500, 420];
+    view.update(workingRoom(3));
+    expect(covered()).toBe(true);
+    keyboard.mockReturnValue(false);
+    act(() => resize());
+    expect(covered()).toBe(false);
   });
   it("大厅密集时也默认显示姓名，手动隐藏才隐藏，待处理列表无角色", () => {
     const view = renderRoom(workingRoom(48));

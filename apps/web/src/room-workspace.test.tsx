@@ -1165,9 +1165,9 @@ describe("RoomWorkspace", () => {
       const keyboard = vi.spyOn(seat, "matches").mockReturnValue(true);
       act(() => seat.focus());
       expect(collapsed()).toBe(false);
-      // 停在工位上时长稿又长高，刚被盖住也要让开。
+      act(() => editor.focus());
       top = 300;
-      act(() => listeners.forEach((resize) => resize()));
+      act(() => seat.focus());
       expect(collapsed()).toBe(true);
       act(() => dock.querySelector("button")!.focus());
       expect(collapsed()).toBe(true);

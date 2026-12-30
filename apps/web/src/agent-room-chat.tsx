@@ -24,6 +24,7 @@ import { getLocale, t } from "./i18n";
 import { messageTimeLabel, useTimeOptions } from "./message-time";
 import { Pressable } from "./pressable";
 import { isUnknownMessageKind } from "./remote-content";
+import { keepShown, shownShare } from "./row-in-view";
 import { messageBodyContent } from "./server-text";
 import type { JumpDialog } from "./use-message-timeline";
 
@@ -211,62 +212,69 @@ function measureRow(list: HTMLElement, row: Element) {
   };
 }
 
-// 记住正在读的那一行。历史补页、撤回和满窗换行不应把人拉回末尾。
+type Layout = {
+  width: number;
+  height: number;
+  scrollTop: number;
+  rows: { node: Element; top: number; height: number }[];
+};
+
+// 每次排好后记下各行的位置。再有变化时，用当时的滚动位置推出刚才看到的是哪几行、露出多少。
+// 滚动事件晚一帧才到，不能靠它记，拖快了会把已经挤出去的样子当成人自己滚的。
 function useChatScroll(rows: readonly ChatMessage[]) {
   const list = useRef<HTMLDivElement>(null);
   const [reading, setReading] = useState<number>();
-  const anchors = useRef<{ node: Element; top: number }[] | undefined>(undefined);
+  const following = useRef(true);
+  const layout = useRef<Layout>(undefined);
   const previousLatest = useRef(rows.at(-1)?.seq);
-  // 跟随时最后一次对齐到底部的位置，以及当时列表的大小。
-  const aligned = useRef({ top: -1, width: 0, height: 0 });
-  function toBottom(el: HTMLElement) {
-    el.scrollTop = el.scrollHeight;
-    aligned.current = { top: el.scrollTop, width: el.clientWidth, height: el.clientHeight };
+  function mark(el: HTMLElement) {
+    const { scrollTop } = el;
+    const origin = el.getBoundingClientRect().top - scrollTop;
+    layout.current = {
+      width: el.clientWidth,
+      height: el.clientHeight,
+      scrollTop,
+      rows: Array.from(el.children, (node) => {
+        const { top, height } = node.getBoundingClientRect();
+        return { node, top: top - origin, height };
+      }),
+    };
+  }
+  // 停在末尾就继续跟随，离开末尾就从这里开始数新消息。
+  function settle(el: HTMLElement) {
+    const end = el.scrollHeight - el.clientHeight - el.scrollTop <= 5;
+    const through = previousLatest.current;
+    following.current = end;
+    setReading((prev) => (end ? undefined : (prev ?? through)));
+    mark(el);
   }
   function follow() {
-    if (list.current) toBottom(list.current);
-    anchors.current = undefined;
+    const el = list.current;
+    following.current = true;
     setReading(undefined);
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    mark(el);
   }
   function scrolled() {
     const el = list.current;
-    if (!el) return;
-    // 滚动事件晚一帧才到，拖动窗口时列表可能又变了大小，浏览器也会自己收回滚动位置。
-    // 尺寸变了随后会重新对齐，位置没动就是刚才对齐引起的，都不是人在往上翻。
-    const { top, width, height } = aligned.current;
-    const resized = el.clientWidth !== width || el.clientHeight !== height;
-    if (!anchors.current && (resized || Math.abs(el.scrollTop - top) < 1)) return;
-    remember();
-  }
-  function remember() {
-    const el = list.current;
-    if (!el) return;
-    if (el.scrollHeight - el.clientHeight - el.scrollTop <= 5) {
-      setReading(undefined);
-      anchors.current = undefined;
-      return;
-    }
-    // 满 60 条时首条会被挤出，也可能被撤回。记住每条可见消息，按顺序接替。
-    const { top, bottom } = el.getBoundingClientRect();
-    anchors.current = [];
-    for (const node of el.children) {
-      const rect = node.getBoundingClientRect();
-      if (rect.top >= bottom) break;
-      if (rect.bottom > top) anchors.current.push({ node, top: rect.top - top });
-    }
-    const through = previousLatest.current;
-    setReading((prev) => prev ?? through);
+    const old = layout.current;
+    if (!el || !old) return;
+    // 尺寸变了随后会重新对齐。跟随时位置没动，就是刚才对齐引起的，都不是人在往上翻。
+    if (el.clientWidth !== old.width || el.clientHeight !== old.height) return;
+    if (following.current && Math.abs(el.scrollTop - old.scrollTop) < 1) return;
+    settle(el);
   }
   useLayoutEffect(() => {
     const el = list.current;
     if (!el) return;
     function align() {
       if (!el) return;
-      const held = anchors.current;
-      if (!held) {
-        toBottom(el);
+      const old = layout.current;
+      const focused = document.activeElement;
+      if (following.current || !old) {
+        el.scrollTop = el.scrollHeight;
         // 连续来信不能把仍可用回车打开的焦点行推到视口上方。
-        const focused = document.activeElement;
         if (focused?.parentElement === el && focused.nextElementSibling) {
           // 焦点行单独放得下，也可能和下一条放不下。此时保留末段，让下一条仍能跟进来。
           const { start, tailGap, height } = measureRow(el, focused);
@@ -276,24 +284,40 @@ function useChatScroll(rows: readonly ChatMessage[]) {
           const gap = pairHeight > height ? Math.max(start, tailGap) : start;
           if (gap < -0.5) {
             el.scrollTop += gap;
-            remember();
+            settle(el);
+            return;
           }
         }
+        mark(el);
         return;
       }
-      const anchor = held.find(({ node }) => node.parentElement === el);
-      if (anchor)
-        el.scrollTop +=
-          anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
-      else el.scrollTop = 0;
-      // 窗口拖矮后，刚才还看得见的选中行可能落到下沿外面，按回车仍会打开它。带着它一起往上走。
-      const row = document.activeElement;
-      if (row && held.some(({ node, top }) => node === row && top >= 0)) {
-        const { start, end, tall } = measureRow(el, row);
-        const gap = tall ? start : end;
-        if (gap > 0) el.scrollTop += gap;
+      // 列表变高或内容变短时，浏览器会先把滚动位置收到最底，那不是人滚的。
+      const clamped =
+        el.scrollTop < old.scrollTop && el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+      const from = clamped ? old.scrollTop : el.scrollTop;
+      // 满 60 条时首条会被挤出，也可能被撤回。按顺序由下一条可见的接替。
+      const seen = old.rows.filter(
+        ({ top, height }) => top + height > from && top < from + old.height,
+      );
+      const anchor = seen.find(({ node }) => node.parentElement === el);
+      if (anchor) {
+        const { top, height } = anchor.node.getBoundingClientRect();
+        const offset = anchor.top - from;
+        // 已经滚过一截的长文，换行变了就按比例留在原来读到的地方。
+        const kept = offset < 0 && anchor.height ? (offset * height) / anchor.height : offset;
+        el.scrollTop += top - el.getBoundingClientRect().top - kept;
+      } else el.scrollTop = 0;
+      // 调整窗口时，原来看得见的选中行不能因此少露，按回车仍会打开它。来信不挪正在读的位置。
+      const row = seen.find(({ node }) => node === focused);
+      if (row && (el.clientWidth !== old.width || el.clientHeight !== old.height)) {
+        const spot = measureRow(el, row.node);
+        const inset = (el.clientHeight - spot.height) / 2;
+        const start = row.top - from - inset;
+        const height = old.height - 2 * inset;
+        const share = shownShare({ start, end: start + row.height - height, height });
+        el.scrollTop += keepShown(spot, share);
       }
-      remember();
+      settle(el);
     }
     align();
     // 对齐时为了保留焦点而停止跟随，本批来信也应计数。手动上翻则从本批之后计数。
@@ -303,7 +327,11 @@ function useChatScroll(rows: readonly ChatMessage[]) {
     observer.observe(el);
     return () => observer.disconnect();
   }, [rows]);
-  return { list, scrolled, follow, reading };
+  // 离开末尾会多出「回到最新消息」，列表随之矮一截。这不算调整窗口，停在刚滚到的地方。
+  useLayoutEffect(() => {
+    if (list.current && !following.current) mark(list.current);
+  }, [reading]);
+  return { list, scrolled, settle, follow, reading };
 }
 
 function ChatFeed({
@@ -314,7 +342,7 @@ function ChatFeed({
   atlas,
   onLocate,
 }: Omit<Props, "chat" | "messages" | "roomId" | "sessionId"> & { rows: ChatMessage[] }) {
-  const { list, scrolled, follow, reading } = useChatScroll(rows);
+  const { list, scrolled, settle, follow, reading } = useChatScroll(rows);
   const [cursor, setCursor] = useState<string>();
   const focused = useRef<HTMLElement | null>(null);
   const options = useTimeOptions();
@@ -388,6 +416,7 @@ function ChatFeed({
     } else if (index === rows.length - 1) follow();
     else if (start < 0) el.scrollTop += start;
     else if (end > 0) el.scrollTop += end;
+    settle(el);
   }
   function navigate(e: KeyboardEvent<HTMLDivElement>) {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -404,7 +433,7 @@ function ChatFeed({
       const remaining = step > 0 ? end : -start;
       if (tall && remaining > 0.5) {
         el.scrollTop += step * Math.min(remaining, height * 0.8);
-        return;
+        return settle(el);
       }
     }
     if (current + step === rows.length) return follow();

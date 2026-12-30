@@ -120,6 +120,11 @@ describe("工作区最小尺寸", () => {
       ".chat-views.in-room:has(> .agent-room[data-dock]) " +
       '~ .composer[data-studio="editing"][data-floor-focus] .composer-footer';
     expect(rule(css, kept)).toContain("display: flex;");
+    // 附件和回答横幅收起时，在「发送」左边写明会带上什么，只占空位，不挤动按钮。
+    expect(rule(css, ".composer-brief")).toContain("display: none;");
+    const brief = rule(css, kept.replace(".composer-footer", ".composer-brief"));
+    expect(brief).toContain("display: block;");
+    expect(brief).toContain("flex: 1 1 0;");
     // 收起后按一行草稿的高度占位，写短句时房间和提醒都不动。
     const folded = rule(css, '.agent-room[data-dock="folded"] .office-dock');
     expect(folded).toContain("height: 158px;");

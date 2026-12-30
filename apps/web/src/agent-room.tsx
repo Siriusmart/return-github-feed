@@ -72,6 +72,7 @@ import { Input } from "./input";
 import { TraceLog } from "./live-trace";
 import { MessageMarkdown } from "./message-markdown-lazy";
 import { stripLeadingQuote } from "./message-quote";
+import { uncoverEntry } from "./studio-cover";
 import { Popover } from "./popover";
 import { Pressable } from "./pressable";
 import { SELECT_FILTER_THRESHOLD } from "./select";
@@ -1010,20 +1011,25 @@ function useCamera(
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
   const { on: docked, scope, speech, scrolls } = dock;
   // 进展列往下最多排到对话窗口。长稿会把窗口顶高，所以量窗口本身，放不下两行就换成右上角的提醒。
+  // 换回来要多空出 8px。窗口上沿逐像素变化时会来回差不到 1px，没有余量就会反复切换。
   const crowd = useCallback(() => {
     const room = floor.current?.parentElement;
     const chat = room?.querySelector(".office-dock > .studio-chat")?.getBoundingClientRect();
     if (!room || !chat?.height) return setCramped(false);
     const free = Math.min(trackerFloor.current, chat.top - room.getBoundingClientRect().top);
-    setCramped(free < 168);
+    setCramped((was) => free < (was ? 176 : 168));
   }, []);
+  const uncover = useCallback(() => uncoverEntry(floor.current?.closest(".chat-main")), []);
   useLayoutEffect(() => {
     const chat = floor.current?.parentElement?.querySelector(".office-dock > .studio-chat");
     if (!docked || !chat || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(crowd);
+    const observer = new ResizeObserver(() => {
+      crowd();
+      uncover();
+    });
     observer.observe(chat, { box: "border-box" });
     return () => observer.disconnect();
-  }, [docked, scope, crowd]);
+  }, [docked, scope, crowd, uncover]);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
@@ -1096,6 +1102,7 @@ function useCamera(
         width = frame.clientWidth;
         height = frame.clientHeight;
       }
+      if (panel) uncover();
     };
     fit();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
@@ -1107,7 +1114,24 @@ function useCamera(
       observer?.disconnect();
       pointer?.removeEventListener?.("change", fit);
     };
-  }, [query, large, directory, fallback, autoFit, span, labels, docked, speech, scrolls, crowd]);
+  }, [
+    query,
+    large,
+    directory,
+    fallback,
+    autoFit,
+    span,
+    labels,
+    docked,
+    speech,
+    scrolls,
+    crowd,
+    uncover,
+  ]);
+  // 有人开工、离开或缩放后工位会挪位，选中的那个可能刚好挪到窗口后面。
+  useLayoutEffect(() => {
+    if (docked) uncover();
+  });
   return {
     floor,
     canvasAgent,

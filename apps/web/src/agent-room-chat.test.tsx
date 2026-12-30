@@ -370,6 +370,108 @@ describe("工作室房间对话", () => {
     drag(200);
     expect(list.scrollTop).toBe(1200);
   });
+  it("快速拖动时，上一次对齐的滚动事件晚到，不把选中行当成自己滚走的", () => {
+    size(1200, 700);
+    const messages = Array.from({ length: 30 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    let height = 480;
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    const key = chatLayout(list, {});
+    const align = () => view.rerender(<Room messages={[...messages]} />);
+    align();
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    key("Home");
+    for (let i = 0; i < 5; i++) key("ArrowDown");
+    for (const next of [400, 320, 240, 160]) {
+      // 已经变矮，还没重新对齐，上一步的滚动事件先到。
+      height = next;
+      fireEvent.scroll(list);
+      align();
+      const { top, bottom } = document.activeElement!.getBoundingClientRect();
+      expect([top, bottom]).toEqual([next - 80, next]);
+    }
+  });
+  it("来信时停在正在读的地方，选中行只露一点也不拉回来，滚动和来信同时到也不丢", () => {
+    size(1200, 700);
+    const all = Array.from({ length: 30 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={all.slice(0, 22)} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    Object.defineProperty(list, "clientHeight", { get: () => 240 });
+    const key = chatLayout(list, { m3: 200 });
+    const arrive = (last: number) => view.rerender(<Room messages={all.slice(0, last)} />);
+    arrive(22);
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    key("Home");
+    for (let i = 0; i < 6; i++) key("ArrowDown");
+    const rest = list.scrollTop;
+    list.scrollTop = rest - 60;
+    fireEvent.scroll(list);
+    arrive(23);
+    expect(list.scrollTop).toBe(rest - 60);
+    // 刚滚动，滚动事件还没到，新消息先到了。
+    list.scrollTop = rest - 100;
+    arrive(24);
+    expect(list.scrollTop).toBe(rest - 100);
+  });
+  it("从最新处往上滚一点，多出「回到最新消息」把列表压矮，也停在滚到的地方", () => {
+    size(1200, 700);
+    let align = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(el: Element) {
+          if (el.matches(".studio-chat-list")) align = this.notify;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const messages = Array.from({ length: 20 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const latest = () => screen.queryByRole("button", { name: "回到最新消息" });
+    Object.defineProperty(list, "clientHeight", { get: () => (latest() ? 196 : 240) });
+    const key = chatLayout(list, {});
+    view.rerender(<Room messages={[...messages]} />);
+    const end = 20 * 80 - 240;
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    for (const up of [20, 60, 120]) {
+      key("End");
+      act(() => align());
+      expect([list.scrollTop, latest()]).toEqual([end, null]);
+      list.scrollTop = end - up;
+      fireEvent.scroll(list);
+      expect(latest()).toBeTruthy();
+      act(() => align());
+      expect(list.scrollTop).toBe(end - up);
+    }
+  });
+  it("长文读到一半时改窗口宽度，换行变了仍停在读到的地方，下面的选中行不会被顶出去", () => {
+    size(1200, 700);
+    const messages = Array.from({ length: 20 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    let width = 360;
+    Object.defineProperty(list, "clientHeight", { get: () => 240 });
+    Object.defineProperty(list, "clientWidth", { get: () => width });
+    const heights: Record<string, number> = { [messages[4]!.id]: 600 };
+    const key = chatLayout(list, heights);
+    const align = () => view.rerender(<Room messages={[...messages]} />);
+    align();
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    key("Home");
+    while (document.activeElement !== list.children[5]) key("ArrowDown");
+    // 第 5 条前面有 320，自己高 600，读到 440 处，下面露出第 6 条。
+    expect(list.scrollTop).toBe(760);
+    width = 700;
+    heights[messages[4]!.id] = 300;
+    align();
+    expect(list.scrollTop).toBe(320 + 220);
+    const { top, bottom } = document.activeElement!.getBoundingClientRect();
+    expect([top, bottom]).toEqual([80, 160]);
+  });
   it("窄屏正反 Tab 只停选中行，方向键和首尾键浏览，撤回最后一条移回关闭键", () => {
     size(390, 780);
     const view = render(<Room messages={[msg(1), msg(2), msg(3)]} />);

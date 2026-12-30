@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import type { ChatMessage } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { taskTitle } from "./activity-tasks";
@@ -9,6 +9,7 @@ import { Icon } from "./app-icons";
 import { t } from "./i18n";
 import { stripLeadingQuote } from "./message-quote";
 import { Pressable } from "./pressable";
+import { keepShown, shownShare } from "./row-in-view";
 import { messageBodyContent } from "./server-text";
 
 type Props = {
@@ -27,6 +28,9 @@ type Props = {
 const preview = (message: ChatMessage | undefined) =>
   message &&
   plainPreview(stripLeadingQuote(messageBodyContent(message)).slice(0, 600)).slice(0, 120);
+
+// 列表底边渐隐的一段，和样式里 ::after 的高度一致。
+const FADE = 14;
 
 /**
  * 停靠布局左上角的一列进展：谁在等人、谁做完了、谁在忙什么，点一行直接打开。
@@ -75,21 +79,46 @@ export function StudioTracker(props: Props) {
       .map((seat) => row(seat, "working", progress(seat), () => props.inspect(seat))),
   ];
   const shown = rows.length > 0;
-  // 键盘选中的那行要整行可见。露出一半时浏览器不一定会滚，列表也会随对话窗口变高变矮。
-  function reveal() {
+  // 键盘选中时整行滚进来。之后列表变矮，或有人做完插到上面，照原来露出那么多，自己滚走的不拉回来。
+  const held = useRef<{ row: Element; top: number; size: number; height: number }>(undefined);
+  const keep = useCallback((picked: boolean) => {
+    const el = list.current;
     const row = document.activeElement;
-    if (row?.matches(".office-tracker :focus-visible")) row.scrollIntoView?.({ block: "nearest" });
-  }
+    const old = held.current;
+    held.current = undefined;
+    if (!el || !row?.matches(".office-tracker :focus-visible")) return;
+    // 露出一半时浏览器不一定会滚。
+    if (picked) row.scrollIntoView?.({ block: "nearest" });
+    const origin = el.getBoundingClientRect().top;
+    const size = row.getBoundingClientRect().height;
+    const height = el.clientHeight - FADE;
+    if (!picked && old?.row === row) {
+      const before = old.top - el.scrollTop;
+      const start = row.getBoundingClientRect().top - origin;
+      el.scrollTop += keepShown(
+        { start, end: start + size - height, height },
+        shownShare({ start: before, end: before + old.size - old.height, height: old.height }),
+      );
+    }
+    const top = row.getBoundingClientRect().top - origin + el.scrollTop;
+    held.current = { row, top, size, height };
+  }, []);
+  useLayoutEffect(() => keep(false));
   useLayoutEffect(() => {
     const el = list.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(reveal);
+    const observer = new ResizeObserver(() => keep(false));
     observer.observe(el);
     return () => observer.disconnect();
-  }, [shown]);
+  }, [shown, keep]);
   if (!shown) return null;
   return (
-    <section ref={list} className="office-tracker" aria-label={t("房间动态")} onFocus={reveal}>
+    <section
+      ref={list}
+      className="office-tracker"
+      aria-label={t("房间动态")}
+      onFocus={() => keep(true)}
+    >
       {rows}
     </section>
   );

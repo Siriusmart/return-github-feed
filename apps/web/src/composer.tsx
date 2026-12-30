@@ -18,6 +18,7 @@ import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { TextArea } from "./input";
 import { Pressable } from "./pressable";
+import { uncoverEntry } from "./studio-cover";
 
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
@@ -29,20 +30,8 @@ function useStudioComposer(studio: boolean) {
     const bar = ref.current;
     const main = bar?.parentElement;
     if (!studio || !bar || !main) return;
-    // 停靠时房间不随输入栏动，长稿只会向上盖住一部分。键盘选中的入口真被盖住了才收成一行，
-    // 点别处都保持原样，免得按下到松开之间按钮挪走。回到输入框再展开。
-    const uncover = () => {
-      const entry = document.activeElement;
-      const panel = main.querySelector(".office-dock > .studio-chat");
-      if (!panel || !entry?.matches(".office-floor :focus-visible")) return;
-      const [over, spot] = [panel.getBoundingClientRect(), entry.getBoundingClientRect()];
-      if (spot.left < over.right && spot.bottom + 4 > over.top)
-        bar.toggleAttribute("data-floor-focus", true);
-    };
-    const measure = () => {
+    const measure = () =>
       main.style.setProperty("--studio-composer-height", `${bar.offsetHeight}px`);
-      uncover();
-    };
     measure();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
     observer?.observe(bar, { box: "border-box" });
@@ -50,7 +39,9 @@ function useStudioComposer(studio: boolean) {
     // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
     const focus = ({ target }: FocusEvent) => {
       if (!(target instanceof Element) || target.closest(".office-replay")) return;
-      if (main.querySelector(".agent-room[data-dock]") && !bar.contains(target)) return uncover();
+      // 停靠时只看有没有盖住。工位或窗口之后再挪动，由 agent-room.tsx 重新判断。
+      if (main.querySelector(".agent-room[data-dock]") && !bar.contains(target))
+        return uncoverEntry(main);
       bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
     };
     main.addEventListener("focusin", focus);
@@ -626,6 +617,15 @@ export function Composer({
                     })}
                 </Button>
               </Tooltip>
+            </span>
+          )}
+          {/* 收稿时附件和回答横幅都收起来了，发送仍会带上，写在按钮旁边让人按之前看得到。 */}
+          {studio && (answering || attachmentQueue.items.length > 0) && (
+            <span className="composer-brief">
+              {attachmentQueue.items.length > 0 && (
+                <span>{t("{0} 个附件", { 0: attachmentQueue.items.length })}</span>
+              )}
+              {answering && <span>{t("回答 @{0} 的提问", { 0: answering.senderName })}</span>}
             </span>
           )}
           {/* 切换会话时换掉按钮，避免在旧会话按下、在新会话松开时发送另一份草稿。 */}

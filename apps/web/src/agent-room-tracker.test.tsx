@@ -33,7 +33,10 @@ function setup(props: Partial<Parameters<typeof StudioTracker>[0]>) {
   return calls;
 }
 const rows = () => screen.queryAllByRole("button").map((row) => row.textContent);
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("左上角的进展列表", () => {
   it("要人处理的在前，等人的成员不重复列成工作中，每行打开各自的内容", () => {
@@ -64,6 +67,41 @@ describe("左上角的进展列表", () => {
     keyboard.mockReturnValue(true);
     act(() => row.focus());
     expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: "nearest" });
+  });
+
+  it("有人做完插到上面时，键盘选中的那行照样看得见，自己滚走的不拉回来", () => {
+    // 每行 48 高，列表露出三行，底边 14 渐隐。
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(158);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const list = this.parentElement!;
+      if (!this.matches(".office-tracker-row")) return new DOMRect(0, 0, 300, 158);
+      return new DOMRect(0, [...list.children].indexOf(this) * 48 - list.scrollTop, 300, 48);
+    });
+    const calls = { locate: vi.fn(), read: vi.fn(), inspect: vi.fn() };
+    const show = (done: string[]) => (
+      <StudioTracker
+        waiting={[]}
+        completed={done.map((id) => seat(id) as CompletedSeat)}
+        seats={["a", "b", "c", "d", "e"].filter((id) => !done.includes(id)).map((id) => seat(id))}
+        messages={messages}
+        lookFor={() => 0}
+        {...calls}
+      />
+    );
+    const view = render(show([]));
+    const list = view.container.querySelector<HTMLElement>(".office-tracker")!;
+    const row = screen.getAllByRole("button")[2]!;
+    vi.spyOn(row, "matches").mockReturnValue(true);
+    act(() => row.focus());
+    view.rerender(show(["e"]));
+    expect([document.activeElement, list.scrollTop]).toEqual([row, 48]);
+    view.rerender(show(["e", "d"]));
+    expect(list.scrollTop).toBe(96);
+    list.scrollTop = 300;
+    view.rerender(show(["e", "d", "b"]));
+    expect(list.scrollTop).toBe(300);
   });
 
   it("只把这次任务里说过的话当进展，任务被撤回时不再显示原文", () => {
