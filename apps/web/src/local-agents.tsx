@@ -90,7 +90,9 @@ import type {
   RuntimeProfiles,
   SwitchRuntimeProfileRequest,
   UpdateRuntimeProfileRequest,
-  ManualWorktree,
+  ManualWorktreeContext,
+  ManualWorktreeList,
+  ManualWorktreeListRequest,
   ManualWorktreePreview,
   WorktreeDiscardPreview,
   WorktreeLeftoversPreview,
@@ -182,8 +184,12 @@ export type LocalAgentsState = {
   /** 已合入但留有忽略文件的任务目录：会一起删掉的文件清单 */
   worktreeLeftovers(roomId: string, id: string): Promise<WorktreeLeftoversPreview>;
   /** 仓库里不是 Hive 建的工作树 */
-  manualWorktrees(roomId: string, options?: { fresh?: boolean }): Promise<ManualWorktree[]>;
-  manualWorktreePreview(roomId: string, path: string): Promise<ManualWorktreePreview>;
+  manualWorktrees(roomId: string, input: ManualWorktreeListRequest): Promise<ManualWorktreeList>;
+  manualWorktreePreview(
+    roomId: string,
+    path: string,
+    context: ManualWorktreeContext,
+  ): Promise<ManualWorktreePreview>;
   removeManualWorktree(
     roomId: string,
     preview: Pick<ManualWorktreePreview, "path" | "confirmation">,
@@ -890,19 +896,20 @@ export function useLocalAgents(
     [request],
   );
   const manualWorktrees = useCallback(
-    async (roomId: string, options?: { fresh?: boolean }) => {
-      const response = await request(
-        `/api/local/worktrees/${encodeURIComponent(roomId)}/manual${options?.fresh ? "?fresh=1" : ""}`,
-      );
-      return ((await response.json()) as { worktrees: ManualWorktree[] }).worktrees;
+    async (roomId: string, input: ManualWorktreeListRequest) => {
+      const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/manual`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+      return response.json();
     },
     [request],
   );
   const manualWorktreePreview = useCallback(
-    async (roomId: string, path: string) => {
+    async (roomId: string, path: string, context: ManualWorktreeContext) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/manual/preview`,
-        { method: "POST", body: JSON.stringify({ path }) },
+        { method: "POST", body: JSON.stringify({ path, context }) },
       );
       return response.json();
     },

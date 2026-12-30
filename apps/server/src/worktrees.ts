@@ -13,6 +13,9 @@ import {
   type CreateWorktreeRequest,
   type ManagedWorktree,
   type ManualWorktree,
+  type ManualWorktreeContext,
+  type ManualWorktreeList,
+  type ManualWorktreeListRequest,
   type ManualWorktreePreview,
   type Participant,
   type ServerText,
@@ -165,6 +168,13 @@ type RepositorySnapshot = {
 type Repository = { repo: string; commonDir: string; target: string };
 /** 房主从房间打开的手工目录清单还要认原房间。只供仓库内部直接调用时可只给工作区路径。 */
 type ManualRoom = { roomId: string; roomCreatedAt: string; workspace: string };
+
+function manualContextChanged() {
+  return new HiveError(
+    "WORKTREE_CONTEXT_CHANGED",
+    serverText("error.worktree.manualContextChanged"),
+  );
+}
 
 /** 目录的时间戳会随清理变化，只认真实路径和目录本身。缺少文件号时无法区分同路径重建。 */
 function manualFolder(directory: string) {
@@ -4496,9 +4506,52 @@ export class WorktreeManager {
     };
   }
 
+  /** 房间工作区可能是软链、仓库子目录或另一个工作树。每次都从工作区找主仓库，核对实际目录。 */
+  private async manualContext(room: ManualRoom, expected: ManualWorktreeListRequest) {
+    if (expected.roomCreatedAt !== room.roomCreatedAt || expected.workspace !== room.workspace)
+      throw manualContextChanged();
+    try {
+      const workspace = manualFolder(room.workspace);
+      const repository = await worktreeRepository(room.workspace);
+      const identity = manualRepository(repository);
+      const repositoryId = createHash("sha256")
+        .update(JSON.stringify([room, workspace, identity]))
+        .digest("hex");
+      if (
+        (expected.repositoryId !== undefined && expected.repositoryId !== repositoryId) ||
+        !isDeepStrictEqual(workspace, manualFolder(room.workspace)) ||
+        !this.sameManualRoom(room)
+      )
+        throw manualContextChanged();
+      const context = { ...room, repo: repository.repo, repositoryId };
+      return { repository, identity, context };
+    } catch (error) {
+      if (error instanceof HiveError && error.code === "WORKTREE_GIT_LIMIT") throw error;
+      throw manualContextChanged();
+    }
+  }
+
+  async manualList(
+    room: ManualRoom,
+    expected: ManualWorktreeListRequest,
+  ): Promise<ManualWorktreeList> {
+    const { repository, context } = await this.manualContext(room, expected);
+    if (expected.checkOnly) return { context };
+    try {
+      const worktrees = await this.manualRows(repository, expected.fresh, context.repositoryId);
+      return { context, worktrees };
+    } finally {
+      // 迁移可能让扫描本身报错。即使没拿到清单，也要让旧面板知道仓库已变。
+      await this.manualContext(room, context);
+    }
+  }
+
   /** 仓库里不是 Hive 建的工作树。只读，不登记、不接管；目录已经不在的不列 */
   async manual(workspace: string, options: { fresh?: boolean } = {}): Promise<ManualWorktree[]> {
-    const repository = await worktreeRepository(workspace);
+    return this.manualRows(await worktreeRepository(workspace), options.fresh);
+  }
+
+  private async manualRows(repository: Repository, fresh?: boolean, repositoryId?: string) {
     const [items, targets, occupied] = await Promise.all([
       this.manualCheckouts(repository),
       mergeTargets(repository.repo, repository.target),
@@ -4510,7 +4563,7 @@ export class WorktreeManager {
       while (next < items.length) {
         const index = next++;
         const item = items[index]!;
-        const status = await this.manualStatus(repository, item, targets, options.fresh);
+        const status = await this.manualStatus(repository, item, targets, fresh, repositoryId);
         const inUse = occupied.some((directory) => containsWorkspace(item.path, directory));
         statuses[index] = inUse ? { ...status, blocked: "workspace", removable: false } : status;
       }
@@ -4528,8 +4581,9 @@ export class WorktreeManager {
     item: Checkout & { otherHive?: true },
     targets: MergeTarget[],
     fresh = false,
+    repositoryId?: string,
   ): Promise<ManualWorktree> {
-    const fingerprint = JSON.stringify([item, targets]);
+    const fingerprint = JSON.stringify([repositoryId, item, targets]);
     if (!fresh) {
       // 正在刷新的话，等新的，不拿之前的
       const pending = this.manualInflight.get(item.path);
@@ -4853,15 +4907,43 @@ export class WorktreeManager {
     };
   }
 
-  async manualPreview(
-    source: string | ManualRoom,
+  async manualRoomPreview(
+    room: ManualRoom,
     directory: string,
+    expected: ManualWorktreeContext,
   ): Promise<ManualWorktreePreview> {
+    const { repository, identity, context } = await this.manualContext(room, expected);
+    if (expected.roomId !== room.roomId || expected.repo !== repository.repo)
+      throw manualContextChanged();
+    try {
+      const preview = await this.reviewManual(repository, directory, room, identity);
+      return { context, ...preview };
+    } finally {
+      await this.manualContext(room, context);
+    }
+  }
+
+  async manualPreview(source: string | ManualRoom, directory: string) {
     const repository = await worktreeRepository(
       typeof source === "string" ? source : source.workspace,
     );
-    const room = typeof source === "string" ? undefined : source;
+    return this.reviewManual(
+      repository,
+      directory,
+      typeof source === "string" ? undefined : source,
+    );
+  }
+
+  private async reviewManual(
+    repository: Repository,
+    directory: string,
+    room?: ManualRoom,
+    identity?: ReturnType<typeof manualRepository>,
+  ): Promise<Omit<ManualWorktreePreview, "context">> {
     const scope = await this.manualScope(repository, directory, room);
+    // 凭据本身也必须来自这一个仓库，即使扫描前后路径都已切回。
+    if (identity && !isDeepStrictEqual(identity, scope.instance.repository))
+      throw manualContextChanged();
     return {
       path: directory,
       ...(scope.item.branch ? { branch: scope.item.branch } : {}),

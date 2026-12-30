@@ -296,6 +296,10 @@ export const serverTexts = {
     zh: "找不到这个工作树，可能已经删掉了，或者已经由 Hive 登记。请刷新列表。{path}",
     en: "This worktree wasn't found. It may have been removed, or Hive may have registered it. Refresh the list. {path}",
   },
+  "error.worktree.manualContextChanged": {
+    zh: "无法核对原房间、工作区或仓库，已停用手工目录操作。请刷新整个页面，核对工作区后从顶栏分支菜单重新打开「管理任务目录」。",
+    en: "The original room, workspace or repository could not be verified. Manual worktree actions are disabled. Reload the page, check the workspace and reopen Manage task directories from the branch menu in the header.",
+  },
   "error.worktree.onProtectedBranch": {
     zh: "这个目录停在主分支 {branch}（或主分支的别名）上，不会清理。要清理，先在目录里切回任务分支。",
     en: "This directory is on the main branch {branch} or an alias of it, so it won't be cleaned up. Switch it back to a task branch first.",

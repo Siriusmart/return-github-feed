@@ -2944,9 +2944,9 @@ async function configureApp(
         const { workspace, record } = roomWorktree(roomId, id);
         return worktrees.leftoversPreview(workspace, record.path);
       },
-      manual: async (roomId, options) =>
-        worktrees.manual(roomRepository(roomId).workspace, options),
-      manualPreview: async (roomId, path) => worktrees.manualPreview(roomRepository(roomId), path),
+      manual: (roomId, input) => worktrees.manualList(roomRepository(roomId), input),
+      manualPreview: (roomId, path, context) =>
+        worktrees.manualRoomPreview(roomRepository(roomId), path, context),
       removeManual: async (roomId, input) =>
         worktrees.removeManual(roomRepository(roomId), { ...input, roomId }),
       discard: async (roomId, id, { headCommit, by, legacyCheckout, confirmation, leftovers }) => {

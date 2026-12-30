@@ -1478,7 +1478,7 @@ describe("worktree MCP permissions and bindings", () => {
     const post = (action: string, payload: object) =>
       app.inject({
         method: "POST",
-        url: `/api/local/worktrees/dev/manual/${action}`,
+        url: `/api/local/worktrees/dev/manual${action}`,
         headers,
         payload,
       });
@@ -1486,16 +1486,23 @@ describe("worktree MCP permissions and bindings", () => {
     try {
       const room = { id: "dev", workspace: repo };
       const first = db.createRoom(room);
-      const previous = await post("preview", { path: directory });
+      const list = (roomCreatedAt: string) => post("", { roomCreatedAt, workspace: repo });
+      const { context } = (await list(first.createdAt)).json();
+      const previous = await post("/preview", { path: directory, context });
       expect(previous.statusCode).toBe(200);
       db.deleteRoomRecords(room.id);
-      expect(db.createRoom(room).createdAt).not.toBe(first.createdAt);
-      const stale = await post("remove", previous.json());
+      const second = db.createRoom(room);
+      expect(second.createdAt).not.toBe(first.createdAt);
+      expect((await list(first.createdAt)).statusCode).toBe(409);
+      expect((await post("/preview", { path: directory, context })).statusCode).toBe(409);
+      const stale = await post("/remove", previous.json());
       expect(stale.statusCode).toBe(409);
       expect(existsSync(directory)).toBe(true);
       await git(repo, ["show-ref", "--verify", "refs/heads/fix/by-hand"]);
-      const current = await post("preview", { path: directory });
-      expect((await post("remove", current.json())).json()).toMatchObject({
+      const next = (await list(second.createdAt)).json();
+      const current = await post("/preview", { path: directory, context: next.context });
+      expect(current.statusCode).toBe(200);
+      expect((await post("/remove", current.json())).json()).toMatchObject({
         removed: true,
         branchDeleted: true,
       });
@@ -1919,19 +1926,27 @@ describe("worktree MCP permissions and bindings", () => {
 
     const manual = path.join(path.dirname(repo), "by-hand");
     await git(repo, ["worktree", "add", "-q", "-b", "fix/by-hand", manual]);
-    expect((await app.inject({ url: `${base}/manual`, headers })).json().worktrees).toMatchObject([
+    const list = { roomCreatedAt: inventory.roomCreatedAt, workspace: repo };
+    const { worktrees, context } = (await post("/manual", list)).json();
+    expect(context).toMatchObject({ ...list, roomId: "general", repo });
+    expect(worktrees).toMatchObject([
       { path: manual, branch: "fix/by-hand", merged: true, removable: true },
     ]);
-    const preview = (await post("/manual/preview", { path: manual })).json();
+    const preview = (await post("/manual/preview", { path: manual, context })).json();
+    expect(preview.context).toEqual(context);
+    // 旧页面不带房间和仓库，不能重新拿到确认凭据。
+    expect((await app.inject({ url: `${base}/manual`, headers })).statusCode).toBe(409);
+    expect((await post("/manual/preview", { path: manual })).statusCode).toBe(409);
     // 房间令牌、访客都看不到也删不了
     for (const auth of [{ authorization: "Bearer test-token" }, {}] as Record<string, string>[]) {
       for (const url of ["/manual", `/items/${worktree.id}/leftovers`])
         expect((await app.inject({ url: `${base}${url}`, headers: auth })).statusCode).toBe(401);
-      expect((await post("/manual/preview", { path: manual }, auth)).statusCode).toBe(401);
+      expect((await post("/manual", list, auth)).statusCode).toBe(401);
+      expect((await post("/manual/preview", { path: manual, context }, auth)).statusCode).toBe(401);
       expect((await post("/manual/remove", preview, auth)).statusCode).toBe(401);
     }
     expect((await post("/manual/remove", { path: manual })).statusCode).toBe(400);
-    expect((await post("/manual/preview", { path: repo })).statusCode).toBe(404);
+    expect((await post("/manual/preview", { path: repo, context })).statusCode).toBe(404);
     const stale = await post("/manual/remove", { path: manual, confirmation: "0".repeat(64) });
     expect(stale.statusCode).toBe(409);
     expect(existsSync(manual)).toBe(true);
