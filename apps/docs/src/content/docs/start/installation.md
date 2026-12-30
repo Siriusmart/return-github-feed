@@ -88,7 +88,7 @@ Windows 安装包还没有签名，第一次运行时 SmartScreen 会拦一下�
 | 网络      | 安装和更新需要访问 npm；模型调用需要访问对应服务                                  |
 | Agent CLI | 在 Agent 实际运行的电脑上安装并登录，例如 Codex 或 Claude Code；内置的 Bee 不用装 |
 
-接入界面还提供你自己装的 pi、GitHub Copilot、OpenCode、omp、OpenClaw、Gemini CLI、Antigravity（agy）、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、Qwen Code、CodeBuddy 和 Kiro CLI，有几家要求最低版本，见[接入 Agent](/guides/agents/)。不同 CLI 的安装、认证和可用模型由各自提供方决定；Hive 不会替你购买额度或自动解决这些登录问题。
+接入界面还提供你自己装的 pi、GitHub Copilot、OpenCode、omp、OpenClaw、Gemini CLI、Antigravity（agy）、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、Qwen Code、CodeBuddy、MiniMax Code、Hermes Agent 和 Kiro CLI，有几家要求最低版本，见[接入 Agent](/guides/agents/)。不同 CLI 的安装、认证和可用模型由各自提供方决定；Hive 不会替你购买额度或自动解决这些登录问题。
 
 ### 第一步：启动 Hive Server
 

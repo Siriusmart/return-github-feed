@@ -47,7 +47,10 @@ describe("附件用本机应用打开 / 在访达中显示", () => {
     close = () => app.close();
     const port = (app.server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
-    const { ownerToken } = (await (await fetch(`${base}/api/local/session`)).json()) as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const { ownerToken } = (await (
+      await fetch(`${base}/api/local/session`, { headers: { "x-hive-owner": localSecret } })
+    ).json()) as {
       ownerToken: string;
     };
     const upload = async (name: string, content: string) => {

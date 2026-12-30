@@ -1,0 +1,56 @@
+/*
+ * 开发模式抑制 @ai-ins/vite 悬浮入口的常驻空载动画：
+ * 原始样式在收起态挂载了 5 个无限动画（含 box-shadow 与 background-position 等非合成属性），
+ * 会让桌面开发窗口在 120Hz 屏上空载持续触发满帧重绘、光栅化与 WindowServer 合成。
+ * 保留 ai-ins 的 Option/Alt 点选与点击面板交互，仅关闭静态装饰与非合成属性动画。
+ */
+:root .ai-ins-dock-tucked::before,
+:root .ai-ins-brand-mark::before,
+:root .ai-ins-brand-diamond,
+:root .ai-ins-brand-spark {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .ai-ins-dock-running .ai-ins-brand-mark::before,
+  :root:not([data-reduce-motion="true"])
+    .ai-ins-panel[data-busy="true"]
+    .ai-ins-brand-mark::before {
+    animation: ai-ins-brand-orbit 1.6s linear infinite !important;
+  }
+
+  :root:not([data-reduce-motion="true"]) .ai-ins-dock-waiting .ai-ins-dock-badge::after {
+    box-shadow: none !important;
+    border: 2px solid rgb(251 191 36 / 0.7);
+    animation: dev-ai-ins-ping 1.6s ease-out infinite !important;
+  }
+
+  :root:not([data-reduce-motion="true"]) .ai-ins-thinking-live .ai-ins-thinking-label {
+    background: none !important;
+    color: var(--ai-ins-text, var(--text)) !important;
+    animation: dev-ai-ins-breathe 1.8s ease-in-out infinite !important;
+  }
+}
+
+@keyframes dev-ai-ins-ping {
+  from {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes dev-ai-ins-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}

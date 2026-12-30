@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   countsAsUnread,
+  sessionReadKey,
+  type RoomSession,
   type MetaResponse,
   type ReadState,
   type ReadStateUpdate,
@@ -29,9 +31,13 @@ export function mergeReadSeqs(
  * 旧 Server 没有这个字段时退回 latestSeq
  */
 export function roomHasUnread(
-  room: { id: string; latestSeq: number; unreadSeq?: number },
+  room: { id: string; latestSeq: number; unreadSeq?: number; sessions?: RoomSession[] | undefined },
   readSeqs: Readonly<Record<string, number>>,
 ): boolean {
+  if (room.sessions?.length)
+    return room.sessions.some(
+      (item) => item.unreadSeq > (readSeqs[sessionReadKey(room.id, item.id)] ?? 0),
+    );
   return (room.unreadSeq ?? room.latestSeq) > (readSeqs[room.id] ?? 0);
 }
 

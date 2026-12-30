@@ -47,11 +47,19 @@ describe("接入令牌换房主设备会话", () => {
       ...extra,
     });
     closers.push(() => app.close());
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
-    return { app, owner };
+    const localAuth = { "x-hive-owner": localSecret };
+    return { app, owner, localAuth };
   }
 
   const tokenLogin = (
@@ -133,18 +141,25 @@ describe("接入令牌换房主设备会话", () => {
     ).toEqual({ devices: [] });
   });
 
-  it("在 Server 所在电脑上不换：回 local、不建设备，本机能力照旧", async () => {
-    const { app, owner } = await setup();
-    const login = await tokenLogin(app, "join-token", {});
+  it("在 Server 所在电脑上不换：回 local、不建设备，本机能力照旧；无本机凭证手动打开时正常换设备令牌", async () => {
+    const { app, owner, localAuth } = await setup();
+    const login = await tokenLogin(app, "join-token", { headers: localAuth });
     expect(login.statusCode).toBe(200);
     expect(login.json()).toEqual({ local: true });
     expect(
       (await app.inject({ method: "GET", url: "/api/local/owner-devices", headers: owner })).json(),
     ).toEqual({ devices: [] });
-    expect((await app.inject({ method: "GET", url: "/api/local/session" })).json()).toMatchObject({
+    expect(
+      (await app.inject({ method: "GET", url: "/api/local/session", headers: localAuth })).json(),
+    ).toMatchObject({
       enabled: true,
       mode: "local",
     });
+
+    // 手动输入 localhost、没有 local-secret cookie/header 时：不能免密成 local，而是换一张设备令牌进入
+    const manual = await tokenLogin(app, "join-token", {});
+    expect(manual.statusCode).toBe(200);
+    expect(manual.json()).toMatchObject({ token: expect.stringMatching(/^hod_/) });
   });
 
   it("换来的设备不用申请，直接能启动 Agent、改设置、用完全权限", async () => {

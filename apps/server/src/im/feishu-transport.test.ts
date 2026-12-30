@@ -1,6 +1,7 @@
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FeishuItem } from "./feishu-content.js";
+import { buildBotMenu } from "./im-bot-menu.js";
 import type { ImContextRequest, ImInbound, ImRich, ImTransport } from "./types.js";
 
 type RequestOptions = { method?: string; url: string; params?: Record<string, unknown> };
@@ -1210,5 +1211,56 @@ describe("飞书群里别的机器人", () => {
     click({ operator: { operator_id: { open_id: "ou_owner" } }, event_key: "ro-om" });
     click({ event_key: "room", timestamp: 1700000000 });
     expect(received).toHaveLength(2);
+  });
+
+  it("菜单按钮：短标识原样交给中枢，畸形标识和带参数的事件都不执行", async () => {
+    const { received, transport } = await started();
+    const { items, choices } = buildBotMenu({
+      connectionId: "connection",
+      locale: "zh-CN",
+      roomId: "general",
+      rooms: [{ id: "general", name: "general", ownerId: "owner" }],
+      recent: [],
+      agents: [{ id: "agent", username: "rd-codex" }],
+      target: "rd-codex",
+    });
+    request.mockResolvedValueOnce({ code: 0 });
+    await transport.setBotMenu!("ou_owner", items);
+    type Submenu = {
+      behaviors?: unknown;
+      children: Array<{ behaviors: Array<{ type: string; event_key: string }> }>;
+    };
+    const payload = request.mock.calls.at(-1)![0] as RequestOptions & {
+      data: { bot_menu: { bot_menu_items: Submenu[] } };
+    };
+    const menus = payload.data.bot_menu.bot_menu_items;
+    expect(menus).toHaveLength(3);
+    for (const parent of menus) expect(parent.behaviors).toBeUndefined();
+    const click = (event_key: string) =>
+      handlers["application.bot.menu_v6"]!({
+        operator: { operator_id: { open_id: "ou_owner" } },
+        timestamp: "1700000001",
+        event_key,
+      });
+    for (const child of menus.slice(0, 2).flatMap((parent) => parent.children)) {
+      const key = child.behaviors[0]!.event_key;
+      expect(child.behaviors).toEqual([{ type: "event_key", event_key: key }]);
+      expect(choices.has(key)).toBe(true);
+      click(key);
+      expect(received.at(-1)).toMatchObject({
+        externalId: `menu:${key}:1700000001`,
+        chatType: "p2p",
+        text: `/${key}`,
+      });
+    }
+    for (const key of [
+      "sh1a0",
+      "sh1a0123456789abcdef0",
+      "sh1x0123456789abcdef",
+      "room general",
+      "to off",
+    ])
+      click(key);
+    expect(received).toHaveLength(3);
   });
 });

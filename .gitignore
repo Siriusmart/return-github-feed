@@ -39,3 +39,8 @@ ChatGPT.md
 
 # 文档站 CI 给旧 GitHub Pages 地址生成的跳转页
 /apps/docs/legacy-redirects/
+
+# Expo 本机缓存和可重新生成的原生工程
+/apps/mobile/.expo/
+/apps/mobile/ios/
+/apps/mobile/android/

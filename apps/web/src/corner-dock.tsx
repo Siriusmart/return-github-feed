@@ -190,8 +190,11 @@ function mirrorRoot(doc: Document): () => void {
 export function CornerDock({
   over,
   besideWidth,
+  messageList,
   children,
 }: {
+  /** 本机任务提醒浮在对话上时，只能用消息列表的高度，不能盖住下面的输入框。 */
+  messageList?: HTMLElement | null;
   /**
    * 右边放着别人的房间、桌面端能把这一列盖上去（remote.dock）：这一列挪进盖在对方页面上的那一块，
    * 位置、大小报给它（没有提示时报 null）。要是稳定的函数：变了会重新挪一遍
@@ -228,6 +231,29 @@ export function CornerDock({
     if (beside === undefined) host.style.removeProperty("--dock-width");
     else host.style.setProperty("--dock-width", `${beside}px`);
   }, [host, beside]);
+
+  useLayoutEffect(() => {
+    if (!messageList || overlay || beside !== undefined) return;
+    // 子会话导航占用列表上方的空间，草稿和终端从下方挤压。提醒只用列表的可见范围。
+    const measure = () => {
+      const { top, height } = messageList.getBoundingClientRect();
+      host.style.setProperty("--message-list-top", `${top}px`);
+      host.style.setProperty("--message-list-height", `${height}px`);
+    };
+    measure();
+    const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    resize?.observe(messageList, { box: "border-box" });
+    // 长草稿可能已把列表压到最小高度。首个会话出现或最后一个归档时，
+    // 列表只移动、不变高。只看同层的增删，不监听消息内容或输入。
+    const siblings = new MutationObserver(measure);
+    if (messageList.parentElement) siblings.observe(messageList.parentElement, { childList: true });
+    return () => {
+      siblings.disconnect();
+      resize?.disconnect();
+      host.style.removeProperty("--message-list-top");
+      host.style.removeProperty("--message-list-height");
+    };
+  }, [messageList, host, overlay, beside]);
 
   useLayoutEffect(() => {
     if (!overlay) return;

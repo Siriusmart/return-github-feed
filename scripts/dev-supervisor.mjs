@@ -557,7 +557,10 @@ export async function buildWorkspace(
             noEmit: pkg !== "apps/server",
             ...(pkg === "apps/server" ? { outDir: serverOutput, sourceMap: false } : {}),
             baseUrl: repoRoot,
-            paths: { "@superhive/protocol": [path.join(protocolOutput, "index.d.ts")] },
+            paths: {
+              "@superhive/protocol": [path.join(protocolOutput, "index.d.ts")],
+              "@superhive/protocol/mobile": [path.join(protocolOutput, "mobile.d.ts")],
+            },
             typeRoots: [
               path.join(repoRoot, pkg, "node_modules/@types"),
               path.join(repoRoot, "node_modules/@types"),
@@ -906,9 +909,13 @@ export async function main() {
     return orphan;
   };
   // 端口标记：桌面端、hive start 看到它就等开发版起来，不趁换代空窗自己起一个 Server 抢端口（rd #8876）
+  const viteId = randomUUID();
   const marker = new DevPortMarker({
     port,
+    webPort,
+    viteId,
     repoRoot,
+    dataDir: data.dir,
     pid: Number(process.env.HIVE_DEV_LAUNCHER_PID) || process.pid,
   });
   const otherDev = marker.heldByOther();
@@ -980,7 +987,23 @@ export async function main() {
   });
   supervisor.adopt(orphan);
   marker.update({ generation: supervisor.generation });
-  supervisor.on("status", (status) => marker.update(status));
+  let printedLocalUrl = false;
+  supervisor.on("status", (status) => {
+    marker.update(status);
+    if (!printedLocalUrl && status.state === "ready") {
+      try {
+        const secret = fs.readFileSync(path.join(data.dir, "local-secret"), "utf8").trim();
+        if (secret) {
+          printedLocalUrl = true;
+          console.log(
+            `[dev] 本机房主入口：http://localhost:${webPort}/#local=${encodeURIComponent(secret)}`,
+          );
+        }
+      } catch {
+        // 首次尚未写入或被禁用时忽略
+      }
+    }
+  });
   marker.start();
   // Windows 上的 pnpm.cmd 由 startProcess 解析成 node + pnpm.cjs 直接运行
   const pnpm = "pnpm";
@@ -1035,9 +1058,9 @@ export async function main() {
       } catch {
         throw new DevError("根 package.json 无法读取或解析；已保留现有开发进程。");
       }
-      if (manifest.scripts?.dev !== "node scripts/dev.mjs") {
+      if (manifest.scripts?.["dev-web"] !== "node scripts/dev.mjs") {
         throw new DevError(
-          "自动更新要求保留 dev 入口 node scripts/dev.mjs；如需更换入口，请在终端手动切换。",
+          "自动更新要求保留 dev-web 入口 node scripts/dev.mjs；如需更换入口，请在终端手动切换。",
         );
       }
       for (const file of [...runtimeScripts(repoRoot), "scripts/dev.mjs"]) {
@@ -1122,7 +1145,13 @@ export async function main() {
       ],
       {
         cwd: repoRoot,
-        env: process.env,
+        env: {
+          ...process.env,
+          HIVE_DEV_VITE_ID: viteId,
+          ...(port !== DESKTOP_PORT && !process.env.VITE_HIVE_SERVER
+            ? { VITE_HIVE_SERVER_PORT: String(port) }
+            : {}),
+        },
       },
     );
     console.log(

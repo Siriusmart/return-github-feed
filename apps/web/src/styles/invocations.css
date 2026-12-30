@@ -176,7 +176,7 @@ button.invocation-summary:hover .invocation-agent {
 
 @keyframes invocation-pulse {
   50% {
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    opacity: 0.35;
   }
 }
 
@@ -327,7 +327,7 @@ button.invocation-summary:hover .invocation-agent {
 }
 
 /* 触屏上按钮需要更大的点击区域 */
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .invocation-chip .btn.btn {
     --btn-height: 28px;
     --btn-pad: 12px;
@@ -344,7 +344,7 @@ button.invocation-summary:hover .invocation-agent {
   font-size: var(--text-xs);
   white-space: nowrap;
 }
-@media (pointer: coarse) {
+@media (any-hover: none) and (pointer: coarse) {
   .invocation-summary {
     min-height: 44px;
   }
@@ -469,19 +469,18 @@ button.invocation-summary:hover .invocation-agent {
 
 .trace-text {
   margin: 2px 0 2px 12px;
-  padding-left: 8px;
-  border-left: 2px solid var(--border);
+  padding-inline-start: 10px;
   color: var(--text);
   font-size: var(--text-sm);
 }
 
-.trace-text p {
+.trace-text > p {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.trace-text.clamped p {
+.trace-text.clamped > p {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
@@ -557,22 +556,10 @@ button.invocation-summary:hover .invocation-agent {
   margin-left: auto;
 }
 
-/* 只用 background-* 分写：shorthand 里带 var() 再改 background-clip 时，Chrome 把规则序列化成空的分写，
-   拷进对话流的 shadow DOM（shadow-content.tsx 按 cssText 复制）后渐变就丢了，字变成全透明 */
+/* 使用仅走合成线程的 opacity 呼吸动画，避免 background-position + background-clip:text 满帧主线程重绘 */
 .trace-idle-label {
-  background-image: linear-gradient(
-    90deg,
-    var(--text-tertiary) 0%,
-    var(--text-tertiary) 42%,
-    var(--text) 50%,
-    var(--text-tertiary) 58%,
-    var(--text-tertiary) 100%
-  );
-  background-size: 300% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: trace-idle-shimmer 2s linear infinite;
+  color: var(--text-secondary);
+  animation: trace-idle-shimmer 2s ease-in-out infinite;
 }
 
 .trace-idle-dots > span {
@@ -588,12 +575,13 @@ button.invocation-summary:hover .invocation-agent {
 }
 
 @keyframes trace-idle-shimmer {
-  from {
-    background-position: 100% 0;
+  0%,
+  100% {
+    opacity: 0.55;
   }
 
-  to {
-    background-position: 0 0;
+  50% {
+    opacity: 1;
   }
 }
 
@@ -608,10 +596,9 @@ button.invocation-summary:hover .invocation-agent {
   }
 }
 
-/* 减少动态效果（系统设置或外观里的开关）：不扫光、点不闪，静态的「思考中...」 */
+/* 减少动态效果（系统设置或外观里的开关）：不呼吸、点不闪，静态的「思考中...」 */
 :root[data-reduce-motion="true"] .trace-idle-label {
-  background-image: none;
-  color: var(--text-secondary);
+  opacity: 1;
   animation: none;
 }
 
@@ -621,8 +608,7 @@ button.invocation-summary:hover .invocation-agent {
 
 @media (prefers-reduced-motion: reduce) {
   .trace-idle-label {
-    background-image: none;
-    color: var(--text-secondary);
+    opacity: 1;
     animation: none;
   }
 
@@ -740,7 +726,7 @@ button.invocation-summary:hover .invocation-agent {
   --btn-height: 28px;
 }
 
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .invocation-row.inline .invocation-summary {
     min-height: 36px;
   }

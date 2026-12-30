@@ -17,8 +17,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
 import { HiveDatabase } from "./database.js";
 import { Peer } from "./test-peer.js";
-import { worktreeGit } from "./worktrees.js";
+import { WorktreeManager, worktreeGit } from "./worktrees.js";
 import type { SpawnAgent } from "./local-agents.js";
+
+// 每条都要真跑一串 git，单独跑就要两三秒，机器一忙会超过默认的 5 秒
+vi.setConfig({ testTimeout: 20_000 });
 
 type ToolResult = {
   isError?: boolean;
@@ -185,6 +188,26 @@ async function start(now?: () => number) {
     finish,
     restart,
   };
+}
+
+async function ownerSession(app: FastifyInstance) {
+  const session = await app.inject({
+    url: "/api/local/session",
+    headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+  });
+  return { "x-hive-owner": session.json().ownerToken as string };
+}
+
+async function useManualCleanup(app: FastifyInstance) {
+  const headers = await ownerSession(app);
+  const result = await app.inject({
+    method: "PUT",
+    url: "/api/local/worktrees/general/settings",
+    headers,
+    payload: { autoCleanup: false },
+  });
+  expect(result.statusCode).toBe(200);
+  return headers;
 }
 
 /** 发一份邀请（可选允许直接让 Agent 干活），用它进来一个访客，返回访客的令牌 */
@@ -1136,7 +1159,13 @@ describe("worktree MCP permissions and bindings", () => {
       "x-hive-room": "general",
       "x-hive-agent-name": "helper",
     };
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const ownerHeaders = { "x-hive-owner": session.ownerToken };
     const lookup = (messageIds: string[]) =>
       app.inject({ method: "POST", url: "/api/agent/worktree", headers, payload: { messageIds } });
@@ -1316,8 +1345,247 @@ describe("worktree MCP permissions and bindings", () => {
     expect(removed.structuredContent).toMatchObject({ removed: true, branchDeleted: true });
   }, 30_000);
 
+  it("reports the room's cleanup setting before workspace selection and after restart", async () => {
+    const server = await start();
+    const check = async (roomId: string, enabled: boolean, createdAt?: string) => {
+      const headers = await ownerSession(server.app);
+      for (const suffix of ["", "?notice=1"]) {
+        const response = await server.app.inject({
+          url: `/api/local/worktrees/${roomId}${suffix}`,
+          headers,
+        });
+        expect(response.statusCode).toBe(200);
+        const settings = response.json();
+        expect(settings.autoCleanup).toBe(enabled);
+        expect(settings.roomCreatedAt).toEqual(createdAt ?? expect.any(String));
+        createdAt = settings.roomCreatedAt;
+      }
+      return createdAt;
+    };
+    const general = await check("general", true);
+    await useManualCleanup(server.app);
+    const created = await server.app.inject({
+      method: "POST",
+      url: "/api/rooms",
+      headers: { authorization: "Bearer test-token" },
+      payload: { id: "new-room", name: "New room" },
+    });
+    expect(created.statusCode).toBe(201);
+    const joined = created.json().room.createdAt;
+    await check("new-room", true, joined);
+    await server.restart();
+    await check("general", false, general);
+    await check("new-room", true, joined);
+  });
+
+  it("rejects stale cleanup writes after room deletion or recreation, including a late inventory", async () => {
+    const { app, repo } = await start();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 1_000);
+    const headers = await ownerSession(app);
+    const url = "/api/local/worktrees/dev";
+    const token = { authorization: "Bearer test-token" };
+    const create = async (workspace?: string) => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/rooms",
+        headers: token,
+        payload: { id: "dev", name: "Dev", workspace },
+      });
+      expect(response.statusCode).toBe(201);
+      return response.json().room.createdAt as string;
+    };
+    const save = async (autoCleanup: boolean, expectedCreatedAt?: string) =>
+      (
+        await app.inject({
+          method: "PUT",
+          url: url + "/settings",
+          headers,
+          payload: { autoCleanup, expectedCreatedAt },
+        })
+      ).statusCode;
+    const first = await create(repo);
+    expect(await save(false, first)).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: url + "/settings",
+          headers: token,
+          payload: { autoCleanup: true, expectedCreatedAt: first },
+        })
+      ).statusCode,
+    ).toBe(401);
+    const other = (
+      await app.inject({ url: "/api/local/worktrees/general?notice=1", headers })
+    ).json();
+    expect(await save(true, other.roomCreatedAt)).toBe(409);
+    expect((await app.inject({ url: url + "?notice=1", headers })).json().autoCleanup).toBe(false);
+
+    // 让原房间的 Git 清单晚于删房重建完成，不能把旧清单和新设置拼在一起。
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const list = vi.spyOn(WorktreeManager.prototype, "list").mockImplementationOnce(async () => {
+      started();
+      await gate;
+      return [];
+    });
+    const pending = app.inject({ url, headers }).then((reply) => reply.statusCode);
+    try {
+      await ready;
+      const deleted = await app.inject({
+        method: "POST",
+        url: "/api/local/rooms/dev/delete",
+        headers,
+        payload: { username: "Alice", confirmName: "Dev" },
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(await save(true, first)).toBe(409);
+      expect((await app.inject({ url: url + "?notice=1", headers })).statusCode).toBe(409);
+      const second = await create();
+      expect(second).not.toBe(first);
+      expect(await save(false, first)).toBe(409);
+      expect((await app.inject({ url, headers })).json()).toMatchObject({
+        roomCreatedAt: second,
+        autoCleanup: true,
+      });
+      expect(await save(false, second)).toBe(200);
+      expect(await save(true, first)).toBe(409);
+      expect((await app.inject({ url: url + "?notice=1", headers })).json()).toMatchObject({
+        roomCreatedAt: second,
+        autoCleanup: false,
+      });
+      expect(await save(true)).toBe(200);
+    } finally {
+      release();
+      list.mockRestore();
+    }
+    expect(await pending).toBe(409);
+  });
+
+  it("rechecks on a manual refresh and ignores older list/cache results still in flight", async () => {
+    const server = await start();
+    const db = new HiveDatabase(server.filename);
+    const manager = new WorktreeManager({ database: db, activeInvocations: () => [] });
+    try {
+      const agent = db.upsertParticipant({ roomId: "general", username: "helper", type: "agent" });
+      const { worktree } = await manager.create(server.repo, agent, "Alice", [], { slug: "fresh" });
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const status = manager.status.bind(manager);
+      const checks = vi.spyOn(manager, "status").mockImplementationOnce(async (...args) => {
+        const value = await status(...args);
+        started();
+        await gate;
+        return value;
+      });
+      const original = manager.list(server.repo);
+      try {
+        await ready;
+        writeFileSync(path.join(worktree.path, "late.txt"), "preserve\n");
+        const fresh = manager.list(server.repo, { fresh: true });
+        await vi.waitFor(() => expect(checks).toHaveBeenCalledTimes(2));
+        expect((await fresh)[0]?.untracked).toBe(true);
+        expect((await manager.list(server.repo))[0]?.untracked).toBe(true);
+      } finally {
+        release();
+        await original;
+      }
+      expect((await manager.list(server.repo))[0]?.untracked).toBe(true);
+      expect(checks).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["cleanup", "discard"])(
+    "requires the owner to review a legacy checkout again after replacement before %s",
+    async (action) => {
+      const server = await start();
+      const { repo, git } = server;
+      const db = new HiveDatabase(server.filename);
+      const w = await (async () => {
+        try {
+          const agent = db.upsertParticipant({
+            roomId: "general",
+            username: "helper",
+            type: "agent",
+          });
+          const manager = new WorktreeManager({ database: db, activeInvocations: () => [] });
+          const { worktree } = await manager.create(repo, agent, "Alice", [], { slug: "legacy" });
+          writeFileSync(path.join(worktree.path, "test.txt"), "feature\n");
+          await git(worktree.path, ["commit", "-am", "feature"]);
+          if (action === "cleanup") await git(repo, ["merge", "--ff-only", worktree.branch]);
+          // 升级前的登记既无标记字段，也没有 Git 私有目录里的标记文件。
+          db.connection()
+            .prepare(
+              "UPDATE managed_worktrees SET record = json_remove(record, '$.checkoutMarked') WHERE id = ?",
+            )
+            .run(worktree.id);
+          return worktree;
+        } finally {
+          db.close();
+        }
+      })();
+      const rebuild = async () => {
+        await git(repo, ["worktree", "remove", w.path]);
+        await git(repo, ["worktree", "add", w.path, w.branch]);
+      };
+      await rebuild();
+      await server.restart();
+      await (server.app as unknown as { runWorktreeCleanup(): Promise<void> }).runWorktreeCleanup();
+      const headers = await ownerSession(server.app);
+      const url = "/api/local/worktrees/general";
+      const list = async (fresh = true) =>
+        (await server.app.inject({ url: fresh ? url + "?fresh=1" : url, headers })).json()
+          .worktrees[0] as WorktreeStatus;
+      const first = await list();
+      expect(first.legacyCheckout).toBeTruthy();
+      const remove = async (legacyCheckout?: string) => {
+        const selection = { headCommit: first.headCommit, legacyCheckout };
+        const discardUrl = url + "/items/" + w.id + "/discard";
+        const { confirmation } = (await server.app.inject({ url: discardUrl, headers })).json();
+        const result = await server.app.inject({
+          method: "POST",
+          headers,
+          url: action === "cleanup" ? url + "/cleanup" : discardUrl,
+          payload:
+            action === "cleanup"
+              ? { items: [{ id: w.id, ...selection }] }
+              : { ...selection, confirmation },
+        });
+        if (action === "cleanup") return result.json().results[0].removed;
+        expect([200, 409]).toContain(result.statusCode);
+        return result.statusCode === 200;
+      };
+      await rebuild();
+      // 替换前后的分支和提交完全相同。普通轮询也要在缓存到期前撤销旧选择。
+      const second = await list(false);
+      expect(second.legacyCheckout).toBeTruthy();
+      expect(second.legacyCheckout).not.toBe(first.legacyCheckout);
+      expect(await remove()).toBe(false);
+      expect(await remove(first.legacyCheckout)).toBe(false);
+      expect(existsSync(w.path)).toBe(true);
+      expect(await remove((await list()).legacyCheckout)).toBe(true);
+      expect(existsSync(w.path)).toBe(false);
+    },
+  );
+
   it("notifies only the owner, requires owner/device management auth and batch-cleans safely", async () => {
     const { app, repo, git, join, mcp, run, finish } = await start();
+    const ownerHeaders = await useManualCleanup(app);
     const owner = await join("Alice", "human");
     const helper = await join("helper", "agent");
     const task = await run(owner, helper, "helper");
@@ -1362,8 +1630,17 @@ describe("worktree MCP permissions and bindings", () => {
     expect(notice).toMatchObject({ type: "worktree.cleanup", count: 1, state: "available" });
     if (notice.type !== "worktree.cleanup") throw new Error("Missing cleanup notice");
     expect(helper.events.some((event) => event.type === "worktree.cleanup")).toBe(false);
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
-    const ownerHeaders = { "x-hive-owner": session.ownerToken };
+    const lightweight = await app.inject({
+      method: "GET",
+      url: "/api/local/worktrees/general?notice=1",
+      headers: ownerHeaders,
+    });
+    expect(lightweight.statusCode).toBe(200);
+    expect(lightweight.json()).toMatchObject({
+      worktrees: [],
+      autoCleanup: false,
+      cleanupBatch: { id: notice.batchId, count: 1 },
+    });
     const inventory = await app.inject({
       method: "GET",
       url: "/api/local/worktrees/general",
@@ -1428,7 +1705,13 @@ describe("worktree MCP permissions and bindings", () => {
     writeFileSync(path.join(repo, "test.txt"), "feature (rebased)\n");
     await git(repo, ["commit", "-am", "feature (rebased)"]);
     await finish(owner, helper, task);
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const ownerHeaders = { "x-hive-owner": session.ownerToken };
     const url = `/api/local/worktrees/general/items/${worktree.id}/discard`;
     const item = (
@@ -1462,7 +1745,7 @@ describe("worktree MCP permissions and bindings", () => {
       method: "POST",
       url,
       headers: ownerHeaders,
-      payload: { headCommit: item.headCommit },
+      payload: { headCommit: item.headCommit, confirmation: preview.json().confirmation },
     });
     expect(dirty.statusCode).toBe(409);
     expect(dirty.json().code).toBe("WORKTREE_UNSAFE");
@@ -1475,17 +1758,27 @@ describe("worktree MCP permissions and bindings", () => {
       method: "POST",
       url,
       headers: ownerHeaders,
-      payload: { headCommit: item.headCommit },
+      payload: { headCommit: item.headCommit, confirmation: preview.json().confirmation },
     });
     expect(stale.statusCode).toBe(409);
     expect(existsSync(worktree.path)).toBe(true);
     const latest = (await app.inject({ url, headers: ownerHeaders })).json();
     expect(latest.total).toBe(2);
-    const discarded = await app.inject({
+    // 升级前打开的页面不带确认凭据：不删，提示重新核对
+    const old = await app.inject({
       method: "POST",
       url,
       headers: ownerHeaders,
       payload: { headCommit: latest.headCommit },
+    });
+    expect(old.statusCode).toBe(409);
+    expect(old.json().error).toContain("重新点「丢弃并删除」");
+    expect(existsSync(worktree.path)).toBe(true);
+    const discarded = await app.inject({
+      method: "POST",
+      url,
+      headers: ownerHeaders,
+      payload: { headCommit: latest.headCommit, confirmation: latest.confirmation },
     });
     expect(discarded.statusCode).toBe(200);
     expect(discarded.json()).toMatchObject({
@@ -1555,7 +1848,13 @@ describe("worktree MCP permissions and bindings", () => {
     const task = await run(owner, helper, "helper");
     const worktree = (await call("hive_worktree_create", { slug: "feature" })).structuredContent!
       .worktree as ManagedWorktree;
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const active = async () =>
       (
         (
@@ -1737,6 +2036,7 @@ describe("worktree MCP permissions and bindings", () => {
 
   it("lets a guest whose invite allows agents open and remove only their own task workspaces", async () => {
     const { app, repo, git, join, mcp, run, finish } = await start();
+    await useManualCleanup(app);
     const owner = await join("Alice", "human");
     const helper = await join("helper", "agent");
     const call = await mcp("helper");

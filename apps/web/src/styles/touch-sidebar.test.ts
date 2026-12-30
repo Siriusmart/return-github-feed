@@ -1,13 +1,18 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
- * 触屏侧栏（rd 在 9.7 寸 iPad 上提的，rd #12914）：入口一行六个时名字折成两行、拖宽的把手只有 8px 又看不见、
- * 手指划过侧栏会选中一片字。jsdom 不算媒体查询，这里按样式表逐条守住这几处。
+ * 侧栏底部工具栏统一布局 + 溢出「更多」弹层 + 纯触屏判定守卫：
+ * - 中英文桌面、平板、手机抽屉统一为单行上图标下文字（宽时方案二单行 5 格，英文短词 10.5px；窄时方案三自动收进「更多」弹层）
+ * - 移除旧的 6 列 3+2 / 2×2 平板网格与英文 2 列左图右文规则（含冗余 grid-column: auto）
+ * - 触屏交互样式统一收紧为 @media (any-hover: none) and (pointer: coarse)，悬停规则用 (any-hover: hover)，
+ *   避免误伤带鼠标/触控板的 Windows 触屏本、远程桌面或接键鼠的平板。
  */
-const shell = readFileSync(path.join(import.meta.dirname, "shell.css"), "utf8");
-const resizer = readFileSync(path.join(import.meta.dirname, "panel-resizer.css"), "utf8");
+const stylesDir = import.meta.dirname;
+const shell = readFileSync(path.join(stylesDir, "shell.css"), "utf8");
+const resizer = readFileSync(path.join(stylesDir, "panel-resizer.css"), "utf8");
+const PURE_TOUCH = "(any-hover: none) and (pointer: coarse)";
 
 /** 顶层 `@media <条件> {…}` 这几段（条件写全，按原样找） */
 function mediaBlocks(css: string, condition: string): string[] {
@@ -42,48 +47,130 @@ function rule(text: string, selector: string): string {
   return text.slice(start, text.indexOf("\n}\n", start));
 }
 
-describe("触屏侧栏：入口名字不折行", () => {
-  const tablet = lines(mediaBlocks(shell, "(hover: none) and (min-width: 721px)").join("\n"));
-  const phone = lines(mediaBlocks(shell, "(hover: none) and (max-width: 720px)").join("\n"));
-  const label = ".sidebar-tools > .sidebar-tool > span.sidebar-tool-label";
-  const tool = ".sidebar-tools > .sidebar-tool";
+describe("工作区最小尺寸", () => {
+  const studio = readFileSync(path.join(stylesDir, "agent-room-shell.css"), "utf8");
+  const room = readFileSync(path.join(stylesDir, "agent-room.css"), "utf8");
+  const drawer = ".app-shell:has(.chat-panel[data-studio]) .rooms-panel.mobile-open";
 
-  it("平板（停着的侧栏）上排两行、一行最多 3 个，图标在上名字在下，13px 的名字不折行", () => {
-    const grid = rule(tablet, ".sidebar-tools");
-    expect(grid).toContain("display: grid;");
-    // 铺 6 列、一个入口占 2 列：一行 3 个
-    expect(grid).toContain("grid-template-columns: repeat(6, minmax(0, 1fr));");
-    expect(rule(tablet, tool)).toContain("grid-column: span 2;");
-    expect(rule(tablet, label)).toContain("font-size: 13px;");
-    expect(rule(tablet, label)).toContain("white-space: nowrap;");
-    // 英文把字缩到 10.5px 的规则 specificity 更高，要在这里压回 13px
-    expect(rule(tablet, `:root[lang="en"] ${label}`)).toContain("font-size: 13px;");
-    // 一行（触屏通用）的规则写在前面，平板这段在后面才压得住
-    expect(shell.indexOf("@media (hover: none) and (min-width: 721px)")).toBeGreaterThan(
-      shell.indexOf("font-size: 10.5px;"),
+  it("3D 输入栏始终悬浮，只为可编辑房间预留一行，不随草稿高度改变取景", () => {
+    const css = lines(room);
+    const composer = rule(css, ".composer[data-studio]");
+    expect(composer).toContain("position: absolute;");
+    expect(composer).toContain("inset: auto 0 0;");
+    expect(composer).toContain("max-height: min(80%, 80dvh);");
+    expect(composer).toContain("padding-bottom: var(--studio-bottom);");
+    expect(rule(css, ".chat-views.in-room:has(~ .composer[data-studio])")).toContain(
+      "padding-bottom: calc(60px + var(--studio-bottom));",
     );
   });
 
-  it("平板上不留空格子（rd #313 挪走「加入房间」后）：4 个排 2 列 2 行，5 个时第二行的两个各占半行", () => {
-    // 按 button 数（of-type）：每个入口后面跟着一个藏起来的悬停说明 <span>，nth-child 会把它也数进去
-    const four = `${tool}:first-of-type:nth-last-of-type(4)`;
-    const fiveTail = `${tool}:first-of-type:nth-last-of-type(5) ~ .sidebar-tool:nth-of-type(n + 4)`;
-    expect(rule(tablet, `${four}, ${four} ~ .sidebar-tool, ${fiveTail}`)).toContain(
-      "grid-column: span 3;",
+  it("工作室保留结果行原位，向上避开长稿，并给右侧房间对话留出整列", () => {
+    const css = lines(room);
+    const result = rule(css, ".chat-panel[data-studio] .office-replay");
+    expect(result).toContain("position: relative;");
+    expect(result).toContain("bottom: max(0px, calc(var(--studio-composer-height");
+    expect(css).toContain("var(--studio-floor-height");
+    const chat = lines(readFileSync(path.join(stylesDir, "agent-room-chat.css"), "utf8"));
+    const composer = rule(
+      chat,
+      ".chat-views.in-room:has(.agent-room > .studio-chat) ~ .composer[data-studio]",
     );
+    expect(composer).toContain("right: var(--studio-chat-space);");
+    expect(composer).toContain("- var(--studio-chat-space) - 20px");
+  });
+
+  it("悬浮输入栏的普通附件队列内部滚动，矮横屏只占一行", () => {
+    const queue = ".composer[data-studio] .composer-attachments:first-child";
+    const attachments = rule(lines(room), queue);
+    expect(attachments).toContain("overflow-y: auto;");
+    expect(attachments).toContain("overscroll-behavior: contain;");
+    expect(attachments).toContain("max-height: 132px;");
+    const short = lines(mediaBlocks(room, "(max-height: 480px)").join("\n"));
+    expect(rule("\n" + short, queue)).toContain("max-height: 68px;");
+  });
+
+  it("工作室房间列表在常规高度也给键盘焦点留出滚动空间", () => {
+    const base = lines(studio.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, ""));
+    expect(rule(base, drawer + " .room-scroll")).toContain("scroll-padding-block: min(44px, 25%);");
+  });
+
+  it("工作室的短屏房间抽屉能滚到底部工具栏，长名单仍有独立滚动区", () => {
+    const css = lines(studio);
+    expect(rule(css, drawer)).toContain("overflow-y: auto;");
+    expect(rule(css, drawer)).toContain("scroll-padding-block: calc(var(--header-height)");
+    expect(rule(css, drawer + " > .sidebar-header")).toContain("position: sticky;");
+    const landscape = lines(mediaBlocks(studio, "(max-height: 520px)").join("\n"));
+    const list = rule("\n" + landscape, drawer + " .room-scroll");
+    expect(list).toContain("flex: none;");
+    expect(list).toContain("max-height: 50dvh;");
+    expect(list).toContain("overscroll-behavior-y: auto;");
+    expect(rule(lines(shell), ".room-scroll")).toContain("overflow-y: auto;");
+  });
+
+  it("电脑网页与桌面窗口使用相同下限，外层可以滚动，内嵌房间不重复占用整窗", () => {
+    const css = lines(shell);
+    const desktop = rule(css, ":root:not([data-embedded]) .app-shell");
+    expect(desktop).toContain("min-width: 960px");
+    expect(desktop).toContain("min-height: 640px");
+    expect(rule(css, ":root:not([data-embedded]) #root:has(> .app-shell)")).toContain(
+      "overflow: auto",
+    );
+  });
+
+  it("纯触屏沿用手机宽度，只有 3D 模式为横屏工位和输入区保留高度", () => {
+    const touch = lines(mediaBlocks(shell, PURE_TOUCH).join("\n"));
+    const mobile = ":root:not([data-desktop], [data-embedded]) .app-shell";
+    expect(rule(touch, mobile)).toContain("min-width: 320px");
+    expect(rule(touch, mobile)).toContain("min-height: 0");
+    expect(rule(touch, mobile + ":has(.chat-views.in-room)")).toContain("min-height: 540px");
+  });
+});
+
+describe("侧栏底部工具栏：桌面与触屏统一布局", () => {
+  const top = lines(shell.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, ""));
+  const touch = lines(mediaBlocks(shell, PURE_TOUCH).join("\n"));
+  const phone = lines(mediaBlocks(shell, `${PURE_TOUCH} and (max-width: 720px)`).join("\n"));
+  const label = ".sidebar-tools > .sidebar-tool > span.sidebar-tool-label";
+  const tool = ".sidebar-tools > .sidebar-tool";
+
+  it("中文全端统一为单行 5 格，移除旧的 6 列 3+2 / 2×2 平板两行网格", () => {
+    expect(shell).not.toContain("repeat(6, minmax(0, 1fr))");
+    expect(shell).not.toContain("grid-column: span 3");
+    expect(shell).not.toContain("(hover: none) and (min-width: 721px)");
+    expect(shell).not.toContain(`${PURE_TOUCH} and (min-width: 721px)`);
+    expect(rule(top, tool)).toContain("flex-direction: column;");
+    expect(rule(top, label)).toContain("font-size: 11px;");
+    expect(rule(top, label)).toContain("line-height: 14px;");
+    // 纯触屏只提高点击高度，不折行也不改为多行网格
+    expect(rule(touch, tool)).toContain("min-height: 52px;");
+    expect(touch).not.toContain("white-space: normal;");
+    expect(touch).not.toContain("grid-template-columns");
+  });
+
+  it("英文与中文统一单行上图标下文字（移除旧 2 列与冗余 grid-column），英文 10.5px 短词，溢出「更多」弹层具备向上定位与触屏热区", () => {
+    expect(top).not.toContain(':root[lang="en"] .sidebar-tools {');
+    expect(shell).not.toContain("grid-column: auto;");
+    expect(rule(top, ".sidebar-tools")).toContain("position: relative;");
+    expect(rule(top, `:root[lang="en"] ${label}`)).toContain("font-size: 10.5px;");
+    const menu = rule(top, ".sidebar-tools-menu");
+    expect(menu).toContain("position: absolute;");
+    expect(menu).toContain("bottom: calc(100% + 6px);");
+    expect(menu).toContain("right: 0;");
+    expect(rule(top, ".sidebar-tools-menu-item")).toContain("min-height: 36px;");
+    expect(rule(touch, ".sidebar-tools-menu-item")).toContain("min-height: 44px;");
+    expect(rule(phone, `:root[lang="en"] ${label}`)).toContain("font-size: 11px;");
   });
 
   it("手机抽屉照旧一行：最多五个入口（有「故障」时），名字 12px；给六格缩字号的规则不要了", () => {
     expect(rule(phone, label)).toContain("font-size: 12px;");
     expect(shell).not.toContain('.sidebar-tools:has(> [data-entry="incidents"])');
     expect(shell).not.toContain("clamp(8.5px, 2.72vw, 9.5px)");
-    // 抽屉里还是一行（平板的两行只给宽于 720px 的）
     expect(phone).not.toContain("grid-template-columns");
   });
 });
 
 describe("触屏侧栏：拖宽的把手", () => {
-  const touch = lines(mediaBlocks(resizer, "(hover: none)").join("\n"));
+  const touch = lines(mediaBlocks(resizer, PURE_TOUCH).join("\n"));
 
   it("房间栏的把手 26px 宽（手指最小 24px），细线还画在侧栏的边上，中间常显一个短抓手", () => {
     const handle = rule(touch, ".panel-resizer.rooms");
@@ -112,8 +199,8 @@ describe("触屏侧栏：拖宽的把手", () => {
 });
 
 describe("触屏侧栏：不选字", () => {
-  it("侧栏里的字触屏下不可选：只给房间栏（对话区、成员栏不在里面）", () => {
-    const blocks = mediaBlocks(shell, "(hover: none)").map(lines);
+  it("侧栏里的字仅纯触屏下不可选：只给房间栏（对话区、成员栏不在里面）", () => {
+    const blocks = mediaBlocks(shell, PURE_TOUCH).map(lines);
     const panel = blocks.find((block) => block.includes("\n.rooms-panel {\n"));
     expect(panel, ".rooms-panel 的触屏规则").toBeDefined();
     expect(rule(panel!, ".rooms-panel")).toContain("user-select: none;");
@@ -123,7 +210,7 @@ describe("触屏侧栏：不选字", () => {
 
 describe("侧栏最后一行的图标角标（rd #782）", () => {
   const top = lines(shell.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, ""));
-  const touch = lines(mediaBlocks(shell, "(hover: none)").join("\n"));
+  const touch = lines(mediaBlocks(shell, PURE_TOUCH).join("\n"));
   const badge = ".sidebar-icon-badge";
   const last = ".sidebar-tools > .sidebar-tool:last-of-type .sidebar-icon-badge";
 
@@ -145,7 +232,7 @@ describe("侧栏最后一行的图标角标（rd #782）", () => {
     const own = rule(top, badge);
     expect(own).toContain("background: var(--badge-warning-bg);");
     expect(own).toContain("color: var(--badge-warning-text);");
-    const tokens = readFileSync(path.join(import.meta.dirname, "tokens.css"), "utf8");
+    const tokens = readFileSync(path.join(stylesDir, "tokens.css"), "utf8");
     const dark = tokens.slice(tokens.indexOf(':root[data-theme="dark"]'));
     for (const css of [tokens.slice(0, tokens.indexOf(':root[data-theme="dark"]')), dark]) {
       expect(css).toMatch(/--badge-warning-bg: #[0-9a-f]{6};/);
@@ -153,8 +240,32 @@ describe("侧栏最后一行的图标角标（rd #782）", () => {
     }
   });
 
-  it("最右边那个长到 99+ 时往左让，不被侧栏边裁掉；触屏格子宽，不让", () => {
+  it("最右边那个长到 99+ 时在桌面与触屏单行 5 格下都往左让，不被侧栏边裁掉", () => {
     expect(rule(top, last)).toContain("translate: min(0px, calc(22px - 100%));");
-    expect(rule(touch, last)).toContain("translate: none;");
+    expect(touch).not.toContain("translate: none;");
+  });
+});
+
+describe("全站触屏与悬停媒体查询收紧（防误伤带鼠标/触控板的设备）", () => {
+  const cssFiles = readdirSync(stylesDir)
+    .filter((file) => file.endsWith(".css"))
+    .sort();
+
+  it("样式表不使用宽松的 (hover: none)、(hover: hover) 或裸 (pointer: coarse)", () => {
+    for (const file of cssFiles) {
+      const content = readFileSync(path.join(stylesDir, file), "utf8").replace(
+        /\/\*[\s\S]*?\*\//g,
+        "",
+      );
+      const queries = [...content.matchAll(/@media\s+([^{]+)\{/g)].map((m) =>
+        m[1]!.replace(/\s+/g, " ").trim(),
+      );
+      for (const query of queries) {
+        expect(query, `${file}: @media ${query}`).not.toMatch(/(?<!any-)hover:\s*(none|hover)/);
+        if (query.includes("pointer: coarse")) {
+          expect(query, `${file}: @media ${query}`).toContain("any-hover: none");
+        }
+      }
+    }
   });
 });

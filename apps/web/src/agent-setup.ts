@@ -3,7 +3,7 @@ import { agentNameFor, agentNameProblem, type SelectableAgentProvider } from "./
 import { localized, t } from "./i18n";
 
 export type AgentAccessMode = "read-only" | "workspace" | "full";
-export type AgentSetupStep = 1 | 2 | 3;
+export type AgentSetupStep = 1 | 2;
 
 /**
  * 内置的 Bee 排第一：随 Hive 装好，填个 API key 就能用。紧跟着是用户自己装的 pi（picli）：Bee 也是基于 pi 的，
@@ -59,20 +59,24 @@ export const agentAccessOptions: Array<{
   id: AgentAccessMode;
   label: string;
   description: string;
+  summary: string;
 }> = localized(() => [
   {
     id: "read-only",
     label: t("只读"),
+    summary: t("只看代码，不改文件或运行命令。"),
     description: t("只能读代码、出方案，不能改文件、跑命令；适合只想让它看看、给建议。"),
   },
   {
     id: "workspace",
     label: t("工作区"),
+    summary: t("在工作目录内编辑文件、运行命令。"),
     description: t("可在指定目录内读写文件、运行命令；越界的操作会被拦下或先问你。"),
   },
   {
     id: "full",
     label: t("完全访问"),
+    summary: t("不设 Hive 沙箱，使用当前系统账号的全部权限。"),
     description: t(
       "推荐。不设 Hive 沙箱，能做你这个系统用户能做的所有事，装依赖、跑测试、推代码不会被拦。",
     ),
@@ -81,8 +85,7 @@ export const agentAccessOptions: Array<{
 
 export const agentSetupSteps: Array<{ step: AgentSetupStep; label: string }> = localized(() => [
   { step: 1, label: t("选择 Agent") },
-  { step: 2, label: t("设置权限") },
-  { step: 3, label: t("复制命令") },
+  { step: 2, label: t("复制命令") },
 ]);
 
 /** "继续"按钮一次追加的 Agent 互相对话轮数 */

@@ -7,6 +7,8 @@
 // 另有几条在别的房间执行中，加载后陆续推来「完成」，叠成一列，等你回答的留在最前。
 // 地址加 ?alerts=here：当前房间 build 里 rd-claude2 刚停下来问人（推一条 invocation.updated），
 // 正看着这个房间也弹；?alerts=question 只放那条等你回答的。
+// ?alerts=decide 放两条等你决定的，?alerts=overflow 放四条，第四条折成「还有 1 条」。
+// ?alerts=mixed 同一房间混排待回答、待放行和两条待决定，详情开头相似。
 (() => {
   const params = new URLSearchParams(location.search);
   const mode = params.get("alerts") ?? "stack";
@@ -70,8 +72,30 @@
     call("docs", "rd-claude5", "running", { progress: "改说明" }),
   ];
   const here = call("build", "rd-claude2", "running", { progress: "改提醒" });
-  const active =
-    mode === "question" ? [relayed] : mode === "here" ? [relayed, here] : [relayed, ...running];
+  let active = [relayed, ...running];
+  if (mode === "question") active = [relayed];
+  if (mode === "here") active = [relayed, here];
+  if (mode === "decide" || mode === "overflow") {
+    const roomIds = mode === "decide" ? ["web", "docs"] : ["web", "docs", "build", "zai"];
+    active = roomIds.map((roomId) =>
+      call(roomId, "rd-claude", "failed", {
+        detail: "上游模型服务出错，任务中断",
+        finishedAt: iso(4),
+      }),
+    );
+  }
+  if (mode === "mixed") {
+    active = [
+      call("web", "Mira", "waiting_human", { detail: "等人回答，请确认素材" }),
+      call("web", "Lin", "blocked", {
+        blockReason: "guest_approval",
+        detail: "等人放行，请核对请求",
+      }),
+      ...["Luna", "Echo"].map((name) =>
+        call("web", name, "failed", { detail: "上游模型服务出错，任务中断", finishedAt: iso(4) }),
+      ),
+    ];
+  }
 
   const listeners = new Set();
   const push = (invocation) => {

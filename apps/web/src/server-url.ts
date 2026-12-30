@@ -1,12 +1,16 @@
 export function resolveServerBase(input: {
   configured: string | undefined;
+  serverPort?: string | undefined;
   development: boolean;
   protocol: string;
   hostname: string;
   origin: string;
 }): string {
   if (input.configured) return input.configured.replace(/\/$/, "");
-  if (input.development) return `${input.protocol}//${input.hostname}:8787`;
+  if (input.development) {
+    const port = input.serverPort?.trim() || "8787";
+    return `${input.protocol}//${input.hostname}:${port}`;
+  }
   return input.origin;
 }
 

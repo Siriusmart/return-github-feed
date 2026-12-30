@@ -32,8 +32,9 @@ async function room() {
       roomId: "general",
       token: "test-token",
     });
-    await peer.next((event) => event.type === "room.snapshot");
-    return peer;
+    const snapshot = await peer.next((event) => event.type === "room.snapshot");
+    if (snapshot.type !== "room.snapshot") throw new Error("Missing room snapshot");
+    return Object.assign(peer, { snapshot });
   };
   const alice = await join("Alice", "human");
   const lead = await join("Lead", "agent");
@@ -85,6 +86,79 @@ describe("room lead agent", () => {
     expect((await setLead(null)).json().room.leadAgent).toBeUndefined();
     alice.send({ type: "message.send", clientMessageId: "after", content: "还有人吗" });
     await expect(lead.next((event) => event.type === "agent.mentioned", 150)).rejects.toThrow();
+  });
+
+  it("routes two follow-ups around a direct mention only to the new lead", async () => {
+    const { alice, lead, other, setLead } = await room();
+    const mentioned = (event: ServerEvent): event is Mentioned => event.type === "agent.mentioned";
+    await setLead("Lead");
+    alice.send({ type: "message.send", clientMessageId: "first", content: "帮忙看一下" });
+    await lead.next(mentioned);
+    expect((await setLead("other")).statusCode).toBe(200);
+    for (const [id, content, asLead] of [
+      ["follow", "有进展吗", true],
+      ["direct", "@other 查一下", undefined],
+      ["again", "查到了吗", true],
+    ] as const) {
+      alice.send({ type: "message.send", clientMessageId: id, content });
+      const event = (await other.next(mentioned)) as Mentioned;
+      expect(event.message.content).toBe(content);
+      expect(event.lead).toBe(asLead);
+    }
+    // 两端都见到最后一条之后的房间事件，才能检查有没有残留的重复派发。
+    await setLead(null);
+    for (const peer of [lead, other]) {
+      await peer.next((event) => event.type === "rooms.changed" && !event.room.leadAgent);
+      expect(peer.events.filter(mentioned)).toHaveLength(0);
+    }
+  });
+
+  it("keeps the original lead dispatch when a named agent appears or the room lead changes offline", async () => {
+    const { alice, lead, other, setLead, join } = await room();
+    await setLead("other");
+    other.socket.close();
+    await alice.next(
+      (event) =>
+        event.type === "presence.changed" &&
+        event.participant.username === "other" &&
+        event.participant.status === "offline",
+    );
+    for (const content of ["再查一下", "@other 还有呢", "@newbie 看看"]) {
+      alice.send({ type: "message.send", clientMessageId: content, content });
+      await alice.next(
+        (event) => event.type === "message.created" && event.message.content === content,
+      );
+    }
+    // 派发时 newbie 不在房间，原主 Agent 接手。重连时这两个条件都已经变了。
+    const newbie = await join("newbie", "agent");
+    await setLead("Lead");
+    const reconnected = await join("other", "agent");
+    const { snapshot } = reconnected;
+    const queued = snapshot.invocations.filter((item) => item.status === "queued");
+    expect(queued).toHaveLength(3);
+    for (const message of snapshot.messages) {
+      const invocation = queued.find((item) => item.messageId === message.id);
+      expect(invocation).toBeDefined();
+      expect(invocation?.lead).toBe(message.content !== "@other 还有呢");
+    }
+    expect(snapshot.leadAgent).toBe("Lead");
+    const task = queued.find((item) => item.lead)!;
+    reconnected.send({ type: "invocation.report", messageId: task.messageId, status: "failed" });
+    await alice.next(
+      (event) =>
+        event.type === "invocation.updated" &&
+        event.invocation.id === task.id &&
+        event.invocation.status === "failed",
+    );
+    alice.send({ type: "invocation.retry", invocationId: task.id });
+    const retry = (await reconnected.next(
+      (event) => event.type === "agent.mentioned",
+    )) as Mentioned;
+    expect(retry).toMatchObject({ retry: true, lead: true, message: { id: task.messageId } });
+    alice.send({ type: "message.send", clientMessageId: "next", content: "再问一个问题" });
+    const next = (await lead.next((event) => event.type === "agent.mentioned")) as Mentioned;
+    expect(next.message.content).toBe("再问一个问题");
+    expect(newbie.events.some((event) => event.type === "agent.mentioned")).toBe(false);
   });
 
   it("hands a message whose @ names nobody present to the lead", async () => {

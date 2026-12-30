@@ -2,7 +2,22 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { claudeConfiguredModel, listModels, removeDshProbeSession } from "./models-command.js";
+// 这个包不依赖 protocol；测试直接读源码核对两边的思考强度白名单一致
+import {
+  RUNTIME_REASONING_EFFORTS,
+  reasoningEffortSchema,
+} from "../../protocol/src/reasoning-effort.js";
+import { PI_EFFORTS } from "./pi-client.js";
+import {
+  COPILOT_MODEL_EFFORTS,
+  RUNTIME_EFFORTS,
+  claudeConfiguredModel,
+  listModels,
+  parseAcpSession,
+  probeCopilotEfforts,
+  removeDshProbeSession,
+  type AcpModelLister,
+} from "./models-command.js";
 
 describe("listModels", () => {
   it("reads Codex models from app-server model/list, skipping hidden ones", async () => {
@@ -17,10 +32,13 @@ describe("listModels", () => {
           supportedReasoningEfforts: [
             { reasoningEffort: "low", description: "Fast" },
             { reasoningEffort: "xhigh", description: "Deep" },
+            { reasoningEffort: "ultra" },
+            { reasoningEffort: "persistent" },
           ],
           defaultReasoningEffort: "xhigh",
         },
         { id: "gpt-b", model: "gpt-b", displayName: "gpt-b", hidden: false },
+        { id: "fixed", supportedReasoningEfforts: [] },
         { id: "gpt-secret", model: "gpt-secret", hidden: true },
       ],
     }));
@@ -33,12 +51,13 @@ describe("listModels", () => {
           id: "gpt-a",
           label: "GPT A",
           isDefault: true,
-          efforts: ["low", "xhigh"],
+          efforts: ["low", "xhigh", "ultra", "persistent"],
           defaultEffort: "xhigh",
         },
         { id: "gpt-b" },
+        { id: "fixed", efforts: [] },
       ],
-      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     });
     expect(listCodex).toHaveBeenCalledWith("codex");
   });
@@ -82,7 +101,7 @@ describe("listModels", () => {
         efforts: ["off", "low", "high", "max", "auto"],
         contextWindow: 204800,
       },
-      { id: "zhipu/flat" },
+      { id: "zhipu/flat", efforts: [] },
     ]);
     expect(
       (await listModels({ provider: "opencode", run, configuredDefault: () => undefined })).efforts,
@@ -103,7 +122,7 @@ describe("listModels", () => {
   });
 
   it("reads gemini and agy models from an ACP session", async () => {
-    const listAcp = vi.fn(async (provider: "gemini" | "agy") =>
+    const listAcp = vi.fn<AcpModelLister>(async (provider) =>
       provider === "gemini"
         ? {
             sessionId: "s",
@@ -154,8 +173,114 @@ describe("listModels", () => {
     expect(failed).toMatchObject({
       source: "preset",
       models: [],
+      efforts: ["none", "low", "medium", "high", "xhigh", "max"],
       error: "Authentication required",
     });
+  });
+
+  it("reads agy per-model thought_level options including models without effort controls", async () => {
+    const listAcp = vi.fn<AcpModelLister>(async () => ({
+      sessionId: "s-agy",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini Neon" },
+            { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          ],
+        },
+        {
+          id: "thought_level",
+          category: "thought_level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+      ],
+      [COPILOT_MODEL_EFFORTS]: {
+        "gemini-4-neon": { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+        "claude-opus-5-5": { efforts: ["low", "medium", "high"] },
+        "gemini-pro-orchestrator-neon": { efforts: [] },
+      },
+    }));
+    await expect(listModels({ provider: "agy", listAcp })).resolves.toEqual({
+      provider: "agy",
+      source: "runtime",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          isDefault: true,
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+        },
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          efforts: ["low", "medium", "high"],
+        },
+        {
+          id: "gemini-pro-orchestrator-neon",
+          label: "Orchestrator (Neon)",
+          efforts: [],
+        },
+      ],
+      efforts: RUNTIME_EFFORTS.agy,
+    });
+  });
+
+  it("keeps defaultEffort only for the initial model when probing agy model efforts", async () => {
+    const thoughtLevel = (values: string[], current: string) => ({
+      id: "thought_level",
+      category: "thought_level",
+      currentValue: current,
+      options: values.map((value) => ({ value })),
+    });
+    const session = {
+      sessionId: "s-agy",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon" },
+            { value: "claude-opus-5-5" },
+            { value: "gemini-pro-orchestrator-neon" },
+          ],
+        },
+        thoughtLevel(["low", "medium", "high", "xhigh"], "high"),
+      ],
+    };
+    const call = vi.fn(async (_method: string, params: any) => {
+      if (params.value === "claude-opus-5-5") {
+        // agy 切模型时会继承前一个模型的 currentValue，不应把它当成新模型的默认档
+        return { configOptions: [thoughtLevel(["low", "medium", "high"], "high")] };
+      }
+      return { configOptions: [{ id: "model", category: "model", currentValue: params.value }] };
+    });
+    await expect(probeCopilotEfforts(session, call, { onlyInitialDefault: true })).resolves.toEqual(
+      {
+        "gemini-4-neon": { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+        "claude-opus-5-5": { efforts: ["low", "medium", "high"] },
+        "gemini-pro-orchestrator-neon": { efforts: [] },
+      },
+    );
+  });
+
+  it("only hides raw probe errors for agy", async () => {
+    const listAcp = vi.fn<AcpModelLister>().mockRejectedValue(new Error("private-model HTTP 418"));
+    expect((await listModels({ provider: "agy", listAcp })).error).toBe("agy 无法读取模型列表。");
+    expect((await listModels({ provider: "gemini", listAcp })).error).toBe(
+      "private-model HTTP 418",
+    );
   });
 
   it("reads dsh's grouped models as provider/model with the current model's efforts", async () => {
@@ -435,6 +560,8 @@ describe("listModels", () => {
                 ],
               },
             },
+            { modelId: "fixed", _meta: { reasoningEfforts: [] } },
+            { modelId: "unknown" },
           ],
         },
       },
@@ -459,6 +586,8 @@ describe("listModels", () => {
           efforts: ["low", "high"],
           defaultEffort: "high",
         },
+        { id: "fixed", efforts: [] },
+        { id: "unknown" },
       ],
       efforts: ["low", "medium", "high", "xhigh"],
     });
@@ -473,7 +602,12 @@ describe("listModels", () => {
       source: "preset",
       error: "Grok Build 还没登录，在终端运行 grok login",
     });
-    expect(signedOut.models.map((model) => model.id)).toEqual(["grok-4.7", "grok-4.5"]);
+    expect(signedOut.models.map((model) => model.id)).toEqual([
+      "grok-4.7",
+      "grok-4.5",
+      "fixed",
+      "unknown",
+    ]);
 
     const failed = await listModels({
       provider: "grok",
@@ -556,5 +690,71 @@ describe("runtime default model from config files", () => {
     );
     expect(ompConfiguredModel(root)).toBe("zhipu-coding-plan/glm-5.3");
     expect(ompConfiguredModel(path.join(root, "none"))).toBeUndefined();
+  });
+});
+
+describe("reasoning effort consistency and default ACP thought_level discovery", () => {
+  it("keeps RUNTIME_EFFORTS in sync with @superhive/protocol RUNTIME_REASONING_EFFORTS", () => {
+    expect(Object.keys(RUNTIME_EFFORTS).sort()).toEqual(
+      Object.keys(RUNTIME_REASONING_EFFORTS).sort(),
+    );
+    for (const [provider, protocolEfforts] of Object.entries(RUNTIME_REASONING_EFFORTS)) {
+      const bridgeEfforts = RUNTIME_EFFORTS[provider as keyof typeof RUNTIME_EFFORTS];
+      expect(bridgeEfforts, provider).toEqual([...protocolEfforts]);
+      for (const level of protocolEfforts) {
+        expect(reasoningEffortSchema.safeParse(level).success, `${provider}:${level}`).toBe(true);
+      }
+    }
+    expect([...PI_EFFORTS]).toEqual([...RUNTIME_REASONING_EFFORTS.bee]);
+    expect([...PI_EFFORTS]).toEqual([...RUNTIME_REASONING_EFFORTS.picli]);
+  });
+
+  it("reads ACP thought_level configOptions by default without per-provider hardcoding", async () => {
+    const session = {
+      sessionId: "s-generic",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-3-pro",
+          options: [
+            { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+            { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+          ],
+        },
+        {
+          id: "thought_level",
+          category: "thought_level",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ],
+    };
+    expect(parseAcpSession(session)).toEqual([
+      {
+        id: "gemini-3-pro",
+        label: "Gemini 3 Pro",
+        isDefault: true,
+        efforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+      },
+      { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+    ]);
+    // 即使 provider 尚未加入静态特判，只要 ACP 返回 thought_level 也能自动读到当前模型的档位
+    const listed = await listModels({ provider: "gemini", listAcp: async () => session });
+    expect(listed.models).toEqual([
+      {
+        id: "gemini-3-pro",
+        label: "Gemini 3 Pro",
+        isDefault: true,
+        efforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+      },
+      { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+    ]);
   });
 });

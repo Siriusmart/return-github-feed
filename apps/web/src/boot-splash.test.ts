@@ -106,11 +106,14 @@ describe("index.html 首屏占位", () => {
     expect(html).not.toContain("bs-breathe");
   });
 
-  it("深浅色、减少动态效果、桌面端隐藏都有", () => {
+  it("深浅色、减少动态效果、桌面端隐藏与入口失败兜底都有", () => {
     expect(html).toContain(':root[data-theme="dark"] #boot-splash');
     expect(html).toContain("prefers-color-scheme: dark");
     expect(html).toContain("prefers-reduced-motion: reduce");
     expect(html).toContain(":root[data-desktop] #boot-splash");
+    expect(html).toContain(':root[data-desktop] #boot-splash[data-boot-fallback="true"]');
+    expect(html).toContain(":root[data-desktop] #boot-splash:not([data-managed])");
+    expect(html).toContain("bs-desktop-fallback 0s 4s forwards");
     expect(html).toContain("#boot-splash.is-leaving");
   });
 });

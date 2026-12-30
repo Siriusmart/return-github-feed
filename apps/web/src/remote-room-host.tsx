@@ -194,6 +194,7 @@ export function RemoteRoomHost({
   );
   const workspace = useRoomWorkspace({
     ...options,
+    active,
     source,
     room,
     currentRoomId: shown.roomId,
@@ -274,7 +275,7 @@ export function RemoteRoomHost({
     switchRoom: markGone,
     onRoomGone: markGone,
     upsertRoom: noop,
-    setRooms: noop,
+    removeRoom: noop,
     onAccessLost: () => setStatus({ kind: "ended" }),
     setConnectionState,
     setError,
@@ -316,7 +317,7 @@ export function RemoteRoomHost({
   const peerDown = downKey === key;
 
   // ---- 已读：看着、页面在前台时把最新的 seq 写回对方（和本机房间一样，攒一下再写） ----
-  const latestSeq = room.messages.at(-1)?.seq ?? 0;
+  const latestSeq = workspace.roomViewOpen ? 0 : (room.messages.at(-1)?.seq ?? 0);
   const writtenRef = useRef(new Map<string, number>());
   useEffect(() => {
     if (!active || !token || !info || !room.messagesLoaded || latestSeq === 0) return;

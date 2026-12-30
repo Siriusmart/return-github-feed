@@ -7,7 +7,8 @@ import { containsAcrossShadow } from "./ui-utils";
 export type ContextMenuItem =
   | {
       label: string;
-      onSelect: () => void;
+      /** 鼠标和触屏带上点击位置，键盘选择没有落点。 */
+      onSelect: (click?: MouseEvent<HTMLButtonElement>) => void;
       disabled?: boolean;
       danger?: boolean;
       /** 右侧的说明 */
@@ -22,6 +23,8 @@ export type ContextMenuState = {
   y: number;
   title?: string;
   items: ContextMenuItem[];
+  /** 长菜单限制在窗口内，标题固定，只滚动选项。 */
+  scrollable?: boolean;
   /** end：菜单右边对齐 x（从按钮弹出的下拉菜单靠右对齐按钮）；默认左边对齐 x */
   align?: "start" | "end";
   /** 菜单底边对齐 y，往上弹：按钮贴着窗口底部（输入框上方）时用；默认顶边对齐 y */
@@ -33,6 +36,8 @@ export type ContextMenuState = {
   anchor?: HTMLElement;
   /** 从可切换的按钮打开时，同步展开状态，第二次点击由按钮自己关。 */
   onTriggerExpanded?: (open: boolean) => void;
+  /** 右键打开后点空白关闭，也保留列表行的焦点。 */
+  keepFocusOnBlank?: boolean;
   /** 列表滚动后，调用方可把焦点还给仍可见的内容。 */
   onReturnFocus?: (target: HTMLElement | undefined) => void;
 };
@@ -158,7 +163,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
         Math.min(menu.above ? menu.y - height : menu.y, window.innerHeight - height - 4),
       ),
     });
-    element.focus();
+    element.focus({ preventScroll: true });
   }, [menu]);
 
   useLayoutEffect(() => {
@@ -174,7 +179,8 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
       // 消息在 shadow root 内，window 收到的 target 是宿主。不能在 click 前把按钮关掉又打开。
       if (menu.onTriggerExpanded && menu.anchor && event.composedPath().includes(menu.anchor))
         return;
-      if (menu.onTriggerExpanded && isBlankPointerDown(event)) event.preventDefault();
+      if ((menu.onTriggerExpanded || menu.keepFocusOnBlank) && isBlankPointerDown(event))
+        event.preventDefault();
       onClose();
     };
     // 只有菜单挂着的那一行跟着滚走了才关；对话流来新消息自己滚到底、别的面板刷新，不碰菜单
@@ -192,13 +198,13 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
       window.removeEventListener("resize", onClose);
       window.removeEventListener("blur", onClose);
     };
-  }, [menu.anchor, menu.onTriggerExpanded, onClose]);
+  }, [menu.anchor, menu.onTriggerExpanded, menu.keepFocusOnBlank, onClose]);
 
-  const run = (index: number) => {
+  const run = (index: number, click?: MouseEvent<HTMLButtonElement>) => {
     const item = actions[index];
     if (!item || item.disabled) return;
     onClose();
-    item.onSelect();
+    item.onSelect(click);
   };
   const step = (direction: 1 | -1) => {
     if (!actions.some((item) => !item.disabled)) return;
@@ -227,8 +233,11 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
         className={`context-menu-item${item.danger ? " danger" : ""}${current === active ? " active" : ""}`}
         disabled={item.disabled}
         tabIndex={-1}
-        onPointerEnter={() => !item.disabled && setActive(current)}
-        onClick={() => run(current)}
+        onPointerMove={(event) => {
+          // 弹出或用方向键滚动时，菜单项也会进入静止指针下方。只有指针移动才接管键盘选择。
+          if (!item.disabled && (event.movementX || event.movementY)) setActive(current);
+        }}
+        onClick={(event) => run(current, event)}
       >
         <span>{item.label}</span>
         {item.hint && <small>{item.hint}</small>}
@@ -240,7 +249,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
   return createPortal(
     <div
       ref={ref}
-      className="context-menu"
+      className={`context-menu${menu.scrollable ? " context-menu-scrollable" : ""}`}
       role="menu"
       aria-label={menu.title}
       tabIndex={-1}
@@ -257,7 +266,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
       }}
     >
       {menu.title && <div className="context-menu-title">{menu.title}</div>}
-      {menu.onTriggerExpanded ? (
+      {menu.onTriggerExpanded || menu.scrollable ? (
         <div ref={itemsRef} className="context-menu-options">
           {items}
         </div>

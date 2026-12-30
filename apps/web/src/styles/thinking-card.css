@@ -193,10 +193,9 @@
   margin: 4px 0;
 }
 
-/* 思考：颜色更淡、左侧一道细线，和 Agent 说的话分开 */
+/* 思考：缩进、降低字色，和 Agent 说的话分开 */
 .thinking-card-line.thinking {
-  padding-left: 8px;
-  border-left: 2px solid var(--border);
+  padding-inline-start: 10px;
 }
 
 .thinking-card-line.thinking .thinking-card-md {

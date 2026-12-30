@@ -326,7 +326,7 @@ button.mail-row-open:hover {
 }
 
 /* 触屏没有悬停：空心圆一直淡淡地显示，知道这里能点 */
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .mail-seen-toggle.read > span {
     opacity: 0.5;
   }

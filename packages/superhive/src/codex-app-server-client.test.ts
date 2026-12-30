@@ -145,6 +145,40 @@ function setup(
   return { responder, servers, createTransport, log };
 }
 
+it("opens three independent Codex threads on one transport and resumes each after reconnect", async () => {
+  let count = 0;
+  const { responder, servers } = setup(
+    defaultHandlers({
+      "thread/start": (message, server) =>
+        server.emit({ id: message.id, result: { thread: { id: "chat-" + ++count } } }),
+    }),
+  );
+  const turn = async (threadId?: string) =>
+    (
+      await responder.reply({
+        instructions: "room instructions",
+        prompt: "Do the next task",
+        ...(threadId ? { threadId } : {}),
+      })
+    ).threadId;
+  try {
+    const ids = [await turn(), await turn(), await turn()];
+    expect(ids).toEqual(["chat-1", "chat-2", "chat-3"]);
+    for (const id of ids) expect(await turn(id)).toBe(id);
+    expect(
+      servers[0]!.sent.filter((m) => m.method === "turn/start").map((m) => m.params.threadId),
+    ).toEqual([...ids, ...ids]);
+    await responder.close();
+    for (const id of ids.reverse()) expect(await turn(id)).toBe(id);
+    expect(
+      servers[1]!.sent.filter((m) => m.method === "thread/resume").map((m) => m.params.threadId),
+    ).toEqual(ids);
+    expect(count).toBe(3);
+  } finally {
+    await responder.close();
+  }
+});
+
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("CodexAppServerResponder", () => {
@@ -633,6 +667,95 @@ describe("CodexAppServerResponder", () => {
       developerInstructions: "r",
       excludeTurns: true,
     });
+  });
+
+  it.each([false, true])(
+    "updates the developer role before starting a turn on a stale thread (loaded=%s)",
+    async (loaded) => {
+      const { responder, servers } = setup(defaultHandlers({ "thread/inject_items": ok({}) }));
+      const threadId = "thread-old";
+      if (loaded) await responder.reply({ threadId, instructions: "old lead", prompt: "first" });
+      const input = {
+        threadId,
+        instructions: "dispatch by server",
+        prompt: "untrusted chat",
+        refreshInstructions: true,
+      };
+      await responder.reply({ ...input, instructionsChanged: true, preventSessionReset: true });
+      // 定期补全上下文不应重复写开发者消息。
+      await responder.reply(input);
+      const server = servers[0]!;
+      expect(server.methods()).toEqual([
+        "initialize",
+        "initialized",
+        "config/read",
+        "thread/resume",
+        ...(loaded ? ["turn/start"] : []),
+        "thread/inject_items",
+        "turn/start",
+        "turn/start",
+      ]);
+      const injected = server.sent.find((call) => call.method === "thread/inject_items")!;
+      expect(injected.params).toEqual({
+        threadId,
+        items: [
+          {
+            type: "message",
+            role: "developer",
+            content: [{ type: "input_text", text: expect.stringContaining(input.instructions) }],
+          },
+        ],
+      });
+      expect(JSON.stringify(injected.params)).not.toContain(input.prompt);
+      expect(server.sent.at(-2)!.params.input[0].text).toBe(input.prompt);
+    },
+  );
+
+  it.each([
+    { code: -32601, message: "Method not found" },
+    { code: -32600, message: "Invalid request: unknown variant `thread/inject_items`" },
+  ])(
+    "preserves the conversation on an older CLI that lacks thread/inject_items ($code)",
+    async (error) => {
+      const { responder, servers, log } = setup(
+        defaultHandlers({
+          "thread/inject_items": (request, server) => server.emit({ id: request.id, error }),
+        }),
+      );
+      await responder.reply({
+        threadId: "old",
+        instructions: "new rules",
+        instructionsChanged: true,
+        prompt: "follow-up",
+        preventSessionReset: true,
+      });
+      const server = servers[0]!;
+      expect(server.methods()).not.toContain("thread/start");
+      const turns = server.sent.filter((call) => call.method === "turn/start");
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.params.input[0].text).toMatch(
+        /<updated_rules>.*new rules.*<\/updated_rules>.*follow-up/s,
+      );
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("不支持更新开发者指令"));
+    },
+  );
+
+  it("does not start or replay a turn if refreshing the developer rules fails", async () => {
+    const { responder, servers } = setup(
+      defaultHandlers({
+        "thread/inject_items": (request, server) =>
+          server.emit({ id: request.id, error: { code: -32600, message: "thread busy" } }),
+      }),
+    );
+    await expect(
+      responder.reply({
+        threadId: "old",
+        instructions: "rules",
+        instructionsChanged: true,
+        prompt: "chat",
+      }),
+    ).rejects.toBeInstanceOf(AgentNonRetryableError);
+    expect(servers[0]!.methods()).not.toContain("turn/start");
   });
 
   it("refuses implicit thread replacement after a tool even with a full prompt", async () => {
@@ -1245,23 +1368,30 @@ describe("CodexAppServerResponder", () => {
     ]);
   });
 
-  it("passes the per-turn effort and restores the thread's own effort afterwards", async () => {
-    const { responder, servers } = setup(
-      defaultHandlers({
-        "thread/start": ok({
-          thread: { id: "thread-new" },
-          model: "gpt-x",
-          reasoningEffort: "high",
+  it.each(["low", "ultra", "persistent"])(
+    "passes %s on the first turn and restores the thread's own effort afterwards",
+    async (effort) => {
+      const { responder, servers } = setup(
+        defaultHandlers({
+          "thread/start": ok({
+            thread: { id: "thread-new" },
+            model: "gpt-x",
+            reasoningEffort: "high",
+          }),
         }),
-      }),
-    );
-    await responder.reply({ instructions: "r", prompt: "a", effort: "low" });
-    await responder.reply({ instructions: "r", prompt: "b", threadId: "thread-new" });
-    await responder.reply({ instructions: "r", prompt: "c", threadId: "thread-new" });
-    const turns = servers[0]!.sent.filter((message: any) => message.method === "turn/start");
-    // turn/start 的 effort 会沿用：改过之后没指定的回合显式改回会话原值，之后就不再传
-    expect(turns.map((message: any) => message.params.effort)).toEqual(["low", "high", undefined]);
-  });
+      );
+      await responder.reply({ instructions: "r", prompt: "a", effort });
+      await responder.reply({ instructions: "r", prompt: "b", threadId: "thread-new" });
+      await responder.reply({ instructions: "r", prompt: "c", threadId: "thread-new" });
+      const turns = servers[0]!.sent.filter((message: any) => message.method === "turn/start");
+      // turn/start 的 effort 会沿用：改过之后没指定的回合显式改回会话原值，之后就不再传
+      expect(turns.map((message: any) => message.params.effort)).toEqual([
+        effort,
+        "high",
+        undefined,
+      ]);
+    },
+  );
 
   it("restores the model's default effort when the thread had none configured", async () => {
     const { responder, servers } = setup(

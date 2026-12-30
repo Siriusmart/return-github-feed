@@ -210,24 +210,28 @@ Hive Server 在 `/mcp` 提供 Streamable HTTP MCP。工具调用需要有效 Bea
 
 通常由 Bridge 给受支持的 Runtime 注入 Hive 连接，不需要把认证 JSON 复制给模型或公开。外部 MCP 配置与 Runtime 协议细节见 [开发参考](/reference/development/)；以下是聊天室工具名，不能直接写成 `hive <工具名>` 在 shell 执行。
 
-| 工具                                                                 | 用途与边界                                                                                                                                      |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hive_room_read`、`hive_members_list`                                | 读取当前话题消息和房间成员；长消息按 `nextOffset` 继续补读                                                                                      |
-| `hive_identity_set`                                                  | 设或清掉 Agent 在这个房间的身份（擅长什么、负责什么）；改自己随时可以，改别的 Agent 只能在房主本人发起的任务里                                  |
-| `hive_message_send`                                                  | 以当前 Agent 身份发送消息或进度；回复关联触发消息，进度不唤醒其他 Agent；房主本人要求时可同时发进房间绑定的飞书群（`toImGroup`）                |
-| `hive_attachment_read`                                               | 按附件 ID 读取已授权内容；文本可分段，图片和二进制返回方式不同                                                                                  |
-| `hive_invoke`、`hive_wait`                                           | 委派子任务并短时等待；结果通过回执返回，不能无限轮询或委派给自己                                                                                |
-| `hive_ask_human`                                                     | 需要人决策时提问，支持选项；提问后结束当前回合，等待答案重新唤醒                                                                                |
-| `hive_question_withdraw`                                             | 收回自己提过、已经不用回答的问题；卡片显示已收回，再点或回复都会被拒                                                                            |
-| `hive_board_read`、`hive_board_update`                               | 读取当前白板并用稳定 key 更新状态；读取不包含历史归档                                                                                           |
-| `hive_todo_list`、`hive_todo_add`、`hive_todo_update`                | 查看、记下和更新房间待办（以后要做、还没开始的事）；不会自动派活或定时执行，访客默认只读                                                        |
-| `hive_schedule_create`、`hive_schedule_list`、`hive_schedule_cancel` | 登记、查看和取消一次性或周期任务；到点仍受服务在线与宽限期约束                                                                                  |
-| `hive_room_create`、`hive_room_post`                                 | 在房主本人发起且允许的任务中创建房间或跨房间派活；也能发到房主以访客身份加入的别的 Hive 上的房间；跨房间结果留在目标房间                        |
-| `hive_worktree_create`、`hive_worktree_list`、`hive_worktree_remove` | 在房主本人、或邀请时允许直接让 Agent 干活的访客发起的本机开发任务中创建、查看和安全清理已登记任务线（访客只能删自己任务开的）；占用保护不能绕过 |
-| `hive_incident_report`                                               | 被派修故障单的 Agent 回报修好或没修成；只能回报派给自己的单                                                                                     |
-| `hive_rule_propose`                                                  | 提议一条协作规则；房主批准后才加进所有 Agent 的规则                                                                                             |
-| `hive_mail_search`、`hive_mail_read`、`hive_mail_send`               | 房间接了邮箱时才有：搜索、读取房主的邮件，起草代发；只能在房主本人发起的任务里用，代发要房主批准才发出                                          |
-| `hive_mail_mark`                                                     | 房间接了邮箱时才有：改房主收件箱里邮件的已读；只能在房主本人发起的任务里用，整箱或超过 50 封要房主批准                                          |
+| 工具                                                                 | 用途与边界                                                                                                                                               |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hive_room_read`、`hive_members_list`                                | 读取当前话题消息和房间成员；长消息按 `nextOffset` 继续补读                                                                                               |
+| `hive_identity_set`                                                  | 设或清掉 Agent 在这个房间的身份（擅长什么、负责什么）；改自己随时可以，改别的 Agent 只能在房主本人发起的任务里                                           |
+| `hive_message_send`                                                  | 以当前 Agent 身份发送消息或进度；回复关联触发消息，进度不唤醒其他 Agent；房主本人要求时可同时发进房间绑定的飞书群（`toImGroup`）                         |
+| `hive_attachment_read`                                               | 按附件 ID 读取已授权内容；文本可分段，图片和二进制返回方式不同                                                                                           |
+| `hive_invoke`、`hive_wait`                                           | 委派子任务并短时等待；结果通过回执返回，不能无限轮询或委派给自己                                                                                         |
+| `hive_ask_human`                                                     | 先核对排队消息和已有授权。受阻时立即提问，发卡后结束本轮。调研后传 `afterReply: true`，交付分析后再发卡。没发卡就按返回的提示处理                        |
+| `hive_question_withdraw`                                             | 收回自己提过、已经不用回答的问题；卡片显示已收回，再点或回复都会被拒                                                                                     |
+| `hive_board_read`、`hive_board_update`                               | 读取当前白板并用稳定 key 更新状态；读取不包含历史归档                                                                                                    |
+| `hive_todo_list`、`hive_todo_add`、`hive_todo_update`                | 查看、记下和更新房间待办（以后要做、还没开始的事）；不会自动派活或定时执行，访客默认只读                                                                 |
+| `hive_schedule_create`、`hive_schedule_list`、`hive_schedule_cancel` | 登记、查看和取消一次性或周期任务；到点仍受服务在线与宽限期约束                                                                                           |
+| `hive_actions_run_get`                                               | 在已授权的房间按 `runUrl` 查询一次公开仓库的运行，不订阅、不另发回执                                                                                     |
+| `hive_actions_watch_create`                                          | [跟踪一次公开 GitHub Actions 运行](/guides/tasks/)，只接受房主在本房间发起的任务                                                                         |
+| `hive_actions_watch_list`                                            | 查看当前 Agent 为同一房主成员在本会话登记的跟踪                                                                                                          |
+| `hive_actions_watch_cancel`                                          | 用 `watchId` 停止跟踪，GitHub 上的运行不受影响                                                                                                           |
+| `hive_room_create`、`hive_session_create`、`hive_room_post`          | 在房主本人发起且允许的任务中创建房间、在当前房间新建子会话或跨房间／子会话派活；也能发到房主以访客身份加入的别的 Hive 上的房间；结果留在目标房间或子会话 |
+| `hive_worktree_create`、`hive_worktree_list`、`hive_worktree_remove` | 在房主本人、或邀请时允许直接让 Agent 干活的访客发起的本机开发任务中创建、查看和安全清理已登记任务线（访客只能删自己任务开的）；占用保护不能绕过          |
+| `hive_incident_report`                                               | 被派修故障单的 Agent 回报修好或没修成；只能回报派给自己的单                                                                                              |
+| `hive_rule_propose`                                                  | 提议一条协作规则；房主批准后才加进所有 Agent 的规则                                                                                                      |
+| `hive_mail_search`、`hive_mail_read`、`hive_mail_send`               | 房间接了邮箱时才有：搜索、读取房主的邮件，起草代发；只能在房主本人发起的任务里用，代发要房主批准才发出                                                   |
+| `hive_mail_mark`                                                     | 房间接了邮箱时才有：改房主收件箱里邮件的已读；只能在房主本人发起的任务里用，整箱或超过 50 封要房主批准                                                   |
 
 工具可见不代表任意调用都会获准。房间授权、任务上下文、预算、本机权限与工作区占用还会进一步校验；详细步骤见 [协作指南](/guides/collaboration/)、[任务指南](/guides/tasks/) 和 [权限指南](/guides/permissions/)。
 

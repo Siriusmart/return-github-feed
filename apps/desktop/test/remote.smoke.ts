@@ -19,7 +19,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { desktopDir, enterRoom, shotDir } from "./flows.js";
+import { desktopDir, enterRoom, shotDir, smokeEnv } from "./flows.js";
 
 let app: ElectronApplication;
 let page: Page;
@@ -85,14 +85,13 @@ test.beforeAll(async () => {
   remoteDir = mkdtempSync(path.join(os.tmpdir(), "superhive-remote-smoke-"));
   const superhive = path.join(desktopDir, ".stage/app/superhive");
   remote = spawn(process.execPath, [path.join(superhive, "dist/server/index.js")], {
-    env: {
-      ...process.env,
+    env: smokeEnv({
       HIVE_HOST: "127.0.0.1",
       HIVE_PORT: String(remotePort),
       HIVE_DATABASE: path.join(remoteDir, "hive.sqlite"),
       HIVE_STATIC_DIR: path.join(superhive, "web"),
       HIVE_LOCAL_AGENTS: "0",
-    },
+    }),
     stdio: "ignore",
   });
   await waitFor(async () => (await fetch(`${remoteOrigin}/health`)).ok);
@@ -101,12 +100,11 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(path.join(os.tmpdir(), "superhive-desktop-smoke-"));
   app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       HIVE_NO_OPEN: "1",
-    } as Record<string, string>,
+    }),
   });
   const deadline = Date.now() + 60_000;
   while (!page && Date.now() < deadline) {

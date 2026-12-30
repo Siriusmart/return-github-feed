@@ -160,6 +160,10 @@ const texts = {
     en: "GitHub is rate-limiting this network address. Try again later, or check the releases page.",
   },
   updateOpenReleases: { zh: "打开发布页", en: "Open Releases" },
+  updateModeUnsupported: {
+    zh: "当前版本不支持更改自动更新模式。",
+    en: "Automatic update settings aren't available in this build.",
+  },
   ok: { zh: "好", en: "OK" },
   connectedExisting: {
     zh: "已连上本机正在运行的 Hive（{origin}）。退出桌面端不会停止它。",

@@ -49,10 +49,14 @@ function Harness({
   snapshot,
   roomId = "other",
   ready = true,
+  sessionId,
+  switchSession,
 }: {
   snapshot: ChatMessage[];
   roomId?: string;
   ready?: boolean;
+  sessionId?: string | undefined;
+  switchSession?: (id?: string) => void;
 }) {
   const [messages, setMessages] = useState(snapshot);
   const previousSnapshot = useRef(snapshot);
@@ -61,7 +65,8 @@ function Harness({
     setMessages(snapshot);
   }
   latestMessages = messages;
-  const window = useMessageWindow({ messages });
+  const visibleMessages = messages.filter((item) => item.sessionId === sessionId);
+  const window = useMessageWindow({ messages: visibleMessages });
   const messageListRef = useRef<HTMLDivElement>(null);
   const currentRoomIdRef = useRef(roomId);
   currentRoomIdRef.current = roomId;
@@ -69,9 +74,11 @@ function Harness({
     messageListRef,
     bottomAnimationRef: useRef(0),
     detachAnimationCancelRef: useRef(undefined),
-    nearBottomRef: useRef(true),
+    releaseBottomPin: vi.fn(),
   } as unknown as MessageScroll;
   jump = useMessageJump({
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(switchSession ? { switchSession } : {}),
     messages,
     messagesLoaded: ready,
     setMessages,
@@ -149,6 +156,90 @@ function delayNextPage() {
 }
 
 describe("attention message navigation", () => {
+  it("从弹窗跳到已有的子话题消息，弹窗卸载时仍能聚焦原文", async () => {
+    const child = message(8, { sessionId: crypto.randomUUID() });
+    const snapshot = [child, trigger];
+    const controller = new AbortController();
+    const onError = vi.fn();
+    const switchSession = vi.fn((sessionId?: string) => {
+      controller.abort();
+      view.rerender(<Harness snapshot={snapshot} sessionId={sessionId} />);
+    });
+    const view = render(<Harness snapshot={snapshot} switchSession={switchSession} />);
+    await act(async () =>
+      jump.locateMessage(
+        { messageId: child.id },
+        {
+          focus: true,
+          dialog: { signal: controller.signal, onError },
+        },
+      ),
+    );
+    expect(switchSession).toHaveBeenCalledWith(child.sessionId);
+    expect(document.activeElement?.getAttribute("data-message-id")).toBe(child.id);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "从输出面板查看任务，取消或请求失败都不跳走（取消 %s）",
+    async (cancel) => {
+      render(<Harness snapshot={[trigger]} />);
+      const controller = new AbortController();
+      const onError = vi.fn();
+      const finish = delayNextPage();
+      act(() =>
+        jump.locateAttention(invocation, undefined, {
+          focus: true,
+          dialog: { signal: controller.signal, onError },
+        }),
+      );
+      if (cancel) controller.abort();
+      await act(async () =>
+        finish(cancel ? respond([question]) : new Response(null, { status: 503 })),
+      );
+      expect(jump.highlightedMessageId).toBeUndefined();
+      expect(latestMessages).toEqual([trigger]);
+      if (cancel) expect(onError).not.toHaveBeenCalled();
+      else expect(onError).toHaveBeenCalledWith(expect.stringContaining("503"));
+      expect(setError).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([200, 500])("新的定位优先，忽略旧请求的内容和错误 (%s)", async (status) => {
+    const older = message(1);
+    render(<Harness snapshot={[trigger]} />);
+    const finish = delayNextPage();
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateMessage({ messageId: older.id, messageSeq: older.seq });
+    });
+    act(() => jump.jumpToMessage(trigger.id));
+    await act(async () => {
+      finish(status === 200 ? respond([older]) : new Response(null, { status }));
+      await pending;
+    });
+    expect(latestMessages).toEqual([trigger]);
+    expect(jump.highlightedMessageId).toBe(trigger.id);
+    expect(setError).not.toHaveBeenCalled();
+    expect(setGotoNotice).not.toHaveBeenCalled();
+  });
+
+  it("切走又切回时不再恢复旧的提醒定位，重新点提醒仍可定位", async () => {
+    render(<Harness snapshot={[trigger]} />);
+    const finish = delayNextPage();
+    act(() => jump.locateAttention(invocation));
+    act(() => {
+      jump.beginNavigation("other");
+      jump.beginNavigation("other");
+    });
+    await act(async () => finish(respond([question])));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(latestMessages).toEqual([trigger]);
+    vi.mocked(fetch).mockResolvedValueOnce(respond([question]));
+    act(() => jump.locateAttention(invocation));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(question.id));
+  });
+
   it("从详情跳出时等目标挂载后聚焦消息，不选中可提交的选项，普通定位不抢焦点", async () => {
     const snapshot = [
       trigger,
@@ -231,6 +322,74 @@ describe("attention message navigation", () => {
     await act(async () => finish(respond([trigger, question])));
     expect(jump.highlightedMessageId).toBe(trigger.id);
     expect(document.activeElement).toBe(screen.getByText(trigger.content));
+  });
+
+  it("回底按钮挤小列表时重新对准被裁的原消息，用户开始翻阅后不再跟随", () => {
+    let resize!: ResizeObserverCallback;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize = callback;
+        }
+        observe = observe;
+        disconnect = disconnect;
+      },
+    );
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      callback(0);
+      return 1;
+    });
+    render(<Harness snapshot={[trigger]} />);
+    const target = screen.getByText(trigger.content);
+    const list = target.parentElement!;
+    let height = 115;
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    list.getBoundingClientRect = () => new DOMRect(0, 85, 720, height);
+    target.getBoundingClientRect = () => new DOMRect(0, 115, 710, 54.5);
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(observe).toHaveBeenCalledWith(list);
+    const before = scrollIntoView.mock.calls.length;
+    const notify = () => act(() => resize([], {} as ResizeObserver));
+    notify();
+    height = 100;
+    notify();
+    expect(scrollIntoView).toHaveBeenCalledTimes(before);
+    height = 67;
+    notify();
+    expect(scrollIntoView).toHaveBeenCalledTimes(before + 1);
+    expect(scrollIntoView.mock.instances.at(-1)).toBe(target);
+    fireEvent.wheel(list);
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("原文居中会被顶部提醒遮住时贴下沿，提醒在成员栏时仍居中", () => {
+    const { container } = render(
+      <div className="workspace">
+        <Harness snapshot={[trigger]} />
+        <div className="corner-dock-anchor">
+          <div className="attention-toasts" />
+        </div>
+      </div>,
+    );
+    const message = screen.getByText(trigger.content);
+    const list = message.parentElement!;
+    list.getBoundingClientRect = () => new DOMRect(0, 85, 720, 67);
+    message.getBoundingClientRect = () => new DOMRect(4, 91, 712, 55);
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.getBoundingClientRect = () => new DOMRect(52, 119, 650, 25);
+    message.append(body);
+    let left = 252;
+    container.querySelector(".attention-toasts")!.getBoundingClientRect = () =>
+      new DOMRect(left, 85, 456, 36);
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "end", behavior: "smooth" });
+    left = 730;
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "smooth" });
   });
 
   it("keeps options centered through delayed layout and stops tracking on user input", async () => {
@@ -349,6 +508,34 @@ describe("attention message navigation", () => {
     // 从提问连续补到已载入的最早一条，列表里不留空档
     expect(latestMessages.map((item) => item.seq)).toEqual([20, 21, 200, 300]);
   });
+
+  it.each([true, false])(
+    "从等你回答跳到调研卡时一并载入前面的分析（卡已载入 %s）",
+    async (loaded) => {
+      const reply = message(19, { parentMessageId: trigger.id });
+      const card = { ...question, replyToMessageId: reply.id };
+      const newer = message(21);
+      vi.mocked(fetch).mockImplementation(async (url) => {
+        const query = new URL(String(url), "http://localhost").searchParams;
+        const items = [reply, card, newer].filter(
+          (item) => item.seq > Number(query.get("afterSeq")),
+        );
+        return respond(items.slice(0, Number(query.get("limit"))), 21);
+      });
+      render(<Harness snapshot={loaded ? [card, newer] : [newer]} />);
+      act(() =>
+        jump.locateAttention({
+          ...invocation,
+          questionMessageId: card.id,
+          questionSeq: card.seq,
+          replyMessageId: reply.id,
+        }),
+      );
+      await waitFor(() => expect(jump.highlightedMessageId).toBe(card.id));
+      expect(latestMessages.map((item) => item.id)).toEqual([reply.id, card.id, newer.id]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("falls back to the trigger when the recorded question was recalled", async () => {
     render(<Harness snapshot={[trigger, { ...question, deletedAt: at }]} />);
@@ -554,5 +741,269 @@ describe("locating an old message", () => {
     ]);
     expect(setGotoNotice).toHaveBeenCalledWith("这条消息已经不在了，可能被撤回或房间被清空。");
     expect(jump.highlightedMessageId).toBeUndefined();
+  });
+});
+
+describe("locating an agent's latest message", () => {
+  it("jumps immediately without fetching when the agent's latest message is already loaded", async () => {
+    const first = message(10, { senderName: "helper", content: "第一条" });
+    const second = message(12, { senderName: "helper", content: "最新一条" });
+    const receipt = message(13, { senderName: "helper", kind: "receipt", content: "回执" });
+    render(<Harness snapshot={[first, second, receipt]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("helper", { roomFirstSeq: 1, roomLatestSeq: 13 }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(jump.highlightedMessageId).toBe(second.id);
+  });
+
+  it("queries /api/search and fills history when the latest message predates loaded snapshot", async () => {
+    const oldReply = message(5, { senderName: "codex", content: "早前的分析" });
+    const bridge = message(6, { senderName: "helper", content: "中间消息" });
+    const recent = message(7, { senderName: "helper", content: "当前最新" });
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://hive.test");
+      if (url.pathname === "/api/search") {
+        expect(url.searchParams.get("roomId")).toBe("other");
+        expect(url.searchParams.get("sender")).toBe("codex");
+        return new Response(JSON.stringify({ messages: [oldReply], hasMore: false }), {
+          status: 200,
+        });
+      }
+      return respond([oldReply, bridge, recent], 7);
+    });
+    render(<Harness snapshot={[recent]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("codex", { roomFirstSeq: 1, roomLatestSeq: 7 }),
+    );
+
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(oldReply.id));
+    expect(latestMessages.map((item) => item.seq)).toEqual([5, 6, 7]);
+  });
+
+  it("skips network requests when all room messages are already loaded and reports no message", async () => {
+    const onlyOther = message(1, { senderName: "helper" });
+    render(<Harness snapshot={[onlyOther]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("silent-bot", { roomFirstSeq: 1, roomLatestSeq: 1 }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(setGotoNotice).toHaveBeenCalledWith("@silent-bot 在这个房间还没有发过消息。");
+  });
+
+  it("checks current session first and switches session when agent only spoke elsewhere", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(8, { senderName: "codex", sessionId: subId, content: "子会话里的结论" });
+    const mainMsg = message(9, { senderName: "helper", content: "主对话里的消息" });
+    const switchSession = vi.fn();
+    let currentSession: string | undefined = undefined;
+    const view = render(
+      <Harness
+        snapshot={[subMsg, mainMsg]}
+        sessionId={currentSession}
+        switchSession={(next) => {
+          switchSession(next);
+          currentSession = next;
+          view.rerender(
+            <Harness
+              snapshot={[subMsg, mainMsg]}
+              sessionId={currentSession}
+              switchSession={switchSession}
+            />,
+          );
+        }}
+      />,
+    );
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ messages: [subMsg], hasMore: false }), { status: 200 }),
+    );
+
+    await act(async () =>
+      jump.locateLatestBySender("codex", {
+        hasSessions: true,
+        sessionFirstSeq: 9,
+        roomFirstSeq: 8,
+        roomLatestSeq: 9,
+      }),
+    );
+
+    expect(switchSession).toHaveBeenCalledWith(subId);
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(subMsg.id));
+  });
+
+  it("cancels an in-flight latest-message search when a newer navigation starts", async () => {
+    const recent = message(20, { senderName: "helper" });
+    const oldA = message(3, { senderName: "bot-a" });
+    render(<Harness snapshot={[recent]} />);
+    const finishSearch = delayNextPage();
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateLatestBySender("bot-a", { roomFirstSeq: 1, roomLatestSeq: 20 });
+    });
+    act(() => jump.jumpToMessage(recent.id));
+    await act(async () => {
+      finishSearch(
+        new Response(JSON.stringify({ messages: [oldA], hasMore: false }), { status: 200 }),
+      );
+      await pending;
+    });
+
+    expect(jump.highlightedMessageId).toBe(recent.id);
+    expect(latestMessages).toEqual([recent]);
+    expect(setError).not.toHaveBeenCalled();
+  });
+
+  it("stays local in remote read-only rooms and reports unloaded-history notice when missing", async () => {
+    const recent = message(50, { senderName: "helper" });
+    render(<Harness snapshot={[recent]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("distant-bot", {
+        remote: true,
+        roomFirstSeq: 1,
+        roomLatestSeq: 50,
+      }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(setGotoNotice).toHaveBeenCalledWith("@distant-bot 在已加载的消息里还没有发过消息。");
+  });
+
+  it("does not silently dead-click in remote read-only rooms without switchSession when agent only spoke in a sub-session", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(8, { senderName: "codex", sessionId: subId, content: "子会话发言" });
+    const mainMsg = message(9, { senderName: "helper", content: "主对话发言" });
+    render(<Harness snapshot={[subMsg, mainMsg]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("codex", {
+        remote: true,
+        hasSessions: true,
+        roomFirstSeq: 1,
+        roomLatestSeq: 9,
+      }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(jump.pendingJumpId).toBeUndefined();
+    expect(setGotoNotice).toHaveBeenCalledWith("@codex 在已加载的消息里还没有发过消息。");
+  });
+
+  it("ignores cross-session search hits when switchSession is unavailable", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(2, {
+      senderName: "codex",
+      sessionId: subId,
+      content: "旧服务端跨会话结果",
+    });
+    const mainMsg = message(20, { senderName: "helper", content: "主对话发言" });
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ messages: [subMsg], hasMore: false }), { status: 200 }),
+    );
+    render(<Harness snapshot={[mainMsg]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("codex", {
+        hasSessions: true,
+        roomFirstSeq: 1,
+        roomLatestSeq: 20,
+      }),
+    );
+
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(setGotoNotice).toHaveBeenCalledWith("@codex 在这个房间还没有发过消息。");
+  });
+
+  it("does not jump to a stale cached cross-session message recalled while /api/search is in flight", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(8, { senderName: "codex", sessionId: subId, content: "即将撤回" });
+    const mainMsg = message(9, { senderName: "helper", content: "主对话" });
+    const switchSession = vi.fn();
+    const view = render(<Harness snapshot={[subMsg, mainMsg]} switchSession={switchSession} />);
+    const finishSearch = delayNextPage();
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateLatestBySender("codex", {
+        hasSessions: true,
+        sessionFirstSeq: 9,
+        roomFirstSeq: 8,
+        roomLatestSeq: 9,
+      });
+    });
+
+    // 请求期间该子会话消息被撤回，快照更新带 deletedAt 且服务端搜索返回空
+    view.rerender(
+      <Harness
+        snapshot={[{ ...subMsg, content: "", deletedAt: at }, mainMsg]}
+        switchSession={switchSession}
+      />,
+    );
+    await act(async () => {
+      finishSearch(new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 }));
+      await pending;
+    });
+
+    expect(switchSession).not.toHaveBeenCalled();
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(setGotoNotice).toHaveBeenCalledWith("@codex 在这个房间还没有发过消息。");
+  });
+
+  it("aborts an in-flight search when a subsequent click enters the local !needServer notice branch", async () => {
+    const recent = message(20, { senderName: "helper" });
+    const oldA = message(3, { senderName: "bot-a" });
+    let capturedSignal: AbortSignal | undefined;
+    let finishSearch!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce((_input, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise((resolve) => {
+        finishSearch = resolve;
+      });
+    });
+    render(<Harness snapshot={[recent]} />);
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateLatestBySender("bot-a", { roomFirstSeq: 1, roomLatestSeq: 20 });
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    await act(async () =>
+      jump.locateLatestBySender("quiet-bot", { roomFirstSeq: 20, roomLatestSeq: 20 }),
+    );
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(setGotoNotice).toHaveBeenCalledWith("@quiet-bot 在这个房间还没有发过消息。");
+
+    await act(async () => {
+      finishSearch(
+        new Response(JSON.stringify({ messages: [oldA], hasMore: false }), { status: 200 }),
+      );
+      await pending;
+    });
+
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(latestMessages).toEqual([recent]);
+  });
+
+  it("treats roomFirstSeq === 0 with no messages as an empty room even when roomLatestSeq is non-zero", async () => {
+    render(<Harness snapshot={[]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("ghost-bot", {
+        remote: true,
+        roomFirstSeq: 0,
+        roomLatestSeq: 50,
+      }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(setGotoNotice).toHaveBeenCalledWith("@ghost-bot 在这个房间还没有发过消息。");
   });
 });

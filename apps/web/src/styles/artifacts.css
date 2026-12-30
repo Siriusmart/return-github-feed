@@ -513,7 +513,7 @@ tr.selected .artifact-actions,
 }
 
 /* 触屏没有悬停：操作按钮常显 */
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .artifact-actions {
     opacity: 1;
   }

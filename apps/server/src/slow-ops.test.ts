@@ -337,7 +337,10 @@ describe("slow operations in the server", () => {
         url: "/api/rooms/general/messages?afterSeq=0&secret=hunter2",
         headers: { authorization: "Bearer test-token" },
       });
-      const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json() as {
+      const localSecret = (app as unknown as { localSecret: string }).localSecret;
+      const { ownerToken } = (
+        await app.inject({ url: "/api/local/session", headers: { "x-hive-owner": localSecret } })
+      ).json() as {
         ownerToken: string;
       };
       const read = (headers: Record<string, string>, remoteAddress = "127.0.0.1") =>
@@ -411,11 +414,14 @@ describe("slow operations in the server", () => {
       ).token;
 
       slowOps.record({ kind: "git", name: "git fetch", durationMs: 200 });
-      const owner = await join("Alice", "human");
+      const owner = await join("Alice", "human", "test-token", {
+        "x-hive-owner": (app as unknown as { localSecret: string }).localSecret,
+      });
       const agent = await join("helper", "agent");
       const guest = await join("Guest", "human", guestToken);
-      // 经过代理连进来的不算本机：同机反向代理会让外部访问者看起来像本机
+      // 经过代理或未带本机凭证连进来的不算本机房主
       const proxied = await join("Bob", "human", "test-token", { "x-forwarded-for": "10.0.0.9" });
+      const unauthLoopback = await join("Carol", "human", "test-token");
       // 机器很忙时建库、建邀请这些操作本身也可能超过 100 毫秒、混进来：下面只认这里记的几条
       const ours = (event: ServerEvent, name: string) =>
         event.type === "slow-op.recorded" && event.operation.name === name;
@@ -441,7 +447,7 @@ describe("slow operations in the server", () => {
       // 没到阈值的那条不推
       await sleep(100);
       expect(owner.events.some((event) => ours(event, "git status"))).toBe(false);
-      for (const peer of [agent, guest, proxied]) {
+      for (const peer of [agent, guest, proxied, unauthLoopback]) {
         expect(peer.events.some((event) => event.type.startsWith("slow-op."))).toBe(false);
       }
     } finally {

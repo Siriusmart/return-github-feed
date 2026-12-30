@@ -2,7 +2,11 @@ import type { ChatMessage } from "@superhive/protocol";
 
 export function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
   const byId = new Map(current.map((message) => [message.id, message]));
-  for (const message of incoming) byId.set(message.id, message);
+  for (const message of incoming) {
+    // 迟到的历史页不能把已经清理过的附件放回去。
+    if (message.attachments?.length && byId.get(message.id)?.attachmentsCleared) continue;
+    byId.set(message.id, message);
+  }
   return [...byId.values()].sort((a, b) => a.seq - b.seq);
 }
 

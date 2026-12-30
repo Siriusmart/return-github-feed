@@ -111,6 +111,8 @@ function sandboxEnv(dataDir, port) {
     HIVE_PUBLIC_URL: `http://127.0.0.1:${port}`,
     HIVE_DATABASE: path.join(dataDir, "hive.sqlite"),
     HIVE_STATIC_DIR: WEB_DIST,
+    // 沙箱只监听 127.0.0.1 且使用已剔除凭据的临时副本库，允许回环直接预览与截图
+    HIVE_TRUST_LOOPBACK: "1",
     // 服务端在沙箱下本来就不会加载这些，这里再关一道
     HIVE_LOCAL_AGENTS: "0",
     HIVE_IM_WECHAT: "0",

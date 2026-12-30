@@ -26,6 +26,20 @@ export const SCALE = 2;
 export const TIME_ZONE = process.env.TZ || "Asia/Shanghai";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 两张接入图共用同一视口和新建示例，等到演示网关就绪再选择模型。
+const launchFrame = { room: "web", width: 1280, height: 955 };
+const claudeLaunch = [
+  `__shot.click(".sidebar-agent-entry")`,
+  `__shot.click("[role=dialog] [role=radio]", (el) => /Claude Code/.test(el.textContent))`,
+  `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
+  `__shot.find(".launch-fields .agent-settings-field [role=combobox]:enabled", (el) => /公司网关|Company gateway/.test(el.textContent))`,
+  `__shot.setInput(".launch-fields input", "Alex-claude")`,
+  // 文件夹卡片里的路径不经过 tildeHome，改用显示用的 ~ 写法。
+  `__shot.click(".folder-field-type")`,
+  `__shot.setInput(".folder-field input", "~/work/web")`,
+  `__shot.click(".folder-field-type")`,
+];
+
 /**
  * 每张图：打开哪个房间、视口多大、先做什么、截哪一块。
  * prepare / clip 是在页面里执行的脚本；clip 返回 CSS 像素的矩形，pad 往外留白。
@@ -39,17 +53,19 @@ export const SHOTS = [
     prepare: [`__shot.find(".worktree-batch")`],
   },
   {
-    // 首页首屏的大图（和 README 顶部的图）：和 overview 同一个房间，但按桌面端打开，底部开着终端面板。
+    // 首页首屏的大图：和 overview 同一个房间，但按桌面端打开，底部开着终端面板。
     // 首页在大屏上会换成可以点的演示（home/hero-demo.ts），这张图是首屏先显示的画面、手机上的展示和搜索引擎看到的图
     name: "studio",
     room: "web",
     desktop: true,
+    terminal: { height: 196 },
     prepare: [
       `__shot.find(".worktree-batch")`,
+      `__shot.find(".session-branch")`,
       `__shot.click(".terminal-toggle")`,
       `__shot.find(".xterm-rows")`,
-      // 终端占了下半截：把执行中的卡片滚到输入框上方，提问卡片和执行过程都在画面里
-      `__shot.find("article.thinking-card").then((el) => el.scrollIntoView({ block: "end" }))`,
+      // 以问题开头对齐，英文选项换行时也能看到整张待答卡片；终端留足两行测试输出。
+      `__shot.scrollTo((el) => el.matches(".awaiting"), 6)`,
     ],
   },
   {
@@ -57,18 +73,20 @@ export const SHOTS = [
     name: "terminal",
     room: "web",
     desktop: true,
+    height: 1072,
     terminal: { height: 250 },
     prepare: [
       `__shot.find(".worktree-batch")`,
       `__shot.click(".terminal-toggle")`,
       `__shot.find(".xterm-rows")`,
-      `__shot.find("article.thinking-card").then((el) => el.scrollIntoView({ block: "end" }))`,
+      `__shot.scrollTo((el) => el.matches(".awaiting"), 16)`,
     ],
     clip: `__shot.union([".chat-header", ".terminal-panel"])`,
   },
   {
     name: "sidebar",
     room: "web",
+    height: 974,
     clip: `__shot.rect(".rooms-panel")`,
   },
   {
@@ -113,8 +131,10 @@ export const SHOTS = [
   {
     name: "progress",
     room: "web",
+    // 摘要页底部固定了待办和白板入口，留足高度显示「最新结果」。
+    height: 1120,
     prepare: [`__shot.click("#side-tab-whiteboard")`],
-    clip: `__shot.until(".members-panel", ".progress-board", 12)`,
+    clip: `__shot.until(".members-panel", ".progress-footer")`,
   },
   {
     name: "worktrees",
@@ -165,36 +185,37 @@ export const SHOTS = [
     clip: `__shot.rect("[role=dialog]")`,
   },
   {
-    // 接入弹窗第 2 步：选本机权限，默认完全访问
+    // 接入第 2 步，展开当前成员的权限菜单。
     name: "agent-access",
-    room: "web",
+    ...launchFrame,
     prepare: [
-      `__shot.click(".sidebar-agent-entry")`,
-      `__shot.click("[role=dialog] [role=radio]", (el) => /Claude Code/.test(el.textContent))`,
-      `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
-      `__shot.find("[role=dialog] [role=radiogroup]")`,
+      ...claudeLaunch,
       `__shot.isolate(".agent-dialog-layer")`,
+      `__shot.click(".launch-access [role=combobox]")`,
+      `__shot.find(".select-panel [role=option]")`,
     ],
-    clip: `__shot.rect("[role=dialog]")`,
+    clip: `__shot.launchDialog(["[role=dialog]", ".select-panel"])`,
   },
   {
-    // 接入弹窗第 3 步：名称、数量、工作目录、本机 MCP，在本机启动
+    // 第一位使用工作区和 Sonnet，第二位改用官方订阅后模型自动恢复为默认。
     name: "agent-launch",
-    room: "web",
-    height: 1100,
+    ...launchFrame,
     prepare: [
-      `__shot.click(".sidebar-agent-entry")`,
-      `__shot.click("[role=dialog] [role=radio]", (el) => /Claude Code/.test(el.textContent))`,
-      `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
-      `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
-      // 工作目录预填的是演示 HOME 下的真实路径（文件夹卡片上的字不经过 tildeHome）：点「手动输入路径」
-      // 换成显示用的 ~ 写法，再收起输入框，卡片上显示 web 和 ~/work/web
-      `__shot.click(".folder-field-type")`,
-      `__shot.setInput(".folder-field input", "~/work/web")`,
-      `__shot.click(".folder-field-type")`,
+      ...claudeLaunch,
+      `__shot.click(".launch-access [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]", (el) => /^(工作区|Workspace)/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-fields .launch-field:last-child [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]", (el) => /^Sonnet/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-add")`,
+      `__shot.click(".launch-row:not([hidden]) .agent-settings-field [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]:not([aria-disabled=true])", (el) => /^(官方订阅|Official subscription)/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-row:not([hidden]) .launch-access [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]", (el) => /^(只读|Read-only)/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-compare")`,
+      `__shot.find(".launch-overview")`,
       `__shot.isolate(".agent-dialog-layer")`,
     ],
-    clip: `__shot.rect("[role=dialog]")`,
+    clip: `__shot.launchDialog(["[role=dialog]"])`,
   },
   {
     // 邀请成员面板：最上面「对方进来后可以」的四个开关（直接干活、执行过程、看工作区文件、再邀请别人）和有效期，
@@ -213,7 +234,7 @@ export const SHOTS = [
     name: "clis",
     room: "web",
     // 设置弹窗最高 720px，放不下十几个 CLI：截图时视口加高、弹窗放开到视口高，一屏看到全部（含版本太旧、没装的）
-    height: 1800,
+    height: 2050,
     prepare: [
       `__shot.click(".sidebar-settings")`,
       `__shot.click('[aria-controls="settings-panel-runtimes"]')`,
@@ -357,6 +378,7 @@ export const SHOTS = [
     // demo 只对这张图打开（演示 Server 的控制口）；要把鼠标停在上面，排在最后，免得留下的鼠标位置带进别的图
     name: "im-upgrade",
     room: "web",
+    width: 1640,
     demo: { imUpgrade: true },
     // 只留状态栏：悬停提示浮在侧栏底部的用户卡片上，背后的页面藏起来（提示是之后才挂上的，不受影响）
     prepare: [
@@ -423,6 +445,13 @@ Object.assign(window.__shot, {
     const right = Math.max(...rects.map((r) => r.right)) + pad.x;
     const bottom = Math.max(...rects.map((r) => r.bottom)) + pad.y;
     return { x: left, y: top, width: right - left, height: bottom - top };
+  },
+  /** 接入弹窗居中时边缘可能落在半像素上，四边都向外取整，保留完整的 10px 留白。 */
+  async launchDialog(selectors) {
+    const r = await this.union(selectors, { x: 10, y: 10 });
+    const x = Math.floor(r.x);
+    const y = Math.floor(r.y);
+    return { x, y, width: Math.ceil(r.x + r.width) - x, height: Math.ceil(r.y + r.height) - y };
   },
   /** 把页面（含 shadow DOM）文字里的演示 HOME 换成 ~；之后新渲染的也换 */
   tildeHome(home) {
@@ -695,9 +724,10 @@ export async function evaluate(cdp, script, label, returnValue = false) {
 
 /**
  * 截图用的假桌面端：网页只有在桌面端里才显示终端入口。这里给一个形状对的 window.superhiveDesktop，
- * 新开终端时回放一段固定输出，不起真的 shell。
+ * 新开终端时回放一段固定输出，不起真的 shell。titlebar === "mac" 时同步打上桌面端自定义标题栏标记
+ * （与 apps/desktop/src/titlebar-dom.ts 一致），给左上角 macOS 红黄绿按钮留出真实位置。
  */
-const FAKE_DESKTOP = (cwd) => {
+const FAKE_DESKTOP = (cwd, titlebar) => {
   const esc = "\\u001b";
   const prompt = `${esc}[1;36mweb${esc}[0m ${esc}[2mon${esc}[0m ${esc}[1;35mmain${esc}[0m\\r\\n${esc}[1;32m❯${esc}[0m `;
   const replay = [
@@ -708,7 +738,20 @@ const FAKE_DESKTOP = (cwd) => {
     ` ${esc}[2m      Tests${esc}[0m  ${esc}[1;32m10 passed${esc}[0m ${esc}[2m(10)${esc}[0m\\r\\n\\r\\n`,
     prompt,
   ].join("");
+  const markTitlebar =
+    titlebar === "mac"
+      ? `const markDesktop = () => {
+          const root = document.documentElement;
+          if (!root) return false;
+          root.dataset.desktop = "mac";
+          root.dataset.titlebar = "mac";
+          delete root.dataset.fullscreen;
+          return true;
+        };
+        if (!markDesktop()) document.addEventListener("readystatechange", markDesktop, { once: true });`
+      : "";
   return `(() => {
+    ${markTitlebar}
     const listeners = new Set();
     window.superhiveDesktop = {
       version: 1,
@@ -748,7 +791,9 @@ export async function captureShot(cdp, demo, shot, theme, file, locale) {
   });
   await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: Boolean(shot.mobile) });
   const url = new URL(demo.url);
-  url.hash = shot.room;
+  url.hash = demo.localSecret
+    ? `${shot.room}?local=${encodeURIComponent(demo.localSecret)}`
+    : shot.room;
   const english = locale === "en";
   const storage = {
     ...initialStorage({
@@ -770,7 +815,7 @@ export async function captureShot(cdp, demo, shot, theme, file, locale) {
   const { identifier } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `${SHOT_HELPERS}
       if (location.origin === ${JSON.stringify(url.origin)}) {
-        ${shot.desktop ? FAKE_DESKTOP(path.join(demo.home, "work", shot.room)) : ""}
+        ${shot.desktop ? FAKE_DESKTOP(path.join(demo.home, "work", shot.room), shot.titlebar) : ""}
         ${shot.desktop ? `localStorage.setItem("superhive.terminal-layout", ${JSON.stringify(JSON.stringify({ position: "bottom", maximized: false, height: 200, width: 560, ...shot.terminal }))});` : `localStorage.removeItem("superhive.terminal-layout");`}
         // 输入框草稿按房间存在 localStorage：上一张图（如浅色版）敲的「@」会留到下一张，再敲就成了「@@」
         for (const key of Object.keys(localStorage)) if (key.startsWith("superhive.draft.")) localStorage.removeItem(key);
@@ -836,7 +881,7 @@ export async function captureShot(cdp, demo, shot, theme, file, locale) {
     }
     const leaks = await evaluate(
       cdp,
-      `__shot.leaks(${JSON.stringify([demo.home, "/Users/", "/private/var", "/home/", os.userInfo().username, ...(shot.forbid ?? [])])})`,
+      `__shot.leaks(${JSON.stringify([demo.home, "/Users/", "/private/var", "/home/", os.userInfo().username, ...(demo.localSecret ? [demo.localSecret] : []), ...(shot.forbid ?? [])])})`,
       "查本机路径",
       true,
     );

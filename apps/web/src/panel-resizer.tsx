@@ -4,9 +4,9 @@ import { t } from "./i18n";
 import { Tooltip } from "./tooltip";
 import { animateLayout } from "./ui-utils";
 
-/** 侧栏默认宽度就是最小宽度：只能拖宽，不能比设计宽度更窄 */
+/** 房间栏默认 260px、可往窄拖到 220px（底栏工具放不下时自动收进「更多」弹层）；成员栏默认即最小宽度 */
 export const PANEL_LIMITS = {
-  rooms: { min: 260, max: 480, key: "superhive.rooms-width" },
+  rooms: { min: 220, max: 480, default: 260, key: "superhive.rooms-width" },
   members: { min: 268, max: 560, key: "superhive.members-width" },
   // 停靠在对话旁边的文件预览：默认宽一些，Word、表格才看得清
   preview: { min: 360, max: 1600, default: 560, key: "superhive.preview-width" },
@@ -112,7 +112,6 @@ export function usePanelWidths({
   );
   return {
     widths: shown === widths.rooms ? widths : { ...widths, rooms: shown },
-    membersAsDrawer: viewport <= MEMBERS_DRAWER_WIDTH,
     resize,
     restore,
   };

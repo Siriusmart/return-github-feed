@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { commandFor } from "./windows-command.js";
+import { googleProfile as resolveGoogleProfile } from "./google-profile.js";
 import {
   existsSync,
   mkdirSync,
@@ -40,6 +41,7 @@ import {
 } from "./pi-runtime.js";
 import { createGeminiResponder } from "./gemini-client.js";
 import { createAgyResponder } from "./agy-client.js";
+import { agyProbeFailure } from "./agy-diagnostics.js";
 import { createGrokResponder } from "./grok-client.js";
 import { createDshResponder } from "./dsh-client.js";
 import { createKimiResponder } from "./kimi-client.js";
@@ -253,6 +255,34 @@ export function parseRoomPersona(option: string): { roomId: string; persona: str
   return { roomId: match[1]!, persona };
 }
 
+export function probeAgentVersion(command: string, label: string, fixedGoogle: boolean): string {
+  const probe = commandFor(command, ["--version"]);
+  // 版本检查不需要网关凭据，失败也不透传可能回显本机配置的 stderr。
+  const check = spawnSync(probe.command, probe.args, {
+    encoding: "utf8",
+    windowsHide: true,
+    ...(fixedGoogle
+      ? { env: { ...process.env, GEMINI_API_KEY: undefined, GOOGLE_GEMINI_BASE_URL: undefined } }
+      : {}),
+  });
+  if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
+    throw Object.assign(
+      new Error(`找不到 ${label} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`),
+      { code: "ENOENT" },
+    );
+  }
+  if (check.status !== 0)
+    throw new Error(
+      fixedGoogle
+        ? "Agent CLI 无法启动，请检查本机安装和所选认证配置。"
+        : `Agent CLI 无法启动：${check.stderr || check.error?.message}`,
+    );
+  const version = `${check.stdout ?? ""}\n${check.stderr ?? ""}`;
+  if (fixedGoogle && process.env.GEMINI_API_KEY)
+    return version.replaceAll(process.env.GEMINI_API_KEY, "[redacted]");
+  return version;
+}
+
 export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   const parsed = parseArgs({
     args: process.argv.slice(2),
@@ -298,6 +328,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       picli: { type: "string", default: "pi" },
       model: { type: "string" },
       "agent-settings": { type: "string" },
+      "google-profile": { type: "string" },
       "renamed-from": { type: "string", multiple: true },
       background: { type: "boolean", default: false },
       help: { type: "boolean", short: "h" },
@@ -313,8 +344,13 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   const username = parsed.values.name;
   // 也可经环境变量传入：由本机 Hive Server 拉起时用它，避免 token 出现在进程参数里
   const token = parsed.values.token ?? process.env.HIVE_AGENT_TOKEN;
+  const localLaunchId =
+    !parsed.values.token && process.env.HIVE_SUPERVISOR_PID
+      ? process.env.HIVE_AGENT_LAUNCH_ID
+      : undefined;
   // 读完就从环境里删掉：各运行时都继承本进程的环境，Agent 执行的命令能读到它（join token 有房主权限）
   delete process.env.HIVE_AGENT_TOKEN;
+  delete process.env.HIVE_AGENT_LAUNCH_ID;
   if (!serverUrl || !username || !token)
     throw new Error(`缺少 --server、--name 或 --token。\n${usage}`);
   sweepStaleHiveMcpConfigs();
@@ -359,6 +395,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     );
   }
   const provider = providerValue as AgentProvider;
+  const googleProfile = parsed.values["google-profile"];
+  const profileOptions = googleProfile !== undefined ? { googleProfile } : {};
   const accessValue = parsed.values.access;
   const supportedAccessModes: AgentAccessMode[] = ["read-only", "workspace", "full"];
   if (!supportedAccessModes.includes(accessValue as AgentAccessMode)) {
@@ -517,16 +555,15 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     if (!piEntry()) throw new Error(BEE_MISSING);
     adoptLegacyBeeHome();
   } else if (provider !== "echo") {
-    const probe = commandFor(command, ["--version"]);
-    const check = spawnSync(probe.command, probe.args, { encoding: "utf8", windowsHide: true });
-    if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(
-        `找不到 ${providerLabels[provider]} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`,
-      );
+    const fixedGoogle =
+      (provider === "agy" || provider === "gemini") &&
+      !!resolveGoogleProfile(provider, googleProfile, cwd).auth;
+    try {
+      startupVersion = probeAgentVersion(command, providerLabels[provider], fixedGoogle);
+    } catch (error) {
+      if (provider === "agy") throw new Error(agyProbeFailure("version", error));
+      throw error;
     }
-    if (check.status !== 0)
-      throw new Error(`Agent CLI 无法启动：${check.stderr || check.error?.message}`);
-    startupVersion = `${check.stdout ?? ""}\n${check.stderr ?? ""}`;
     // 太旧的照常进房间：每一轮由 CliVersionGate 在房间里说清楚怎么升级，升级后不用重启（启动就退出的话，
     // Server 拉起的会反复重启、最后只在本机 Agent 列表里留一句错误）。终端里先提醒一句
     const gap = agentCliVersionGap(provider, startupVersion);
@@ -629,6 +666,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         });
       case "gemini":
         return createGeminiResponder({
+          ...profileOptions,
           command,
           cwd,
           hive,
@@ -638,6 +676,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         });
       case "agy":
         return createAgyResponder({
+          ...profileOptions,
           command,
           cwd,
           hive,
@@ -853,6 +892,15 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       provider,
       access,
     });
+    const maxConcurrentSessions =
+      provider === "openclaw"
+        ? 1
+        : maxConcurrentSessionsFromEnv(process.env.HIVE_MAX_CONCURRENT_SESSIONS);
+    const responderFor = (directory: string, sessionScope = "main") =>
+      buildResponder(
+        provider === "openclaw" ? hive : { ...hive, session: sessionScope },
+        directory,
+      );
     return new AgentBridge(
       {
         serverUrl: serverUrl!,
@@ -860,7 +908,9 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         username: username!,
         persona: roomPersona?.roomId === stackRoomId ? roomPersona.persona : persona,
         provider,
+        ...profileOptions,
         token: token!,
+        ...(localLaunchId ? { localLaunchId } : {}),
         access,
         attachmentCacheDir,
         ...(attachmentDirRestricted ? { attachmentServerPath: false } : {}),
@@ -886,12 +936,20 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         ...(process.env.HIVE_SUPERVISOR_PID ? { onShutdown: () => shutdownOnRequest() } : {}),
         ...(settingsFile ? { settingsFile } : {}),
         ...(remote ? { remote } : {}),
+        ...(provider !== "openclaw"
+          ? {
+              createResponder: (directory: string, sessionScope: string) =>
+                responderFor(directory, sessionScope),
+            }
+          : {}),
+        tuning: { maxConcurrentSessions },
         ...(gitProject
           ? {
               gitProject,
               taskWorkspace: {
                 resolve: async () => undefined,
-                responder: (directory: string) => buildResponder(hive, directory),
+                responder: (directory: string, sessionScope?: string) =>
+                  responderFor(directory, sessionScope),
               },
             }
           : settingsFile &&
@@ -907,13 +965,14 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
                     onNotice?: TaskWorkspaceNoticeSink,
                     options?: TaskWorkspaceLookupOptions,
                   ) => resolveTaskWorkspaces(hive, messageIds, undefined, onNotice, options),
-                  responder: (directory: string) => buildResponder(hive, directory),
+                  responder: (directory: string, sessionScope?: string) =>
+                    responderFor(directory, sessionScope),
                 },
               }
             : {}),
       },
       store,
-      buildResponder(hive, workspace.cwd),
+      responderFor(workspace.cwd, "main"),
     );
   }
 
@@ -989,14 +1048,14 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     stopAll = () => single.stop();
   } else {
     const manager = new AgentManager({
-      listRooms: () => fetchRooms(serverUrl, token),
+      listRooms: () => fetchRooms(serverUrl, token, username),
       createStack: (room, hooks) => buildStack(room, hooks),
     });
     const joined = await manager.start();
     console.log(
       `[hive] 已加入 ${joined.length} 个房间：${joined.map((id) => `#${id}`).join("、")}`,
     );
-    console.log("[hive] 将自动加入新建房间，并在房间归档时离开对应房间。");
+    console.log("[hive] 将按房主设置自动加入或离开房间。");
     stopAll = () => manager.stop();
   }
   const hiveForLogs: HiveMcpConnection = {
@@ -1138,6 +1197,12 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
 export function claudeKeepAliveMs(value: string | undefined): number {
   const parsed = value === undefined || value.trim() === "" ? NaN : Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 10 * 60_000;
+}
+
+/** 同一 Agent 跨子会话默认并发上限 3（可通过 HIVE_MAX_CONCURRENT_SESSIONS 配置，范围 1–16） */
+export function maxConcurrentSessionsFromEnv(value: string | undefined): number {
+  const parsed = value === undefined || value.trim() === "" ? NaN : Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 1 ? Math.min(parsed, 16) : 3;
 }
 
 /**

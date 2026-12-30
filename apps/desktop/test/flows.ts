@@ -9,6 +9,21 @@ import { fileURLToPath } from "node:url";
 export const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const shotDir = path.join(desktopDir, "screenshots");
 
+/** 剥离外层继承的 HIVE_TRUST_LOOPBACK 等变量，确保冒烟测试跑默认本机鉴权 */
+export function smokeEnv(
+  extra: Record<string, string | undefined> = {},
+  base: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const merged: Record<string, string | undefined> = { ...base };
+  delete merged.HIVE_TRUST_LOOPBACK;
+  Object.assign(merged, extra);
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(merged)) {
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 /** 全新的数据目录：过登录页、跳过新用户引导和界面导览，进到房间 */
 export async function enterRoom(page: Page, username = "smoke"): Promise<void> {
   const name = page.getByRole("textbox", { name: /你的用户名|Your username/ });

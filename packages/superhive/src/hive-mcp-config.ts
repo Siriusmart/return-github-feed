@@ -8,6 +8,11 @@ export type HiveMcpConnection = {
   roomId: string;
   username: string;
   token: string;
+  /** 房间会话归属（"main" 或子会话 UUID）；Server /mcp 据此精确归属并发中的工具调用 */
+  session?: string;
+  compactTools?: boolean;
+  /** agy / Gemini 只认 OpenAPI 子集。带上后 Server 在 tools/list 里去掉它们会拒收的字段。 */
+  toolSchema?: "gemini";
 };
 
 export function hiveMcpUrl(connection: HiveMcpConnection): string {
@@ -28,6 +33,7 @@ function hiveMcpIdentityHeaders(connection: HiveMcpConnection): Record<string, s
   return {
     "X-Hive-Room": encodeHiveHeaderValue(connection.roomId),
     "X-Hive-Agent-Name": encodeHiveHeaderValue(connection.username),
+    ...(connection.session ? { "X-Hive-Session": encodeHiveHeaderValue(connection.session) } : {}),
   };
 }
 
@@ -76,7 +82,11 @@ export function acpHiveMcpServer(connection: HiveMcpConnection): AcpMcpServer {
     type: "http",
     name: "hive",
     url: hiveMcpUrl(connection),
-    headers: Object.entries(hiveMcpHeaders(connection)).map(([name, value]) => ({ name, value })),
+    headers: Object.entries({
+      ...hiveMcpHeaders(connection),
+      ...(connection.compactTools ? { "X-Hive-Tools": "compact" } : {}),
+      ...(connection.toolSchema === "gemini" ? { "X-Hive-Schema": "gemini" } : {}),
+    }).map(([name, value]) => ({ name, value })),
   };
 }
 

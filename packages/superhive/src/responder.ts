@@ -116,6 +116,8 @@ export type AgentReplyInput = {
    * 据此避免每轮都把同一份长规则写进会话历史；新会话总是需要。
    */
   refreshInstructions?: boolean;
+  /** 续接线程存下的规则与本轮不同（含升级前没有摘要的线程）。定期补发全量上下文不算。 */
+  instructionsChanged?: boolean;
   /**
    * 这一轮用的模型（Agent 设置里的「模型」，或人点「换个模型重试」选的）。
    * 不给就用启动时的模型。各运行时能做到的程度不同：Codex、Claude Code、Copilot、OpenClaw 每轮生效，

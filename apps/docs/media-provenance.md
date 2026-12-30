@@ -4,10 +4,11 @@
 
 `public/media/interface/` 中的 `member-actions.png` 来自本房间已公开的、使用隔离演示界面生成的无头浏览器验收截图，复用于当前 `c2f68dd` 文档；`quick-actions.png` 是下面演示环境截图 `screens/sidebar.light.png`（`pnpm docs:screens --only sidebar` 生成）的裁切，侧栏改版后重截时一起重裁。仅做裁切和缩放，不绘制或改写界面：
 
-| 文档图片             | 原始公开消息与文件          | 原始 SHA-256                                                       | 裁切范围                                           |
-| -------------------- | --------------------------- | ------------------------------------------------------------------ | -------------------------------------------------- |
-| `member-actions.png` | #3144 `member-actions.png`  | `c6ca210dc36893a61d30deffe6424a3855e40c21c07ae2f2de258e29fb400929` | x40 / y202，320×58；只保留两个入口                 |
-| `quick-actions.png`  | `screens/sidebar.light.png` | `76aefb60b4ca25c64d4afe473f64176c92a94cd602be0c2f795848d813efb82c` | 左上 520×500（2 倍像素）缩成 260×250；去除房间列表 |
+| 文档图片               | 原始公开消息与文件             | 原始 SHA-256                                                       | 裁切范围                                                              |
+| ---------------------- | ------------------------------ | ------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `member-actions.png`   | #3144 `member-actions.png`     | `c6ca210dc36893a61d30deffe6424a3855e40c21c07ae2f2de258e29fb400929` | x40 / y202，320×58；只保留两个入口                                    |
+| `quick-actions.png`    | `screens/sidebar.light.png`    | `bf74c2fdb2f80da414f86b47eaa17977f21f96b7dafc2c2ffd58197dc75b26a5` | y1646，底部 520×250（2 倍像素）缩成 260×125；只保留底部工具栏与用户栏 |
+| `quick-actions.en.png` | `screens/sidebar.en.light.png` | `12bcabce3a63a049228e78adaf6b3e7512b2df4277e9b73fe565961db6520c7d` | y1522，底部 520×374（2 倍像素）缩成 260×187；只保留底部工具栏与用户栏 |
 
 原图已经逐一可视检查；裁切结果不含 Token、账号、真实聊天、工作目录或私有房间。截图只证明这些界面的样子，不证明真实模型、远程连接或完整接入流程已经再次实测。文档正文必须注明“隔离演示界面截图（裁切）”。
 
@@ -23,9 +24,11 @@
 - 演示 Server 的 HOME 是临时目录，截图时把它显示成 `~`；`onboard`、`clis` 里的 Agent CLI 是临时 HOME 里只会打印版本号的假命令，版本号和「有新版」也是写死的演示数据，不读截图电脑上的真实安装，不联网查询。
 - 只做裁切与 PNG 调色板压缩，不改画界面。截图只证明界面样子，不证明真实模型任务或远程连接已经实测。
 
-### 首页实景窗口
+### 首页实景窗口与 README 客户端预览图
 
 `public/media/home/` 是上面 `studio` 这张演示环境截图（中英、明暗各一份）缩成 960、1600、2400 宽的 WebP，由 `pnpm --filter @superhive/docs home:media`（`scripts/home-media.mjs`）生成，只缩放和压缩，不改画界面。重截 `docs:screens` 后要重跑一次。
+
+仓库根目录 `docs/assets/readme-preview.{,en.}{light,dark}.webp`（供根目录三语 README 与 `packages/superhive/README.md` 顶部展示）由 `pnpm --filter @superhive/docs readme:preview`（`scripts/readme-preview.mjs`）自动生成：使用同一套隔离演示 Server 与构建产物，在页面上启用与真实 macOS 客户端一致的自定义标题栏标记（`data-desktop="mac"`、`data-titlebar="mac"`，左上角留出 78px 交通灯安全区）截取 2 倍像素全彩界面，再套上与 `apps/desktop/src/titlebar.ts` 同坐标的 macOS 窗口圆角、红黄绿按钮、细边框与透明底投影并导出为 2000px 宽 WebP，不改画界面内容、不含任何本机路径或凭据。
 
 首页运行时蜂巢和首屏演示里的 Agent 标识，和网页 `apps/web/src/provider-logos.tsx` 是同一套图形（LobeHub Icons，MIT；omp 取自 omp.sh），预先渲染在 `src/components/home/runtime-logos.ts`。
 

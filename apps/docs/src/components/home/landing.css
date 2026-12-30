@@ -1910,6 +1910,34 @@ html .hl .cm.cm.cm {
     perspective: none;
   }
 
+  .hl-window {
+    border-radius: 0.65rem;
+    box-shadow:
+      0 0 0 1px var(--hl-line-strong),
+      0 0 0 4px var(--hl-frame),
+      0 0 0 5px var(--hl-line),
+      var(--hl-shadow);
+  }
+
+  .hl-window-bar {
+    height: 1.45rem;
+    padding-inline: 0.55rem;
+    border-radius: 0.65rem 0.65rem 0 0;
+  }
+
+  .hl-lights {
+    gap: 0.28rem;
+  }
+
+  .hl-lights i {
+    width: 0.42rem;
+    height: 0.42rem;
+  }
+
+  .hl-window-body {
+    border-radius: 0 0 0.65rem 0.65rem;
+  }
+
   .hl-window-title {
     display: none;
   }

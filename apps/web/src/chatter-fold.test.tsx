@@ -310,7 +310,7 @@ describe("跳到折起来的消息", () => {
       messageListRef,
       bottomAnimationRef: useRef(0),
       detachAnimationCancelRef: useRef(undefined),
-      nearBottomRef: useRef(true),
+      releaseBottomPin: vi.fn(),
     } as unknown as MessageScroll;
     jump = useMessageJump({
       messages,

@@ -56,13 +56,15 @@ export { normalizeRemoteUrl };
 /** 只能用一次的票（房主登录 ?login=、设置房主密码 ?setup=）：不记进打开过的服务器列表 */
 const ONE_TIME_PARAMS = ["login", "setup"];
 
-/** # 后面只能用一次的交接码（本机 Hive 要来的 `#房间?handoff=`）：也不记 */
+/** # 后面只能用一次的参数（交接码 `#房间?handoff=`、一次性会话定位 `session` / `sessions`）：也不记 */
+const ONE_TIME_HASH_PARAMS = ["handoff", "session", "sessions"];
+
 function withoutHandoff(hash: string): string {
   const [room = "", query] = hash.replace(/^#/, "").split("?", 2);
   if (query === undefined) return hash;
   const params = new URLSearchParams(query);
-  if (!params.has("handoff")) return hash;
-  params.delete("handoff");
+  if (!ONE_TIME_HASH_PARAMS.some((name) => params.has(name))) return hash;
+  for (const name of ONE_TIME_HASH_PARAMS) params.delete(name);
   const rest = params.toString();
   return `#${room}${rest ? `?${rest}` : ""}`;
 }

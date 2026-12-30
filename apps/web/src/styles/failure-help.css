@@ -2,7 +2,6 @@
 .failure-help {
   margin: 12px 0 8px;
   padding: 10px 14px;
-  border-left: 3px solid var(--warning);
   border-radius: var(--radius-md);
   background: var(--warning-soft);
   font-size: var(--text-sm);

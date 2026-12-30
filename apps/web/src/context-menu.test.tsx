@@ -33,6 +33,47 @@ function Menu({ row }: { row: HTMLElement }) {
 }
 
 describe("ContextMenu", () => {
+  it("静止指针下弹出或滚动菜单不改变键盘选择，移动后才跟随指针", () => {
+    const select = vi.fn();
+    const menu: ContextMenuState = {
+      x: 10,
+      y: 20,
+      scrollable: true,
+      items: [
+        { label: "停用", onSelect: vi.fn(), disabled: true },
+        ...items,
+        "separator",
+        { label: "选中", onSelect: select },
+      ],
+    };
+    render(<ContextMenu menu={menu} onClose={vi.fn()} />);
+    const popup = screen.getByRole("menu");
+    const active = () => popup.querySelector(".active")?.textContent;
+    const move = (label: string, movementX: number, movementY: number) => {
+      const event = new MouseEvent("pointermove", { bubbles: true });
+      Object.defineProperties(event, {
+        movementX: { value: movementX },
+        movementY: { value: movementY },
+      });
+      fireEvent(screen.getByText(label), event);
+    };
+    fireEvent.pointerOver(screen.getByText("选中"));
+    move("选中", 0, 0);
+    expect(active()).toBe("@ rd-claude");
+    fireEvent.keyDown(popup, { key: "ArrowDown" });
+    fireEvent.scroll(popup.querySelector(".context-menu-options")!);
+    fireEvent.pointerOver(screen.getByText("@ rd-claude"));
+    move("@ rd-claude", 0, 0);
+    expect(active()).toBe("复制名字");
+    move("@ rd-claude", -1, 0);
+    expect(active()).toBe("@ rd-claude");
+    move("选中", 0, 3);
+    move("停用", 1, 1);
+    expect(active()).toBe("选中");
+    fireEvent.keyDown(popup, { key: "Enter" });
+    expect(select).toHaveBeenCalledOnce();
+  });
+
   it("对话流自己滚动时菜单不关；成员栏滚动、挂着的那一行跟着走了才关（rd #13881）", () => {
     const onClose = vi.fn();
     const timeline = document.createElement("div");

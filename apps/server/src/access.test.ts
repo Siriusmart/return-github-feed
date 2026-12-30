@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -402,14 +405,34 @@ describe("限时邀请与访客会话", () => {
     expect((await connect(requestId)).snapshot).not.toHaveProperty("acceptedQuotaRequestId");
   });
 
-  it("远程访问拿不到共享凭证；本机房主仍能拿到", async () => {
+  it("远程或无凭证回环访问拿不到共享凭证；带本机凭证的本机房主能拿到", async () => {
     const { app } = await start();
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
     const remote = await app.inject({ url: "/api/meta", remoteAddress: "203.0.113.5" });
     expect(remote.json().joinToken).toBeUndefined();
     expect(remote.json().agentCommand).toBeUndefined();
     const remoteAccess = await app.inject({ url: "/api/access", remoteAddress: "203.0.113.5" });
     expect(remoteAccess.json()).toEqual({ role: "none", reason: "no_invite" });
-    const local = await app.inject({ url: "/api/access", remoteAddress: "127.0.0.1" });
+
+    // Issue #42 PoC: 回环地址 + 伪造 Host 但无本机凭证 -> 不能拿房主权限
+    const unauthLoopbackMeta = await app.inject({
+      url: "/api/meta",
+      remoteAddress: "127.0.0.1",
+      headers: { host: "127.0.0.1:8787" },
+    });
+    expect(unauthLoopbackMeta.json().joinToken).toBeUndefined();
+    const unauthLoopbackAccess = await app.inject({
+      url: "/api/access",
+      remoteAddress: "127.0.0.1",
+      headers: { host: "127.0.0.1:8787" },
+    });
+    expect(unauthLoopbackAccess.json()).toEqual({ role: "none", reason: "no_invite" });
+
+    const local = await app.inject({
+      url: "/api/access",
+      remoteAddress: "127.0.0.1",
+      headers: { "x-hive-owner": localSecret },
+    });
     expect(local.json()).toMatchObject({ role: "owner", joinToken: "test-token" });
   });
 
@@ -570,6 +593,238 @@ describe("限时邀请与访客会话", () => {
     bob.send({ type: "message.send", clientMessageId: "task", content: "帮我看下日志" });
     const mentioned = await lead.next((event) => event.type === "agent.mentioned");
     expect(mentioned.type === "agent.mentioned" && mentioned.lead).toBe(true);
+  });
+
+  it("仅房主确认后可删除 general 下指定子话题，主对话和同名话题保留", async () => {
+    const { invite, redeem, join, api, guestHeaders } = await start();
+    const owner = await join("rd", "human");
+    await owner.next((e) => e.type === "room.snapshot");
+    const guest = guestHeaders((await redeem((await invite(60)).token, "alice")).body.token);
+    const url = "/api/rooms/general/sessions";
+    const a = (await api("POST", url, { title: "版本" })).body.id as string;
+    const b = (await api("POST", url, { title: "版本" })).body.id as string;
+    const say = async (content: string, sessionId?: string) => {
+      owner.send({ type: "message.send", content, clientMessageId: content, sessionId });
+      const sent = await owner.next(
+        (e) => e.type === "message.created" && e.message.content === content,
+      );
+      if (sent.type !== "message.created") throw new Error("missing message");
+      return sent.message.seq;
+    };
+    const main = await say("main");
+    const other = await say("other", b);
+    const target = await say("target", a);
+    const path = url + "/" + a;
+    const body = { confirm: true, latestSeq: target };
+    expect((await api("DELETE", path, body, guest)).status).toBe(403);
+    expect((await api("DELETE", path, { latestSeq: target })).status).toBe(400);
+    expect((await api("DELETE", url + "/main", { confirm: true, latestSeq: main })).status).toBe(
+      400,
+    );
+    expect((await api("DELETE", path, { ...body, latestSeq: 0 })).body.code).toBe(
+      "SESSION_CHANGED",
+    );
+    expect((await api("POST", url, { id: a, archived: true })).status).toBe(200);
+    const removed = await api("DELETE", path, body);
+    expect(removed.status).toBe(200);
+    expect(removed.body.room).toMatchObject({
+      id: "general",
+      latestSeq: other,
+      sessions: [
+        { id: "main", latestSeq: main },
+        { id: b, latestSeq: other },
+      ],
+    });
+    expect(
+      await owner.next(
+        (e) =>
+          e.type === "rooms.changed" &&
+          e.room.latestSeq === other &&
+          e.room.sessions?.[1]?.id === b &&
+          e.room.sessions.length === 2,
+      ),
+    ).toMatchObject({ room: removed.body.room, deletedSessionId: a });
+    expect((await api("DELETE", path, body)).status).toBe(404);
+    expect((await api("GET", "/api/rooms/general/messages?sessionId=" + a)).status).toBe(404);
+    expect(
+      (await api("GET", "/api/rooms/general/messages?sessionId=all")).body.messages,
+    ).toMatchObject([{ content: "main" }, { content: "other" }]);
+    expect(
+      (await api("DELETE", url + "/" + b, { confirm: true, latestSeq: other })).body.room,
+    ).not.toHaveProperty("sessions");
+    expect(
+      await owner.next((e) => e.type === "rooms.changed" && e.deletedSessionId === b),
+    ).toMatchObject({ room: { id: "general", latestSeq: main } });
+    expect((await api("GET", "/api/rooms/general/messages")).body.messages).toMatchObject([
+      { content: "main" },
+    ]);
+  });
+
+  it("子会话沿用访客范围，房主放行后任务和答复仍在原会话", async () => {
+    const { invite, redeem, join, api, guestHeaders } = await start();
+    const owner = await join("rd", "human");
+    const worker = await join("worker", "agent", undefined, "general", {
+      features: ["room-sessions"],
+    });
+    const guestToken = (await redeem((await invite(60)).token, "alice")).body.token as string;
+    const guest = await join("alice", "human", guestToken);
+    for (const peer of [owner, worker, guest])
+      await peer.next((event) => event.type === "room.snapshot");
+    const headers = guestHeaders(guestToken);
+    const url = "/api/rooms/general/sessions";
+    const created = await api("POST", url, { title: "校对" }, headers);
+    expect(created.status).toBe(200);
+    const sessionId = created.body.id;
+    expect((await api("POST", url, { id: sessionId, archived: true }, headers)).status).toBe(403);
+    expect(
+      (await api("POST", "/api/rooms/other/sessions", { title: "其它" }, headers)).status,
+    ).toBe(403);
+    guest.send({
+      type: "message.send",
+      clientMessageId: "review",
+      content: "@worker check",
+      sessionId,
+    });
+    const blocked = await owner.next(
+      (event) => event.type === "invocation.updated" && event.invocation.status === "blocked",
+    );
+    if (blocked.type !== "invocation.updated") throw new Error("missing invocation");
+    expect(blocked.invocation).toMatchObject({ sessionId, blockReason: "guest_approval" });
+    const latestSeq = (await api("GET", "/api/rooms/general/messages?sessionId=" + sessionId)).body
+      .latestSeq;
+    const denied = await api("DELETE", url + "/" + sessionId, { confirm: true, latestSeq });
+    expect(denied.status).toBe(409);
+    expect(denied.body.code).toBe("SESSION_BUSY");
+    const retry = { type: "invocation.retry" as const, invocationId: blocked.invocation.id };
+    guest.send(retry);
+    expect(errorCode(await guest.next((event) => event.type === "error"))).toBe("OWNER_ONLY");
+    owner.send(retry);
+    const delivered = await worker.next((event) => event.type === "agent.mentioned");
+    if (delivered.type !== "agent.mentioned") throw new Error("missing mention");
+    expect(delivered.message.sessionId).toBe(sessionId);
+    worker.send({
+      type: "message.send",
+      parentMessageId: delivered.message.id,
+      clientMessageId: "reviewed",
+      content: "done",
+    });
+    expect(
+      await guest.next((e) => e.type === "message.created" && e.message.content === "done"),
+    ).toMatchObject({ message: { sessionId } });
+  });
+
+  it("仅房主可重命名子话题，做标题清洗与边界校验，广播 rooms.changed 且不影响活跃任务和消息", async () => {
+    const { invite, redeem, join, api, guestHeaders } = await start();
+    const owner = await join("rd", "human");
+    const worker = await join("worker", "agent", undefined, "general", {
+      features: ["room-sessions"],
+    });
+    const guestToken = (await redeem((await invite(60)).token, "alice")).body.token as string;
+    const guest = await join("alice", "human", guestToken);
+    for (const peer of [owner, worker, guest])
+      await peer.next((event) => event.type === "room.snapshot");
+    const guestAuth = guestHeaders(guestToken);
+    const url = "/api/rooms/general/sessions";
+    const a = (await api("POST", url, { title: "旧话题" })).body.id as string;
+    await owner.next(
+      (e) => e.type === "rooms.changed" && !!e.room.sessions?.some((s) => s.id === a),
+    );
+    await guest.next(
+      (e) => e.type === "rooms.changed" && !!e.room.sessions?.some((s) => s.id === a),
+    );
+
+    // 子会话里有消息和等待放行的活跃任务，重命名不受阻塞且不破坏任务/消息归属
+    guest.send({
+      type: "message.send",
+      clientMessageId: "rename-busy-msg",
+      content: "@worker check",
+      sessionId: a,
+    });
+    const blocked = await owner.next(
+      (event) => event.type === "invocation.updated" && event.invocation.status === "blocked",
+    );
+    if (blocked.type !== "invocation.updated") throw new Error("missing invocation");
+    expect(blocked.invocation.sessionId).toBe(a);
+
+    const path = `${url}/${a}`;
+    // 鉴权：未登录 401，访客 403 OWNER_ONLY
+    expect(
+      (await api("PATCH", path, { title: "未登录" }, { "Content-Type": "application/json" }))
+        .status,
+    ).toBe(401);
+    const forbidden = await api("PATCH", path, { title: "访客改名" }, guestAuth);
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.body.code).toBe("OWNER_ONLY");
+
+    // 参数与标题校验：main、非法 body、空/纯不可见字符/超 80 字
+    expect((await api("PATCH", `${url}/main`, { title: "主对话改名" })).status).toBe(400);
+    expect((await api("PATCH", path, {})).status).toBe(400);
+    expect((await api("PATCH", path, { title: "合法", archived: true })).status).toBe(400);
+    for (const badTitle of ["", "   ", "\u202e\u202c", "x".repeat(81)]) {
+      const bad = await api("PATCH", path, { title: badTitle });
+      expect(bad.status).toBe(400);
+      expect(bad.body.code).toBe("INVALID_SESSION");
+    }
+
+    // 不存在的子会话、跨房间、不存在或已归档的房间 -> 404
+    const missing = await api("PATCH", `${url}/00000000-0000-4000-8000-000000000099`, {
+      title: "不存在",
+    });
+    expect(missing.status).toBe(404);
+    expect(missing.body.code).toBe("SESSION_NOT_FOUND");
+    expect((await api("POST", "/api/rooms", { id: "side", name: "Side" })).status).toBe(201);
+    const sideSub = (await api("POST", "/api/rooms/side/sessions", { title: "侧室话题" })).body
+      .id as string;
+    expect((await api("PATCH", `/api/rooms/side/sessions/${a}`, { title: "跨房" })).status).toBe(
+      404,
+    );
+    expect((await api("PATCH", `/api/rooms/ghost/sessions/${a}`, { title: "无房" })).status).toBe(
+      404,
+    );
+    expect((await api("PATCH", "/api/rooms/side", { archived: true })).status).toBe(200);
+    expect(
+      (await api("PATCH", `/api/rooms/side/sessions/${sideSub}`, { title: "归档房" })).status,
+    ).toBe(404);
+
+    // 房主在任务阻塞期间重命名：自动折叠空白与清洗危险字符、广播 rooms.changed、消息和任务保持原样
+    const renamed = await api("PATCH", path, { title: "  并行\u202e\n  排查  " });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.id).toBe(a);
+    expect(renamed.body.sessions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: a, title: "并行 排查", archived: false }),
+      ]),
+    );
+    for (const peer of [owner, guest]) {
+      const changed = await peer.next(
+        (e) =>
+          e.type === "rooms.changed" &&
+          e.room.id === "general" &&
+          !!e.room.sessions?.some((s) => s.id === a && s.title === "并行 排查"),
+      );
+      expect(changed.type).toBe("rooms.changed");
+    }
+    expect(
+      (await api("GET", `/api/rooms/general/messages?sessionId=${a}`)).body.messages,
+    ).toMatchObject([{ content: "@worker check", sessionId: a }]);
+    owner.send({ type: "invocation.retry", invocationId: blocked.invocation.id });
+    const delivered = await worker.next((event) => event.type === "agent.mentioned");
+    expect(delivered.type === "agent.mentioned" && delivered.message.sessionId).toBe(a);
+
+    // 已归档子话题仍可重命名并广播，归档状态不变
+    expect((await api("POST", url, { id: a, archived: true })).status).toBe(200);
+    const archivedRename = await api("PATCH", path, { title: "归档结论" });
+    expect(archivedRename.status).toBe(200);
+    expect(archivedRename.body.sessions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: a, title: "归档结论", archived: true }),
+      ]),
+    );
+    await owner.next(
+      (e) =>
+        e.type === "rooms.changed" &&
+        !!e.room.sessions?.some((s) => s.id === a && s.title === "归档结论" && s.archived),
+    );
   });
 
   it("访客 @ 房主的 Agent 需要房主批准；访客自己不能批准", async () => {
@@ -1038,5 +1293,363 @@ describe("限时邀请与访客会话", () => {
     expect(
       alice.events.some((event) => event.type === "rooms.changed" && event.room.id === "secret"),
     ).toBe(false);
+  });
+});
+
+describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopback", () => {
+  let close: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await close?.();
+    close = undefined;
+  });
+
+  async function startLocal(options: { trustLoopback?: boolean; databasePath?: string } = {}) {
+    let now = 1_700_000_000_000;
+    const app = await buildApp({
+      databasePath: options.databasePath ?? ":memory:",
+      token: "test-token",
+      staticDir: "/definitely-not-present",
+      now: () => now,
+      ...(options.trustLoopback ? { trustLoopback: true } : {}),
+      localAgents: {
+        cli: { command: "/usr/bin/node", args: ["/opt/superhive/dist/cli.js"] },
+        serverUrl: "http://127.0.0.1:8787",
+        spawn: () => {
+          throw new Error("no spawn");
+        },
+        probe: async () => ({ installed: true, version: "1.0.0" }),
+      },
+    });
+    close = () => app.close();
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    return {
+      app,
+      localSecret,
+      advance: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  it("POST /api/local/exchange 校验网络本机与密钥、签发 HttpOnly/SameSite=Strict cookie，并对错误尝试限速", async () => {
+    const { app, localSecret, advance } = await startLocal();
+
+    // 1. 经代理或远端请求即使拿到密钥也不能兑换
+    const proxied = await app.inject({
+      method: "POST",
+      url: "/api/local/exchange",
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.9" },
+      payload: { secret: localSecret },
+    });
+    expect(proxied.statusCode).toBe(403);
+    expect(proxied.headers["set-cookie"]).toBeUndefined();
+
+    // 2. 错误密钥 401，且不能解锁
+    const wrong = await app.inject({
+      method: "POST",
+      url: "/api/local/exchange",
+      remoteAddress: "127.0.0.1",
+      payload: { secret: "wrong-secret" },
+    });
+    expect(wrong.statusCode).toBe(401);
+    expect(wrong.headers["set-cookie"]).toBeUndefined();
+
+    // 3. 正确密钥兑换成功：Set-Cookie 带 HttpOnly、SameSite=Strict
+    const ok = await app.inject({
+      method: "POST",
+      url: "/api/local/exchange",
+      remoteAddress: "127.0.0.1",
+      payload: { secret: localSecret },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.headers["cache-control"]).toBe("no-store");
+    expect(ok.json()).toEqual({ ok: true });
+    const rawCookie = String(ok.headers["set-cookie"]);
+    expect(rawCookie).toContain(`hive_local=${localSecret}`);
+    expect(rawCookie).toContain("Max-Age=31536000");
+    expect(rawCookie).toContain("HttpOnly");
+    expect(rawCookie).toContain("SameSite=Strict");
+    expect(rawCookie).toContain("Path=/");
+
+    // 4. 凭该 cookie 在本机可正常访问房主接口
+    const cookieHeader = { cookie: `hive_local=${localSecret}` };
+    expect(
+      (
+        await app.inject({ url: "/api/meta", remoteAddress: "127.0.0.1", headers: cookieHeader })
+      ).json().joinToken,
+    ).toBe("test-token");
+    expect(
+      (
+        await app.inject({ url: "/api/access", remoteAddress: "127.0.0.1", headers: cookieHeader })
+      ).json(),
+    ).toMatchObject({ role: "owner", joinToken: "test-token" });
+    const sessionResponse = await app.inject({
+      url: "/api/local/session",
+      remoteAddress: "127.0.0.1",
+      headers: cookieHeader,
+    });
+    expect(sessionResponse.headers["cache-control"]).toBe("no-store");
+    const sessionOwnerToken = sessionResponse.json().ownerToken as string;
+    // /api/local/session 下发的 ownerToken 是每次启动生成的临时令牌，绝不泄露磁盘持久化 localSecret
+    expect(sessionOwnerToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(sessionOwnerToken).not.toBe(localSecret);
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/agents",
+          remoteAddress: "127.0.0.1",
+          headers: { "x-hive-owner": sessionOwnerToken },
+        })
+      ).statusCode,
+    ).toBe(200);
+    // 临时 ownerToken 不能用于 /api/local/exchange 换取长期 cookie，也不能直接冒充 hive_local cookie
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/exchange",
+          remoteAddress: "127.0.0.1",
+          payload: { secret: sessionOwnerToken },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/agents",
+          remoteAddress: "127.0.0.1",
+          headers: { cookie: `hive_local=${sessionOwnerToken}` },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/agents",
+          remoteAddress: "127.0.0.1",
+          headers: cookieHeader,
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // 5. 同样的 cookie 若经代理或远端发来仍被拒绝
+    expect(
+      (
+        await app.inject({
+          url: "/api/access",
+          remoteAddress: "127.0.0.1",
+          headers: { ...cookieHeader, "cf-connecting-ip": "198.51.100.2" },
+        })
+      ).json(),
+    ).toEqual({ role: "none", reason: "no_invite" });
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/agents",
+          remoteAddress: "203.0.113.5",
+          headers: cookieHeader,
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // 6. 连续错误尝试达到上限后触发 429 限速，过窗口恢复（前面已累计 2 次失败，再失败 8 次达到上限 10 次）
+    for (let i = 0; i < 8; i++) {
+      const attempt = await app.inject({
+        method: "POST",
+        url: "/api/local/exchange",
+        remoteAddress: "127.0.0.1",
+        payload: { secret: "bad" },
+      });
+      expect(attempt.statusCode).toBe(401);
+    }
+    const limited = await app.inject({
+      method: "POST",
+      url: "/api/local/exchange",
+      remoteAddress: "127.0.0.1",
+      payload: { secret: localSecret },
+    });
+    expect(limited.statusCode).toBe(429);
+    expect(limited.json().code).toBe("LOCAL_EXCHANGE_RATE_LIMITED");
+
+    advance(11 * 60_000);
+    const recovered = await app.inject({
+      method: "POST",
+      url: "/api/local/exchange",
+      remoteAddress: "127.0.0.1",
+      payload: { secret: localSecret },
+    });
+    expect(recovered.statusCode).toBe(200);
+  });
+
+  it("本机 Agent 仅持 joinToken 在回环地址上无法越权访问 /api/local/*", async () => {
+    const { app } = await startLocal();
+    const joinAuth = { authorization: "Bearer test-token" };
+    // 带 joinToken 可以过网络本机限制（如本地附件路径解析，文件不存在回 404 而非 403）
+    expect(
+      (
+        await app.inject({
+          url: "/api/attachments/missing-id/local-path",
+          remoteAddress: "127.0.0.1",
+          headers: joinAuth,
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect(
+      (
+        await app.inject({
+          url: "/api/attachments/missing-id/local-path",
+          remoteAddress: "203.0.113.5",
+          headers: joinAuth,
+        })
+      ).statusCode,
+    ).toBe(403);
+    // 但拿不到 /api/local/session 的 ownerToken，也过不了 /api/local/agents
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/session",
+          remoteAddress: "127.0.0.1",
+          headers: joinAuth,
+        })
+      ).json().ownerToken,
+    ).toBeUndefined();
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/agents",
+          remoteAddress: "127.0.0.1",
+          headers: { ...joinAuth, "x-hive-owner": "test-token" },
+        })
+      ).statusCode,
+    ).toBe(401);
+  });
+
+  it("启用 trustLoopback 时恢复旧的回环地址即房主行为", async () => {
+    const { app } = await startLocal({ trustLoopback: true });
+    expect(
+      (
+        await app.inject({
+          url: "/api/meta",
+          remoteAddress: "127.0.0.1",
+          headers: { host: "127.0.0.1:8787" },
+        })
+      ).json().joinToken,
+    ).toBe("test-token");
+    expect(
+      (await app.inject({ url: "/api/access", remoteAddress: "127.0.0.1" })).json(),
+    ).toMatchObject({ role: "owner", joinToken: "test-token" });
+    expect(
+      (await app.inject({ url: "/api/local/session", remoteAddress: "127.0.0.1" })).json()
+        .ownerToken,
+    ).toEqual(expect.any(String));
+  });
+
+  it("同一数据目录重启后沿用 local-secret，旧浏览器 cookie 仍可访问房主接口；损坏时 warn 并重生成", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "hive-secret-restart-"));
+    const dbPath = path.join(dir, "hive.sqlite");
+    const secretPath = path.join(dir, "local-secret");
+    try {
+      const { app: app1 } = await startLocal({ databasePath: dbPath });
+      const secret1 = readFileSync(secretPath, "utf8").trim();
+      expect(secret1).toMatch(/^[0-9a-f]{64}$/);
+      const ex = await app1.inject({
+        method: "POST",
+        url: "/api/local/exchange",
+        remoteAddress: "127.0.0.1",
+        payload: { secret: secret1 },
+      });
+      expect(ex.statusCode).toBe(200);
+      expect(String(ex.headers["set-cookie"])).toContain("Max-Age=31536000");
+      const session1Token = (
+        await app1.inject({
+          url: "/api/local/session",
+          remoteAddress: "127.0.0.1",
+          headers: { cookie: `hive_local=${secret1}` },
+        })
+      ).json().ownerToken as string;
+      expect(session1Token).toMatch(/^[0-9a-f]{64}$/);
+      expect(session1Token).not.toBe(secret1);
+      await app1.close();
+      close = undefined;
+
+      // 第二次在同一个数据目录启动：沿用同一个密钥，旧 cookie 仍然有效；临时 ownerToken 每次启动重新生成
+      const { app: app2 } = await startLocal({ databasePath: dbPath });
+      expect(readFileSync(secretPath, "utf8").trim()).toBe(secret1);
+      const cookieHeader = { cookie: `hive_local=${secret1}` };
+      expect(
+        (
+          await app2.inject({
+            url: "/api/access",
+            remoteAddress: "127.0.0.1",
+            headers: cookieHeader,
+          })
+        ).json(),
+      ).toMatchObject({ role: "owner", joinToken: "test-token" });
+      expect(
+        (
+          await app2.inject({ url: "/api/meta", remoteAddress: "127.0.0.1", headers: cookieHeader })
+        ).json().joinToken,
+      ).toBe("test-token");
+      const session2Token = (
+        await app2.inject({
+          url: "/api/local/session",
+          remoteAddress: "127.0.0.1",
+          headers: cookieHeader,
+        })
+      ).json().ownerToken as string;
+      expect(session2Token).toMatch(/^[0-9a-f]{64}$/);
+      expect(session2Token).not.toBe(secret1);
+      expect(session2Token).not.toBe(session1Token);
+      expect(
+        (
+          await app2.inject({
+            url: "/api/local/agents",
+            remoteAddress: "127.0.0.1",
+            headers: { "x-hive-owner": session2Token },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await app2.inject({
+            url: "/api/local/agents",
+            remoteAddress: "127.0.0.1",
+            headers: { "x-hive-owner": session1Token },
+          })
+        ).statusCode,
+      ).toBe(401);
+      expect(
+        (
+          await app2.inject({
+            url: "/api/local/agents",
+            remoteAddress: "127.0.0.1",
+            headers: cookieHeader,
+          })
+        ).statusCode,
+      ).toBe(200);
+      await app2.close();
+      close = undefined;
+
+      // 密钥文件损坏时：重生成合法的新密钥（warn 日志在 local-access.test.ts 单测验证）
+      writeFileSync(secretPath, "corrupted-secret\n");
+      const { app: app3 } = await startLocal({ databasePath: dbPath });
+      const regenerated = readFileSync(secretPath, "utf8").trim();
+      expect(regenerated).toMatch(/^[0-9a-f]{64}$/);
+      expect(regenerated).not.toBe("corrupted-secret");
+      expect(
+        (
+          await app3.inject({
+            url: "/api/access",
+            remoteAddress: "127.0.0.1",
+            headers: cookieHeader,
+          })
+        ).json(),
+      ).toEqual({ role: "none", reason: "no_invite" });
+    } finally {
+      await close?.();
+      close = undefined;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

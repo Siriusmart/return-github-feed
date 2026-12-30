@@ -96,6 +96,8 @@ export const agentCliInfoSchema = z.object({
   tooOld: z.object({ required: z.string(), current: z.string() }).optional(),
   /** 按钮做什么：没装时是安装计划，装了是升级计划 */
   plan: agentCliUpdatePlanSchema.optional(),
+  /** 仅桌面端自带 npm 托管的那份可以卸载，可能和 PATH 上优先使用的不是同一份 */
+  uninstall: z.object({ path: z.string(), command: z.string() }).optional(),
   /** 安装用的全局 bin 目录不在登录 shell 的 PATH 里：装完命令行找不到 */
   binNotOnPath: z.string().optional(),
   /**
@@ -113,7 +115,7 @@ export const agentCliInfoSchema = z.object({
 export const agentCliJobSchema = z.object({
   id: z.string(),
   tool: agentCliToolSchema,
-  action: z.enum(["install", "upgrade"]),
+  action: z.enum(["install", "upgrade", "uninstall"]),
   command: z.string(),
   /** queued：核对通过，等别的 CLI 跑完腾出名额 */
   state: z.enum(["queued", "running", "succeeded", "failed"]),
@@ -128,17 +130,19 @@ export const agentCliJobSchema = z.object({
   error: z.string().optional(),
   /** 失败时的完整输出（去掉颜色，最多末尾 16000 字）；和末几行一样时不带 */
   output: z.string().optional(),
-  /** 第几次跑（卡住、网络错误时自动重试）；第一次不带 */
+  /** 第几次跑（卡住、网络错误或安全恢复后自动重试）；第一次不带 */
   attempt: z.number().int().positive().optional(),
+  /** npm rename 冲突恢复时保留的旧包路径（不删除旧文件） */
+  recoveryBackup: z.string().optional(),
   /** 失败后发现 CLI 的命令入口没了：在终端里跑这条就能装回来 */
   repairCommand: z.string().optional(),
   /** 升级前命令行默认那处的版本 */
   versionBefore: z.string().nullable().optional(),
-  /** 升级后重新探测到的版本 */
+  /** 升级后重新探测到的版本；卸载完成是 null，即使另有用户自行安装的版本 */
   versionAfter: z.string().nullable().optional(),
 });
 
-/** 确认安装或升级：带上页面展示过的命令，服务端重新算一遍，对不上就不执行 */
+/** 确认安装、升级或卸载：带上页面展示过的命令，服务端重新算一遍，对不上就不执行 */
 export const upgradeAgentCliRequestSchema = z.object({ command: z.string().min(1).max(4096) });
 
 export type AgentCliTool = z.infer<typeof agentCliToolSchema>;

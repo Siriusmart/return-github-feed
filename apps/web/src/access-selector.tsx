@@ -6,7 +6,7 @@ import { moveRadioSelection } from "./ui-utils";
 import { Pressable } from "./pressable";
 
 /**
- * 只读 / 工作区 / 完全访问三档单选：「接入 Agent」第 2 步和 Agent 设置里共用，
+ * 只读 / 工作区 / 完全访问三档单选：复制命令和 Agent 设置里共用，
  * 文案、顺序、「推荐」都来自 agentAccessOptions，两处保持一致
  */
 export function AccessSelector({
@@ -61,18 +61,62 @@ export function AccessSelector({
             <i />
           </span>
           <strong>{option.label}</strong>
-          <small>
-            {writableOnly && option.id === "workspace"
-              ? t("可直接编辑工作区，终端命令不受工作目录限制。运行时也可能允许写入临时目录。")
-              : writableOnly && option.id === "full"
-                ? t("可使用当前系统账号的全部权限。")
-                : option.description}
-          </small>
+          <small>{accessDescription(option, writableOnly)}</small>
           {workspaceLacksSandbox(provider, option.id, hostPlatform) && (
             <small className="access-platform-note">{noSandboxNote()}</small>
           )}
         </Pressable>
       ))}
     </div>
+  );
+}
+
+export function accessDescription(
+  option: (typeof agentAccessOptions)[number],
+  writableOnly: boolean,
+) {
+  if (writableOnly && option.id === "workspace")
+    return t("可直接编辑工作区，终端命令不受工作目录限制。运行时也可能允许写入临时目录。");
+  if (writableOnly && option.id === "full") return t("可使用当前系统账号的全部权限。");
+  return option.description;
+}
+
+/** 复制命令与本机启动都需要说明运行时自身的权限边界。 */
+export function RuntimeAccessNote({
+  provider,
+  access,
+}: {
+  provider: string;
+  access: AgentAccessMode | undefined;
+}) {
+  return (
+    <>
+      {provider === "openclaw" && (
+        <p className="openclaw-access-note">
+          {t("OpenClaw 的实际权限还需在其 Agent / Gateway 中设置；Hive 不会自动改写全局策略。")}
+        </p>
+      )}
+      {provider === "bee" && access === "workspace" && (
+        <p className="openclaw-access-note">
+          {t(
+            "内置的 Bee 在工作区档只让 edit/write 改工作目录里的文件（越界的先问你），bash 命令不受目录限制；需要命令也隔离时请选择 Codex 或 Claude Code。",
+          )}
+        </p>
+      )}
+      {provider === "picli" && access === "workspace" && (
+        <p className="openclaw-access-note">
+          {t(
+            "你自己装的 pi 在工作区档只让 edit/write 改工作目录里的文件（越界的先问你），bash 命令不受目录限制；你装的扩展和 MCP 工具照常能用。需要命令也隔离时请选择 Codex 或 Claude Code。",
+          )}
+        </p>
+      )}
+      {provider === "omp" && access === "workspace" && (
+        <p className="openclaw-access-note">
+          {t(
+            "omp 不会把文件写入限制在当前目录内；需要目录隔离时请选择 OpenCode、Codex 或 Claude Code。",
+          )}
+        </p>
+      )}
+    </>
   );
 }

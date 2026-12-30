@@ -107,7 +107,8 @@ export type DesktopInstallState =
    * cancelable=能不能取消（老版本桌面端没有这两项）；
    * stalled=网络卡住了：好几秒没收到数据，或者连接断了正在等着重试（接着下），收到数据就去掉（老版本桌面端没有）；
    * 没数据时 bytesPerSecond 会降到 0；
-   * fallback=自己下载没走通，改用系统自带的下载方式（Windows 的 Squirrel，只认系统代理）：没有进度、不能取消
+   * fallback=自己下载没走通，改用系统自带的下载方式（Windows 的 Squirrel，只认系统代理）：没有进度、不能取消；
+   * auto=由自动更新模式在后台静默发起（下载中和失败时不自动弹打扰卡片）
    */
   | {
       phase: "downloading";
@@ -117,12 +118,19 @@ export type DesktopInstallState =
       cancelable?: boolean;
       stalled?: true;
       fallback?: true;
+      auto?: true;
     }
   /** cancelable=false：Windows 在装，不能中断 */
-  | { phase: "verifying"; cancelable?: boolean }
-  | { phase: "ready" }
-  /** 网络、代理问题失败时带上当时走的代理；fallback=也改用系统自带的下载方式试过，同样没成功 */
-  | { phase: "failed"; reason: DesktopInstallFailure; proxy?: DesktopProxyView; fallback?: true };
+  | { phase: "verifying"; cancelable?: boolean; auto?: true }
+  | { phase: "ready"; auto?: true }
+  /** 网络、代理问题失败时带上当时走的代理；fallback=也改用系统自带的下载方式试过，同样没成功；auto=后台自动下载失败 */
+  | {
+      phase: "failed";
+      reason: DesktopInstallFailure;
+      proxy?: DesktopProxyView;
+      fallback?: true;
+      auto?: true;
+    };
 
 /**
  * 已下载好、点了「重启以更新」但有本机 Agent 在执行任务：waiting=在等它们做完，做完自动重启；
@@ -165,6 +173,18 @@ export type DesktopUpdateCheckResult = {
   retryAt?: number;
 };
 
+/** 自动更新模式：auto=后台静默下载、重启或退出/打开时安装；prompt=仅检查并提示；off=关闭自动检查 */
+export type DesktopUpdateMode = "auto" | "prompt" | "off";
+
+/** 桌面端自动更新设置状态（和 apps/desktop/src/ipc-contract.ts 的 UpdateSettings 一致） */
+export type DesktopUpdateSettings = {
+  supported: boolean;
+  reason?: "dev" | "disabled";
+  mode: DesktopUpdateMode;
+  canAutoDownload: boolean;
+  autoDownloadReason?: DesktopInstallFailure;
+};
+
 /** 新版提示：打开下载地址或发布页时网页只说打开哪个，地址由桌面端自己取 */
 export type DesktopUpdatesApi = {
   get(): Promise<DesktopUpdateInfo | null>;
@@ -185,6 +205,34 @@ export type DesktopUpdatesApi = {
   whatsNew?(): Promise<string | null>;
   /** 「已更新到 x」看过了（点 × 或展开） */
   seenWhatsNew?(version: string): Promise<boolean>;
+  /** 自动更新模式设置（老版本桌面端没有这三项，设置页与状态栏隐藏自动更新模式选择） */
+  getSettings?(): Promise<DesktopUpdateSettings>;
+  setMode?(mode: DesktopUpdateMode): Promise<DesktopUpdateSettings>;
+  onSettingsChange?(listener: (settings: DesktopUpdateSettings) => void): () => void;
+};
+
+/** 远程房间子会话的状态枚举（见 apps/desktop/src/remote-rooms.ts 的 REMOTE_SESSION_STATUSES） */
+export type DesktopRemoteSessionStatus =
+  | "question"
+  | "approval"
+  | "decide"
+  | "running"
+  | "cancelling"
+  | "queued"
+  | "busy"
+  | "failed"
+  | "unknown";
+
+/** 别人房间里的一个子会话摘要 */
+export type DesktopRemoteSession = {
+  id: string;
+  title: string;
+  archived: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unread: boolean;
+  current: boolean;
+  status?: DesktopRemoteSessionStatus;
 };
 
 /** 别人的服务器上的一个房间：对方窗口里的页面汇报的（见 apps/desktop/src/remote-rooms.ts 的 RemoteRoomView） */
@@ -206,6 +254,8 @@ export type DesktopRemoteRoom = {
    * 对方是旧版本网页时没有，排在本机房间后面
    */
   lastActivityAt?: string;
+  /** 房间开启了子会话时才有（主对话 + 子会话摘要）；老版本或无子会话时没有 */
+  sessions?: DesktopRemoteSession[];
 };
 
 /** 客户端里打开过的别人的服务器；rooms / reportedAt / name 是老版本桌面端没有的 */
@@ -222,6 +272,8 @@ export type DesktopRemoteServer = {
   shown?: boolean;
   /** 正显示在主窗口右边的是哪个房间（对方页面地址里的） */
   shownRoom?: string;
+  /** 旧页面不会汇报会话列表，桌面端只确认了它当前选中的房间和会话。 */
+  legacySession?: { roomId: string; sessionId: string; overflow?: DesktopRemoteSession };
   /** 对方 Hive 的名字；没有就只显示地址 */
   name?: string;
   /** 对方页面上次汇报的房间；窗口没开着时是上次的 */
@@ -336,17 +388,35 @@ export type DesktopRemoteFrame = {
  */
 export type DesktopRemoteJump = { roomId: string; messageId: string; messageSeq?: number };
 
+/** 打开别人的房间后切到指定子会话或弹出全部/新建会话弹窗 */
+export type DesktopRemoteSessionTarget = {
+  roomId: string;
+  sessionId?: string;
+  action?: "all" | "create";
+};
+
 export type DesktopRemoteApi = {
   list(): Promise<DesktopRemoteServer[]>;
-  open(url: string, jump?: DesktopRemoteJump): Promise<boolean>;
+  open(
+    url: string,
+    jump?: DesktopRemoteJump,
+    session?: DesktopRemoteSessionTarget,
+  ): Promise<boolean>;
   remove(origin: string): Promise<boolean>;
   /** 打开、关掉这台服务器的系统通知（客户端替它的页面弹的；老版本桌面端没有） */
   setNotify?(origin: string, on: boolean): Promise<boolean>;
   onChange(listener: (servers: DesktopRemoteServer[]) => void): () => void;
   onJoinRequest(listener: (request: DesktopJoinRequest) => void): () => void;
-  /** 带 messageId 时打开以后让那一页跳到那一条（老版本桌面端不认，只打开房间） */
+  /** 带 messageId 时打开以后让那一页跳到那一条，带 sessionId / sessionAction 时切换会话或弹出全部会话 */
   show?(
-    target: { origin: string; roomId?: string; messageId?: string; messageSeq?: number } | null,
+    target: {
+      origin: string;
+      roomId?: string;
+      messageId?: string;
+      messageSeq?: number;
+      sessionId?: string;
+      sessionAction?: "all" | "create";
+    } | null,
   ): Promise<"embedded" | "window" | "local" | false>;
   frame?(frame: DesktopRemoteFrame | null): void;
   /**
@@ -766,6 +836,20 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
     const server = item as Record<string, unknown>;
     if (typeof server.origin !== "string" || !/^https?:\/\//.test(server.origin)) return [];
     const rooms = Array.isArray(server.rooms) ? sanitizeRemoteRooms(server.rooms) : [];
+    const legacy = plain(server.legacySession);
+    const legacySession: DesktopRemoteServer["legacySession"] =
+      server.open === true &&
+      !rooms.some((room) => room.sessions) &&
+      typeof legacy?.roomId === "string" &&
+      rooms.some((room) => room.id === legacy.roomId) &&
+      typeof legacy.sessionId === "string" &&
+      REMOTE_SESSION_ID.test(legacy.sessionId)
+        ? { roomId: legacy.roomId, sessionId: legacy.sessionId.toLowerCase() }
+        : undefined;
+    if (legacySession && legacySession.sessionId !== "main" && legacy?.overflow) {
+      const overflow = sanitizeRemoteSessions([legacy.overflow])?.[0];
+      if (overflow?.id === legacySession.sessionId) legacySession.overflow = overflow;
+    }
     return [
       {
         origin: server.origin,
@@ -778,6 +862,7 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
           ? { window: true }
           : {}),
         ...(server.shown === true ? { shown: true } : {}),
+        ...(legacySession ? { legacySession } : {}),
         ...(server.shown === true &&
         typeof server.shownRoom === "string" &&
         /^[A-Za-z0-9_-]{1,64}$/.test(server.shownRoom)
@@ -792,6 +877,54 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
       },
     ];
   });
+}
+
+const REMOTE_SESSION_ID =
+  /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const REMOTE_SESSION_STATUSES = new Set<string>([
+  "question",
+  "approval",
+  "decide",
+  "running",
+  "cancelling",
+  "queued",
+  "busy",
+  "failed",
+  "unknown",
+]);
+
+function sanitizeRemoteSessions(value: unknown): DesktopRemoteSession[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  if (!value.length) return []; // 桌面端明确汇报了空列表
+  const sessions: DesktopRemoteSession[] = [];
+  const seen = new Set<string>();
+  const nonNegative = (input: unknown) =>
+    typeof input === "number" && Number.isSafeInteger(input) && input >= 0 ? input : 0;
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const session = item as Record<string, unknown>;
+    if (typeof session.id !== "string" || !REMOTE_SESSION_ID.test(session.id)) continue;
+    const id = session.id === "main" ? "main" : session.id.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const title = id === "main" ? "" : typeof session.title === "string" ? session.title : "";
+    const status =
+      typeof session.status === "string" && REMOTE_SESSION_STATUSES.has(session.status)
+        ? (session.status as DesktopRemoteSessionStatus)
+        : undefined;
+    sessions.push({
+      id,
+      title: id === "main" ? "" : title || id.slice(-6),
+      archived: session.archived === true,
+      firstSeq: nonNegative(session.firstSeq),
+      latestSeq: nonNegative(session.latestSeq),
+      unread: session.unread === true,
+      current: session.current === true,
+      ...(status ? { status } : {}),
+    });
+    if (sessions.length >= 30) break;
+  }
+  return sessions.length ? sessions : undefined;
 }
 
 function sanitizeRemoteRooms(value: readonly unknown[]): DesktopRemoteRoom[] {
@@ -818,6 +951,7 @@ function sanitizeRemoteRooms(value: readonly unknown[]): DesktopRemoteRoom[] {
     // 最近活跃的时间写得不像时间的当没报：只影响排序，房间照常列出
     const lastActivityAt =
       typeof room.lastActivityAt === "string" ? Date.parse(room.lastActivityAt) : Number.NaN;
+    const sessions = sanitizeRemoteSessions(room.sessions);
     rooms.push({
       id: room.id,
       name: room.name,
@@ -829,6 +963,7 @@ function sanitizeRemoteRooms(value: readonly unknown[]): DesktopRemoteRoom[] {
       ...(Number.isFinite(lastActivityAt)
         ? { lastActivityAt: new Date(lastActivityAt).toISOString() }
         : {}),
+      ...(sessions ? { sessions } : {}),
     });
     if (rooms.length >= 60) break;
   }
@@ -911,6 +1046,17 @@ export function desktopBridge(
     const cleaned: Partial<DesktopUpdatesApi> = { ...updates };
     delete cleaned.whatsNew;
     delete cleaned.seenWhatsNew;
+    return desktopBridge({ ...value, updates: cleaned });
+  }
+  const updateSettingsMethods = ["getSettings", "setMode", "onSettingsChange"] as const;
+  if (
+    updates &&
+    updateSettingsMethods.some((name) => name in updates) &&
+    updateSettingsMethods.some((name) => typeof updates[name] !== "function")
+  ) {
+    // 自动更新模式的三个方法要一起在：缺了或形状不对就都去掉，不显示自动更新模式选择
+    const cleaned: Partial<DesktopUpdatesApi> = { ...updates };
+    for (const name of updateSettingsMethods) delete cleaned[name];
     return desktopBridge({ ...value, updates: cleaned });
   }
   const remote = value.remote as Partial<DesktopRemoteApi> | undefined;

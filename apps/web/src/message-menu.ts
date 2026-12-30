@@ -23,6 +23,8 @@ export type MessageMenuOptions = {
   mention?: (() => void) | undefined;
   showProcess?: (() => void) | undefined;
   viewChanges?: (() => void) | undefined;
+  continueSession?: (() => void) | undefined;
+  quoteInMain?: (() => void) | undefined;
   recordTodo?: (() => void) | undefined;
   /** 能重试的任务（按现有权限算好） */
   retries?: { label: string; run: () => void }[];
@@ -68,6 +70,10 @@ export function messageMenuItems(options: MessageMenuOptions): ContextMenuItem[]
       : []),
     ...(options.showProcess ? [{ label: t("看这一轮过程"), onSelect: options.showProcess }] : []),
     ...(options.viewChanges ? [{ label: t("看它的改动"), onSelect: options.viewChanges }] : []),
+    ...(options.continueSession
+      ? [{ label: t("在子会话中继续"), onSelect: options.continueSession }]
+      : []),
+    ...(options.quoteInMain ? [{ label: t("引用到主对话"), onSelect: options.quoteInMain }] : []),
     ...(options.recordTodo ? [{ label: t("记为待办"), onSelect: options.recordTodo }] : []),
   ]);
   groups.push([

@@ -213,7 +213,12 @@ describe("default lead agent with local agents", () => {
   async function supervised() {
     const databasePath = tempDatabase();
     const hub = await hive({ databasePath, supervisor: true });
-    const session = (await hub.app.inject({ url: "/api/local/session" })).json();
+    const session = (
+      await hub.app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (hub.app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const headers = { "x-hive-owner": session.ownerToken as string };
     const create = async (name: string) => {
       const response = await hub.app.inject({
@@ -278,6 +283,30 @@ describe("default lead agent with local agents", () => {
 });
 
 describe("lead mode migration", () => {
+  it("keeps legacy dispatches unknown and persists new lead and direct dispatches across restarts", () => {
+    const file = tempDatabase();
+    const legacy = new HiveDatabase(file);
+    const human = legacy.upsertParticipant({ roomId: "general", username: "Alice", type: "human" });
+    const agent = legacy.upsertParticipant({ roomId: "general", username: "Lead", type: "agent" });
+    const queued = (db: HiveDatabase, content: string, lead: boolean) => {
+      const { message } = db.createMessage(human, { content, clientMessageId: content });
+      return db.createInvocation({ message, agent, status: "queued", lead }).invocation.id;
+    };
+    const before = queued(legacy, "旧追问", true);
+    legacy.connection().exec("ALTER TABLE invocations DROP COLUMN dispatched_as_lead");
+    legacy.close();
+    const upgraded = new HiveDatabase(file);
+    const implicit = queued(upgraded, "再查一下", true);
+    const direct = queued(upgraded, "@Lead 再确认", false);
+    upgraded.close();
+    const reopened = new HiveDatabase(file);
+    cleanup.push(() => reopened.close());
+    expect(reopened.getInvocation(before)).toMatchObject({ id: before });
+    expect(reopened.getInvocation(before)?.lead).toBeUndefined();
+    expect(reopened.getInvocation(implicit)?.lead).toBe(true);
+    expect(reopened.getInvocation(direct)?.lead).toBe(false);
+  });
+
   it("marks leads set before the upgrade as hand-picked and leaves empty rooms on auto", () => {
     const databasePath = tempDatabase();
     const legacy = new HiveDatabase(databasePath);

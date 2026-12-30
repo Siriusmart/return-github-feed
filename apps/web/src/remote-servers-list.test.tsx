@@ -15,7 +15,7 @@ import {
 } from "./remote-servers-list";
 import type { RemoteAgentRoom, RemoteGuestRoom } from "./remote-servers-model";
 import type { DesktopRemoteApi, DesktopRemoteRoom, DesktopRemoteServer } from "./desktop-bridge";
-import { storedRemoteGroupsCollapsedKey } from "./app-storage";
+import { storedRemoteGroupsCollapsedKey, storedRemoteSessionPinsKey } from "./app-storage";
 import type { LocalAgentsState } from "./local-agents";
 import { hoverTooltip } from "./test-hover";
 import { notifyGuestRoomsChanged, type GuestRoomsApi } from "./guest-rooms-api";
@@ -767,6 +767,21 @@ describe("浏览器里（网页版）：本机 Hive 记着的你以访客身份�
       expect(live.guestRooms.mentions).toHaveBeenCalledTimes(2);
       cleanup();
 
+      // 对方页面不会汇报会话时，后台即使有连接也需要在列表过期前刷新。
+      const bridge = installBridge([
+        { ...servers[0], legacySession: { roomId: "kx001", sessionId: "main" } },
+      ]);
+      const legacy = installHive(linked);
+      render(<Harness local={legacy.local} />);
+      await act(async () => undefined);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(legacy.guestRooms.list).toHaveBeenCalledTimes(2);
+      bridge.push(servers);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(legacy.guestRooms.list).toHaveBeenCalledTimes(2);
+      cleanup();
+      delete window.superhiveDesktop;
+
       // 有一台是太新的档位（没有后台连接）、或本机 Hive 没开后台连接（沙箱预览，不报条数）：照旧 30 秒
       for (const list of [
         [linked[0]!, { ...linked[1]!, tier: "too-new" as const }],
@@ -1134,5 +1149,377 @@ describe("只有你的 Agent 在的那一行：几个 Agent 一行放不下", ()
       "book-claude-reviewer连接中",
       "rd-claude已离线",
     ]);
+  });
+});
+
+describe("远程房间侧栏折叠子会话树", () => {
+  const subA = "11111111-2222-4333-8444-55555555555a";
+  const subB = "22222222-2222-4333-8444-55555555555b";
+  const origin = "http://10.0.0.2:8787";
+
+  const sessions = [
+    {
+      id: "main",
+      title: "",
+      archived: false,
+      firstSeq: 0,
+      latestSeq: 10,
+      unread: false,
+      current: true,
+    },
+    {
+      id: subA,
+      title: "接口联调",
+      archived: false,
+      firstSeq: 11,
+      latestSeq: 30,
+      unread: true,
+      current: false,
+      status: "running" as const,
+    },
+    {
+      id: subB,
+      title: "方案评审",
+      archived: false,
+      firstSeq: 12,
+      latestSeq: 20,
+      unread: false,
+      current: false,
+      status: "question" as const,
+    },
+  ];
+
+  function installEmbedWithSessions() {
+    const show = vi.fn(async () => "embedded" as const);
+    const list: DesktopRemoteServer[] = [
+      {
+        origin,
+        host: "10.0.0.2:8787",
+        url: `${origin}/#kx001`,
+        lastOpenedAt: "2026-12-04T09:00:00Z",
+        open: true,
+        window: false,
+        shown: true,
+        shownRoom: "kx001",
+        name: "小明的 Hive",
+        reportedAt: new Date(Date.now() - 5_000).toISOString(),
+        rooms: [
+          room("kx001", { name: "设计评审", current: true, unread: true, sessions }),
+          room("general", { name: "通用" }),
+        ],
+      },
+    ];
+    const bridge = installBridge(list, {
+      show,
+      frame: vi.fn(),
+      openWindow: vi.fn(async () => true),
+      onSidebarToggle: () => () => undefined,
+    });
+    return { ...bridge, show, list };
+  }
+
+  function SessionHarness({ local }: { local: Pick<LocalAgentsState, "enabled" | "remoteJoins"> }) {
+    const state = useRemoteServers(local);
+    return (
+      <div className="room-list">
+        {state.guest.map((entry) => {
+          const isShowing =
+            state.shown?.origin === entry.origin && state.shown.roomId === entry.room.id;
+          return (
+            <RemoteRoomRow
+              key={entry.id}
+              entry={entry}
+              active={isShowing}
+              activeSessionId={isShowing ? state.shown?.sessionId : undefined}
+              inWindow={Boolean(state.remote) && (!state.remote?.show || entry.window)}
+              onOpen={(target, options) => state.openRoom(target, options)}
+              onMenu={vi.fn()}
+            />
+          );
+        })}
+      </div>
+    );
+  }
+
+  it("旧页载入前后保留会话，回报选择后高亮；删空后迟到的轮询和重复汇报不能恢复旧树", async () => {
+    const { show, push, list } = installEmbedWithSessions();
+    const desktop = { ...list[0]!, rooms: [room("kx001", { current: true, running: 3 })] };
+    const legacy = { ...desktop, legacySession: { roomId: "kx001", sessionId: "main" } };
+    const sync: GuestServer = {
+      origin,
+      key: "6c67d0d5187e",
+      host: desktop.host,
+      addedAt: new Date().toISOString(),
+      status: "ok",
+      pushMentions: true,
+      refreshedAt: new Date().toISOString(),
+      rooms: [{ id: "kx001", name: "测试", unread: true, sessions }],
+    };
+    const local = {
+      ...installLocal([]).local,
+      ownerAccess: true,
+      guestRooms: { list: vi.fn(async () => [sync]), mentions: async () => [] },
+    };
+    render(<SessionHarness local={local} />);
+    await act(async () => undefined);
+    const loading = { ...desktop };
+    delete loading.reportedAt;
+    push([loading]);
+    const trigger = screen.getByRole("button", { name: "收起 房间 kx001 的会话" });
+    const row = screen.getByRole("button", { name: /^接口联调/ });
+    push([legacy]);
+    expect(screen.getByRole("button", { name: /^接口联调/ })).toBe(row);
+    expect(trigger.isConnected).toBe(true);
+    fireEvent.click(row);
+    expect(show).toHaveBeenLastCalledWith({ origin, roomId: "kx001", sessionId: subA });
+    push([{ ...legacy, legacySession: { roomId: "kx001", sessionId: subA } }]);
+    await act(async () => undefined);
+    expect(row.getAttribute("aria-current")).toBe("true");
+    push([{ ...legacy, legacySession: { roomId: "kx001", sessionId: subB } }]);
+    expect(screen.getByRole("button", { name: /^方案评审/ }).getAttribute("aria-current")).toBe(
+      "true",
+    );
+
+    let finish!: (result: GuestServer[]) => void;
+    local.guestRooms.list.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    act(() => notifyGuestRoomsChanged());
+    const cleared = { ...sync, rooms: [{ id: "kx001", name: "测试", unread: false }] };
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: cleared }));
+    expect(trigger.isConnected).toBe(false);
+    await act(async () => finish([sync]));
+    push([legacy]);
+    expect(document.querySelector(".session-expand")).toBeNull();
+    expect(document.querySelector(".session-branch")).toBeNull();
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: sync }));
+    expect(document.querySelector(".session-expand")).not.toBeNull();
+    // 切到支持会话的新页面后，没有列表就是没有子会话。
+    push([desktop]);
+    expect(document.querySelector(".session-expand")).toBeNull();
+  });
+
+  it("旧页选择摘要外会话不误标主对话，只在同房满额摘要补选中行，删除后不回填", async () => {
+    const { push, list } = installEmbedWithSessions();
+    const desktop = { ...list[0]!, rooms: [room("kx001", { current: true })] };
+    const legacySession = { roomId: "kx001", sessionId: subB };
+    const overflow = { ...sessions[2]!, title: "摘要外的旧会话" };
+    const summary = [
+      sessions[0]!,
+      ...Array.from({ length: 29 }, (_, i) => ({
+        ...sessions[1]!,
+        id: "11111111-2222-4333-8444-" + String(i).padStart(12, "0"),
+        title: "同步项 " + i,
+      })),
+    ];
+    const sync: GuestServer = {
+      origin,
+      key: "6c67d0d5187e",
+      host: desktop.host,
+      addedAt: new Date().toISOString(),
+      status: "ok",
+      pushMentions: true,
+      refreshedAt: new Date().toISOString(),
+      rooms: [{ id: "kx001", name: "测试", unread: false, sessions: summary }],
+    };
+    const local = {
+      ...installLocal([]).local,
+      ownerAccess: true,
+      guestRooms: { list: async () => [sync], mentions: async () => [] },
+    };
+    render(<SessionHarness local={local} />);
+    await act(async () => undefined);
+    push([{ ...desktop, legacySession }]);
+    const main = screen.getByRole("button", { name: "主对话" });
+    expect(main.getAttribute("aria-current")).toBe("false");
+    const selected = { ...desktop, legacySession: { ...legacySession, overflow } };
+    push([selected]);
+    expect(
+      screen.getByRole("button", { name: /^摘要外的旧会话/ }).getAttribute("aria-current"),
+    ).toBe("true");
+    expect(summary).toHaveLength(30);
+    const shorter = { ...sync, rooms: [{ ...sync.rooms[0]!, sessions: summary.slice(0, -1) }] };
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: shorter }));
+    expect(screen.queryByRole("button", { name: /^摘要外的旧会话/ })).toBeNull();
+    expect(main.getAttribute("aria-current")).toBe("false");
+    const cleared = { ...sync, rooms: [{ id: "kx001", name: "测试", unread: false }] };
+    act(() => emitRemoteRoomsEvent({ type: "guest-rooms.changed", server: cleared }));
+    push([selected]);
+    expect(document.querySelector(".session-expand")).toBeNull();
+  });
+
+  it("有子会话时显示左侧展开箭头与缩进树；支持切换子会话、主对话、查看全部会话与新建，且访客菜单不展示归档和删除", async () => {
+    const { show, push, list } = installEmbedWithSessions();
+    const { local } = installLocal([]);
+    render(<SessionHarness local={local} />);
+
+    // 当前打开的远程房间默认展开子会话树，不把父房间行标成 active，只高亮当前会话「主对话」
+    const mainBtn = await screen.findByRole("button", { name: "主对话" });
+    const designItem = mainBtn.closest<HTMLElement>(".room-item.remote-room")!;
+    expect(designItem.classList.contains("active")).toBe(false);
+    expect(mainBtn.getAttribute("aria-current")).toBe("true");
+    expect(designItem.querySelector(".session-expand")?.getAttribute("aria-expanded")).toBe("true");
+    expect(designItem.querySelector(".session-branch")).not.toBeNull();
+
+    // 没有子会话的远程房间仍保持单行无展开箭头
+    const generalItem = screen
+      .getByRole("button", { name: /^# 通用/ })
+      .closest<HTMLElement>(".room-item.remote-room")!;
+    expect(generalItem.querySelector(".session-expand")).toBeNull();
+    expect(generalItem.querySelector(".session-branch")).toBeNull();
+
+    // 子会话展示状态（执行中 / 待回答）与未读点
+    const subABtn = within(designItem).getByRole("button", { name: /^接口联调/ });
+    expect(subABtn.textContent).toContain("执行中");
+    expect(subABtn.querySelector(".room-unread")).not.toBeNull();
+    const subBBtn = within(designItem).getByRole("button", { name: /^方案评审/ });
+    expect(subBBtn.textContent).toContain("待回答");
+
+    // 点击子会话：带 sessionId 调用 remote.show，不触发重载，高亮立刻切到该子会话
+    fireEvent.click(subABtn);
+    expect(show).toHaveBeenCalledWith({ origin, roomId: "kx001", sessionId: subA });
+    await act(async () => undefined);
+    expect(subABtn.getAttribute("aria-current")).toBe("true");
+    expect(mainBtn.getAttribute("aria-current")).toBe("false");
+
+    // 点击「查看全部会话」与悬停「新建子会话」
+    fireEvent.click(within(designItem).getByRole("button", { name: "查看全部会话" }));
+    expect(show).toHaveBeenLastCalledWith({ origin, roomId: "kx001", sessionAction: "all" });
+    fireEvent.click(within(designItem).getByRole("button", { name: "在 设计评审 新建子会话" }));
+    expect(show).toHaveBeenLastCalledWith({ origin, roomId: "kx001", sessionAction: "create" });
+
+    // 子会话右键/更多菜单仅保留「打开」「置顶」，不展示房主专属的「重命名…」「归档」和「删除子话题」
+    fireEvent.contextMenu(subBBtn);
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getByRole("menuitem", { name: "打开" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "置顶" })).toBeTruthy();
+    expect(within(menu).queryByRole("menuitem", { name: "重命名…" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "归档" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "删除子话题" })).toBeNull();
+
+    // 置顶后「方案评审」排在「接口联调」前面
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "置顶" }));
+    const labels = [...designItem.querySelectorAll(".session-branch .session-name")].map(
+      (el) => el.textContent,
+    );
+    expect(labels).toEqual(["主对话", "方案评审", "接口联调"]);
+
+    // 对方房主重命名子会话后，远程汇报推送更新侧栏标题
+    push([
+      {
+        ...list[0]!,
+        rooms: [
+          room("kx001", {
+            name: "设计评审",
+            current: true,
+            unread: true,
+            sessions: sessions.map((item) =>
+              item.id === subB ? { ...item, title: "定稿评审" } : item,
+            ),
+          }),
+          room("general", { name: "通用" }),
+        ],
+      },
+    ]);
+    const updatedLabels = [...designItem.querySelectorAll(".session-branch .session-name")].map(
+      (el) => el.textContent,
+    );
+    expect(updatedLabels).toEqual(["主对话", "定稿评审", "接口联调"]);
+
+    // 收起与重新展开
+    const expandBtn = within(designItem).getByRole("button", { name: "收起 设计评审 的会话" });
+    fireEvent.click(expandBtn);
+    expect(designItem.querySelector(".session-branch")).toBeNull();
+    fireEvent.click(within(designItem).getByRole("button", { name: "展开 设计评审 的会话" }));
+    expect(designItem.querySelector(".session-branch")).not.toBeNull();
+  });
+
+  it("浏览器模式（via hive）：展开远程房间子会话树后点击子会话或查看全部会话携带参数请求交接码", async () => {
+    const tab = {
+      opener: {} as unknown,
+      closed: false,
+      document: { title: "", body: { textContent: "" } },
+      location: { replace: vi.fn() },
+      close: vi.fn(),
+    };
+    const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    const guestOpen = vi.fn(
+      async (
+        targetOrigin: string,
+        roomId: string,
+        opts?: { sessionId?: string; sessionAction?: "all" | "create" },
+      ) => ({
+        url: `${targetOrigin}/#${roomId}?handoff=abcdefghijklmnopqrst${opts?.sessionAction === "all" ? "&sessions=all" : opts?.sessionId ? `&session=${opts.sessionId}` : ""}`,
+        handoff: true,
+      }),
+    );
+    const local = {
+      enabled: true,
+      remoteJoins: vi.fn(async () => []),
+      ownerAccess: true,
+      guestRooms: {
+        list: vi.fn(async (): Promise<GuestServer[]> => [
+          {
+            origin,
+            key: "6c67d0d5187e",
+            host: "10.0.0.2:8787",
+            name: "小明的 Hive",
+            rooms: [
+              {
+                id: "kx001",
+                name: "设计评审",
+                unread: true,
+                sessions: [
+                  {
+                    id: "main",
+                    title: "",
+                    archived: false,
+                    firstSeq: 0,
+                    latestSeq: 5,
+                    unread: false,
+                  },
+                  {
+                    id: subA,
+                    title: "接口联调",
+                    archived: false,
+                    firstSeq: 6,
+                    latestSeq: 12,
+                    unread: true,
+                  },
+                ],
+              },
+            ],
+            refreshedAt: new Date().toISOString(),
+            status: "ok",
+            addedAt: "2026-12-01T00:00:00Z",
+            pushMentions: true,
+          },
+        ]),
+        inspect: vi.fn(),
+        join: vi.fn(),
+        remember: vi.fn(),
+        open: guestOpen,
+        forget: vi.fn(async () => undefined),
+        mentions: vi.fn(async () => []),
+        setPushMentions: vi.fn(),
+      },
+    } as unknown as Pick<LocalAgentsState, "enabled" | "remoteJoins">;
+
+    render(<SessionHarness local={local} />);
+    const expand = await screen.findByRole("button", { name: "展开 设计评审 的会话" });
+    fireEvent.click(expand);
+    fireEvent.click(screen.getByRole("button", { name: /^接口联调/ }));
+    expect(guestOpen).toHaveBeenCalledWith(origin, "kx001", { sessionId: subA });
+    await vi.waitFor(() =>
+      expect(tab.location.replace).toHaveBeenCalledWith(
+        `${origin}/#kx001?handoff=abcdefghijklmnopqrst&session=${subA}`,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "查看全部会话" }));
+    expect(guestOpen).toHaveBeenLastCalledWith(origin, "kx001", { sessionAction: "all" });
+    expect(localStorage.getItem(storedRemoteSessionPinsKey)).toBeNull();
+    open.mockRestore();
   });
 });

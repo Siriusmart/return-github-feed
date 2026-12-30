@@ -123,7 +123,11 @@ function hiveStart(port: number): Promise<{ code: number | null; output: string;
       ],
       {
         cwd: root,
-        env: { ...process.env, HOME: home, USERPROFILE: home, CI: "1", HIVE_NO_OPEN: "1" },
+        env: (() => {
+          const env = { ...process.env, HOME: home, USERPROFILE: home, CI: "1", HIVE_NO_OPEN: "1" };
+          delete env.HIVE_TRUST_LOOPBACK;
+          return env;
+        })(),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -178,17 +182,21 @@ try {
   log(`isolated copy ${root}, HOME=${home}, Server port ${port}, Web port ${webPort}`);
   child = startProcess(process.execPath, [path.join(root, "scripts/dev.mjs")], {
     cwd: root,
-    env: {
-      ...process.env,
-      HOME: home,
-      USERPROFILE: home,
-      HIVE_HOST: "127.0.0.1",
-      HIVE_PORT: String(port),
-      HIVE_DEV_WEB_PORT: String(webPort),
-      HIVE_DATABASE: path.join(root, "test.sqlite"),
-      HIVE_LOCAL_AGENTS: "0",
-      VITE_HIVE_SERVER: `http://127.0.0.1:${port}`,
-    },
+    env: (() => {
+      const env = {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        HIVE_HOST: "127.0.0.1",
+        HIVE_PORT: String(port),
+        HIVE_DEV_WEB_PORT: String(webPort),
+        HIVE_DATABASE: path.join(root, "test.sqlite"),
+        HIVE_LOCAL_AGENTS: "0",
+        VITE_HIVE_SERVER: `http://127.0.0.1:${port}`,
+      };
+      delete env.HIVE_TRUST_LOOPBACK;
+      return env;
+    })(),
     stdio: ["ignore", "pipe", "pipe"],
     stopGraceMs: 20_000,
   }) as Child;

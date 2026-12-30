@@ -6,6 +6,7 @@ describe("withoutServerOnlyEnv", () => {
     const env = {
       HIVE_DATABASE: "/home/.superhive/hive.sqlite",
       HIVE_SHUTDOWN_TOKEN: "secret",
+      HIVE_TRUST_LOOPBACK: "1",
       HIVE_LOCAL_AGENT_CLI: "[]",
       HIVE_AGENT_TOKEN: "agent",
       PATH: "/bin",

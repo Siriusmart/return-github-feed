@@ -14,11 +14,14 @@
  * - 和 ConfirmPopover 的分工：只影响眼前这一个控件、点错了也好改回来的，用就地气泡 ConfirmPopover；
  *   收不回、影响别人或整个房间的（删除、撤销、断开、中断任务），用这个弹窗。
  */
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { trapTab } from "./app-dialog";
 import { Button } from "./button";
+import { Radio } from "./checkbox";
+import { Tooltip } from "./tooltip";
 import { returnFocus } from "./focus-return";
 import { t } from "./i18n";
 
@@ -32,6 +35,10 @@ export interface ConfirmOptions {
   cancelLabel?: string;
   /** 删除、撤销、断开这类收不回的操作 */
   danger?: boolean;
+  /** 菜单项和确认按钮可能出现在同一个位置，别让打开弹窗的连点直接确认。 */
+  openingClick?: Pick<MouseEvent, "clientX" | "clientY" | "timeStamp">;
+  /** 确认期间原入口被移除或无法再聚焦时，回到所属面板。 */
+  fallbackFocus?: HTMLElement | null | undefined;
   /** 只是说明、没有可取消的动作：只留确认那一个按钮（Esc、点遮罩照样关） */
   acknowledge?: boolean;
 }
@@ -39,18 +46,59 @@ export interface ConfirmOptions {
 /** 打开着的确认弹窗，最后一个在最上面，只有它响应 Esc */
 const stack: symbol[] = [];
 
+type Choice<T extends string = string> = Pick<ConfirmOptions, "confirmLabel" | "danger"> & {
+  value: T;
+  label: string;
+  description: string;
+  disabled?: boolean;
+};
+
+function confirmHost() {
+  return [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].at(-1) ?? document.body;
+}
+
+/** 范围选项随调用方的状态刷新，弹窗不重建，保留用户已选的范围和焦点。 */
+export function ConfirmChoice<T extends string>({
+  choices,
+  onClose,
+  ...options
+}: Pick<ConfirmOptions, "title" | "message" | "openingClick"> & {
+  choices: [Choice<T>, Choice<T>];
+  onClose: (value?: T) => void;
+}) {
+  const [host] = useState(confirmHost);
+  const [id] = useState(() => Symbol("choice"));
+  useLayoutEffect(() => {
+    stack.push(id);
+    return () => {
+      stack.splice(stack.indexOf(id), 1);
+    };
+  }, [id]);
+
+  return createPortal(
+    <ConfirmDialog
+      {...options}
+      choices={choices}
+      confirmLabel={choices[0].confirmLabel}
+      stackId={id}
+      onConfirm={(index) => onClose(choices[index]?.value)}
+      onCancel={() => onClose()}
+    />,
+    host,
+  );
+}
+
 export function confirmAction(options: ConfirmOptions): Promise<boolean> {
   if (typeof document === "undefined") return Promise.resolve(false);
   const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  const host =
-    [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].at(-1) ?? document.body;
+  const host = confirmHost();
   const container = document.createElement("div");
   host.append(container);
   const root = createRoot(container);
   const id = Symbol("confirm");
   stack.push(id);
 
-  return new Promise<boolean>((resolve) => {
+  return new Promise((resolve) => {
     let settled = false;
     const settle = (result: boolean) => {
       if (settled) return;
@@ -58,6 +106,12 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
       stack.splice(stack.indexOf(id), 1);
       // 先还焦点再通知调用方：调用方接着要把焦点挪到别处（比如打开新面板）时不会被抢回来
       if (previous?.isConnected) returnFocus(previous);
+      // 禁用的按钮仍在 DOM 里，但 focus() 不生效。若焦点仍在即将卸载的确认框内，退回外层。
+      if (
+        options.fallbackFocus?.isConnected &&
+        (document.activeElement === document.body || container.contains(document.activeElement))
+      )
+        returnFocus(options.fallbackFocus);
       resolve(result);
       // 不在自己的事件处理里同步卸载
       setTimeout(() => {
@@ -68,7 +122,7 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
     root.render(
       <ConfirmDialog
         {...options}
-        isTop={() => stack.at(-1) === id}
+        stackId={id}
         onConfirm={() => settle(true)}
         onCancel={() => settle(false)}
       />,
@@ -82,22 +136,43 @@ function ConfirmDialog({
   confirmLabel,
   cancelLabel,
   danger = false,
+  choices,
+  openingClick,
   acknowledge = false,
-  isTop,
+  stackId,
   onConfirm,
   onCancel,
-}: ConfirmOptions & { isTop: () => boolean; onConfirm: () => void; onCancel: () => void }) {
+}: ConfirmOptions & {
+  choices?: Choice[];
+  stackId: symbol;
+  onConfirm: (index: number) => void;
+  onCancel: () => void;
+}) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const messageId = useId();
+  const [selected, setSelected] = useState(0);
+  const choice = choices?.[selected];
+  const destructive = choice?.danger ?? danger;
+
+  // 聚焦着的确认按钮变为禁用时，浏览器可能会把焦点丢到页面主体。
+  useLayoutEffect(() => {
+    if (
+      choice?.disabled &&
+      stack.at(-1) === stackId &&
+      (document.activeElement === confirmRef.current || document.activeElement === document.body)
+    ) {
+      cancelRef.current?.focus({ preventScroll: true });
+    }
+  }, [choice?.disabled, stackId]);
 
   useEffect(() => {
-    const initial = danger && !acknowledge ? cancelRef : confirmRef;
+    const initial = (choices || danger) && !acknowledge ? cancelRef : confirmRef;
     initial.current?.focus({ preventScroll: true });
     const onKey = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || !isTop()) return;
+      if (event.isComposing || event.defaultPrevented || stack.at(-1) !== stackId) return;
       // 点到标题、说明后，Tab 仍从打开时的安全位置开始，不穿透到下层弹窗。
       if (
         event.key === "Tab" &&
@@ -124,28 +199,74 @@ function ConfirmDialog({
       <div className="confirm-dialog-scrim" aria-hidden="true" onClick={onCancel} />
       <div
         ref={dialogRef}
-        className={`confirm-dialog${danger ? " danger" : ""}`}
+        className={`confirm-dialog${destructive ? " danger" : ""}${choices ? " with-choices" : ""}`}
         role="alertdialog"
         aria-modal="true"
         tabIndex={-1}
         aria-labelledby={titleId}
         {...(message ? { "aria-describedby": messageId } : {})}
+        onClickCapture={(event) => {
+          // 打开菜单项时的连点也可能落到范围选项上，不能顺带选中全局删除。
+          if (
+            openingClick &&
+            event.detail > 0 &&
+            !cancelRef.current?.contains(event.target as Node) &&
+            event.timeStamp - openingClick.timeStamp < 400 &&
+            Math.hypot(event.clientX - openingClick.clientX, event.clientY - openingClick.clientY) <
+              12
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            cancelRef.current?.focus({ preventScroll: true });
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key === "Tab" && !event.defaultPrevented && !event.nativeEvent.isComposing)
             trapTab(event, dialogRef.current);
         }}
       >
         <h2 id={titleId}>{title}</h2>
-        {message ? <p id={messageId}>{message}</p> : null}
+        {choices ? (
+          <div className="confirm-choices">
+            {choices.map((option, i) => (
+              <label key={option.value}>
+                <Radio
+                  name={titleId}
+                  aria-label={option.label}
+                  aria-describedby={messageId + i}
+                  checked={i === selected}
+                  tabIndex={i === selected ? 0 : -1}
+                  onChange={() => setSelected(i)}
+                />
+                <span>
+                  <strong>{option.label}</strong>
+                  <small id={messageId + i} aria-live="polite">
+                    {option.description}
+                  </small>
+                </span>
+              </label>
+            ))}
+            {message ? <p id={messageId}>{message}</p> : null}
+          </div>
+        ) : message ? (
+          <p id={messageId}>{message}</p>
+        ) : null}
         <div className="dialog-actions">
           {!acknowledge && (
             <Button ref={cancelRef} onClick={onCancel}>
               {cancelLabel ?? t("取消")}
             </Button>
           )}
-          <Button ref={confirmRef} variant={danger ? "danger" : "primary"} onClick={onConfirm}>
-            {confirmLabel}
-          </Button>
+          <Tooltip content={choice?.disabled ? choice.description : undefined}>
+            <Button
+              ref={confirmRef}
+              disabled={choice?.disabled}
+              variant={destructive ? "danger" : "primary"}
+              onClick={() => onConfirm(selected)}
+            >
+              {choice?.confirmLabel ?? confirmLabel}
+            </Button>
+          </Tooltip>
         </div>
       </div>
     </div>

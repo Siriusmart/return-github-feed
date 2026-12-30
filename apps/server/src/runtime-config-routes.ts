@@ -8,6 +8,9 @@ import {
   type SkillInstallPreview,
   type SkillInstallResult,
   runtimeCredentialProviderSchema,
+  runtimeProfileProviderSchema,
+  isGoogleAgent,
+  type RuntimeProfileProvider,
   serverText,
   syncRuntimeItemRequestSchema,
   toggleRuntimeSkillRequestSchema,
@@ -21,7 +24,9 @@ import {
   updateRuntimeConfigFileRequestSchema,
   type RuntimeCredentialProvider,
   createRuntimeProfileRequestSchema,
+  runtimeProfileIdSchema,
   importCcSwitchProvidersRequestSchema,
+  startRuntimeLoginRequestSchema,
   switchRuntimeProfileRequestSchema,
   updateRuntimeProfileRequestSchema,
   verifyRuntimeMcpRequestSchema,
@@ -61,6 +66,7 @@ import { SkillInstallPlans, SkillMarket } from "./skill-market.js";
 
 import { errorText, hiveErrorBody } from "./texts.js";
 import { openTerminal } from "./open-terminal.js";
+import { RuntimeLoginManager, type RuntimeLoginSpawner } from "./runtime-login.js";
 
 /**
  * Agent CLI 配置面板的接口：只给房主（本机或房主凭据登录的设备，和运行时地址与密钥一样），
@@ -74,6 +80,9 @@ const ERROR_STATUS: Record<string, number> = {
   RUNTIME_CREDENTIALS_WRITE_FAILED: 500,
   RUNTIME_PROFILE_NOT_SWITCHABLE: 409,
   RUNTIME_PROFILE_NOT_FOUND: 404,
+  RUNTIME_PROFILE_CONFLICT: 409,
+  RUNTIME_PROFILE_INVALID: 400,
+  RUNTIME_PROFILE_IN_USE: 409,
   RUNTIME_PROFILE_NOTHING_TO_SAVE: 409,
   CC_SWITCH_UNAVAILABLE: 404,
   RUNTIME_CONFIG_INVALID: 400,
@@ -107,6 +116,12 @@ export function registerRuntimeConfigRoutes(
     profiles?: RuntimeProfileStore;
     /** 在终端里运行登录命令（复用「在终端打开会话」）；测试注入 */
     openTerminal?: (command: string) => Promise<void>;
+    /** 在后台启动官方订阅登录进程（默认 spawn `claude auth login`）；测试注入 */
+    spawnRuntimeLogin?: RuntimeLoginSpawner;
+    /** 后台浏览器登录超时时间（毫秒）；测试注入 */
+    runtimeLoginTimeoutMs?: number;
+    /** 进程未退出但检测到登录态的宽限时间（毫秒）；测试注入 */
+    runtimeLoginGraceMs?: number;
     /** MCP 测试结果存在哪（Server 的小设置）；不给就只记在内存里 */
     mcpHealth?: McpHealthPersistence;
     /** 装上了一个 MCP（匿名使用统计记「第一次用到」） */
@@ -163,7 +178,7 @@ export function registerRuntimeConfigRoutes(
       | "import"
       | "login"
       | "verify",
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     target: string[],
   ) {
     request.log.info(
@@ -220,7 +235,10 @@ export function registerRuntimeConfigRoutes(
     async (request, reply) => {
       const ok = begin(request, reply);
       if (!ok) return reply;
-      return supervisor.runtimeModels(ok.provider, request.query.refresh === "1");
+      const list = await supervisor.runtimeModels(ok.provider, request.query.refresh === "1");
+      return ok.provider === "codex"
+        ? { ...list, configuredModel: ok.store.configuredCodexModel() }
+        : list;
     },
   );
 
@@ -232,7 +250,11 @@ export function registerRuntimeConfigRoutes(
       const body = updateRuntimeConfigFieldsRequestSchema.safeParse(request.body);
       if (!body.success || !Object.keys(body.data.values).length) return badRequest(reply);
       try {
-        const changed = ok.store.updateFields(ok.provider, body.data.values);
+        const changed = ok.store.updateFields(
+          ok.provider,
+          body.data.values,
+          body.data.expectedModel,
+        );
         // 模型、provider 改了：模型列表（和它标的默认模型）按新配置重新拉
         supervisor.forgetModels(ok.provider);
         audit(request, "update", ok.provider, changed);
@@ -358,27 +380,53 @@ export function registerRuntimeConfigRoutes(
   /* ---------- 多套供应商与官方订阅：key 只在 Server 里，列表打码，审计只记哪一套 ---------- */
 
   const profileStore = options.profiles;
+  const loginManager = profileStore
+    ? new RuntimeLoginManager({
+        prepare: (provider) => supervisor.runtimeLoginLaunch(provider),
+        checkLogin: (provider) => profileStore.loginStatus(provider),
+        ...(options.spawnRuntimeLogin ? { spawn: options.spawnRuntimeLogin } : {}),
+        ...(options.runtimeLoginTimeoutMs !== undefined
+          ? { timeoutMs: options.runtimeLoginTimeoutMs }
+          : {}),
+        ...(options.runtimeLoginGraceMs !== undefined
+          ? { graceMs: options.runtimeLoginGraceMs }
+          : {}),
+        onSucceeded: (provider) => {
+          supervisor.forgetModels(provider);
+        },
+        now,
+      })
+    : undefined;
+  if (loginManager) {
+    app.addHook("onClose", async () => {
+      loginManager.dispose();
+    });
+  }
   const profilesResult = async (
     store: RuntimeConfigStore,
     profiles: RuntimeProfileStore,
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     extra: Record<string, unknown> = {},
   ) => ({
     profiles: await profiles.list(provider),
-    ...result(store, provider),
+    ...(isGoogleAgent(provider) ? {} : result(store, provider)),
     ...extra,
   });
   function beginProfiles(
     request: FastifyRequest<{ Params: { provider: string } }>,
     reply: FastifyReply,
   ) {
-    const ok = begin(request, reply);
-    if (!ok) return undefined;
-    if (!profileStore) {
+    if (!authorizeLocal(request, reply)) return undefined;
+    if (!store || !profileStore || !skills) {
       void reply.code(404).send({ ...errorText(serverText("error.feature.disabled")) });
       return undefined;
     }
-    return { ...ok, profiles: profileStore };
+    const provider = runtimeProfileProviderSchema.safeParse(request.params.provider);
+    if (!provider.success) {
+      void badRequest(reply);
+      return undefined;
+    }
+    return { store, provider: provider.data, profiles: profileStore };
   }
 
   app.get<{ Params: { provider: string } }>(
@@ -420,10 +468,22 @@ export function registerRuntimeConfigRoutes(
       const body = updateRuntimeProfileRequestSchema.safeParse(request.body);
       if (!body.success) return badRequest(reply);
       try {
-        ok.profiles.update(ok.provider, request.params.id, body.data);
-        // 改的可能是正在用的那一套（直接写进配置）
-        supervisor.forgetModels(ok.provider);
-        const fields = (["name", "baseUrl", "apiKey"] as const).filter(
+        const validateForHive =
+          ok.provider === "claude" &&
+          (body.data.baseUrl !== undefined ||
+            body.data.apiKey !== undefined ||
+            body.data.claudeAuth !== undefined) &&
+          supervisor.checkProfileChange(request.params.id, "bound");
+        ok.profiles.update(ok.provider, request.params.id, body.data, { validateForHive });
+        if (isGoogleAgent(ok.provider))
+          supervisor.googleProfilesChanged(
+            ok.provider,
+            request.params.id,
+            body.data.apiKey !== undefined || body.data.baseUrl !== undefined,
+          );
+        else if (ok.provider === "claude") supervisor.profilesChanged();
+        else supervisor.forgetModels(ok.provider);
+        const fields = (["name", "baseUrl", "apiKey", "claudeAuth"] as const).filter(
           (field) => body.data[field] !== undefined,
         );
         audit(request, "update", ok.provider, [`profile:${request.params.id}:${fields.join(",")}`]);
@@ -440,8 +500,39 @@ export function registerRuntimeConfigRoutes(
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
       try {
+        if (
+          supervisor
+            .list()
+            .some(
+              (agent) => agent.provider === ok.provider && agent.profileId === request.params.id,
+            )
+        ) {
+          throw new HiveError("RUNTIME_PROFILE_IN_USE", serverText("error.runtimeProfiles.inUse"));
+        }
         ok.profiles.remove(ok.provider, request.params.id);
         audit(request, "delete", ok.provider, [`profile:${request.params.id}`]);
+        return await profilesResult(ok.store, ok.profiles, ok.provider);
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.post<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/profiles/default",
+    async (request, reply) => {
+      const ok = beginProfiles(request, reply);
+      if (!ok) return reply;
+      const body = runtimeProfileIdSchema.safeParse(
+        (request.body as { profileId?: unknown } | null)?.profileId,
+      );
+      if (!body.success || ok.provider !== "claude") return badRequest(reply);
+      try {
+        if (body.data === "official") await ok.profiles.requireClaudeLogin();
+        supervisor.checkProfileChange(body.data, "default");
+        ok.profiles.setHiveDefault(body.data);
+        supervisor.profilesChanged();
+        audit(request, "update", ok.provider, ["default", body.data]);
         return await profilesResult(ok.store, ok.profiles, ok.provider);
       } catch (error) {
         return fail(reply, error);
@@ -454,6 +545,7 @@ export function registerRuntimeConfigRoutes(
     async (request, reply) => {
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
+      if (isGoogleAgent(ok.provider)) return badRequest(reply);
       const body = switchRuntimeProfileRequestSchema.safeParse(request.body);
       if (!body.success) return badRequest(reply);
       try {
@@ -475,6 +567,7 @@ export function registerRuntimeConfigRoutes(
     async (request, reply) => {
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
+      if (isGoogleAgent(ok.provider)) return badRequest(reply);
       const body = importCcSwitchProvidersRequestSchema.safeParse(request.body);
       if (!body.success) return badRequest(reply);
       try {
@@ -492,6 +585,21 @@ export function registerRuntimeConfigRoutes(
     },
   );
 
+  // 失败卡不需要读取整套配置。按实际成员解析，房主在其他设备也不能探测登录状态。
+  app.get<{ Params: { provider: string; agentId: string } }>(
+    "/api/local/runtime-config/:provider/login-recovery/:agentId",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok) return reply;
+      if (ok.provider !== "claude" && ok.provider !== "codex") return badRequest(reply);
+      const agent = supervisor.list().find((item) => item.id === request.params.agentId);
+      if (!agent || agent.provider !== ok.provider) return badRequest(reply);
+      void reply.header("Cache-Control", "no-store");
+      return ok.profiles.loginRecovery(ok.provider, agent);
+    },
+  );
+
   /** 官方订阅还没登录：在这台电脑上开一个终端运行登录命令，登录由人在终端里完成 */
   app.post<{ Params: { provider: string } }>(
     "/api/local/runtime-config/:provider/login",
@@ -499,6 +607,7 @@ export function registerRuntimeConfigRoutes(
       if (!authorizeHere(request, reply)) return reply;
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
+      if (isGoogleAgent(ok.provider)) return badRequest(reply);
       const command = ok.profiles.loginCommand(ok.provider);
       if (!command) return badRequest(reply);
       try {
@@ -510,6 +619,60 @@ export function registerRuntimeConfigRoutes(
       }
       audit(request, "login", ok.provider, [command]);
       return { ok: true };
+    },
+  );
+
+  /**
+   * 后台直接运行 `claude auth login` 打开浏览器登录（仅限 Server 所在电脑）：
+   * 已有进行中的登录时默认复用，传 reopen=true 时重启一次重新打开登录页；
+   * 已登录或登录完成后附带最新 profiles，界面可直接接着走原来的切换确认。
+   */
+  app.post<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/login-session",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok || !loginManager) return reply;
+      if (ok.provider !== "claude") return badRequest(reply);
+      const body = startRuntimeLoginRequestSchema.safeParse(request.body ?? {});
+      if (!body.success) return badRequest(reply);
+      const session = await loginManager.start("claude", body.data);
+      audit(request, "login", ok.provider, [body.data.reopen ? "browser:reopen" : "browser"]);
+      void reply.header("Cache-Control", "no-store");
+      return {
+        session,
+        ...(session.state === "succeeded" ? { profiles: await ok.profiles.list(ok.provider) } : {}),
+      };
+    },
+  );
+
+  app.get<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/login-session",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok || !loginManager) return reply;
+      if (ok.provider !== "claude") return badRequest(reply);
+      const session = await loginManager.status("claude");
+      void reply.header("Cache-Control", "no-store");
+      return {
+        session,
+        ...(session.state === "succeeded" ? { profiles: await ok.profiles.list(ok.provider) } : {}),
+      };
+    },
+  );
+
+  app.delete<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/login-session",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok || !loginManager) return reply;
+      if (ok.provider !== "claude") return badRequest(reply);
+      const session = loginManager.cancel("claude");
+      audit(request, "login", ok.provider, ["browser:cancel"]);
+      void reply.header("Cache-Control", "no-store");
+      return { session };
     },
   );
 

@@ -1096,7 +1096,7 @@ function build(rich: ImRich, options: BuildOptions): Record<string, unknown> {
   // 再往下：还有等你处理的卡片被冲上去了，一行小字加「放到下面」
   if (rich.pending && !done) elements.push(...pendingElements(rich.pending));
   const subtitle = headerSubtitle(rich);
-  // 除了标题什么都没有（群里的一句说明「从现在起会同步」「已解绑」）：不画标题栏，这句话整句当正文。
+  // 除了标题什么都没有（一句话提示卡片）：不画标题栏，这句话整句当正文。
   // 标题栏只放得下 80 个字，下面再补一句「（无内容）」让人以为丢了东西
   const oneLiner = !bare && !elements.length && Boolean(rich.title.trim());
   if (oneLiner) {

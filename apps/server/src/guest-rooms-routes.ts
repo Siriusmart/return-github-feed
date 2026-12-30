@@ -114,7 +114,10 @@ export function registerGuestRoomsRoutes(
         });
       }
       options.opened?.(origin, body.data.roomId);
-      return guestRooms.open(origin, body.data.roomId);
+      return guestRooms.open(origin, body.data.roomId, {
+        ...(body.data.sessionId ? { sessionId: body.data.sessionId } : {}),
+        ...(body.data.sessionAction ? { sessionAction: body.data.sessionAction } : {}),
+      });
     },
   );
 

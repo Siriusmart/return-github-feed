@@ -3,6 +3,8 @@ import {
   FEDERATION_FEATURES,
   FEDERATION_V,
   REMOTE_MENTION_PREVIEW_MAX,
+  guestRoomSessionSchema,
+  guestRoomsOpenRequestSchema,
   guestRoomsPushMentionsRequestSchema,
   guestServerSchema,
   knownFederationFeatures,
@@ -221,5 +223,80 @@ describe("打开别人的房间要的东西", () => {
     });
     expect(parsed).not.toHaveProperty("token");
     expect(parsed.tier).toBe("basic");
+  });
+});
+
+describe("远程房间子会话摘要与打开定位", () => {
+  const subId = "11111111-2222-4333-8444-555555555555";
+
+  it("GuestRoomEntry 可选携带 sessions，兼容老版本不带 sessions", () => {
+    const withSessions = {
+      ...server,
+      rooms: [
+        {
+          ...server.rooms[0]!,
+          sessions: [
+            { id: "main", title: "", archived: false, firstSeq: 0, latestSeq: 10, unread: false },
+            {
+              id: subId,
+              title: "设计评审子话题",
+              archived: false,
+              firstSeq: 11,
+              latestSeq: 15,
+              unread: true,
+            },
+          ],
+        },
+      ],
+    };
+    expect(guestServerSchema.safeParse(server).success).toBe(true);
+    expect(guestServerSchema.safeParse(withSessions).success).toBe(true);
+    expect(
+      guestRoomSessionSchema.safeParse({
+        id: "not-a-uuid",
+        title: "bad",
+        archived: false,
+        firstSeq: 0,
+        latestSeq: 0,
+        unread: false,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("guestRoomsOpenRequestSchema 支持可选 sessionId 和 sessionAction", () => {
+    expect(
+      guestRoomsOpenRequestSchema.safeParse({
+        origin: "http://10.0.0.2:8787",
+        roomId: "design",
+      }).success,
+    ).toBe(true);
+    expect(
+      guestRoomsOpenRequestSchema.safeParse({
+        origin: "http://10.0.0.2:8787",
+        roomId: "design",
+        sessionId: subId,
+      }).success,
+    ).toBe(true);
+    expect(
+      guestRoomsOpenRequestSchema.safeParse({
+        origin: "http://10.0.0.2:8787",
+        roomId: "design",
+        sessionAction: "all",
+      }).success,
+    ).toBe(true);
+    expect(
+      guestRoomsOpenRequestSchema.safeParse({
+        origin: "http://10.0.0.2:8787",
+        roomId: "design",
+        sessionId: "../bad",
+      }).success,
+    ).toBe(false);
+    expect(
+      guestRoomsOpenRequestSchema.safeParse({
+        origin: "http://10.0.0.2:8787",
+        roomId: "design",
+        sessionAction: "delete",
+      }).success,
+    ).toBe(false);
   });
 });

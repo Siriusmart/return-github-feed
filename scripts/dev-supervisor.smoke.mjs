@@ -141,10 +141,12 @@ if(args[0]==='install'){
   const serverPort = await freePort();
   let webPort = await freePort();
   while (webPort === serverPort) webPort = await freePort();
+  const childEnv = { ...process.env };
+  delete childEnv.HIVE_TRUST_LOOPBACK;
   child = startProcess(process.execPath, [path.join(root, "scripts/dev.mjs")], {
     cwd: root,
     env: {
-      ...process.env,
+      ...childEnv,
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
       HIVE_HOST: "127.0.0.1",
       HIVE_PORT: String(serverPort),

@@ -35,7 +35,18 @@ const RAW_BUTTON_CLASSES = new Set([
   "app-dialog-scrim",
   // 列表行、卡片、条目：整块可点
   "room-item-main",
-  "room-item-manage",
+  // 3D 房间中的整块工位与头顶待处理标记
+  // 画面里的家具热区、工位外观预览和工作动态整行
+  "office-object",
+  "office-look",
+  "office-result",
+  "office-screen",
+  "office-tag",
+  // 工作室里的公开消息摘要，整行定位原文
+  "studio-chat-item",
+  // 房间会话列表行、顶栏标题
+  "session-row",
+  "session-trigger",
   "worktree-switcher-row",
   "workspace-tree-row",
   "workspace-commit",
@@ -133,6 +144,9 @@ const RAW_BUTTON_CLASSES = new Set([
   "trace-recap-toggle",
   // 飞书群闲聊折成的一行：整行点开、收起
   "chatter-fold-toggle",
+  // 同轮 Agent 过程折叠栏、并入结果消息的紧凑回执：整行点开、收起，和 trace-recap-toggle / chatter-fold-toggle 同款
+  "turn-fold-toggle",
+  "message-receipt-toggle",
   // 看图：大图上的半透明浮层控件
   "attachment-lightbox-nav",
   "attachment-lightbox-zoom",

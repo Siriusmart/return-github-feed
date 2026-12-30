@@ -303,7 +303,7 @@ describe("BeeSetup (settings → Agent runtimes)", () => {
   });
 });
 
-/** 接入向导整个弹窗：第 1 步的 Bee 卡片，一路点到第 3 步「在本机启动」 */
+/** 接入向导整个弹窗：第 1 步的 Bee 卡片，一路点到第 2 步「在本机启动」 */
 function renderWizard(config: RuntimeConfig) {
   const bee = api(config);
   const create = vi.fn(async (request: CreateLocalAgentRequest) => ({
@@ -366,10 +366,10 @@ function renderWizard(config: RuntimeConfig) {
   const beeRadio = () => screen.getByRole("radio", { name: /^Bee/ });
   const card = () => beeRadio().closest<HTMLElement>(".provider-bee")!;
   const next = () => screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement;
-  /** 第 1 步点到第 3 步，点「在本机启动」，返回创建请求 */
+  /** 第 1 步点到第 2 步，点「在本机启动」，返回创建请求 */
   const launch = async () => {
     fireEvent.click(next());
-    fireEvent.click(next());
+    expect(screen.queryByRole("button", { name: "下一步" })).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "在本机启动" }));
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
     return create.mock.calls[0]![0];
@@ -502,9 +502,9 @@ describe("Bee card (agent setup step 1)", () => {
     fireEvent.click(screen.getByRole("radio", { name: /Codex CLI/ }));
     expect(next().disabled).toBe(false);
     fireEvent.click(next());
-    fireEvent.click(next());
+    expect(screen.queryByRole("button", { name: "下一步" })).toBeNull();
     const launch = await screen.findByRole("button", { name: "在本机启动" });
-    // 和前两步的「下一步」一个位置：底栏右边，排在「上一步」后面
+    // 和第一步的「下一步」一个位置：底栏右边，排在「上一步」后面
     const nav = launch.closest(".agent-dialog-nav")!;
     expect(nav).toBeTruthy();
     expect([...nav.querySelectorAll("button")].map((button) => button.textContent)).toEqual([

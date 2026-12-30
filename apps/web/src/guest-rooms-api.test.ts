@@ -49,4 +49,66 @@ describe("sanitizeGuestServers：本机 Hive 回的别人的服务器", () => {
       pushMentions: true,
     });
   });
+
+  it("房间里的子会话摘要照留，规范 UUID、去重并丢弃非法条目", () => {
+    const subId = "11111111-2222-4333-8444-55555555555A";
+    const [server] = sanitizeGuestServers([
+      {
+        ...base,
+        key: "6c67d0d5187e",
+        rooms: [
+          {
+            id: "design",
+            name: "设计评审",
+            unread: true,
+            sessions: [
+              {
+                id: "main",
+                title: "ignored",
+                archived: false,
+                firstSeq: 0,
+                latestSeq: 5,
+                unread: false,
+              },
+              {
+                id: subId,
+                title: "子话题",
+                archived: false,
+                firstSeq: 6,
+                latestSeq: 9,
+                unread: true,
+              },
+              {
+                id: subId.toLowerCase(),
+                title: "重复",
+                archived: false,
+                firstSeq: 6,
+                latestSeq: 9,
+                unread: false,
+              },
+              {
+                id: "../bad",
+                title: "非法",
+                archived: false,
+                firstSeq: 0,
+                latestSeq: 0,
+                unread: false,
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+    expect(server?.rooms[0]?.sessions).toEqual([
+      { id: "main", title: "", archived: false, firstSeq: 0, latestSeq: 5, unread: false },
+      {
+        id: subId.toLowerCase(),
+        title: "子话题",
+        archived: false,
+        firstSeq: 6,
+        latestSeq: 9,
+        unread: true,
+      },
+    ]);
+  });
 });

@@ -9,7 +9,7 @@ describe("LocalLaunch MCP selection", () => {
   afterEach(cleanup);
 
   it("lets the owner switch MCP servers off before launching", async () => {
-    const create = vi.fn(async () => ({ id: "a1" }) as LocalAgent);
+    const create = vi.fn(async () => ({ id: "a1", name: "rd-claude" }) as LocalAgent);
     const mcpCandidates = vi.fn(async () => ({
       supported: true,
       baselineTokens: 40_000,
@@ -46,10 +46,10 @@ describe("LocalLaunch MCP selection", () => {
       </LocalLaunch>,
     );
 
-    fireEvent.click(screen.getByText("本机 MCP：全部加载（可选择）"));
+    fireEvent.click(screen.getByText("全部加载"));
     const box = await screen.findByRole("checkbox", { name: /rea/ });
     fireEvent.click(box);
-    expect(screen.getByText("本机 MCP：已关闭 1 个")).toBeTruthy();
+    expect(screen.getByText("已关闭 1 个")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
     await waitFor(() =>
       expect(create).toHaveBeenCalledWith({

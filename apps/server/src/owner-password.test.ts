@@ -186,13 +186,21 @@ describe("房主密码登录（接口）", () => {
       ...extra,
     });
     closeApp = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
+    const localAuth = { "x-hive-owner": localSecret };
     const setupPath = (app as unknown as { ownerSetupPath: () => string | undefined })
       .ownerSetupPath;
-    return { app, owner, lines, setupPath, spawn };
+    return { app, owner, localAuth, lines, setupPath, spawn };
   }
 
   const remote = { remoteAddress: "203.0.113.50", headers: { host: "203.0.113.7:8787" } };
@@ -202,7 +210,7 @@ describe("房主密码登录（接口）", () => {
   });
 
   it("没设密码时一切照旧：没有房主登录入口，密码登录不了", async () => {
-    const { app } = await setup();
+    const { app, localAuth } = await setup();
     expect((await app.inject({ method: "GET", url: "/api/access", ...remote })).json()).toEqual({
       role: "none",
       reason: "no_invite",
@@ -215,8 +223,11 @@ describe("房主密码登录（接口）", () => {
     });
     expect(login.statusCode).toBe(404);
     expect(login.json().code).toBe("OWNER_PASSWORD_NOT_SET");
-    // 本机照旧免密
-    expect((await app.inject({ method: "GET", url: "/api/access" })).json().role).toBe("owner");
+    // 本机有凭证时照旧免密；无凭证需要登录
+    expect((await app.inject({ method: "GET", url: "/api/access" })).json().role).toBe("none");
+    expect(
+      (await app.inject({ method: "GET", url: "/api/access", headers: localAuth })).json().role,
+    ).toBe("owner");
   });
 
   it("设置链接一次性：设好密码顺带登录，之后链接失效；密码不进日志", async () => {
@@ -462,9 +473,16 @@ describe("房主密码登录（接口）", () => {
     ).json() as { httpUrl: string };
     expect(meta.httpUrl).toBe("http://203.0.113.7:8787");
     // 在 Server 所在电脑上用 localhost 打开：链接要给别的设备用，还是推算的局域网地址
-    expect((await detected.app.inject({ method: "GET", url: "/api/meta" })).json().httpUrl).toBe(
-      "http://10.0.0.5:8787",
-    );
+    const detectedSecret = (detected.app as unknown as { localSecret: string }).localSecret;
+    expect(
+      (
+        await detected.app.inject({
+          method: "GET",
+          url: "/api/meta",
+          headers: { "x-hive-owner": detectedSecret },
+        })
+      ).json().httpUrl,
+    ).toBe("http://10.0.0.5:8787");
     // Host 不合法：不用它
     expect(
       (

@@ -4,15 +4,6 @@
  * 下面的字段、列表都放在一个圆角框里，行和行之间一条细线。
  */
 
-/* 灰条上扫过的那道亮光 */
-:root {
-  --runtime-shimmer: rgb(255 255 255 / 0.65);
-}
-
-:root[data-theme="dark"] {
-  --runtime-shimmer: rgb(255 255 255 / 0.07);
-}
-
 /* ---------- 详情页头：返回、名字、版本、改的是哪 ---------- */
 .runtime-detail {
   display: flex;
@@ -173,11 +164,13 @@
   display: flex;
   flex: none;
   flex-wrap: wrap;
+  max-width: 100%;
   gap: 8px;
   align-items: center;
 }
 
 .runtime-save-status {
+  overflow-wrap: anywhere;
   color: var(--text-tertiary);
   font-size: var(--text-xs);
 }
@@ -397,12 +390,26 @@
   list-style: none;
 }
 
+.google-profiles:empty {
+  display: none;
+}
+
+.google-profiles {
+  max-height: min(38dvh, 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .runtime-provider {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) auto;
   gap: 4px 14px;
   align-items: start;
   padding: 14px 16px;
+}
+
+.google-profiles .runtime-provider {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .runtime-provider + .runtime-provider {
@@ -544,18 +551,25 @@
 
 .runtime-inline-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
   gap: 12px;
 }
 
-.runtime-inline-form-grid label {
+/* 4 个字段优先排成两列，空间不足时再整行折叠。 */
+.runtime-inline-form-grid:has(.runtime-profile-auth) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(200px, 40%)), 1fr));
+}
+
+.runtime-inline-form-grid label,
+.runtime-profile-auth {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
 }
 
-.runtime-inline-form-grid label > span {
+.runtime-inline-form-grid label > span,
+.runtime-profile-auth > span {
   color: var(--text-secondary);
   font-size: var(--text-xs);
 }
@@ -934,33 +948,21 @@
   width: 70%;
 }
 
-/* 灰条从左往右扫过一道亮光：一眼看出「还在读」 */
+/* 灰条缓慢呼吸：仅用 opacity 走合成线程，一眼看出「还在读」且不触发满帧重绘 */
 .runtime-skeleton span,
 .runtime-provider-skeleton span {
-  background:
-    linear-gradient(
-        90deg,
-        transparent 0%,
-        var(--runtime-shimmer) 40%,
-        var(--runtime-shimmer) 60%,
-        transparent 100%
-      )
-      0 0 / 200% 100% no-repeat,
-    var(--border);
+  background: var(--border);
   animation: runtime-shimmer 1.4s ease-in-out infinite;
 }
 
 @keyframes runtime-shimmer {
-  from {
-    background-position:
-      150% 0,
-      0 0;
+  0%,
+  100% {
+    opacity: 0.45;
   }
 
-  to {
-    background-position:
-      -50% 0,
-      0 0;
+  50% {
+    opacity: 1;
   }
 }
 

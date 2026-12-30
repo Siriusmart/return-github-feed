@@ -55,3 +55,61 @@
 .confirm-dialog .dialog-actions {
   margin-top: 12px;
 }
+
+/* 矮窗口也能一直看到成员名字和操作按钮，只滚动中间的范围说明。 */
+.confirm-dialog.with-choices {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.confirm-choices {
+  display: grid;
+  grid-auto-rows: max-content;
+  gap: 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.confirm-choices label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.confirm-choices .radio {
+  margin-top: 2px;
+}
+
+.confirm-choices strong {
+  display: block;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+}
+
+.confirm-choices small,
+.confirm-choices p {
+  display: block;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.confirm-choices small {
+  margin-top: 2px;
+}
+
+@media (max-height: 500px) {
+  .confirm-dialog.with-choices {
+    padding-block: 12px;
+  }
+
+  .confirm-choices {
+    gap: 8px;
+  }
+
+  .confirm-dialog.with-choices .dialog-actions {
+    margin-top: 4px;
+  }
+}

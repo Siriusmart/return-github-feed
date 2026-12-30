@@ -1,11 +1,48 @@
 import { describe, expect, it } from "vitest";
-import { expiresSoon, formatRemaining, liveGuestAccess, parseInviteHash } from "./access-api";
+import {
+  expiresSoon,
+  formatRemaining,
+  isLocalBrowserHost,
+  liveGuestAccess,
+  parseInviteHash,
+  parseLocalHash,
+} from "./access-api";
 
 describe("限时邀请的前端工具", () => {
   it("从地址栏解析房间与邀请令牌", () => {
     expect(parseInviteHash("#build?invite=hvi_abc")).toEqual({ roomId: "build", token: "hvi_abc" });
     expect(parseInviteHash("#build")).toEqual({ roomId: "build" });
     expect(parseInviteHash("")).toEqual({});
+  });
+
+  it("解析 #local=<密钥> 并生成清掉密钥后的 hash", () => {
+    expect(parseLocalHash("#local=abc123")).toEqual({ secret: "abc123", nextHash: "" });
+    expect(parseLocalHash("#foo=1&local=abc123")).toEqual({ secret: "abc123", nextHash: "#foo=1" });
+    expect(parseLocalHash("#build?local=abc123&invite=hvi_1")).toEqual({
+      secret: "abc123",
+      nextHash: "#build?invite=hvi_1",
+    });
+    expect(parseLocalHash("#build?session=xyz&local=abc123")).toEqual({
+      secret: "abc123",
+      nextHash: "#build?session=xyz",
+    });
+    expect(parseLocalHash("#build?session=xyz&local=abc123&invite=hvi_1")).toEqual({
+      secret: "abc123",
+      nextHash: "#build?session=xyz&invite=hvi_1",
+    });
+    expect(parseLocalHash("#build?local=abc123")).toEqual({ secret: "abc123", nextHash: "#build" });
+    expect(parseLocalHash("#build?local=")).toEqual({ nextHash: "#build?local=" });
+    expect(parseLocalHash("#local=")).toEqual({ nextHash: "#local=" });
+    expect(parseLocalHash("#build")).toEqual({ nextHash: "#build" });
+  });
+
+  it("识别本机回环主机名（用于决定是否提示 hive open）", () => {
+    expect(isLocalBrowserHost("localhost")).toBe(true);
+    expect(isLocalBrowserHost("127.0.0.1")).toBe(true);
+    expect(isLocalBrowserHost("::1")).toBe(true);
+    expect(isLocalBrowserHost("[::1]")).toBe(true);
+    expect(isLocalBrowserHost("hive.example.com")).toBe(false);
+    expect(isLocalBrowserHost("10.0.0.8")).toBe(false);
   });
 
   it("剩余时间按量级描述，不到 1 小时提醒", () => {

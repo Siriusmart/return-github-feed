@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { AgentCliTool } from "@superhive/protocol";
+import { ProfilesSection } from "./runtime-profiles";
+import { isGoogleAgent, type AgentCliTool } from "@superhive/protocol";
 import { t } from "./i18n";
 import type { AgentCliWithAgents, LocalAgentsState } from "./local-agents";
 import { AgentClisGroup, CliSummary } from "./agent-clis";
@@ -126,7 +127,7 @@ export function AgentRuntimesPanel({
           <h3>{t("Agent 运行时")}</h3>
           <p>
             {t(
-              "这台电脑上 Claude Code、Codex 等 CLI 自己的设置，对用它们的所有 Agent 和终端里的 CLI 都生效。只有在运行 Hive Server 的这台电脑上打开网页时才能看到。",
+              "管理这台电脑上的 CLI 和接入配置。Claude Code、agy 和 Gemini CLI 支持按成员选择配置。",
             )}
           </p>
         </div>
@@ -156,21 +157,36 @@ export function AgentRuntimesPanel({
               <CliSummary info={detail.info} />
             </div>
             <p className="runtime-detail-scope">
-              {isBuiltinRuntime(detail.info.tool)
-                ? t("只给 Hive 内置的 Bee 用，配置在 {0}，和终端里的 CLI 无关。", {
-                    0: "~/.superhive/bee",
-                  })
-                : t(
-                    "改的是这台电脑上 {0} 的全局配置，终端里的 {0} 和用它的所有 Agent 一起变；写入前原文件都会先备份。",
-                    { 0: detail.info.name },
-                  )}
+              {isGoogleAgent(detail.info.tool)
+                ? t("API 配置只供 Hive 成员选择。Google 登录由本机共享。")
+                : isBuiltinRuntime(detail.info.tool)
+                  ? t("只给 Hive 内置的 Bee 用，配置在 {0}，和终端里的 CLI 无关。", {
+                      0: "~/.superhive/bee",
+                    })
+                  : detail.info.tool === "claude"
+                    ? t(
+                        "Hive 默认配置只影响跟随默认的 Agent。「用于终端」会修改本机 Claude Code 配置。",
+                      )
+                    : t(
+                        "改的是这台电脑上 {0} 的全局配置，终端里的 {0} 和用它的所有 Agent 一起变；写入前原文件都会先备份。",
+                        { 0: detail.info.name },
+                      )}
             </p>
           </header>
-          <RuntimeConfigPanel
-            api={local}
-            provider={detail.info.tool}
-            {...(detail.section ? { initialSection: detail.section } : {})}
-          />
+          {isGoogleAgent(detail.info.tool) ? (
+            <ProfilesSection
+              key={detail.info.tool}
+              api={local}
+              provider={detail.info.tool}
+              label={detail.info.name}
+            />
+          ) : (
+            <RuntimeConfigPanel
+              api={local}
+              provider={detail.info.tool}
+              {...(detail.section ? { initialSection: detail.section } : {})}
+            />
+          )}
         </div>
       )}
     </section>

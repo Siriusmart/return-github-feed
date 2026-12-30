@@ -24,6 +24,8 @@ export const storedNearbyCollapsedKey = "superhive.nearby-collapsed";
 export const storedRoomGroupsCollapsedKey = "superhive.room-groups-collapsed";
 /** 侧栏「别人的服务器」里折叠起来的服务器，JSON 数组（存的是 origin） */
 export const storedRemoteGroupsCollapsedKey = "superhive.remote-groups-collapsed";
+/** 侧栏里置顶的远程房间子会话，JSON 数组（存的是 `${origin}#${sessionId}`） */
+export const storedRemoteSessionPinsKey = "superhive.remote-session-pins";
 export const storedReduceMotionKey = "superhive.reduce-motion";
 export const storedAttentionDeliveryKey = "superhive.attention-delivery";
 export const storedAttentionSoundKey = "superhive.attention-sound";

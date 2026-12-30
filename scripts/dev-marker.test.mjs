@@ -19,6 +19,14 @@ function tempHome(t) {
   return home;
 }
 
+test("dev-web keeps the web launcher and dev starts the desktop separately", () => {
+  const { scripts } = JSON.parse(
+    fs.readFileSync(path.join(import.meta.dirname, "../package.json"), "utf8"),
+  );
+  assert.equal(scripts["dev-web"], "node scripts/dev.mjs");
+  assert.equal(scripts.dev, "node scripts/dev-desktop.mjs");
+});
+
 test("marker dir follows the legacy ~/.ai-hive only when it is the one that exists", (t) => {
   const home = tempHome(t);
   assert.equal(devMarkerDir(home), path.join(home, ".superhive", "dev-supervisors"));
@@ -45,6 +53,7 @@ test("marker records the launcher, follows supervisor state and refreshes its he
   const marker = new DevPortMarker({
     port: 8787,
     repoRoot: "/repo",
+    dataDir: "/tmp/hive-data",
     pid: 4242,
     supervisorPid: process.pid,
     file,
@@ -56,8 +65,20 @@ test("marker records the launcher, follows supervisor state and refreshes its he
   t.after(() => marker.remove());
   let record = readDevMarker(file);
   assert.deepEqual(
-    { pid: record.pid, supervisorPid: record.supervisorPid, port: record.port, repo: record.repo },
-    { pid: 4242, supervisorPid: process.pid, port: 8787, repo: "/repo" },
+    {
+      pid: record.pid,
+      supervisorPid: record.supervisorPid,
+      port: record.port,
+      repo: record.repo,
+      dataDir: record.dataDir,
+    },
+    {
+      pid: 4242,
+      supervisorPid: process.pid,
+      port: 8787,
+      repo: "/repo",
+      dataDir: "/tmp/hive-data",
+    },
   );
   assert.equal(record.state, "building");
   assert.equal(record.generation, 7);

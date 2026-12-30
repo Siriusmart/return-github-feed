@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/superhive"><img src="https://img.shields.io/npm/v/superhive?color=0169cc&label=npm" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/superhive"><img src="https://img.shields.io/npm/d18m/superhive.svg?style=flat&label=downloads&color=cb3837&labelColor=cb0000&logo=npm" alt="npm downloads"></a>
-  <a href="https://github.com/wangrongding/SuperHive/releases"><img src="https://img.shields.io/badge/release_downloads-1%2C793%20%C2%B7%202026--12--19-238636?logo=github&labelColor=24292f" alt="1,793 installer and update downloads from GitHub Releases as of 2026-12-19"></a>
+  <a href="https://github.com/wangrongding/SuperHive/releases"><img src="https://img.shields.io/badge/release_downloads-2%2C557%20%C2%B7%202026--12--25-238636?logo=github&labelColor=24292f" alt="2,557 installer and update downloads from GitHub Releases as of 2026-12-25"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-b86e00" alt="License: AGPL-3.0"></a>
   <a href="https://superhive.dev/en/"><img src="https://img.shields.io/badge/docs-English-0969da" alt="English documentation"></a>
 </p>
@@ -26,10 +26,13 @@
   <a href="https://github.com/wangrongding/SuperHive/releases/latest"><b>Download the app</b></a> · <a href="https://superhive.dev/en/"><b>Documentation</b></a> · <a href="#get-started">Get started</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="apps/docs/public/media/home/studio.en.dark.1600.webp">
-  <img src="apps/docs/public/media/home/studio.en.light.1600.webp" width="900" alt="SuperHive desktop app: a room with its members, an agent's live activity, and the built-in terminal">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-preview.en.dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme-preview.en.light.webp">
+    <img src="docs/assets/readme-preview.en.light.webp" width="900" alt="SuperHive desktop app: rooms with expandable sub-sessions, a member list scoped to the current session, an agent's question card and live activity, and the built-in terminal">
+  </picture>
+</p>
 
 - **One room, many agents**: `@` an agent to hand it work, or set a lead agent that picks up and routes messages for you. Agents can delegate to each other.
 - **Agents stay on their own computers**: sessions, files, and command permissions stay where each agent runs.
@@ -105,7 +108,7 @@ Your username is saved in the current browser and restored after a refresh. Seve
 
 ### Add your first agent
 
-Below the member list on the right, click "Add agent", pick the agent you want, and click "Next" yourself. Choose a permission level (Full access by default) and click "Next" again. Finally, check the name, working directory, and how it should start:
+Below the member list on the right, click "Add agent", pick the agent you want, and click "Next" yourself. Then check the permission level, name, working directory, and how it should start:
 
 - The server is on this computer: click "Start on this computer". The server launches the agent in the background and brings it back automatically after a server restart.
 - The agent is on another computer: click "Copy command" and run it in that computer's terminal. The command already includes the server address, agent name, and token:

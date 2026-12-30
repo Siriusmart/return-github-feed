@@ -63,12 +63,24 @@ html {
 }
 
 /*
- * 滚动条：和网页一致，只在常驻滚动条的平台（Windows、Linux、macOS 设成「始终显示」）换成细滚动条：
- * 10px 宽、滑块四周留 2px 透明边、圆角半透明、悬停加深，轨道透明，不要上下箭头。
- * 由 Head.astro 里的探测脚本写 <html data-scrollbars="classic|overlay">；macOS 默认的悬浮滚动条保持系统原样，
- * 写了 ::-webkit-scrollbar 它就会变成常显。
- * scrollbar-width / scrollbar-color 只给 Firefox：新版 Chrome 两套都设时以标准属性为准，会丢掉这些样式。
+ * 滚动条：全站只在这里写，其它样式表不再单独写 scrollbar-width / scrollbar-color / ::-webkit-scrollbar
+ * （隐藏滚动条的 scrollbar-width: none 除外），对齐客户端 apps/web/src/styles/base.css：
+ * 1. 悬浮滚动条（data-scrollbars="overlay"，macOS 默认）：放在 @layer scrollbars 里用标准属性调细、换主题色、
+ *    轨道透明，仍保持系统悬浮不占宽、不常显；放在 @layer 里确保组件里的 scrollbar-width: none 优先。
+ * 2. 常驻滚动条（data-scrollbars="classic"，Windows、Linux、macOS「始终显示」）：::-webkit-scrollbar 自绘细条，
+ *    10px 宽、滑块四周留 2px 透明边、圆角半透明、悬停加深，轨道透明，不要上下箭头。
+ *    classic 下不能写标准属性：新版 Chrome 两套都设时以标准属性为准，会丢掉圆角与悬停加深。
+ *    scrollbar-width / scrollbar-color 兜底只给不认 ::-webkit-scrollbar 的 Firefox。
+ * data-scrollbars 由 Head.astro 里的探测脚本在首屏绘制前写入 <html data-scrollbars="classic|overlay">。
  */
+@layer scrollbars {
+  :root[data-scrollbars="overlay"],
+  :root[data-scrollbars="overlay"] * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--docs-scrollbar-thumb) transparent;
+  }
+}
+
 :root[data-scrollbars="classic"]::-webkit-scrollbar,
 :root[data-scrollbars="classic"] ::-webkit-scrollbar {
   width: 10px;
@@ -204,6 +216,18 @@ html {
 
 .sl-markdown-content table {
   font-size: 0.92rem;
+}
+
+/* Starlight 默认给提示和展开项加左边线。提示由标题图标和底色区分。 */
+.sl-markdown-content .starlight-aside {
+  border: 0;
+  border-radius: 0.75rem;
+}
+
+.sl-markdown-content :is(details, blockquote):not(:where(.not-content *)) {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
 }
 
 .pagination-links {

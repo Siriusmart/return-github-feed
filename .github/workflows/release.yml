@@ -72,19 +72,16 @@ jobs:
         working-directory: packages/superhive
         run: npm publish "$CHECKED_PACKAGE" --access public
 
-      # 接入向导调用 superhive@latest。等公开注册表能读到本版，再向客户端公布更新。
+      # 接入向导调用 superhive@latest。注册表缓存可能超过 90 秒，只重试查询，绝不重发包。
       - name: 确认 npm latest 已指向本版
         if: github.event_name == 'push'
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for attempt in {1..18}; do
-            if latest=$(npm view superhive dist-tags.latest --registry=https://registry.npmjs.org --prefer-online --fetch-retries=0 --fetch-timeout=5000) && [[ "$latest" == "$version" ]]; then
-              echo "npm latest = $latest"
-              exit 0
-            fi
-            sleep 5
+          for attempt in {1..60}; do
+            if node packages/superhive/scripts/verify-npm-release.mjs "$version" "$CHECKED_PACKAGE"; then exit 0; fi
+            if [[ "$attempt" -lt 60 ]]; then sleep 5; fi
           done
-          echo "::error::npm latest 尚未确认是 $version，暂不创建 GitHub Release。请先核对已发布的 npm 包，勿重复发布。"
+          echo "::error::尚未确认 npm latest 是已检查的 $version 包，暂不创建 GitHub Release。请先核对已发布的 npm 包，勿重复发布。"
           exit 1
 
       - name: 创建 GitHub Release

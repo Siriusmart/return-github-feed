@@ -7,9 +7,10 @@
   "scripts": {
     "prepare": "node scripts/git-hooks.mjs install",
     "pretest": "pnpm --filter @superhive/protocol build",
-    "dev": "node scripts/dev.mjs",
+    "dev": "node scripts/dev-desktop.mjs",
+    "dev-web": "node scripts/dev.mjs",
     "build": "pnpm -r --workspace-concurrency=1 build",
-    "typecheck": "pnpm --filter @superhive/protocol build && tsc -p packages/protocol/tsconfig.json --noEmit && tsc -p apps/server/tsconfig.json --noEmit && tsc -p packages/superhive/tsconfig.json --noEmit && tsc -b apps/web/tsconfig.json && tsc -p apps/desktop/tsconfig.json --noEmit",
+    "typecheck": "pnpm --filter @superhive/protocol build && tsc -p packages/protocol/tsconfig.json --noEmit && tsc -p apps/server/tsconfig.json --noEmit && tsc -p packages/superhive/tsconfig.json --noEmit && tsc -b apps/web/tsconfig.json && tsc -p apps/desktop/tsconfig.json --noEmit && pnpm --filter @superhive/mobile typecheck",
     "test": "pnpm typecheck && pnpm test:dev && pnpm -r --workspace-concurrency=1 --if-present test",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",

@@ -33,39 +33,61 @@ const PAIRS: Array<[text: string, plain: string]> = [
   ["reasonText", "reason"],
 ];
 
-/** 深度遍历服务端返回的数据（REST 响应、WebSocket 事件），把带结构化文案的字段换成当前语言 */
+/** 深度遍历服务端返回的数据（REST 响应、WebSocket 事件），把带结构化文案的字段换成当前语言；无变化时复用原引用以减少大快照 GC */
 export function localizeServerPayload<T>(value: T): T {
-  if (Array.isArray(value)) return value.map((item) => localizeServerPayload(item)) as T;
+  if (Array.isArray(value)) {
+    let copy: unknown[] | undefined;
+    for (let index = 0; index < value.length; index += 1) {
+      const item: unknown = value[index];
+      const next = typeof item === "object" && item !== null ? localizeServerPayload(item) : item;
+      if (next !== item) {
+        copy ??= value.slice();
+        copy[index] = next;
+      }
+    }
+    return (copy ?? value) as T;
+  }
   if (typeof value !== "object" || value === null) return value;
   const source = value as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
+  let result: Record<string, unknown> | undefined;
+  const write = (key: string, nextValue: unknown) => {
+    if (nextValue === (result ?? source)[key]) return;
+    result ??= { ...source };
+    result[key] = nextValue;
+  };
   for (const [key, item] of Object.entries(source)) {
-    result[key] = typeof item === "object" && item !== null ? localizeServerPayload(item) : item;
+    if (typeof item === "object" && item !== null) {
+      write(key, localizeServerPayload(item));
+    }
   }
   for (const [textKey, plainKey] of PAIRS) {
     if (typeof source[plainKey] === "string" && isServerText(source[textKey])) {
-      result[plainKey] = serverString(source[textKey], source[plainKey]);
+      write(plainKey, serverString(source[textKey], source[plainKey]));
     }
   }
   // 消息（content）、HTTP 错误体（error）、WebSocket error 事件（message）共用 text 字段
   if (isServerText(source.text)) {
     for (const plainKey of ["content", "error", "message"]) {
       if (typeof source[plainKey] === "string") {
-        result[plainKey] = serverString(source.text, source[plainKey]);
+        write(plainKey, serverString(source.text, source[plainKey]));
       }
     }
   }
   // 权限申请的两个选项是服务端定的，按选项键（A 允许 / B 拒绝）换成当前语言；执行中提问（ask）的选项是 Agent 给的，照原样
-  if (isPermissionApproval(source.approval) && isQuestionWithOptions(result.question)) {
-    result.question = {
-      ...result.question,
-      options: result.question.options.map((option) => {
-        const key = APPROVAL_OPTIONS[option.key];
-        return key ? { ...option, label: serverString({ key }, option.label) } : option;
-      }),
-    };
+  const currentQuestion = (result ?? source).question;
+  if (isPermissionApproval(source.approval) && isQuestionWithOptions(currentQuestion)) {
+    let changed = false;
+    const options = currentQuestion.options.map((option) => {
+      const key = APPROVAL_OPTIONS[option.key];
+      if (!key) return option;
+      const label = serverString({ key }, option.label);
+      if (label === option.label) return option;
+      changed = true;
+      return { ...option, label };
+    });
+    if (changed) write("question", { ...currentQuestion, options });
   }
-  return result as T;
+  return (result ?? value) as T;
 }
 
 const APPROVAL_OPTIONS: Record<string, string> = { A: "approval.allow", B: "approval.deny" };

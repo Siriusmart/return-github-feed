@@ -1,0 +1,314 @@
+/* 布景热点跟随原始 1000 × 720 画面，不跟下面的触屏名单一起拉长。 */
+.office-objects {
+  position: absolute;
+  inset: 0 0 auto;
+  aspect-ratio: 1000 / 720;
+  pointer-events: none;
+}
+.office-object {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  pointer-events: auto;
+  cursor: pointer;
+  transform: translate(-50%, -50%) skewY(-17deg);
+  color: #fff9d9;
+  background: transparent;
+  border-radius: 7%;
+  min-width: 22px;
+  min-height: 20px;
+}
+.office-pinboard {
+  left: 27.8%;
+  top: 30.4%;
+  width: 9.2%;
+  height: 10.8%;
+}
+.office-notes {
+  left: 39.9%;
+  top: 21.5%;
+  width: 4%;
+  height: 7.3%;
+}
+.office-tv {
+  left: 39.2%;
+  top: 74.2%;
+  width: 7%;
+  height: 7%;
+  transform: translate(-50%, -50%) skewY(24deg);
+}
+.office-tv span {
+  font-size: clamp(10px, 1.4cqw, 18px);
+  color: #baffe9;
+  text-shadow: 0 0 3px #085c80;
+  font-weight: 650;
+}
+.office-tv svg {
+  width: clamp(13px, 2.8cqw, 40px);
+  height: auto;
+  filter: drop-shadow(0 0 3px #098da1);
+}
+.office-object:not(.office-tv) svg {
+  background: #985312;
+  border-radius: 50%;
+  position: absolute;
+  bottom: 4%;
+  right: 4%;
+  padding: 2px;
+  width: clamp(12px, 1.6cqw, 21px);
+  height: auto;
+  box-shadow: 0 1px 3px #4a230860;
+}
+.office-object:is(:hover, :focus-visible) {
+  background: #ffe5a561;
+}
+.office-discussion,
+.office-cue,
+.office-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  position: absolute;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: clamp(10px, 1.2cqw, 13px);
+  line-height: 1.18;
+  font-weight: var(--weight-semibold);
+  border-radius: 99px;
+  z-index: 1000;
+  color: white;
+  padding: 3px 7px;
+  box-shadow: 0 1px 4px #49342140;
+}
+.office-discussion {
+  transform: translate(-50%, -50%);
+  color: #ffefc9;
+  background: #653914ed;
+}
+.office-cue {
+  top: 8%;
+  right: 2%;
+  z-index: calc(var(--order) + 1);
+  background: #225ca6;
+}
+.office-station[data-update="output"] .office-cue {
+  background: #006a56;
+}
+.office-station[data-update="done"] .office-cue {
+  background: #885010;
+}
+.office-counter {
+  position: relative;
+  display: flex;
+}
+.office-count {
+  top: -3px;
+  right: -4px;
+  padding: 1px 4px;
+  background: #a74d0c;
+  font-size: 10px;
+  min-width: 14px;
+}
+.agent-room[data-directory="true"] .office-cue {
+  left: calc(var(--x) + var(--size) * 0.66);
+  top: var(--y);
+  right: auto;
+}
+:is(
+    .office-station[data-mode="meeting"],
+    .agent-room[data-hall="true"],
+    .agent-room[data-directory="true"]
+  )
+  .office-cue {
+  padding: 2px;
+  z-index: 999;
+}
+.office-station[data-mode="meeting"] .office-cue span,
+.agent-room[data-directory="true"] .office-cue span {
+  display: none;
+}
+.agent-room[data-directory="true"] .office-station[data-update] .office-state {
+  color: var(--studio-gold);
+  font-weight: var(--weight-semibold);
+}
+.agent-room[data-hall="true"] .office-cue span {
+  display: none;
+}
+@container loft (max-width:740px) {
+  .office-cue span {
+    display: none;
+  }
+  .office-cue {
+    padding: 2px;
+  }
+  .office-discussion {
+    font-size: 10px;
+    padding: 2px 4px;
+  }
+}
+.office-replay {
+  align-self: center;
+  max-width: calc(100% - 20px);
+  margin: 3px 0;
+}
+/* 筛选无匹配时仍可能有待查看的结果，空状态不能盖住它。 */
+.agent-room .office-replay ~ .office-empty {
+  position: static;
+  flex: none;
+  margin-block: 2px;
+}
+.office-replay bdi,
+.office-result bdi {
+  font-weight: var(--weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.office-overview h3 {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  margin: 0 0 6px;
+  color: var(--text-secondary);
+}
+.office-result {
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: inherit;
+  display: grid;
+  padding: 9px 10px;
+  text-align: left;
+  gap: 5px;
+  cursor: pointer;
+}
+.office-result + h3 {
+  margin-top: 16px;
+}
+.office-result > span:first-child {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.office-result small {
+  color: var(--text-secondary);
+  flex: none;
+}
+.office-result > span + span {
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.office-match {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: var(--text-sm);
+  color: var(--studio-copy);
+}
+.office-match .provider-logo {
+  width: 16px;
+  height: 16px;
+}
+.office-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.office-look {
+  position: relative;
+  padding: 3px 2px 7px;
+  border: 1px solid var(--studio-rim);
+  border-radius: var(--radius-lg);
+  background: var(--studio-panel);
+  color: var(--studio-copy);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+.office-look .studio-portrait {
+  display: block;
+  position: relative;
+  width: min(100%, clamp(52px, 12dvh, 100px));
+  margin: 0 auto;
+  aspect-ratio: 1;
+  border-radius: 0;
+  background-repeat: no-repeat;
+}
+.office-look > svg {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 2px;
+  color: #412304;
+  background: #ffca64;
+  border-radius: 50%;
+}
+.office-result:is(:hover, :focus-visible),
+.office-look:is(:hover, :focus-visible) {
+  background: var(--bg-hover);
+}
+.office-look[aria-pressed="true"] {
+  border-color: #ce8b24;
+  color: var(--studio-gold);
+  background: #f5bc4a26;
+  box-shadow: inset 0 0 0 1px #ce8b24;
+}
+.office-quiet {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  margin: 12px 0 0;
+}
+
+/* 小圆桌先移除人数，再只留对话标记，避免挡住邻座。 */
+.office-table-note {
+  position: absolute;
+  transform: translateX(-50%);
+  container: roundtable / inline-size;
+  pointer-events: none;
+  z-index: 998;
+}
+.office-discussion {
+  left: 50%;
+}
+.office-discussion > :not(:first-child) {
+  display: none;
+}
+@container roundtable (max-width:146px) {
+  .office-discussion > span:first-child {
+    display: none;
+  }
+  .office-discussion > span:nth-child(2) {
+    display: inline;
+  }
+}
+@container roundtable (max-width:86px) {
+  .office-discussion {
+    padding: 2px;
+  }
+  .office-discussion > span:nth-child(2) {
+    display: none;
+  }
+  .office-discussion > svg {
+    display: block;
+  }
+}
+:is(.office-overview, .office-appearance) .app-dialog-footer {
+  justify-content: flex-end;
+}
+:is(.office-overview, .office-appearance) .dialog-actions {
+  width: 100%;
+}
+.office-appearance h2 {
+  overflow-wrap: anywhere;
+  max-height: 20dvh;
+  overflow: auto;
+}

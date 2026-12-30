@@ -1,5 +1,6 @@
 import {
   pluginResourcesSchema,
+  pluginRoomRefSchema,
   pluginRoomsSchema,
   pluginOperations,
   type PluginRecordsChanged,
@@ -25,13 +26,15 @@ export const PLUGIN_ACCEPT = PLUGIN_V2_MEDIA_TYPE + ", application/json";
 export const PLUGIN_MANIFEST_FILE = "superhive-plugin.json";
 
 /** 插件 id：反向域名或短横线小写，和目录名一致 */
-const pluginIdSchema = z
+export const pluginIdSchema = z
   .string()
   .min(3)
   .max(64)
   .regex(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/, "插件 id 只能用小写字母、数字、点和短横线");
 
-const semverSchema = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "版本号要写成 x.y.z");
+export const semverSchema = z
+  .string()
+  .regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "版本号要写成 x.y.z");
 
 /** 可申请的权限。不在表里的一律拒绝，不做「先放行再说」 */
 export const pluginPermissions = [
@@ -174,6 +177,17 @@ export const pluginMcpGrantSchema = z.object({
 });
 export type PluginMcpGrant = z.infer<typeof pluginMcpGrantSchema>;
 
+/** 房主提交卡片上的清单摘要、审批版本和上次授权时间。仅 v2 按房间授权。 */
+export const pluginApprovalSchema = z
+  .object({
+    revision: z.string().min(1),
+    approvalVersion: z.string().min(1),
+    previous: z.string().nullable(),
+    rooms: pluginRoomsSchema.optional(),
+  })
+  .strict();
+export type PluginApproval = z.infer<typeof pluginApprovalSchema>;
+
 /** 房主批准过的状态：只放行批准时清单里申请的那些，清单后来多申请的不会自动生效 */
 export const pluginGrantSchema = z.object({
   revision: z.string().optional(),
@@ -214,8 +228,46 @@ export const localPluginMcpSchema = mcpServerSchema.extend({
 });
 export type LocalPluginMcp = z.infer<typeof localPluginMcpSchema>;
 
+/** 从市场、GitHub 或本地导入时记录在插件目录 `.source.json` 的来源元数据 */
+export const pluginInstallSourceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("registry"),
+    registryUrl: z.string().min(1).max(500),
+    repository: z.string().min(1).max(160),
+    branch: z.string().min(1).max(80),
+    pluginId: pluginIdSchema,
+    path: z.string().min(1).max(240),
+    version: semverSchema,
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    installedAt: z.string().datetime(),
+  }),
+  z.object({
+    kind: z.literal("github"),
+    repository: z.string().min(1).max(160),
+    ref: z.string().min(1).max(120),
+    commit: z.string().regex(/^[a-f0-9]{40}$/),
+    subdir: z.string().max(240),
+    pluginId: pluginIdSchema,
+    version: semverSchema,
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    installedAt: z.string().datetime(),
+  }),
+  z.object({
+    kind: z.literal("local"),
+    origin: z.enum(["folder", "zip"]),
+    label: z.string().min(1).max(160),
+    pluginId: pluginIdSchema,
+    version: semverSchema,
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    installedAt: z.string().datetime(),
+  }),
+]);
+export type PluginInstallSource = z.infer<typeof pluginInstallSourceSchema>;
+
 export const localPluginSchema = z.object({
   revision: z.string().optional(),
+  /** 只用于提交审批。撤销或重装后，即使清单未变也需要重新读取。 */
+  approvalVersion: z.string().min(1).optional(),
   apiVersion: z.number().optional(),
   ...englishMetadata,
   resources: pluginResourcesSchema.optional(),
@@ -225,6 +277,10 @@ export const localPluginSchema = z.object({
   description: z.string().optional(),
   author: z.string().optional(),
   dir: z.string(),
+  /** 内置随包提供的插件（如 testing），不可卸载 */
+  builtin: z.boolean().optional(),
+  /** 从市场安装时的来源信息 */
+  source: pluginInstallSourceSchema.optional(),
   requested: z.array(z.enum(pluginPermissions)),
   /** 访客能不能看到 */
   guests: z.boolean().optional(),
@@ -232,6 +288,8 @@ export const localPluginSchema = z.object({
   commands: z.array(commandSchema).optional(),
   mcpServers: z.array(localPluginMcpSchema),
   grant: pluginGrantSchema.optional(),
+  /** 仅供房主逐房重审，不包含旧权限，也不授予任何访问权。 */
+  pendingRooms: z.array(pluginRoomRefSchema).optional(),
   /** enabled：已批准且清单没多申请；needs-approval：没批准或升级后多申请了；invalid：清单不合法或版本不兼容 */
   state: z.enum(["enabled", "needs-approval", "invalid"]),
   problem: z.string().optional(),
@@ -311,6 +369,40 @@ function parseVersion(version: string): [number, number, number] | undefined {
 
 function compare(a: [number, number, number], b: [number, number, number]): number {
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+/** 比较两个语义化版本号（支持预发布标签）；无法解析时返回 undefined */
+export function compareSemver(a: string, b: string): number | undefined {
+  const parse = (value: string) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(value.trim());
+    if (!match) return undefined;
+    return {
+      core: [Number(match[1]), Number(match[2]), Number(match[3])] as [number, number, number],
+      pre: match[4] ? match[4].split(".") : undefined,
+    };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  if (!left || !right) return undefined;
+  const diff = compare(left.core, right.core);
+  if (diff !== 0) return diff > 0 ? 1 : -1;
+  if (!left.pre && !right.pre) return 0;
+  if (!left.pre) return 1;
+  if (!right.pre) return -1;
+  const max = Math.max(left.pre.length, right.pre.length);
+  for (let i = 0; i < max; i += 1) {
+    const l = left.pre[i];
+    const r = right.pre[i];
+    if (l === undefined) return -1;
+    if (r === undefined) return 1;
+    if (l === r) continue;
+    const lNum = /^\d+$/.test(l);
+    const rNum = /^\d+$/.test(r);
+    if (lNum && rNum) return Number(l) > Number(r) ? 1 : -1;
+    if (lNum !== rNum) return lNum ? -1 : 1;
+    return l > r ? 1 : -1;
+  }
+  return 0;
 }
 
 /**

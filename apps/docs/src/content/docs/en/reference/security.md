@@ -83,7 +83,7 @@ Store backups as secrets. You can't guarantee a consistent backup of a running S
 
 Local request verification checks the connection source, Host, Origin, and registered port together. Accessing `localhost` or the local IP directly on the Server's computer can pass; a proxy "also running on the same computer" does not make a remote visitor the local owner.
 
-Requests carrying proxy source markers such as `Forwarded` or `X-Forwarded-For` are never treated as local. Don't strip source information, forge Host / Origin, or inject local credentials into all remote requests just to make the "Start on this computer" button appear.
+Requests carrying proxy source markers such as `Forwarded` or `X-Forwarded-For` are never treated as local. Don't strip source information, forge Host / Origin, or inject local credentials into all remote requests just to make the "Start locally" button appear.
 
 For remote administration, sign in as an owner device (owner password, Join Token, QR code, Feishu card). The raw shared Join Token can't call local endpoints directly; it's exchanged for a device token first.
 

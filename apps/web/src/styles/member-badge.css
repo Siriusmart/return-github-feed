@@ -29,11 +29,12 @@
 }
 
 /*
- * 名字一行：名字、「主」、计时、标签、操作按钮横排。放不下时谁让位由 MemberNameRow 量完决定：
+ * 名字一行：名字、「主」、计时、标签、状态横排。放不下时谁让位由 MemberNameRow 量完决定：
  * 名字最优先，其次是标签，计时最后——先藏计时，再把标签收成小圆标，最后名字才省略。
  * position: relative 让藏起来的计时（绝对定位，只留给读屏）以这一行为包含块、被这一行裁掉，不把成员列表撑出横向滚动
  */
 .member-copy strong.member-name-row {
+  container: member-line / inline-size;
   position: relative;
   display: flex;
   align-items: center;
@@ -49,14 +50,95 @@
   white-space: nowrap;
 }
 
-/* 正在执行的 Agent 名字旁的计时：灰字、等宽数字，每秒跳的时候不晃 */
+/* 行尾只排一项。计时紧跟执行状态，等宽数字避免每秒跳动。 */
+.member-brief,
 .member-elapsed {
   flex: none;
+  margin-left: auto;
   color: var(--text-tertiary);
   font-size: var(--text-xs);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.member-elapsed {
+  order: 1;
+}
+
+.member-brief {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.member-brief.warning {
+  color: var(--warning);
+  font-weight: var(--weight-medium);
+}
+
+/* 待答和放行的英文都以 Waiting for 开头。窄栏写短语，保留原文给读屏和任务提示。 */
+@container member-line (max-width: 340px) {
+  .member-brief.warning:not(.member-limit):lang(en),
+  .member-badges:not(:empty) + .member-brief.warning {
+    --short-size: var(--text-xs);
+    font-size: 0;
+  }
+}
+
+@container member-line (max-width: 185px) {
+  .member-brief.warning {
+    --short-size: var(--text-xs);
+    font-size: 0;
+  }
+}
+
+.member-brief.warning::before {
+  content: attr(data-short);
+  content: attr(data-short) / "";
+  font-size: var(--short-size, 0px);
+}
+
+/* 展开后的状态按实际占宽切换，原文保留给读屏和悬停提示。 */
+.member-work > [data-compact] {
+  font-size: 0;
+}
+
+.member-work > [data-compact]::before {
+  content: attr(data-short);
+  content: attr(data-short) / "";
+  font-size: var(--text-xs);
+  /* 按行顶对齐，避免和零字号原文的基线差撑高任务行。 */
+  vertical-align: top;
+}
+
+/* 有提醒就让出计时的位置。异常标签、名字和计时都排好后，才用余宽放模型或「执行中」。 */
+.member-name-row:has(.member-brief.warning) .member-elapsed,
+.member-badges:not(:empty) + .member-brief.optional {
+  display: none;
+}
+
+.member-brief.optional {
+  container: member-brief / inline-size;
+  min-width: 0;
+  max-width: none;
+  flex: 1 1 0;
+  margin-left: -6px;
+  text-align: right;
+}
+
+.member-brief.optional > span {
+  display: block;
+  padding-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 剩下的地方只够写一两个字时，保留名称和耗时。 */
+@container member-brief (max-width: 55px) {
+  .member-brief.optional > span {
+    display: none;
+  }
 }
 
 .member-lead-mark {
@@ -109,6 +191,33 @@
   content: "i" / "";
 }
 
+/* 四个圆标单排宽 76px，连同英文 Lead、忙碌点、Approval 和间距约占 187px。
+ * 至少为名字再留 40px，空间不够时把圆标排在头像高度内。 */
+@container member-line (max-width: 230px) {
+  .member-name-row[data-badges="dot"] .member-badges:has(.member-badge:nth-child(2)) {
+    display: grid;
+    grid-auto-flow: column;
+    grid-template-rows: repeat(2, 12px);
+    gap: 1px;
+    height: 25px;
+  }
+
+  .member-name-row[data-badges="dot"] .member-badges:has(.member-badge:nth-child(2)) .member-badge {
+    width: 12px;
+    line-height: 12px;
+  }
+}
+
+/* 并排显示两个操作时，若异常标记和提醒同时出现，先给名字腾位置。
+ * 「主」和忙碌点保留给读屏，展开详情后仍能看到。 */
+@container member-line (max-width: 160px) {
+  .member-name-row:has(.member-brief:not(.optional)) .member-lead-mark,
+  .member-name-row:has(.member-badges:not(:empty) + .member-brief:not(.optional)) .status-dot {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+}
+
 /* 计时让位：看不见、不占地方，读屏照样能念到已经跑了多久 */
 .member-name-row[data-elapsed="hidden"] .member-elapsed {
   position: absolute;
@@ -116,9 +225,4 @@
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
-}
-
-.member-name-row .guest-actions {
-  flex: none;
-  margin-left: 0;
 }

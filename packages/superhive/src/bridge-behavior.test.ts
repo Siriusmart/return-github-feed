@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentBridge, pickReplyParent } from "./bridge.js";
 import type {
+  AgentTypingEvent,
   ChatMessage,
   Invocation,
   InvocationReport,
@@ -121,16 +122,24 @@ class FakeRoom {
     this.newSessionApplied += 1;
   }
   typing: boolean[] = [];
-  setTyping(active: boolean) {
+  turns: NonNullable<AgentTypingEvent["turn"]>[] = [];
+  setTyping(active: boolean, turn: AgentTypingEvent["turn"] = []) {
     this.typing.push(active);
+    this.turns.push(turn);
   }
   async fetchInstructions() {
     return "server rules";
   }
-  async fetchMessages(afterSeq: number) {
+  sessionSources = new Map<string, ChatMessage>();
+  async fetchMessages(afterSeq: number, sessionId = "all") {
     this.offline();
     const messages = this.messages.filter((message) => message.seq > afterSeq);
-    return { messages, latestSeq: this.messages.at(-1)?.seq ?? afterSeq };
+    const sessionSource = this.sessionSources.get(sessionId);
+    return {
+      messages,
+      latestSeq: this.messages.at(-1)?.seq ?? afterSeq,
+      ...(sessionSource ? { sessionSource } : {}),
+    };
   }
   async fetchMessageAt(messageSeq: number, id: string) {
     return this.messages.find((message) => message.seq === messageSeq && message.id === id);
@@ -294,6 +303,7 @@ describe("AgentBridge", () => {
   let taskWorkspace: ConstructorParameters<typeof AgentBridge>[0]["taskWorkspace"];
   /** startBridge 用的运行时，默认 codex */
   let bridgeProvider: string | undefined;
+  let googleProfile: string | undefined;
   let bridgeLead: string | undefined;
   let extraTuning: ConstructorParameters<typeof AgentBridge>[0]["tuning"];
 
@@ -311,6 +321,7 @@ describe("AgentBridge", () => {
         ...identity,
         persona: "p",
         provider: bridgeProvider ?? "codex",
+        ...(googleProfile ? { googleProfile } : {}),
         ...(bridgeLead ? { roomLeadAgent: bridgeLead } : {}),
         token: "t",
         ...(settingsFile ? { settingsFile } : {}),
@@ -392,6 +403,7 @@ describe("AgentBridge", () => {
     gitProject = undefined;
     taskWorkspace = undefined;
     bridgeProvider = undefined;
+    googleProfile = undefined;
     bridgeLead = undefined;
     extraTuning = undefined;
   });
@@ -576,6 +588,172 @@ describe("AgentBridge", () => {
       await waitUntil(() => room.statuses(mention.id).includes("completed"));
     },
   );
+
+  it.each(["agy", "grok"] as const)(
+    "%s 回合结束后为主人自动补查并上报额度，访客不查、并发刷新复用同一次查询",
+    async (provider) => {
+      const quota = [
+        {
+          kind: "primary" as const,
+          minutes: 300,
+          remaining: 64,
+          at: new Date().toISOString(),
+          ...(provider === "agy" ? { pool: "gemini" as const } : {}),
+        },
+      ];
+      let resolveRefresh!: (value: typeof quota) => void;
+      const refreshQuota = vi.fn(
+        () =>
+          new Promise<typeof quota>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+      Object.assign(responder, { refreshQuota });
+      bridge = new AgentBridge(
+        { ...identity, persona: "p", provider, token: "t", tuning: { batchWindowMs: 20 } },
+        store,
+        responder,
+        () => undefined,
+        (_options, handlers) => {
+          room.handlers = handlers;
+          return room as unknown as RoomClient;
+        },
+      );
+      await bridge.start();
+      await room.handlers.onSnapshot({ self, latestSeq: 0, messages: [], participants: [self] });
+      const mention = chat();
+      room.messages.push(mention);
+      room.handlers.onMention(mention, mention.seq, false);
+      await waitUntil(() => responder.calls.length === 1);
+      responder.finish("完成");
+      await waitUntil(() => room.statuses(mention.id).includes("completed"));
+      await waitUntil(() => refreshQuota.mock.calls.length === 1);
+      // 手动刷新落到同一次进行中的查询上，不重复拉起第二次外部调用
+      const manual = room.handlers.onQuotaRefresh?.();
+      expect(refreshQuota).toHaveBeenCalledTimes(1);
+      resolveRefresh(quota);
+      await expect(manual).resolves.toEqual(quota);
+      await waitUntil(() => room.reportQuota.mock.calls.length === 1);
+      expect(room.reportQuota).toHaveBeenCalledWith(quota);
+    },
+  );
+
+  it("agy 回合后补查在访客令牌、本轮已上报或刷新抛错时安全跳过", async () => {
+    const refreshQuota = vi.fn().mockRejectedValue(new Error("boom"));
+    Object.assign(responder, { refreshQuota });
+    // 访客令牌不触发回合后补查
+    bridge = new AgentBridge(
+      {
+        ...identity,
+        persona: "p",
+        provider: "agy",
+        token: "hvs_guest",
+        tuning: { batchWindowMs: 20 },
+      },
+      store,
+      responder,
+      () => undefined,
+      (_options, handlers) => {
+        room.handlers = handlers;
+        return room as unknown as RoomClient;
+      },
+    );
+    await bridge.start();
+    await room.handlers.onSnapshot({ self, latestSeq: 0, messages: [], participants: [self] });
+    const guestMention = chat();
+    room.messages.push(guestMention);
+    room.handlers.onMention(guestMention, guestMention.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    responder.finish("完成");
+    await waitUntil(() => room.statuses(guestMention.id).includes("completed"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(refreshQuota).not.toHaveBeenCalled();
+    await bridge.stop();
+
+    // 房主令牌：refreshQuota 抛错也不影响正常结单
+    const ownerStore = new StateStore(path.join(directory, "owner"), identity);
+    const ownerRoom = new FakeRoom();
+    const ownerResponder = new ControlledResponder();
+    const failingRefresh = vi.fn().mockRejectedValue(new Error("timeout"));
+    Object.assign(ownerResponder, { refreshQuota: failingRefresh });
+    bridge = new AgentBridge(
+      { ...identity, persona: "p", provider: "agy", token: "t", tuning: { batchWindowMs: 20 } },
+      ownerStore,
+      ownerResponder,
+      () => undefined,
+      (_options, handlers) => {
+        ownerRoom.handlers = handlers;
+        return ownerRoom as unknown as RoomClient;
+      },
+    );
+    await bridge.start();
+    await ownerRoom.handlers.onSnapshot({ self, latestSeq: 0, messages: [], participants: [self] });
+    const first = chat();
+    ownerRoom.messages.push(first);
+    ownerRoom.handlers.onMention(first, first.seq, false);
+    await waitUntil(() => ownerResponder.calls.length === 1);
+    ownerResponder.finish("完成");
+    await waitUntil(() => ownerRoom.statuses(first.id).includes("completed"));
+    await waitUntil(() => failingRefresh.mock.calls.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ownerRoom.reportQuota).not.toHaveBeenCalled();
+
+    // 若本轮已通过 onQuota 上报，则回合后不再重复刷新
+    const second = chat();
+    ownerRoom.messages.push(second);
+    ownerRoom.handlers.onMention(second, second.seq, false);
+    await waitUntil(() => ownerResponder.calls.length === 2);
+    ownerResponder.calls[1]!.onQuota?.([
+      { kind: "primary", minutes: 300, remaining: 50, at: new Date().toISOString() },
+    ]);
+    ownerResponder.finish("完成");
+    await waitUntil(() => ownerRoom.statuses(second.id).includes("completed"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(failingRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["agy", "gemini"])("%s 只为 agy 启用取表统计，统计不进房间或任务", async (provider) => {
+    bridgeProvider = provider;
+    await startBridge(baseState());
+    expect(roomOptions?.features?.includes("mcp-tool-stats")).toBe(provider === "agy");
+    bridgeLogs.length = 0;
+    room.handlers.onMcpToolStats?.(27, 32000);
+    expect(bridgeLogs).toEqual(
+      provider === "agy" ? ["[hive] agy stage=tools/list hiveTools=27 hiveToolBytes=32000"] : [],
+    );
+    expect([room.sent, room.reports, room.traces, room.hiveTools]).toEqual([[], [], [], []]);
+  });
+
+  it("agy 自定义选项和权限标题仍交给运行时和审批人，但不复制到日志", async () => {
+    bridgeProvider = "agy";
+    remote = new RemoteAgentControl({ provider: "agy", log: (line) => bridgeLogs.push(line) });
+    await startBridge(baseState());
+    bridgeLogs.length = 0;
+    const settings = { model: "private-model", effort: "private-effort" };
+    room.handlers.onSettings!(settings);
+    const mention = chat();
+    room.messages.push(mention);
+    room.handlers.onMention(mention, mention.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    const input = responder.calls[0]!;
+    expect(input).toMatchObject(settings);
+    input.onEffortIgnored!(settings.effort, ["private-choice"]);
+    const request = { tool: "edit", summary: "private-argument" };
+    const decision = input.requestApproval!(request);
+    await waitUntil(() => room.approvalRequests.length === 1);
+    expect(room.approvalRequests[0]).toMatchObject(request);
+    room.handlers.onApprovalDecision?.(
+      room.approvalRequests[0]!.requestId,
+      false,
+      "private-reason",
+    );
+    await expect(decision).resolves.toBe(false);
+    room.approvalsSupported = false;
+    await expect(input.requestApproval!(request)).resolves.toBe(false);
+    responder.finish();
+    await waitUntil(() => room.statuses(mention.id).includes("completed"));
+    expect(bridgeLogs.join("\n")).not.toContain("private-");
+  });
 
   it("运行时报 Hive 工具连不上时转告房间（去掉本机用户目录），连上后也转告", async () => {
     bridge = new AgentBridge(
@@ -827,6 +1005,128 @@ describe("AgentBridge", () => {
     expect(state?.parkedSessions?.map((item) => item.threadId)).toEqual(["room-thread"]);
   });
 
+  it("keeps the retry busy but binds tools only to the current dispatch and accepted steers", async () => {
+    extraTuning = { upstreamRetryDelaysMs: [60_000] };
+    await startBridge(baseState());
+    const a = chat({ sessionId: "A", hopCount: 3 });
+    room.messages.push(a);
+    room.handlers.onMention(a, a.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    expect(room.turns.at(-1)).toEqual([{ messageId: a.id, attempt: 1 }]);
+    responder.fail(new AgentUpstreamError("429", "thread-a", "rate_limited"));
+    await waitUntil(
+      () =>
+        room.reports.some((r) => r.failure === "rate_limited") && room.turns.at(-1)?.length === 0,
+    );
+    expect(room.typing.at(-1)).toBe(true);
+
+    const b = chat({ sessionId: "B" });
+    room.messages.push(b);
+    room.handlers.onMention(
+      b,
+      b.seq,
+      true,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      2,
+    );
+    await waitUntil(() => responder.calls.length === 2);
+    expect(room.turns.at(-1)).toEqual([{ messageId: b.id, attempt: 2 }]);
+    const c = chat({ sessionId: "B" });
+    room.messages.push(c);
+    room.handlers.onMention(c, c.seq, false, true);
+    await waitUntil(() => room.turns.at(-1)?.length === 2);
+    expect(room.turns.at(-1)).toEqual([
+      { messageId: b.id, attempt: 2 },
+      { messageId: c.id, attempt: 1 },
+    ]);
+    responder.finish();
+    await waitUntil(
+      () => room.statuses(b.id).includes("completed") && room.turns.at(-1)?.length === 0,
+    );
+    expect(room.typing.at(-1)).toBe(true);
+  });
+
+  it("brings only the chosen source message into a fresh child thread once", async () => {
+    await startBridge({ ...baseState(), threadId: "main-thread" });
+    const source = chat({ content: "shared requirement", mentions: [] });
+    room.sessionSources.set("child", source);
+    room.messages.push(source, chat({ content: "unselected history", mentions: [] }));
+    for (let i = 0; i < 2; i++) {
+      const mention = chat({ content: "@agent-a review", sessionId: "child" });
+      room.messages.push(mention);
+      room.handlers.onMention(mention, mention.seq, false);
+      await waitUntil(() => responder.calls.length === i + 1);
+      const call = responder.calls[i]!;
+      expect(call.threadId).toBe(i === 0 ? undefined : "child-thread");
+      expect(call.prompt.includes("shared requirement")).toBe(i === 0);
+      expect(call.prompt).not.toContain("unselected history");
+      responder.finish("ok", "child-thread");
+      await waitUntil(() => room.statuses(mention.id).includes("completed"));
+    }
+  });
+
+  it.each(["0", "1"])(
+    "isolates three room sessions across steering, restart and a topic reset (task lanes %s)",
+    async (mode) => {
+      vi.stubEnv("HIVE_TASK_LANES", mode);
+      try {
+        await startBridge({ ...baseState(), threadId: "room-thread" });
+        const mention = (id: string, steer = false) => {
+          const message = chat({
+            content: "@agent-a scope-" + id,
+            ...(id === "main" ? {} : { sessionId: id }),
+          });
+          room.messages.push(message);
+          room.handlers.onMention(message, message.seq, false, steer);
+          return message;
+        };
+        let index = 0;
+        const finish = async (
+          message: ChatMessage,
+          expected: string | undefined,
+          thread: string,
+        ) => {
+          await waitUntil(() => responder.calls.length === index + 1);
+          const call = responder.calls[index++]!;
+          expect(call.threadId).toBe(expected);
+          expect(call.prompt).toContain("scope-" + (message.sessionId ?? "main"));
+          for (const id of ["A", "B", "C", "main"])
+            if (id !== (message.sessionId ?? "main"))
+              expect(call.prompt).not.toContain("scope-" + id);
+          responder.finish("done", thread);
+          await waitUntil(() => room.statuses(message.id).includes("completed"));
+        };
+        const a = mention("A");
+        await waitUntil(() => responder.calls.length === 1);
+        const b = mention("B", true);
+        const c = mention("C");
+        await finish(a, undefined, "thread-A");
+        await finish(b, undefined, "thread-B");
+        await finish(c, undefined, "thread-C");
+        await finish(mention("A"), "thread-A", "thread-A");
+        await bridge.stop();
+        await startBridge();
+        await finish(mention("main"), "room-thread", "room-thread");
+        room.messages.push(
+          chat({ sessionId: "B", content: "new topic", kind: "topic", mentions: [] }),
+        );
+        await finish(mention("C"), "thread-C", "thread-C");
+        await finish(mention("B"), undefined, "new-thread-B");
+        await finish(mention("A"), "thread-A", "thread-A");
+        await finish(mention("main"), "room-thread", "room-thread");
+        await finish(mention("B"), "new-thread-B", "new-thread-B");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("runs a delegated subtask in its own session lane and keeps the room session", async () => {
     await startBridge({ ...baseState(), threadId: "room-thread" });
     const mention = (content: string, laneKey?: string) => {
@@ -1036,6 +1336,79 @@ describe("AgentBridge", () => {
     expect((await store.load())?.parkedSessions).toBeUndefined();
   });
 
+  it.each(["company", "official", undefined])(
+    "switches Claude sessions only on source change from %s",
+    async (from) => {
+      bridgeProvider = "claude";
+      vi.stubEnv("HIVE_CLAUDE_PROFILE", "official");
+      try {
+        const message = chat();
+        room.messages.push(message);
+        await startBridge({
+          ...baseState(),
+          ...(from ? { claudeProfile: from } : {}),
+          threadId: "old-thread",
+          lastProcessedSeq: message.seq,
+          processedMessageIds: [message.id],
+          parkedSessions: [
+            {
+              workspace: path.join(directory, "parked"),
+              threadId: "parked",
+              seenSeq: 1,
+              parkedAt: new Date().toISOString(),
+            },
+          ],
+        });
+        const state = await store.load();
+        expect(state).toMatchObject({
+          claudeProfile: "official",
+          lastProcessedSeq: message.seq,
+          processedMessageIds: [message.id],
+        });
+        expect(state?.threadId).toBe(from === "official" ? "old-thread" : undefined);
+        expect(state?.parkedSessions?.[0]?.threadId).toBe(
+          from === "official" ? "parked" : undefined,
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    ["agy:official", "agy:official", true],
+    ["agy:official", "agy:official:compact", false],
+    ["agy:official", undefined, false],
+    [undefined, "gemini:official", false],
+    ["gemini:api.v1", "gemini:api.v2", false],
+  ] as const)("isolates Google sessions from %s to %s", async (from, to, reuse) => {
+    googleProfile = to;
+    bridgeProvider = to?.startsWith("gemini:") ? "gemini" : "agy";
+    const message = chat();
+    room.messages.push(message);
+    await startBridge({
+      ...baseState(),
+      ...(from ? { googleProfile: from } : {}),
+      threadId: "old",
+      lastProcessedSeq: message.seq,
+      processedMessageIds: [message.id],
+      parkedSessions: [
+        {
+          workspace: directory,
+          threadId: "parked",
+          seenSeq: 1,
+          parkedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    const saved = await store.load();
+    expect(roomOptions?.requireCompactTools).toBe(to?.endsWith(":compact") === true);
+    expect(saved?.googleProfile).toBe(to);
+    expect(saved?.threadId).toBe(reuse ? "old" : undefined);
+    expect(saved?.parkedSessions?.[0]?.threadId).toBe(reuse ? "parked" : undefined);
+    expect(saved?.processedMessageIds).toEqual([message.id]);
+  });
+
   it("房主换新会话（空闲时）：马上丢掉当前和收起来的会话，下一轮带完整上下文从新会话开始，只说明一次", async () => {
     const NEW_SESSION = "00000000-0000-4000-8000-000000000011";
     const done = chat({ content: "@agent-a 上一件" });
@@ -1123,6 +1496,335 @@ describe("AgentBridge", () => {
     const second = await completePromptTurn("fresh-thread");
     expect(second.threadId).toBeUndefined();
     expect(second.prompt).toContain("房主给你换了一个新会话");
+  });
+
+  describe("自动重试期间换新会话", () => {
+    const requestId = "00000000-0000-4000-8000-000000000050";
+    const network = () => new AgentUpstreamError("ECONNRESET", "original");
+
+    function mention(content: string) {
+      const message = chat({ content: `@agent-a ${content}` });
+      room.messages.push(message);
+      room.handlers.onMention(message, message.seq, false);
+      return message;
+    }
+
+    async function begin(delay = 60_000) {
+      extraTuning = {
+        batchWindowMs: 5,
+        networkRetryDelaysMs: [delay],
+        transientRetryDelaysMs: [delay],
+      };
+      await startBridge({ ...baseState(), threadId: "original" });
+      const message = mention("原任务");
+      await waitUntil(() => responder.calls.length === 1);
+      return message;
+    }
+
+    async function fail(error: Error) {
+      responder.fail(error);
+      await waitUntil(() => room.reports.some((report) => report.progress?.includes("自动")));
+    }
+
+    async function renew() {
+      room.handlers.onNewSession?.(requestId);
+      await waitUntil(() => room.newSessionAcks.length === 1);
+      expect(room.newSessionAcks).toEqual([{ requestId, queued: true }]);
+      expect(room.newSessionApplied).toBe(0);
+    }
+
+    it.each([
+      ["断网", network(), false],
+      ["执行中先请求换新，再断网", network(), true],
+      ["暂时失败", new AgentTransientError("busy"), false],
+      ["普通异常", new Error("unexpected error"), false],
+    ] as const)("%s，保存重试结果后只换一次", async (_, error, before) => {
+      const message = await begin(150);
+      const events: string[] = [];
+      const save = store.save.bind(store);
+      store.save = async (state) => {
+        const done = state.processedMessageIds.includes(message.id);
+        await save(state);
+        if (done && !events.includes("saved")) events.push("saved");
+      };
+      const applied = room.reportNewSessionApplied.bind(room);
+      room.reportNewSessionApplied = () => {
+        events.push("applied");
+        applied();
+      };
+      if (before) await renew();
+      await fail(error);
+      if (!before) await renew();
+      await waitUntil(() => responder.calls.length === 2);
+      expect(responder.calls[1]!.threadId).toBe("original");
+      expect(responder.calls[1]!.prompt).not.toContain("房主给你换了一个新会话");
+      expect(events).toEqual([]);
+      responder.finish("重试完成", "original");
+      await waitUntil(() => room.newSessionApplied > 0);
+      const next = await completePromptTurn("fresh");
+      expect(next.threadId).toBeUndefined();
+      expect(next.prompt).toContain("房主给你换了一个新会话");
+      expect(events).toEqual(["saved", "applied"]);
+    });
+
+    it("重试已排到另一轮后面，上一轮结束不能提前换新", async () => {
+      const message = await begin(150);
+      await fail(network());
+      mention("另一件事");
+      await waitUntil(() => responder.calls.length === 2);
+      await waitUntil(() =>
+        room.reports.some((r) => r.messageId === message.id && r.progress?.includes("排在手上")),
+      );
+      await renew();
+      responder.finish("另一件完成", "original");
+      await waitUntil(() => responder.calls.length === 3);
+      expect(responder.calls[2]!.threadId).toBe("original");
+      expect(room.newSessionApplied).toBe(0);
+      responder.fail(new AgentNonRetryableError("不能重试"));
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("failed");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+    });
+
+    it("最后一次等待被停止，等停止记录写入再换新", async () => {
+      const message = await begin();
+      await fail(network());
+      await renew();
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => (release = resolve));
+      const save = store.save.bind(store);
+      let saving = false;
+      store.save = async (state) => {
+        if (state.processedMessageIds.includes(message.id)) {
+          saving = true;
+          await blocked;
+        }
+        await save(state);
+      };
+      room.handlers.onCancel?.(message.id);
+      try {
+        await waitUntil(() => saving);
+        expect(room.newSessionApplied).toBe(0);
+        expect((await store.load())?.threadId).toBe("original");
+      } finally {
+        release();
+      }
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(responder.calls).toHaveLength(1);
+    });
+
+    it.each(["退避", "终态"])("%s写入失败一次只补写，不重复执行和回复", async (phase) => {
+      const message = await begin(30);
+      await renew();
+      const save = store.save.bind(store);
+      let failed = false;
+      store.save = async (state) => {
+        const finished = state.processedMessageIds.includes(message.id);
+        if (!failed && !state.inflight && finished === (phase === "终态")) {
+          failed = true;
+          throw new Error("disk full");
+        }
+        await save(state);
+      };
+      responder.fail(network());
+      await waitUntil(() => responder.calls.length === 2);
+      expect(room.newSessionApplied).toBe(0);
+      responder.finish("重试完成", "original");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(failed).toBe(true);
+      expect(room.sent).toHaveLength(1);
+      expect(responder.calls).toHaveLength(2);
+      expect(room.statuses(message.id).at(-1)).toBe("completed");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+    });
+
+    it("持续写入失败不会提前换新，恢复后随下一次成功写入生效", async () => {
+      const message = await begin(30);
+      await fail(network());
+      await renew();
+      await waitUntil(() => responder.calls.length === 2);
+      const save = store.save.bind(store);
+      store.save = async (state) => {
+        if (state.processedMessageIds.includes(message.id)) throw new Error("disk full");
+        await save(state);
+      };
+      responder.finish("重试完成", "original");
+      await waitUntil(() => room.statuses(message.id).includes("uncertain"));
+      expect(room.newSessionApplied).toBe(0);
+      expect((await store.load())?.newSessionRequested).toBeTruthy();
+      store.save = save;
+      await room.handlers.onSnapshot({
+        self,
+        latestSeq: message.seq,
+        messages: [],
+        participants: [self],
+      });
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(room.sent).toHaveLength(1);
+      expect(responder.calls).toHaveLength(2);
+    });
+
+    it("停止等待时写入失败只报一次结果未知，补写后换新", async () => {
+      const message = await begin();
+      await fail(network());
+      await renew();
+      vi.spyOn(store, "save").mockRejectedValueOnce(new Error("disk full"));
+      room.handlers.onCancel?.(message.id);
+      await waitUntil(() => room.statuses(message.id).includes("uncertain"));
+      expect(room.newSessionApplied).toBe(0);
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).filter((s) => !["received", "running"].includes(s))).toEqual(
+        ["uncertain"],
+      );
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(responder.calls).toHaveLength(1);
+    });
+
+    it("停止的旧快照返回时，不能把已手动重试的新一轮也当作已结束", async () => {
+      const message = await begin();
+      await fail(network());
+      await renew();
+      const save = store.save.bind(store);
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => (release = resolve));
+      let saved = false;
+      vi.spyOn(store, "save").mockImplementationOnce(async (state) => {
+        await save(state);
+        saved = true;
+        await blocked;
+      });
+      room.handlers.onCancel?.(message.id);
+      try {
+        await waitUntil(() => saved);
+        room.handlers.onMention(
+          message,
+          message.seq,
+          true,
+          false,
+          false,
+          false,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          2,
+        );
+      } finally {
+        release();
+      }
+      await waitUntil(() => responder.calls.length === 2);
+      expect(room.reports.find((r) => r.status === "cancelled")?.attempt).toBe(1);
+      expect(room.newSessionApplied).toBe(0);
+      expect(responder.calls[1]?.threadId).toBe("original");
+      responder.finish("手动重试完成", "original");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect((await store.load())?.processedAttempts?.[message.id]).toBe(2);
+    });
+
+    it.each(["停止", "手动重试"])("普通异常退避时重复派发不抢跑，仍可%s", async (action) => {
+      const message = await begin();
+      await fail(new Error("ordinary"));
+      await renew();
+      room.handlers.onMention(message, message.seq, false);
+      expect(room.statuses(message.id).filter((s) => s === "received")).toHaveLength(1);
+      if (action === "停止") {
+        room.handlers.onCancel?.(message.id);
+        await waitUntil(() => room.newSessionApplied === 1);
+        expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+        expect(responder.calls).toHaveLength(1);
+      } else {
+        room.handlers.onMention(message, message.seq, true);
+        expect(room.statuses(message.id).at(-1)).toBe("received");
+        await waitUntil(() => responder.calls.length === 2);
+        expect(responder.calls[1]?.threadId).toBe("original");
+        expect(room.newSessionApplied).toBe(0);
+        responder.finish("手动重试完成", "original");
+        await waitUntil(() => room.newSessionApplied === 1);
+        expect(room.statuses(message.id).at(-1)).toBe("completed");
+      }
+    });
+
+    it("重试消息已撤回时跳过模型，处理记录写入后仍能换新", async () => {
+      const message = await begin(150);
+      await fail(network());
+      await renew();
+      room.handlers.onMessageDeleted?.(message);
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(responder.calls).toHaveLength(1);
+    });
+
+    it("失效的旧会话可以自动重开，房主要求的换新等重跑结束再生效", async () => {
+      await begin();
+      await renew();
+      responder.fail(new AgentSessionInvalidError("session expired"));
+      await waitUntil(() => responder.calls.length === 2);
+      expect(responder.calls[1]?.threadId).toBeUndefined();
+      expect(room.newSessionApplied).toBe(0);
+      responder.finish("重跑完成", "recovered");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect((await completePromptTurn("next")).threadId).toBeUndefined();
+    });
+
+    it("重试并入另一轮后被单独停止，下一次退避只等待同批剩余任务", async () => {
+      const message = await begin(150);
+      await fail(network());
+      const host = mention("同批任务");
+      await waitUntil(() => responder.calls.length === 2);
+      await waitUntil(() =>
+        room.reports.some((r) => r.messageId === message.id && r.progress?.includes("排在手上")),
+      );
+      await renew();
+      room.handlers.onMention(message, message.seq, false, true);
+      await waitUntil(() =>
+        room.reports.some(
+          (r) => r.messageId === message.id && r.detailText?.key === "bridge.steered",
+        ),
+      );
+      room.handlers.onCancel?.(message.id);
+      expect(room.reports.at(-1)?.stopDeferred).toBe(true);
+      responder.fail(new AgentTransientError("busy"));
+      await waitUntil(() => room.statuses(message.id).includes("cancelled"));
+      expect((await store.load())?.processedMessageIds).toContain(message.id);
+      expect(room.newSessionApplied).toBe(0);
+      await waitUntil(() => responder.calls.length === 3);
+      expect(responder.calls[2]?.threadId).toBe("original");
+      responder.finish("剩余任务完成", "original");
+      await waitUntil(() => room.newSessionApplied === 1);
+      expect(room.statuses(message.id).at(-1)).toBe("cancelled");
+      expect(room.statuses(host.id).at(-1)).toBe("completed");
+    });
+
+    it.each([false, true])(
+      "普通异常不因换新改变部分停止的重试名单（换新 %s）",
+      async (renewing) => {
+        const message = await begin();
+        const other = chat({ content: "@agent-a 同批任务" });
+        room.messages.push(other);
+        room.handlers.onMention(other, other.seq, false, true);
+        await waitUntil(() =>
+          room.reports.some(
+            (r) => r.messageId === other.id && r.detailText?.key === "bridge.steered",
+          ),
+        );
+        if (renewing) await renew();
+        room.handlers.onCancel?.(message.id);
+        expect(room.reports.at(-1)?.stopDeferred).toBe(true);
+        await fail(new Error("ordinary"));
+        await waitUntil(() => responder.calls.length === 2);
+        expect(responder.calls[1]?.threadId).toBe("original");
+        expect(responder.calls[1]?.prompt).toContain("原任务");
+        expect(responder.calls[1]?.prompt).toContain("同批任务");
+        responder.finish("共同完成", "original");
+        await waitUntil(() => room.statuses(other.id).includes("completed"));
+        expect(room.statuses(message.id).at(-1)).toBe("completed");
+        expect(room.newSessionApplied).toBe(Number(renewing));
+      },
+    );
   });
 
   it("正忙时要求换新会话、落盘这一会儿任务刚好做完：按做完后的状态应答，不说成已安排", async () => {
@@ -2013,23 +2715,33 @@ describe("AgentBridge", () => {
     expect(room.sent[0]?.content).toBe("做好了\n\n（附件没有发出：附件声明里没有写文件路径）");
   });
 
-  it("resends the full rules once when they changed for a resumed codex thread", async () => {
-    await startBridge({ ...baseState(), threadId: "thread-old", instructionsDigest: "stale" });
-    const first = chat();
-    room.messages.push(first);
-    room.handlers.onMention(first, first.seq, false);
-    await waitUntil(() => responder.calls.length === 1);
-    expect(responder.calls[0]?.prompt).toContain("<updated_rules>");
-    expect(responder.calls[0]?.prompt).toContain("server rules");
-    responder.finish("好");
-    await waitUntil(() => room.sent.length === 1);
+  it.each(["stale", undefined])(
+    "refreshes developer rules once on a persisted Codex thread (digest=%s)",
+    async (digest) => {
+      await startBridge({
+        ...baseState(),
+        threadId: "thread-old",
+        ...(digest ? { instructionsDigest: digest } : {}),
+      });
+      const first = chat();
+      room.messages.push(first);
+      room.handlers.onMention(first, first.seq, false);
+      await waitUntil(() => responder.calls.length === 1);
+      expect(responder.calls[0]?.instructionsChanged).toBe(true);
+      expect(responder.calls[0]?.instructions).toContain("server rules");
+      expect(responder.calls[0]?.prompt).not.toContain("<updated_rules>");
+      responder.finish("好", "thread-old");
+      await waitUntil(() => room.sent.length === 1);
 
-    const second = chat({ seq: first.seq + 10 });
-    room.messages.push(second);
-    room.handlers.onMention(second, second.seq, false);
-    await waitUntil(() => responder.calls.length === 2);
-    expect(responder.calls[1]?.prompt).not.toContain("<updated_rules>");
-  });
+      const second = chat({ seq: first.seq + 10 });
+      room.messages.push(second);
+      room.handlers.onMention(second, second.seq, false);
+      await waitUntil(() => responder.calls.length === 2);
+      expect(responder.calls[1]?.threadId).toBe("thread-old");
+      expect(responder.calls[1]?.instructionsChanged).toBeUndefined();
+      expect(responder.calls[1]?.prompt).not.toContain("<updated_rules>");
+    },
+  );
 
   it("still posts the final answer after delegating with hive_invoke", async () => {
     await startBridge(baseState());
@@ -3978,6 +4690,18 @@ describe("AgentBridge", () => {
     });
   });
 
+  it("重新加回房间只处理恢复后的提及，不补做被移出期间的消息", async () => {
+    const excluded = chat({ content: "@agent-a 已移出" });
+    const next = chat({ content: "@agent-a 已恢复" });
+    room.messages.push(excluded, next);
+    await startBridge(baseState(), [], [], { ...self, roomSinceSeq: excluded.seq });
+    await waitUntil(() => responder.calls.length === 1);
+    expect(room.statuses(excluded.id)).toEqual([]);
+    responder.finish();
+    await waitUntil(() => room.statuses(next.id).includes("completed"));
+    expect(room.statuses(excluded.id)).toEqual([]);
+  });
+
   it("only replays queued mentions on reconnect and leaves blocked ones alone", async () => {
     const queued = chat();
     const blocked = chat({ content: "@agent-a 被拦下的" });
@@ -3999,6 +4723,73 @@ describe("AgentBridge", () => {
     await waitUntil(() => room.statuses(queued.id).includes("completed"));
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(responder.calls).toHaveLength(1);
+  });
+
+  it.each([true, false])(
+    "keeps the server lead flag on queued messages from a snapshot (first join=%s)",
+    async (first) => {
+      const follow = chat({ content: "查到了吗？", mentions: [] });
+      room.messages.push(follow);
+      // 本地还没收到主 Agent 设置，只有快照中的派发标记。
+      await startBridge(
+        first ? undefined : baseState(),
+        [
+          {
+            id: follow.id,
+            roomId: "general",
+            messageId: follow.id,
+            agentId: SELF,
+            agentName: "agent-a",
+            status: "queued",
+            attempts: 1,
+            lead: true,
+          },
+        ],
+        [follow],
+      );
+      await waitUntil(() => responder.calls.length === 1);
+      expect(responder.calls[0]!.prompt).toContain(
+        `#${follow.seq} 没有 @ 任何人，服务端已派给你以主 Agent 身份接话`,
+      );
+      responder.finish();
+      await waitUntil(() => room.statuses(follow.id).includes("completed"));
+      expect(room.sent).toHaveLength(1);
+    },
+  );
+
+  it("keeps an old lead's queued follow-up separate from the new reviewer on reconnect", async () => {
+    bridgeLead = "agent-a";
+    await startBridge(baseState());
+    const follow = chat({ content: "再查一下", mentions: [] });
+    room.messages.push(follow);
+    room.handlers.onSnapshotLead?.("new-lead");
+    await room.handlers.onSnapshot({
+      self,
+      latestSeq: follow.seq,
+      participants: [self],
+      messages: [follow],
+      invocations: [
+        {
+          id: follow.id,
+          roomId: "general",
+          messageId: follow.id,
+          agentId: SELF,
+          agentName: "agent-a",
+          status: "queued",
+          attempts: 1,
+          lead: true,
+        },
+      ],
+    });
+    await waitUntil(() => responder.calls.length === 1);
+    expect(responder.calls[0]!.prompt).toContain("交给主 Agent new-lead review");
+    expect(responder.calls[0]!.prompt).toContain("已派给你的消息仍由你接话");
+    responder.finish();
+    await waitUntil(() => room.statuses(follow.id).includes("completed"));
+    room.handlers.onSnapshotLead?.(undefined);
+    const direct = await completePromptTurn();
+    expect(direct.prompt).toContain("房间未设主 Agent");
+    expect(direct.prompt).not.toContain("已派给你的消息仍由你接话");
   });
 
   it("picks up queued mentions on first join without replaying older chat", async () => {
@@ -4400,7 +5191,13 @@ describe("AgentBridge", () => {
   it("hive join 接进来的：声明 settings 能力，网页上推的模型和强度从下一轮起用，清掉后回到启动参数", async () => {
     remote = new RemoteAgentControl({ provider: "codex", log: (line) => bridgeLogs.push(line) });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["settings", "models", "new-session"]);
+    expect(roomOptions?.features).toEqual([
+      "settings",
+      "models",
+      "new-session",
+      "room-sessions",
+      "active-turn",
+    ]);
     await completePromptTurn();
     expect(responder.calls[0]!.model).toBeUndefined();
     bridgeLogs.length = 0;
@@ -4433,10 +5230,10 @@ describe("AgentBridge", () => {
     });
   });
 
-  it("本机 Server 管着的（有设置文件）不声明 settings 能力，只声明认换新会话", async () => {
+  it("本机 Server 管着的（有设置文件）不声明 settings 能力，声明换新会话和房间子会话", async () => {
     await writeSettings({ model: "gpt-main" });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["new-session"]);
+    expect(roomOptions?.features).toEqual(["new-session", "room-sessions", "active-turn"]);
   });
 
   it("never switches models on its own; a retired model fails right away with a hint", async () => {
@@ -4624,23 +5421,22 @@ describe("AgentBridge", () => {
     expect((await turn("@agent-a 五")).cacheTtl).toBe("1h");
   });
 
-  it("names the room's lead agent as reviewer in the rules and resends them when the lead changes", async () => {
+  it("keeps the same Codex thread across a lead switch, a direct mention and a second unaddressed follow-up", async () => {
     bridgeLead = "reviewer";
     await startBridge(baseState());
-    const turn = async (content: string) => {
-      const message = chat({ content });
+    const turn = async (content: string, lead = false, reply = "完成") => {
+      const message = chat({ content, ...(lead ? { mentions: [] } : {}) });
       room.messages.push(message);
       const before = responder.calls.length;
-      room.handlers.onMention(message, message.seq, false);
+      room.handlers.onMention(message, message.seq, false, false, false, lead);
       await waitUntil(() => responder.calls.length === before + 1);
-      responder.finish();
+      responder.finish(reply);
       await waitUntil(() => room.statuses(message.id).includes("completed"));
       return responder.calls[before]!;
     };
     const first = await turn("@agent-a 一");
-    expect(first.instructions).toContain("本房间主 Agent 是 reviewer：");
-    expect(first.prompt).not.toContain("<updated_rules>");
-    // 同一个主 Agent 再推一次 rooms.changed（多房间模式定时对账）：规则不变，不重发
+    expect(first.instructions).not.toContain("reviewer");
+    expect(first.prompt).toContain("交给主 Agent reviewer review");
     const summary = {
       id: "general",
       name: "general",
@@ -4648,21 +5444,31 @@ describe("AgentBridge", () => {
       onlineCount: 1,
       latestSeq: 0,
     };
-    room.handlers.onRoomsChanged?.({ ...summary, leadAgent: "reviewer" });
-    const second = await turn("@agent-a 二");
-    expect(second.prompt).not.toContain("<updated_rules>");
-    // 主 Agent 换人：下一轮规则写新名字，续接的会话里补发一次完整新规则
+    room.handlers.onRoomsChanged?.({ ...summary, leadAgent: "Agent-A" });
+    const plain = await turn("进度怎样？", true);
+    const direct = await turn("@agent-a 再看看");
+    const follow = await turn("查到了吗？", true);
+    for (const input of [plain, direct, follow]) {
+      expect(input.threadId).toBe("thread-1");
+      expect(input.instructions).toBe(first.instructions);
+      expect(input.instructionsChanged).toBeUndefined();
+      expect(input.prompt).toContain("你是当前主 Agent");
+      expect(input.prompt).not.toContain("交给主 Agent reviewer review");
+    }
+    expect(plain.prompt).toContain("以主 Agent 身份接话");
+    expect(direct.prompt).not.toContain("以主 Agent 身份接话");
+    expect(follow.prompt).toContain("以主 Agent 身份接话");
+    expect(follow.refreshInstructions).toBe(false);
+    expect(room.sent).toHaveLength(4);
+    await turn("小张，明天见", true, "NO_REPLY");
+    expect(room.sent).toHaveLength(4);
     room.handlers.onRoomsChanged?.({ ...summary, leadAgent: "boss" });
-    const third = await turn("@agent-a 三");
-    expect(third.instructions).toContain("本房间主 Agent 是 boss：");
-    expect(third.prompt).toContain("<updated_rules>");
-    expect(third.prompt).toContain("本房间主 Agent 是 boss：");
-    // 别的房间的变化不算
     room.handlers.onRoomsChanged?.({ ...summary, id: "other", leadAgent: "agent-a" });
-    expect((await turn("@agent-a 四")).instructions).toContain("本房间主 Agent 是 boss：");
-    // 主 Agent 被取消
+    const demoted = await turn("@agent-a 三");
+    expect(demoted.prompt).toContain("交给主 Agent boss review");
+    expect(demoted.prompt).not.toContain("以主 Agent 身份接话");
     room.handlers.onRoomsChanged?.({ ...summary });
-    expect((await turn("@agent-a 五")).instructions).toContain("本房间没有设主 Agent：");
+    expect((await turn("@agent-a 四")).prompt).toContain("房间未设主 Agent");
   });
 
   it("uses the identity from the join snapshot on the very first reply even if the roster refresh fails", async () => {
@@ -4675,43 +5481,54 @@ describe("AgentBridge", () => {
     expect((await completePromptTurn()).instructions).toContain("你的角色描述是：负责桌面端发版");
   });
 
-  it("uses the identity set in Hive as its own role and resends the rules when it changes", async () => {
-    await startBridge(baseState());
-    const turn = async (content: string) => {
-      const message = chat({ content });
-      room.messages.push(message);
-      const before = responder.calls.length;
-      room.handlers.onMention(message, message.seq, false);
-      await waitUntil(() => responder.calls.length === before + 1);
-      responder.finish();
-      await waitUntil(() => room.statuses(message.id).includes("completed"));
-      return responder.calls[before]!;
-    };
-    const first = await turn("@agent-a 一");
-    expect(first.instructions).toContain("你的角色描述是：p");
-    // 房主在成员栏里给它写了身份：这一轮拉成员列表时就换上，续接的会话补发一次完整新规则
-    const edited = { by: "Alice", at: "2026-12-08T00:00:00.000Z" };
-    room.participants = [{ ...self, persona: "负责发版", personaEdited: edited }];
-    const second = await turn("@agent-a 二");
-    expect(second.instructions).toContain("你的角色描述是：负责发版");
-    expect(second.prompt).toContain("<updated_rules>");
-    // 没再变：不重发
-    const third = await turn("@agent-a 三");
-    expect(third.prompt).not.toContain("<updated_rules>");
-    // 清掉身份：回到启动时的 --persona
-    room.participants = [self];
-    expect((await turn("@agent-a 四")).instructions).toContain("你的角色描述是：p");
-  });
+  it.each(["claude", "codex"])(
+    "refreshes the %s role when the Hive identity changes",
+    async (provider) => {
+      bridgeProvider = provider;
+      await startBridge(baseState());
+      const turn = async (content: string) => {
+        const message = chat({ content });
+        room.messages.push(message);
+        const before = responder.calls.length;
+        room.handlers.onMention(message, message.seq, false);
+        await waitUntil(() => responder.calls.length === before + 1);
+        responder.finish();
+        await waitUntil(() => room.statuses(message.id).includes("completed"));
+        return responder.calls[before]!;
+      };
+      const first = await turn("@agent-a 一");
+      expect(first.instructions).toContain("你的角色描述是：p");
+      // 房主在成员栏里给它写了身份：这一轮拉成员列表时就换上，续接的会话补发一次完整新规则
+      const edited = { by: "Alice", at: "2026-12-08T00:00:00.000Z" };
+      room.participants = [{ ...self, persona: "负责发版", personaEdited: edited }];
+      const second = await turn("@agent-a 二");
+      expect(second.instructions).toContain("你的角色描述是：负责发版");
+      expect(second.instructionsChanged).toBe(true);
+      expect(second.prompt.includes("<updated_rules>")).toBe(provider === "claude");
+      // 没再变：不重发
+      const third = await turn("@agent-a 三");
+      expect(third.prompt).not.toContain("<updated_rules>");
+      // 清掉身份：回到启动时的 --persona
+      room.participants = [self];
+      expect((await turn("@agent-a 四")).instructions).toContain("你的角色描述是：p");
+    },
+  );
 
-  it("still resends the rules next turn when the lead changes while a turn is running", async () => {
+  it("uses the server dispatch for late messages even before rooms.changed and updates review on the next turn", async () => {
     bridgeLead = "reviewer";
     await startBridge(baseState());
     const first = chat({ content: "@agent-a 一" });
     room.messages.push(first);
     room.handlers.onMention(first, first.seq, false);
     await waitUntil(() => responder.calls.length === 1);
-    expect(responder.calls[0]!.instructions).toContain("本房间主 Agent 是 reviewer：");
-    // 这一轮还在跑时主 Agent 换人：这一轮发出去的仍是旧规则，不能记成新规则已发过
+    expect(responder.calls[0]!.prompt).toContain("交给主 Agent reviewer review");
+    const late = chat({ content: "还要多久", mentions: [] });
+    room.messages.push(late);
+    room.handlers.onMention(late, late.seq, false, true, false, true);
+    await waitUntil(() => room.statuses(late.id).includes("running"));
+    expect(responder.steered[0]).toContain(
+      `#${late.seq} 没有 @ 任何人，服务端已派给你以主 Agent 身份接话`,
+    );
     room.handlers.onRoomsChanged?.({
       id: "general",
       name: "general",
@@ -4726,8 +5543,10 @@ describe("AgentBridge", () => {
     room.messages.push(second);
     room.handlers.onMention(second, second.seq, false);
     await waitUntil(() => responder.calls.length === 2);
-    expect(responder.calls[1]!.instructions).toContain("本房间主 Agent 是 boss：");
-    expect(responder.calls[1]!.prompt).toContain("<updated_rules>");
+    expect(responder.calls[1]!.instructions).toBe(responder.calls[0]!.instructions);
+    expect(responder.calls[1]!.prompt).toContain("交给主 Agent boss review");
+    expect(responder.calls[1]!.prompt).not.toContain("以主 Agent 身份接话");
+    expect(responder.calls[1]!.prompt).not.toContain("<updated_rules>");
   });
 
   it("leaves the cache ttl to other runtimes even for the lead agent", async () => {

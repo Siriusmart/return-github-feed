@@ -464,4 +464,101 @@ describe("输入框上方的胶囊只占一行", () => {
     view.rerender(active(0));
     expect(screen.queryByRole("status")).toBeNull();
   });
+
+  it("按子会话过滤：其它会话在忙时不显示当前空闲子会话的灰色「正在思考」假胶囊，并发双会话各显示各自胶囊", () => {
+    const busyAgent = agent("Codex", "busy");
+    const mainTask: Invocation = {
+      ...task("Codex", "running"),
+      id: "inv-main",
+      messageId: "m-main",
+    };
+    const subTask: Invocation = {
+      ...task("Codex", "running"),
+      id: "inv-sub",
+      messageId: "m-sub",
+      sessionId: "s1",
+    };
+    const allInvocations = new Map([
+      [mainTask.id, mainTask],
+      [subTask.id, subTask],
+    ]);
+    const jump = {
+      jumpToMessage: vi.fn(),
+      jumpToProcess: vi.fn(() => true),
+      locateAttention: vi.fn(),
+      flashOrigin: vi.fn(),
+    };
+
+    // 1. Codex 只在主对话忙，查看空闲子会话 s1：不渲染胶囊条（无灰色假忙碌）
+    const onlyMain = new Map([[mainTask.id, mainTask]]);
+    const view = render(
+      <RunningChips
+        participants={[busyAgent]}
+        invocations={new Map()}
+        roomInvocations={onlyMain}
+        messages={[]}
+        roomId="general"
+        sessionId="s1"
+        username="rd"
+        isOwner
+        jump={jump}
+      />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+
+    // 2. Codex 只在子会话 s1 忙，查看空闲主对话：同样不渲染灰色假忙碌
+    const onlySub = new Map([[subTask.id, subTask]]);
+    view.rerender(
+      <RunningChips
+        participants={[busyAgent]}
+        invocations={new Map()}
+        roomInvocations={onlySub}
+        messages={[]}
+        roomId="general"
+        sessionId={undefined}
+        username="rd"
+        isOwner
+        jump={jump}
+      />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+
+    // 3. 旧版 Bridge 无任何 invocation 记录时，主对话保留「正在思考」回退，子会话不回退
+    view.rerender(
+      <RunningChips
+        participants={[busyAgent]}
+        invocations={new Map()}
+        roomInvocations={new Map()}
+        messages={[]}
+        roomId="general"
+        sessionId={undefined}
+        username="rd"
+        isOwner
+        jump={jump}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Codex" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Codex" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    // 4. 并发双会话：在 s1 里只显示 s1 的可点击胶囊并跳向 inv-sub
+    view.rerender(
+      <RunningChips
+        participants={[busyAgent]}
+        invocations={onlySub}
+        roomInvocations={allInvocations}
+        messages={[{ ...message("m-sub", 2), sessionId: "s1" }]}
+        roomId="general"
+        sessionId="s1"
+        username="rd"
+        isOwner
+        jump={jump}
+      />,
+    );
+    const chip = screen.getByRole("button", { name: "Codex" }) as HTMLButtonElement;
+    expect(chip.disabled).toBe(false);
+    fireEvent.click(chip);
+    expect(jump.jumpToProcess).toHaveBeenCalledWith("inv-sub", { invocationIds: ["inv-sub"] });
+  });
 });

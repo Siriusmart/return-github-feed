@@ -1,15 +1,22 @@
 // @vitest-environment jsdom
 
+import type { ChatMessage } from "@superhive/protocol";
+import { storedUsernameKey, draftStorageKey } from "./app-storage";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { desktopBridge, type DesktopPickedFile } from "./desktop-bridge";
 import { pickedToFiles } from "./desktop-files";
+import { resetHardwareKeyboardForTest } from "./touch-input";
 import { useComposer } from "./use-composer";
+
+const originalMatchMedia = window.matchMedia;
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   delete window.superhiveDesktop;
+  window.matchMedia = originalMatchMedia;
+  resetHardwareKeyboardForTest();
 });
 
 /** 记录发出的上传请求，不真的发 */
@@ -65,6 +72,77 @@ function fileInput() {
   const click = vi.spyOn(input, "click").mockImplementation(() => undefined);
   return { input, click };
 }
+
+it("恢复回答草稿时重新核对目标，提问失效、没加载或不再有权回答时禁止发送", () => {
+  const question: ChatMessage = {
+    id: "requested",
+    kind: "question",
+    roomId: "general",
+    seq: 1,
+    senderId: "helper",
+    senderName: "Helper",
+    senderType: "agent",
+    content: "请补充说明",
+    mentions: [],
+    hopCount: 0,
+    traceId: "run",
+    createdAt: "2026-12-15T00:00:00Z",
+    approval: { requestId: "request", tool: "test", ask: "text" },
+  };
+  const send = vi.fn();
+  const interceptCommand = vi.fn(() => true);
+  const socket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
+  const mount = (loaded: boolean, allowed: boolean) =>
+    renderHook(() =>
+      useComposer({
+        username: "rd",
+        currentRoomId: "general",
+        participants: [],
+        messages: loaded ? [question] : [],
+        invocations: new Map(),
+        actionableApprovals: new Set(allowed ? [question.id] : []),
+        autoSaveDraft: true,
+        sendShortcut: "enter",
+        richComposer: false,
+        currentLeadAgent: undefined,
+        base: "http://hive",
+        authToken: "t",
+        socketRef: { current: socket },
+        interceptCommand,
+      }),
+    );
+  localStorage.setItem(storedUsernameKey, "rd");
+  try {
+    const first = mount(true, true);
+    act(() => {
+      first.result.current.answerQuestion(question);
+      first.result.current.setDraft("/run 保留文字");
+    });
+    first.unmount();
+    for (const loaded of [true, false]) {
+      const { result, unmount } = mount(loaded, false);
+      expect(result.current.draft).toBe("/run 保留文字");
+      expect(result.current.answerNotice).toBeTruthy();
+      expect(result.current.canSend).toBe(false);
+      act(() => result.current.sendMessage());
+      expect(send).not.toHaveBeenCalled();
+      expect(interceptCommand).not.toHaveBeenCalled();
+      unmount();
+    }
+    const { result } = mount(true, true);
+    expect(result.current.answering?.id).toBe(question.id);
+    act(() => result.current.sendMessage());
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(send.mock.calls[0]![0] as string)).toMatchObject({
+      replyToMessageId: question.id,
+      content: "/run 保留文字",
+    });
+    expect(interceptCommand).not.toHaveBeenCalled();
+    expect(localStorage.getItem(draftStorageKey("rd", "general"))).toBeNull();
+  } finally {
+    localStorage.clear();
+  }
+});
 
 describe("附件按钮选文件", () => {
   it("浏览器里照旧点开 <input type=file>", () => {
@@ -267,5 +345,55 @@ describe("引用回复", () => {
     act(() => result.current.setDraft("算了，不引用了"));
     act(() => result.current.sendMessage());
     expect(JSON.parse(send.mock.calls[0]![0] as string).quotedMessageId).toBeUndefined();
+  });
+});
+
+describe("输入框挂载自动聚焦", () => {
+  function mockMedia(matching: string[]) {
+    window.matchMedia = ((query: string) => ({
+      matches: matching.includes(query),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      onchange: null,
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+  }
+
+  it("纯触屏（只用手指）跳过自动聚焦，带鼠标/触控板或仅 hover: none 的桌面设备照常聚焦", () => {
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => (cb(0), 0));
+    try {
+      // 1. 纯触屏：不自动聚焦（避免一进页面就弹软键盘）
+      mockMedia(["(hover: none)", "(hover: none) and (pointer: coarse)"]);
+      const touchFocus = vi.fn();
+      const touchView = renderComposer();
+      act(() =>
+        touchView.result.current.attachComposer({
+          focus: touchFocus,
+        } as unknown as Parameters<typeof touchView.result.current.attachComposer>[0]),
+      );
+      expect(touchFocus).not.toHaveBeenCalled();
+
+      // 2. Windows 触屏本 / 接键鼠平板（同时有 any-pointer: fine 或仅 hover: none）：照常自动聚焦
+      for (const queries of [
+        ["(hover: none)"],
+        ["(hover: none)", "(hover: none) and (pointer: coarse)", "(any-pointer: fine)"],
+        ["(hover: none)", "(hover: none) and (pointer: coarse)", "(any-hover: hover)"],
+      ]) {
+        mockMedia(queries);
+        const focus = vi.fn();
+        const view = renderComposer();
+        act(() =>
+          view.result.current.attachComposer({
+            focus,
+          } as unknown as Parameters<typeof view.result.current.attachComposer>[0]),
+        );
+        expect(focus, queries.join(", ")).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      raf.mockRestore();
+    }
   });
 });

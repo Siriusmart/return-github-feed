@@ -247,7 +247,24 @@
   font-size: var(--text-xs);
 }
 
+.connectors-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.github-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 16px 0;
+  overflow-wrap: anywhere;
+}
+
 .connectors-content {
+  flex: 1;
   display: grid;
   align-content: start;
   gap: 22px;
@@ -398,4 +415,45 @@
   .connectors-header p {
     display: none;
   }
+}
+
+.im-channel-mark.github-mark {
+  background: #24292f;
+}
+.github-room-picker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.github-room-picker .connectors-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  margin: 0;
+}
+.github-rooms {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
+  /* 列表限高时仍按房名撑开每一行，避免换行文字落入下一行的点击区。 */
+  grid-auto-rows: max-content;
+  gap: 8px;
+  max-height: min(240px, 32dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.github-rooms label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+.github-card .mail-rooms {
+  min-width: 0;
+}
+.github-card .room-dialog-error {
+  margin: 0;
+  overflow-wrap: anywhere;
 }

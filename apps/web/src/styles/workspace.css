@@ -1093,13 +1093,7 @@
   width: 100%;
   height: 240px;
   border-radius: var(--radius-md);
-  background: linear-gradient(
-    90deg,
-    var(--bg-subtle) 0%,
-    var(--bg-muted) 50%,
-    var(--bg-subtle) 100%
-  );
-  background-size: 200% 100%;
+  background: var(--bg-subtle);
   animation: workspace-shimmer 1.2s ease-in-out infinite;
 }
 
@@ -1108,12 +1102,13 @@
 }
 
 @keyframes workspace-shimmer {
-  from {
-    background-position: 100% 0;
+  0%,
+  100% {
+    opacity: 0.55;
   }
 
-  to {
-    background-position: -100% 0;
+  50% {
+    opacity: 1;
   }
 }
 

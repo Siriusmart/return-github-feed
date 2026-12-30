@@ -1,4 +1,4 @@
-import type { CommandResult, CommandRunner } from "./command-runner.js";
+import { defaultCommandRunner, type CommandResult, type CommandRunner } from "./command-runner.js";
 import { streamCommandRunner, type RunnerFailure } from "./stream-command-runner.js";
 import { stderrHeadline } from "./runtime-stderr.js";
 import { quotaReporter } from "./quota.js";
@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { claudeHiveMcpConfig, type HiveMcpConnection } from "./hive-mcp-config.js";
-import { claudeCredentialFingerprint } from "./claude-models.js";
+import { checkProfileSettings, claudeCredentialFingerprint } from "./claude-models.js";
 import type { ClaudeWarmRegistry, WarmTicket } from "./claude-warm-registry.js";
 import { enabledClaudeMcpServers, readAgentSettings, type AgentSettings } from "./mcp-servers.js";
 import {
@@ -195,6 +195,7 @@ export class ClaudeCodeResponder implements AgentResponder {
       access?: AgentAccessMode;
       model?: string;
       runner?: CommandRunner;
+      managedSettings?: string;
       /** 测试注入：Agent 运行的平台，默认 process.platform */
       platform?: NodeJS.Platform;
       /**
@@ -278,16 +279,33 @@ export class ClaudeCodeResponder implements AgentResponder {
       "hive_schedule_create",
       "hive_schedule_list",
       "hive_schedule_cancel",
+      "hive_actions_run_get",
+      "hive_actions_watch_create",
+      "hive_actions_watch_list",
+      "hive_actions_watch_cancel",
       "hive_room_create",
+      "hive_session_create",
       "hive_room_post",
       "hive_incident_report",
       "hive_rule_propose",
     ]
       .map((tool) => `mcp__hive__${tool}`)
       .join(",");
+    const profile = process.env.HIVE_CLAUDE_PROFILE;
+    if (profile) {
+      try {
+        checkProfileSettings(this.options.cwd, this.options.managedSettings);
+      } catch {
+        throw new AgentNonRetryableError(
+          "Claude Code 项目或托管设置与独立配置冲突，请核对接入方式。",
+        );
+      }
+    }
     const mcpConfig = this.mcpConfigJson();
     const args = [
       "--print",
+      // 仍由 Claude Code 应用组织策略。用户、项目、本地文件的 env 和 helper 不能在运行中换掉来源。
+      ...(profile ? ["--setting-sources", ""] : []),
       "--output-format",
       "stream-json",
       "--verbose",
@@ -346,6 +364,42 @@ export class ClaudeCodeResponder implements AgentResponder {
       previous.sessionId === input.threadId &&
       !input.signal?.aborted;
     if (previous && !reuse) this.retire(previous);
+    if (profile && !reuse) {
+      // 官方必须是 Claude 账号。只看 CLI 的认证方式，失败时不传出状态里的账户资料。
+      const expected =
+        profile === "official"
+          ? "claude.ai"
+          : process.env.ANTHROPIC_AUTH_TOKEN
+            ? "oauth_token"
+            : "api_key";
+      try {
+        const result = await (this.options.runner ?? defaultCommandRunner)(
+          this.options.command,
+          ["--setting-sources", "", "auth", "status", "--json"],
+          {
+            cwd: this.options.cwd,
+            signal: AbortSignal.any([
+              AbortSignal.timeout(15000),
+              ...(input.signal ? [input.signal] : []),
+            ]),
+          },
+        );
+        const auth = JSON.parse(result.stdout) as {
+          loggedIn?: boolean;
+          authMethod?: string;
+          apiProvider?: string;
+        };
+        if (!auth.loggedIn || auth.authMethod !== expected || auth.apiProvider !== "firstParty")
+          throw new Error();
+      } catch {
+        if (input.signal?.aborted) throw new AgentCancelledError();
+        throw new AgentNonRetryableError(
+          profile === "official"
+            ? "请在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅后重试。"
+            : "无法确认 Claude Code 的接入方式，请检查所选配置与托管策略。",
+        );
+      }
+    }
     if (previous && reuse) unpark(previous);
 
     const stream = new ClaudeStream(

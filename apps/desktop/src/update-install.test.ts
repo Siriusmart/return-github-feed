@@ -412,4 +412,71 @@ describe("UpdateInstaller", () => {
     installer.cleanup();
     expect(backend.cleanup).toHaveBeenCalledTimes(1);
   });
+
+  it("后台自动下载（auto=true）在各阶段带 auto 标记，手动点击同版本时就地提升为手动下载", async () => {
+    const { installer, backend, pending, hooks, tick } = setup();
+    const transitions: Array<{ version: string | undefined; phase: string; auto?: true }> = [];
+    const tracked = new UpdateInstaller({
+      backend,
+      onChange: () => undefined,
+      onStateChange: (version, state) =>
+        transitions.push({
+          version,
+          phase: state.phase,
+          ...("auto" in state && state.auto ? { auto: true } : {}),
+        }),
+    });
+    expect(tracked.start(pkg("0.5.0"), { auto: true })).toBe(true);
+    expect(tracked.isAuto).toBe(true);
+    expect(tracked.activeVersion).toBe("0.5.0");
+    expect(tracked.view("0.5.0", pkg("0.5.0")).state).toMatchObject({
+      phase: "downloading",
+      auto: true,
+    });
+    // 同版本手动下载：不重下、去掉 auto 标记
+    expect(tracked.start(pkg("0.5.0"), { auto: false })).toBe(true);
+    expect(backend.prepare).toHaveBeenCalledTimes(1);
+    expect(tracked.isAuto).toBe(false);
+    expect(tracked.view("0.5.0", pkg("0.5.0")).state).not.toHaveProperty("auto");
+    pending[0]!.resolve();
+    await flush();
+    expect(tracked.view("0.5.0", pkg("0.5.0")).state).toEqual({ phase: "ready" });
+    expect(transitions.map((item) => item.phase)).toEqual(["downloading", "downloading", "ready"]);
+
+    // 后台自动下载走到校验、就绪和失败都保留 auto 标记
+    expect(installer.start(pkg("0.5.1"), { auto: true })).toBe(true);
+    tick(1_000);
+    hooks().progress(500, 1000);
+    expect(installer.view("0.5.1", pkg("0.5.1")).state).toMatchObject({
+      phase: "downloading",
+      received: 500,
+      auto: true,
+    });
+    hooks().verifying({ cancelable: true });
+    expect(installer.view("0.5.1", pkg("0.5.1")).state).toEqual({
+      phase: "verifying",
+      cancelable: true,
+      auto: true,
+    });
+    pending[1]!.reject(new InstallError("network"));
+    await flush();
+    expect(installer.view("0.5.1", pkg("0.5.1")).state).toEqual({
+      phase: "failed",
+      reason: "network",
+      auto: true,
+    });
+    // clearAutoFailure 只清自动失败态，不影响手动失败态
+    expect(installer.clearAutoFailure()).toBe(true);
+    expect(installer.view("0.5.1", pkg("0.5.1")).state).toEqual({ phase: "idle" });
+    expect(installer.clearAutoFailure()).toBe(false);
+
+    installer.start(pkg("0.5.1"));
+    pending[2]!.reject(new InstallError("network"));
+    await flush();
+    expect(installer.clearAutoFailure()).toBe(false);
+    expect(installer.view("0.5.1", pkg("0.5.1")).state).toEqual({
+      phase: "failed",
+      reason: "network",
+    });
+  });
 });

@@ -24,6 +24,54 @@ const hive = {
 };
 
 describe("ClaudeCodeResponder", () => {
+  it.each([
+    ["official", "claude.ai", true],
+    ["official", "api_key", false],
+    ["company", "oauth_token", true],
+    ["company", "claude.ai", false],
+  ])("checks %s auth before sending any prompt (%s)", async (profile, authMethod, allowed) => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "hive-profile-"));
+    const runner = vi.fn<CommandRunner>(async (_command, args) => ({
+      stdout: JSON.stringify(
+        args.includes("auth")
+          ? { loggedIn: true, apiProvider: "firstParty", authMethod }
+          : { type: "result", subtype: "success", is_error: false, result: "ok" },
+      ),
+      stderr: "",
+    }));
+    try {
+      vi.stubEnv("HIVE_CLAUDE_PROFILE", profile);
+      vi.stubEnv(
+        "ANTHROPIC_BASE_URL",
+        profile === "official" ? undefined : "https://gateway.example",
+      );
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", profile === "official" ? undefined : "synthetic");
+      vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+      const responder = new ClaudeCodeResponder({
+        command: "claude",
+        cwd,
+        hive,
+        runner,
+        managedSettings: path.join(cwd, "managed.json"),
+      });
+      const turn = responder.reply({ instructions: "Hive rules", prompt: "Shared context" });
+      if (allowed) await expect(turn).resolves.toMatchObject({ text: "ok" });
+      else await expect(turn).rejects.toBeInstanceOf(AgentNonRetryableError);
+      expect(runner).toHaveBeenCalledTimes(allowed ? 2 : 1);
+      expect(runner.mock.calls[0]?.[1]).toEqual([
+        "--setting-sources",
+        "",
+        "auth",
+        "status",
+        "--json",
+      ]);
+      if (allowed)
+        expect(runner.mock.calls[1]?.[1].slice(0, 3)).toEqual(["--print", "--setting-sources", ""]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("runs Claude Code in read-only print mode and resumes its session", async () => {
     let mcpConfig: { content: string; mode: number } | undefined;
     const runner = vi.fn<CommandRunner>(async (_command, args) => {

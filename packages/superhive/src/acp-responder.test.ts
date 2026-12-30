@@ -12,6 +12,7 @@ import {
 } from "./acp-responder.js";
 import {
   AgentCancelledError,
+  AgentExecutionUncertainError,
   AgentNonRetryableError,
   AgentSessionInvalidError,
   AgentUpstreamError,
@@ -620,6 +621,108 @@ describe("AcpResponder", () => {
       onEffortIgnored: ignored,
     });
     expect(ignored).toHaveBeenCalledWith("high", []);
+  });
+
+  it("clears cached efforts when switching to a model without thought_level and restores them when switching back", async () => {
+    const thoughtLevel = (values: string[], current: string) => ({
+      id: "thought_level",
+      category: "thought_level",
+      currentValue: current,
+      options: values.map((value) => ({ value, name: value })),
+    });
+    const modelOption = (current: string) => ({
+      id: "model",
+      category: "model",
+      currentValue: current,
+      options: [{ value: "gemini-4-neon" }, { value: "gemini-pro-orchestrator-neon" }],
+    });
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/new": ok({
+          sessionId: "ses-agy",
+          configOptions: [
+            modelOption("gemini-4-neon"),
+            thoughtLevel(["low", "medium", "high", "xhigh"], "high"),
+          ],
+        }),
+        "session/set_config_option": (message, agent) => {
+          if (message.params.configId === "model") {
+            const next = message.params.value;
+            return agent.emit({
+              id: message.id,
+              result: {
+                configOptions:
+                  next === "gemini-pro-orchestrator-neon"
+                    ? [modelOption(next)]
+                    : [modelOption(next), thoughtLevel(["low", "medium", "high", "xhigh"], "high")],
+              },
+            });
+          }
+          agent.emit({ id: message.id, result: {} });
+        },
+        "session/prompt": (message, agent) => {
+          agent.update(message.params.sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "done" },
+          });
+          agent.emit({
+            id: message.id,
+            result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } },
+          });
+        },
+      }),
+    );
+    const switches = () =>
+      agents[0]!
+        .requests("session/set_config_option")
+        .map((message: any) => `${message.params.configId}=${message.params.value}`);
+
+    // 第一轮把 gemini-4-neon 切到 low
+    const usage1 = vi.fn();
+    await responder.reply({ instructions: "rules", prompt: "a", effort: "low", onUsage: usage1 });
+    expect(switches()).toEqual(["thought_level=low"]);
+    expect(usage1).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-4-neon", effort: "low" }),
+    );
+
+    // 第二轮切到没有 thought_level 的 Orchestrator 并带 effort：不发无效 thought_level、触发 ignored、用量不带旧 effort
+    const ignored = vi.fn();
+    const usage2 = vi.fn();
+    await responder.reply({
+      instructions: "rules",
+      prompt: "b",
+      threadId: "ses-agy",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+      onEffortIgnored: ignored,
+      onUsage: usage2,
+    });
+    expect(ignored).toHaveBeenCalledWith("high", []);
+    expect(switches()).toEqual(["thought_level=low", "model=gemini-pro-orchestrator-neon"]);
+    expect(usage2).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-pro-orchestrator-neon" }),
+    );
+    expect(usage2.mock.calls[0]![0]).not.toHaveProperty("effort");
+
+    // 第三轮切回 gemini-4-neon 并指定 xhigh：恢复 thought_level 选项并正确切换
+    const usage3 = vi.fn();
+    await responder.reply({
+      instructions: "rules",
+      prompt: "c",
+      threadId: "ses-agy",
+      model: "gemini-4-neon",
+      effort: "xhigh",
+      onUsage: usage3,
+    });
+    expect(switches()).toEqual([
+      "thought_level=low",
+      "model=gemini-pro-orchestrator-neon",
+      "model=gemini-4-neon",
+      "thought_level=xhigh",
+    ]);
+    expect(usage3).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-4-neon", effort: "xhigh" }),
+    );
   });
 
   it("ends an idle agent process and restores the session in a fresh one next time", async () => {
@@ -1437,6 +1540,101 @@ describe("AcpResponder extension requests and agents without session restore", (
     expect(agents[0]!.methods()).toEqual(["initialize", "session/new", "session/prompt"]);
     expect(agents[0]!.request("session/prompt")?.params.prompt[0].text).toBe("rules\n\n---\n\nhi");
   });
+
+  it("drops cached session state after AgentSessionInvalidError and sanitizes noisy pre-tool text", async () => {
+    let promptCount = 0;
+    const traces: unknown[] = [];
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/resume": ok({}),
+        "session/prompt": (message, agent) => {
+          promptCount += 1;
+          if (promptCount === 1) {
+            agent.update(message.params.sessionId, text("⚠ Model produced invalid output.\n"));
+            agent.update(message.params.sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "t1",
+              title: "Read a.ts",
+              kind: "read",
+            });
+            agent.update(
+              message.params.sessionId,
+              text("⚠ Model produced invalid output.\n真实结果"),
+            );
+            agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+            return;
+          }
+          if (promptCount === 2) {
+            agent.emit({
+              id: message.id,
+              error: { code: -32603, message: "Failed to rebuild agent: missing state" },
+            });
+            return;
+          }
+          agent.update(message.params.sessionId, text("recovered"));
+          agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      {
+        sanitizeReply: (value) =>
+          value.replace(/^(?:\s*⚠\s*Model produced invalid output\.\s*)+/, ""),
+      },
+    );
+
+    await expect(
+      responder.reply({
+        instructions: "rules",
+        prompt: "first",
+        onTrace: (step) => traces.push(step),
+      }),
+    ).resolves.toEqual({ text: "真实结果", threadId: "ses-new" });
+    // 工具调用前的内部重试提示不能进 trace
+    expect(traces.filter((step: any) => step.kind === "text")).toEqual([]);
+
+    // 第二轮在同一进程里返回 Failed to rebuild agent -> 会话失效并清掉 loadedSessions 缓存
+    await expect(
+      responder.reply({ instructions: "rules", prompt: "second", threadId: "ses-new" }),
+    ).rejects.toBeInstanceOf(AgentSessionInvalidError);
+
+    // 同一进程随后如果再传这个旧 threadId，不会直接 session/reuse，而是尝试 session/resume
+    await expect(
+      responder.reply({ instructions: "rules", prompt: "third", threadId: "ses-new" }),
+    ).resolves.toEqual({ text: "recovered", threadId: "ses-new" });
+    expect(agents[0]!.methods()).toEqual([
+      "initialize",
+      "session/new",
+      "session/prompt",
+      "session/prompt",
+      "session/resume",
+      "session/prompt",
+    ]);
+  });
+
+  it("does not fall back to pre-tool transition text when post-tool output is only a stripped retry notice", async () => {
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          agent.update(message.params.sessionId, text("我先读一下文件。"));
+          agent.update(message.params.sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "t1",
+            title: "Read a.ts",
+            kind: "read",
+          });
+          agent.update(message.params.sessionId, text("⚠ Model produced invalid output."));
+          agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      {
+        sanitizeReply: (value) =>
+          value.replace(/^(?:\s*⚠\s*Model produced invalid output\.\s*)+/i, ""),
+      },
+    );
+
+    await expect(responder.reply({ instructions: "rules", prompt: "hi" })).rejects.toThrow(
+      "没有返回可发送的文本",
+    );
+  });
 });
 
 describe("decideAcpPermission", () => {
@@ -2026,5 +2224,450 @@ describe("AcpResponder pre-tool hooks (grok)", () => {
     await expect(plain.responder.reply({ instructions: "rules", prompt: "hi" })).rejects.toThrow(
       /^TestAgent 回合被中断。$/,
     );
+  });
+});
+
+describe("AcpResponder concurrent session/prompt handoff steering (promptSteer)", () => {
+  it("hands off a running turn to a concurrent session/prompt and accumulates usage across segments", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    const traces: TraceStep[] = [];
+    const usages: unknown[] = [];
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/new": ok({
+          sessionId: "ses-steer",
+          configOptions: [
+            { id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+          ],
+        }),
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+          if (prompts.length === 1) {
+            agent.update("ses-steer", {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-1",
+              title: "sleep 4",
+              kind: "execute",
+            });
+            return;
+          }
+          // 模拟 agy 1.6.3：收到 P2 后约 19ms 内立刻返回 P1，不中断工具
+          agent.emit({
+            id: prompts[0]!.message.id,
+            result: {
+              stopReason: "end_turn",
+              usage: {
+                inputTokens: 1000,
+                cachedReadTokens: 400,
+                outputTokens: 50,
+                totalTokens: 1050,
+              },
+            },
+          });
+        },
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({
+      instructions: "rules",
+      prompt: "run sleep 4",
+      onTrace: (step) => traces.push(step),
+      onUsage: (usage) => usages.push(usage),
+    });
+    await flush();
+
+    // 工具运行中途发送引导
+    const steered = await responder.steer("改用简短结论回复");
+    expect(steered).toBe(true);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]!.message.params).toEqual({
+      sessionId: "ses-steer",
+      prompt: [{ type: "text", text: "改用简短结论回复" }],
+    });
+
+    // 工具完成后由 P2 输出最终答案并结束整轮
+    const agent = agents[0]!;
+    agent.update("ses-steer", {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-1",
+      status: "completed",
+    });
+    agent.update("ses-steer", text("简短结论"));
+    agent.emit({
+      id: prompts[1]!.message.id,
+      result: {
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 1500,
+          cachedReadTokens: 900,
+          cachedWriteTokens: 100,
+          outputTokens: 80,
+          thoughtTokens: 20,
+          totalTokens: 1600,
+        },
+      },
+    });
+
+    await expect(reply).resolves.toEqual({ text: "简短结论", threadId: "ses-steer" });
+    expect(traces.some((step) => step.id === "tc-1" && step.status === "ok")).toBe(true);
+    expect(usages).toHaveLength(1);
+    expect(usages[0]).toMatchObject({
+      model: "gemini-4-neon",
+      inputTokens: 1100, // (1000 - 400) + (1500 - 900 - 100)
+      cacheReadTokens: 1300,
+      cacheWriteTokens: 100,
+      outputTokens: 150, // 50 + (80 + 20)
+      requests: 2,
+      peakContextTokens: 1250, // (1000 + 1500) / 2
+      peakCacheWriteTokens: 100,
+    });
+  });
+
+  it("supports consecutive and concurrent back-to-back steers serialized in FIFO order", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+          if (prompts.length >= 2) {
+            const previous = prompts[prompts.length - 2]!;
+            agent.emit({ id: previous.message.id, result: { stopReason: "end_turn" } });
+          }
+        },
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({ instructions: "rules", prompt: "p1" });
+    await flush();
+
+    // 同一时刻连续发出两次 steer：必须串行交接 p1 -> p2 -> p3
+    const s2 = responder.steer("p2");
+    const s3 = responder.steer("p3");
+    await expect(Promise.all([s2, s3])).resolves.toEqual([true, true]);
+    expect(prompts.map((item) => item.message.params.prompt[0].text)).toEqual([
+      "rules\n\n---\n\np1",
+      "p2",
+      "p3",
+    ]);
+
+    const last = prompts[2]!;
+    last.agent.update("ses-new", text("final-after-p3"));
+    last.agent.emit({ id: last.message.id, result: { stopReason: "end_turn" } });
+    await expect(reply).resolves.toEqual({ text: "final-after-p3", threadId: "ses-new" });
+  });
+
+  it("returns false and preserves the active turn when rejected during permission/question wait (-32603)", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    let approve!: (allow: boolean) => void;
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+          if (prompts.length === 1) {
+            agent.emit({
+              id: "perm-1",
+              method: "session/request_permission",
+              params: {
+                sessionId: "ses-new",
+                options: [
+                  { optionId: "yes", kind: "allow_once" },
+                  { optionId: "no", kind: "reject_once" },
+                ],
+                toolCall: {
+                  toolCallId: "tc-edit",
+                  title: "Edit /outside.txt",
+                  kind: "edit",
+                  locations: [{ path: "/outside.txt" }],
+                },
+              },
+            });
+            return;
+          }
+          // 模拟 agy 1.6.3 等待权限期间干净拒绝并发 session/prompt
+          agent.emit({
+            id: message.id,
+            error: {
+              code: -32603,
+              message:
+                "Can't add this prompt to session ses-new: the running prompt is waiting for a permission or question answer",
+            },
+          });
+        },
+      }),
+      { access: "workspace", promptSteer: true },
+    );
+
+    const reply = responder.reply({
+      instructions: "rules",
+      prompt: "edit outside",
+      requestApproval: () =>
+        new Promise<boolean>((resolve) => {
+          approve = resolve;
+        }),
+    });
+    await flush();
+
+    await expect(responder.steer("趁着在等权限插一句")).resolves.toBe(false);
+
+    // 原回合未受破坏，批准权限后正常完成
+    approve(true);
+    await flush();
+    const first = prompts[0]!;
+    expect(first.agent.responseTo("perm-1")?.result).toEqual({
+      outcome: { outcome: "selected", optionId: "yes" },
+    });
+    first.agent.update("ses-new", text("原回合正常完成"));
+    first.agent.emit({ id: first.message.id, result: { stopReason: "end_turn" } });
+    await expect(reply).resolves.toEqual({ text: "原回合正常完成", threadId: "ses-new" });
+  });
+
+  it("seals prior text into trace on late-race handoff instead of concatenating replies", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    const traces: TraceStep[] = [];
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+          if (prompts.length === 1) {
+            agent.update("ses-new", text("前半段回答"));
+            return;
+          }
+          agent.emit({ id: prompts[0]!.message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({
+      instructions: "rules",
+      prompt: "first",
+      onTrace: (step) => traces.push(step),
+    });
+    await flush();
+
+    await expect(responder.steer("改一下")).resolves.toBe(true);
+    const second = prompts[1]!;
+    second.agent.update("ses-new", text("改后的最终回答"));
+    second.agent.emit({ id: second.message.id, result: { stopReason: "end_turn" } });
+
+    await expect(reply).resolves.toEqual({ text: "改后的最终回答", threadId: "ses-new" });
+    expect(traces).toContainEqual(expect.objectContaining({ kind: "text", text: "前半段回答" }));
+  });
+
+  it("handles cancellation during handoff: RPC rejection returns false, accepted cancel is uncertain", async () => {
+    // 场景 1：取消期间 P2 被 RPC 明确拒收 -> steer 返回 false（可安全退回队列），回合报取消
+    {
+      const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+      const abort = new AbortController();
+      const { responder } = setup(
+        defaultHandlers({
+          "session/prompt": (message, agent) => {
+            prompts.push({ message, agent });
+          },
+        }),
+        { promptSteer: true },
+      );
+      const reply = responder.reply({
+        instructions: "rules",
+        prompt: "p1",
+        signal: abort.signal,
+      });
+      await flush();
+
+      const steerPromise = responder.steer("p2");
+      await flush();
+      abort.abort();
+      await flush();
+      prompts[0]!.agent.emit({ id: prompts[0]!.message.id, result: { stopReason: "cancelled" } });
+      prompts[1]!.agent.emit({
+        id: prompts[1]!.message.id,
+        error: { code: -32603, message: "session cancelled" },
+      });
+
+      await expect(steerPromise).resolves.toBe(false);
+      await expect(reply).rejects.toBeInstanceOf(AgentCancelledError);
+    }
+
+    // 场景 2：取消期间 P2 已被接收并随取消返回 -> steer 报结果未知，避免重复执行
+    {
+      const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+      const abort = new AbortController();
+      const { responder } = setup(
+        defaultHandlers({
+          "session/prompt": (message, agent) => {
+            prompts.push({ message, agent });
+          },
+        }),
+        { promptSteer: true },
+      );
+      const reply = responder.reply({
+        instructions: "rules",
+        prompt: "p1",
+        signal: abort.signal,
+      });
+      await flush();
+
+      const steerPromise = responder.steer("p2");
+      await flush();
+      abort.abort();
+      await flush();
+      prompts[0]!.agent.emit({ id: prompts[0]!.message.id, result: { stopReason: "cancelled" } });
+      prompts[1]!.agent.emit({ id: prompts[1]!.message.id, result: { stopReason: "cancelled" } });
+
+      await expect(steerPromise).rejects.toBeInstanceOf(AgentExecutionUncertainError);
+      await expect(reply).rejects.toBeInstanceOf(AgentCancelledError);
+    }
+  });
+
+  it("marks steer uncertain when the process exits or handoff times out before confirmation", async () => {
+    // 进程退出时未决交接必须报 uncertain
+    {
+      const { responder, agents } = setup(defaultHandlers({ "session/prompt": () => undefined }), {
+        promptSteer: true,
+      });
+      const reply = responder.reply({ instructions: "rules", prompt: "p1" });
+      await flush();
+
+      const steerPromise = responder.steer("p2");
+      await flush();
+      agents[0]!.exit({ code: 1, stderr: "boom" });
+
+      await expect(steerPromise).rejects.toBeInstanceOf(AgentExecutionUncertainError);
+      await expect(reply).rejects.toThrow("意外退出");
+    }
+
+    // 交接超时报 uncertain，且回合仍等待在途 prompt 完成后收尾
+    {
+      vi.useFakeTimers();
+      try {
+        const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+        const { responder } = setup(
+          defaultHandlers({
+            "session/prompt": (message, agent) => {
+              prompts.push({ message, agent });
+            },
+          }),
+          { promptSteer: true },
+          { requestTimeoutMs: 500 },
+        );
+        const reply = responder.reply({ instructions: "rules", prompt: "p1" });
+        await vi.advanceTimersByTimeAsync(10);
+
+        const steerPromise = responder.steer("p2");
+        const steerCheck = expect(steerPromise).rejects.toBeInstanceOf(
+          AgentExecutionUncertainError,
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        await steerCheck;
+
+        // 迟到的 P2 被 RPC 拒收时不影响仍在跑的 P1
+        prompts[1]!.agent.emit({
+          id: prompts[1]!.message.id,
+          error: { code: -32603, message: "late reject" },
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        prompts[0]!.agent.update("ses-new", text("p1-done"));
+        prompts[0]!.agent.emit({ id: prompts[0]!.message.id, result: { stopReason: "end_turn" } });
+        await expect(reply).resolves.toEqual({ text: "p1-done", threadId: "ses-new" });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("flushes accumulated usage from handed-off prompt even if the steered prompt later fails", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    const usages: unknown[] = [];
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+          if (prompts.length === 2) {
+            agent.emit({
+              id: prompts[0]!.message.id,
+              result: {
+                stopReason: "end_turn",
+                usage: { inputTokens: 600, outputTokens: 40, totalTokens: 640 },
+              },
+            });
+          }
+        },
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({
+      instructions: "rules",
+      prompt: "p1",
+      onUsage: (usage) => usages.push(usage),
+    });
+    await flush();
+
+    await expect(responder.steer("p2")).resolves.toBe(true);
+    prompts[1]!.agent.emit({
+      id: prompts[1]!.message.id,
+      error: { code: 503, message: "service unavailable" },
+    });
+
+    await expect(reply).rejects.toBeInstanceOf(AgentUpstreamError);
+    expect(usages).toHaveLength(1);
+    expect(usages[0]).toMatchObject({ inputTokens: 600, outputTokens: 40 });
+  });
+
+  it("prefers _session/steering over promptSteer when the agent declares steering support", async () => {
+    let release!: () => void;
+    const { responder, agents } = setup(
+      defaultHandlers({
+        initialize: ok(initializeResult({ _meta: { steering: { supported: true } } })),
+        "session/prompt": (message, agent) => {
+          release = () => {
+            agent.update("ses-new", text("ok"));
+            agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+          };
+        },
+        "_session/steering": ok({ outcome: "injected", queue: "steer" }),
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({ instructions: "rules", prompt: "hi" });
+    await flush();
+    await expect(responder.steer("ext")).resolves.toBe(true);
+    expect(agents[0]!.requests("_session/steering")).toHaveLength(1);
+    expect(agents[0]!.requests("session/prompt")).toHaveLength(1);
+    release();
+    await reply;
+  });
+
+  it("does not override a still-running prompt when a steered prompt rejects with a non-RPC error", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+        },
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({ instructions: "rules", prompt: "p1" });
+    await flush();
+
+    // 模拟在途的引导请求触发非 RPC 异常，而旧请求仍正常运行并最终成功
+    const originalRequest = (responder as any).request.bind(responder);
+    vi.spyOn(responder as any, "request").mockImplementationOnce((...args: any[]) => {
+      if (args[1] === "session/prompt") {
+        return Promise.reject(new Error("synthetic transport write failure"));
+      }
+      return originalRequest(...args);
+    });
+
+    await expect(responder.steer("p2")).rejects.toBeInstanceOf(AgentExecutionUncertainError);
+
+    prompts[0]!.agent.update("ses-new", text("p1-still-succeeded"));
+    prompts[0]!.agent.emit({ id: prompts[0]!.message.id, result: { stopReason: "end_turn" } });
+    await expect(reply).resolves.toEqual({ text: "p1-still-succeeded", threadId: "ses-new" });
   });
 });

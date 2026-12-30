@@ -648,10 +648,6 @@
   pointer-events: none;
 }
 
-.nearby-offer-card {
-  border-left-color: var(--accent);
-}
-
 .nearby-offer-from {
   font-variant-numeric: tabular-nums;
 }

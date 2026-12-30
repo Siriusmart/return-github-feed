@@ -1,7 +1,7 @@
 /*
  * 侧栏拖拽手柄：贴在侧栏内侧边缘，平时看不见，悬停或拖动时显出一条细线。
  * 用 :where 不占优先级：窄屏下侧栏变成抽屉要用 shell.css 里的 position: fixed，不能被这里盖掉
- * 触屏上房间栏的把手另加宽、常显短抓手，见下面 (hover: none) 那段
+ * 触屏上房间栏的把手另加宽、常显短抓手，见下面 (any-hover: none) and (pointer: coarse) 那段
  */
 :where(.rooms-panel, .members-panel) {
   position: relative;
@@ -117,11 +117,12 @@ body.resizing-panel {
   }
 }
 
-/* 触屏没有悬停、手指也点不准 8px（rd 在 iPad 上提的，rd #12916）：房间栏的把手加宽到 26px，中间常显一个短抓手。
+/* 纯触屏没有悬停、手指也点不准 8px（rd 在 iPad 上提的，rd #12916）：房间栏的把手加宽到 26px，中间常显一个短抓手。
+   用 (any-hover: none) and (pointer: coarse) 排除带鼠标/触控板的 Windows 触屏本、远程桌面与接键鼠的平板。
    8px 落在侧栏右边的留白里（房间行和「⋯」离边 10px，压不到），18px 落在对话区左边的留白里
    （顶栏第一个按钮、消息正文离边 20px）。竖着划（想在边上滚列表）不改宽度，见 panel-resizer.tsx。
    成员栏、预览栏的把手不动：成员栏在 1100px 以内是抽屉，这里只管停着的房间栏 */
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .panel-resizer.rooms {
     right: -18px;
     width: 26px;

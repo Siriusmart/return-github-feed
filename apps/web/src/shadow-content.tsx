@@ -66,6 +66,33 @@ function applyCss(shadow: ShadowRoot, css: string): void {
   }
 }
 
+function isStylesheetNode(node: Node | null): boolean {
+  if (!node || node.nodeType !== 1) return false;
+  const element = node as Element;
+  if (element.tagName === "STYLE") return true;
+  return (
+    element.tagName === "LINK" &&
+    (element.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet")
+  );
+}
+
+/**
+ * 过滤 document.head 变更：只有 <style> 或 <link rel="stylesheet"> 增删/改内容时才需要重同步 shadow 样式；
+ * 切换房间或未读数变化修改 <title> / favicon 时跳过，避免每次切房都重新遍历并正则改写整份 500KB+ 样式表。
+ */
+export function hasHeadStyleMutation(records: readonly MutationRecord[]): boolean {
+  for (const record of records) {
+    if (record.type === "characterData") {
+      if (record.target.parentNode?.nodeName === "STYLE") return true;
+      continue;
+    }
+    if (isStylesheetNode(record.target)) return true;
+    for (const node of record.addedNodes) if (isStylesheetNode(node)) return true;
+    for (const node of record.removedNodes) if (isStylesheetNode(node)) return true;
+  }
+  return false;
+}
+
 /** 同步优先；只有样式表不可读时才异步拉取 */
 async function syncStylesInto(shadow: ShadowRoot): Promise<void> {
   applyCss(shadow, readDocumentCssSync() ?? (await collectDocumentCss()));
@@ -125,7 +152,9 @@ export function ShadowContent({
       });
     }
 
-    const headObserver = new MutationObserver(() => void syncStylesInto(shadow));
+    const headObserver = new MutationObserver((records) => {
+      if (hasHeadStyleMutation(records)) void syncStylesInto(shadow);
+    });
     headObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
     const attrObserver = new MutationObserver(() => mirrorDataAttributes(host));
     attrObserver.observe(document.documentElement, { attributes: true });

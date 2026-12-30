@@ -287,6 +287,38 @@
 .plugin-access small {
   color: var(--text-secondary);
 }
+.plugin-batch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 8px 10px;
+  gap: 6px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+}
+.plugin-batch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  border-bottom: 1px solid var(--border-light);
+  padding-bottom: 6px;
+}
+.plugin-batch-list {
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.plugin-batch-list label {
+  min-height: 30px;
+  padding: 3px 2px;
+}
+.plugin-batch-list small {
+  margin-left: auto;
+}
+.plugin-batch label:not(:has(:disabled)) {
+  cursor: pointer;
+}
 .plugin-row,
 .plugin-list,
 .plugin-facts dd {
@@ -308,4 +340,495 @@ body:has(.plugin-access) .select-filter-list {
 }
 .plugin-access .plugin-row-actions {
   justify-content: flex-end;
+}
+
+/* ---------- 设置 · 插件双页签与插件市场 ---------- */
+.plugin-tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.plugin-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.plugin-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.plugin-tabs button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.plugin-tabs button.active {
+  border-color: var(--border-light);
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.plugin-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: var(--weight-semibold);
+}
+
+.plugin-tabs-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.plugin-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 16px;
+  border: 1px dashed var(--border-light);
+  border-radius: var(--radius-lg);
+}
+
+.plugin-empty-box .plugin-empty {
+  margin: 0;
+}
+
+.plugin-row.highlighted {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+
+.plugin-row-callout {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-sm);
+}
+
+.plugin-open-banner,
+.plugin-update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  font-size: var(--text-sm);
+}
+
+.plugin-open-banner {
+  background: var(--success-soft);
+  color: var(--text);
+}
+
+.plugin-badge {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.plugin-badge.official {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.plugin-badge.featured {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.plugin-badge.market,
+.plugin-badge.builtin {
+  background: var(--bg-subtle);
+  color: var(--text-tertiary);
+}
+
+.plugin-market {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.plugin-market-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.plugin-market-search {
+  flex: 1 1 220px;
+  max-width: 340px;
+}
+
+.plugin-market-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.plugin-market-categories button {
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.plugin-market-categories button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.plugin-market-categories button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.plugin-market-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 0;
+}
+
+.plugin-market-empty {
+  margin: 12px 0;
+}
+
+.plugin-market-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plugin-market-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-main);
+  transition: border-color var(--duration-fast) ease-out;
+}
+
+.plugin-market-card:hover {
+  border-color: var(--border);
+}
+
+.plugin-market-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.plugin-market-icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: hsl(var(--plugin-hue) 60% 46%);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.plugin-market-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.plugin-market-card-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.plugin-market-card-name h4 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.plugin-market-card-name small,
+.plugin-market-card-meta {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.plugin-market-card-desc {
+  flex: 1;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.plugin-market-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.plugin-chip {
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.plugin-chip.mono {
+  font-family: var(--font-mono);
+}
+
+.plugin-chip.mcp {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.plugin-market-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-light);
+}
+
+.plugin-market-perms-label {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.plugin-market-perms-none {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.plugin-market-perm-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.plugin-perm-pill {
+  padding: 1px 6px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-pill);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 17px;
+}
+
+.plugin-market-compat {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+
+.plugin-market-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-light);
+}
+
+.plugin-market-size {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.plugin-market-size a {
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.plugin-market-size a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.plugin-market-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.plugin-market-foot {
+  margin: 4px 0 0;
+}
+
+/* ---------- Phase 2：自定义来源导入 ---------- */
+.plugin-custom-import {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 12px;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.plugin-custom-import-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.plugin-custom-import-head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.plugin-custom-import-head strong {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.plugin-custom-import-head small {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.plugin-custom-import-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-light);
+}
+
+.plugin-import-modes {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.plugin-import-modes button {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.plugin-import-modes button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.plugin-import-modes button.active {
+  border-color: var(--border-light);
+  background: var(--bg-main);
+  color: var(--text);
+}
+
+.plugin-import-form,
+.plugin-import-local {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.plugin-import-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.plugin-import-input {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.plugin-import-zip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.plugin-import-zip-row small {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.plugin-import-note {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+
+.plugin-badge.github {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.plugin-badge.local {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
 }

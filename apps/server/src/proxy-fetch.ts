@@ -9,7 +9,11 @@ export type ProxyTarget = { url?: string | undefined; noProxy?: string | undefin
 
 export type FetchFn = (
   url: string,
-  init?: { signal?: AbortSignal; headers?: Record<string, string> },
+  init?: {
+    signal?: AbortSignal;
+    headers?: Record<string, string>;
+    redirect?: "follow" | "error" | "manual";
+  },
 ) => Promise<Response>;
 
 /** 网址的 host 在不在 NO_PROXY 里：* 全部直连；.example.com / example.com 都匹配子域名；可带端口 */
@@ -66,6 +70,7 @@ export function proxiedFetch(proxy: () => ProxyTarget | undefined): FetchFn {
     const response = await undiciFetch(url, {
       ...(init?.signal ? { signal: init.signal } : {}),
       ...(init?.headers ? { headers: init.headers } : {}),
+      ...(init?.redirect ? { redirect: init.redirect } : {}),
       ...(useProxy ? { dispatcher: dispatcherFor(target!.url!) } : {}),
     });
     return response as unknown as Response;

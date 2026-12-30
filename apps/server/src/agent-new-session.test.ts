@@ -94,7 +94,14 @@ async function start(options: { agentNewSessionTimeoutMs?: number } = {}) {
     >;
     return { peer, snapshot };
   };
-  const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+  const localSecret = (app as unknown as { localSecret: string }).localSecret;
+  const session = (
+    await app.inject({
+      method: "GET",
+      url: "/api/local/session",
+      headers: { "x-hive-owner": localSecret },
+    })
+  ).json() as {
     ownerToken: string;
   };
   const owner = { "x-hive-owner": session.ownerToken };

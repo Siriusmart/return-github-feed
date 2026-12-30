@@ -10,7 +10,11 @@
  * - 只有你的 Agent 在的（用接入命令带进去的）留在最下面「别人的服务器」里，按服务器分组，组里一行一个房间。
  */
 import type { GuestServer, GuestServerStatus, RemoteJoin, RemoteTier } from "@superhive/protocol";
-import type { DesktopRemoteRoom, DesktopRemoteServer } from "./desktop-bridge";
+import type {
+  DesktopRemoteRoom,
+  DesktopRemoteServer,
+  DesktopRemoteSession,
+} from "./desktop-bridge";
 import { getLocale, t } from "./i18n";
 
 /**
@@ -95,9 +99,19 @@ export function remoteJoinOrigin(server: string): string | undefined {
   }
 }
 
-/** 点房间时让桌面端打开的地址：对方的网页按 # 房间 id 进房间 */
-export function remoteRoomUrl(origin: string, roomId: string): string {
-  return `${origin}/#${roomId}`;
+/** 点房间时让桌面端或浏览器打开的地址：对方的网页按 # 房间 id 进房间，可选带子会话或全部/新建会话定位 */
+export function remoteRoomUrl(
+  origin: string,
+  roomId: string,
+  session?: { sessionId?: string | undefined; sessionAction?: "all" | "create" | undefined },
+): string {
+  const params = new URLSearchParams();
+  if (session?.sessionAction === "all") params.set("sessions", "all");
+  else if (session?.sessionAction === "create") params.set("sessions", "new");
+  else if (session?.sessionId && session.sessionId !== "main")
+    params.set("session", session.sessionId);
+  const query = params.toString();
+  return `${origin}/#${roomId}${query ? `?${query}` : ""}`;
 }
 
 /** 房间列表里这一项的 ID（鼠标停在列表上时冻结顺序按它认） */
@@ -105,8 +119,24 @@ export function remoteGuestRoomId(origin: string, roomId: string): string {
   return `remote:${origin}#${roomId}`;
 }
 
+function hiveSessions(
+  sessions: GuestServer["rooms"][number]["sessions"],
+): DesktopRemoteSession[] | undefined {
+  if (!sessions?.length) return undefined;
+  return sessions.map((item) => ({
+    id: item.id,
+    title: item.title,
+    archived: item.archived,
+    firstSeq: item.firstSeq,
+    latestSeq: item.latestSeq,
+    unread: item.unread,
+    current: false,
+  }));
+}
+
 /** 本机 Hive 记着的一个房间 → 侧栏那一行要的样子：@ 你、等你处理、进行中只有对方页面开着时才知道，这里都没有 */
 function hiveRoom(room: GuestServer["rooms"][number]): DesktopRemoteRoom {
+  const sessions = hiveSessions(room.sessions);
   return {
     id: room.id,
     name: room.name,
@@ -116,6 +146,7 @@ function hiveRoom(room: GuestServer["rooms"][number]): DesktopRemoteRoom {
     running: 0,
     current: false,
     ...(room.lastActivityAt ? { lastActivityAt: room.lastActivityAt } : {}),
+    ...(sessions ? { sessions } : {}),
   };
 }
 
@@ -217,9 +248,33 @@ export function buildRemoteGroups(
   const groups: RemoteServerGroup[] = servers.map((server) => {
     const agents = agentRooms(server.origin);
     const fromHive = hiveByOrigin.get(server.origin);
+    const hiveRoomsById = new Map(fromHive?.rooms.map((item) => [item.id, item]) ?? []);
+    const stale = staleKind(server.open, server.reportedAt);
+    // 新版删掉最后一个子会话时也不带 sessions。仅在桌面端确认本次载入的页面
+    // 不支持会话汇报时，才用同一台、同一房间的有效同步结果补在线汇报。
+    const legacy = server.legacySession;
+    const canSupplement =
+      fromHive?.status === "ok" &&
+      (!fromHive.expiresAt || Date.parse(fromHive.expiresAt) > now) &&
+      (stale !== undefined || (legacy && !hiveStale(fromHive, now)));
     // 你的 Agent 也在你去过的房间里：并到那一行上，剩下的才是「只有 Agent 在」的
     const desktopRooms: RemoteGuestRoom[] = (server.rooms ?? []).map((room) => {
       const inRoom = agents.find((row) => row.roomId === room.id);
+      const fallbackSessions =
+        canSupplement && !room.sessions
+          ? hiveSessions(hiveRoomsById.get(room.id)?.sessions)
+          : undefined;
+      if (fallbackSessions && legacy?.roomId === room.id) {
+        const selected = fallbackSessions.find((item) => item.id === legacy.sessionId);
+        if (selected) selected.current = true;
+        // 仅在同步列表已达上限时临时展示当前项。不写回同步数据，也不能补回删空的列表。
+        else if (
+          !stale &&
+          fallbackSessions.length === 30 &&
+          legacy.overflow?.id === legacy.sessionId
+        )
+          fallbackSessions.push({ ...legacy.overflow, current: true });
+      }
       return {
         kind: "remote",
         id: remoteGuestRoomId(server.origin, room.id),
@@ -229,8 +284,8 @@ export function buildRemoteGroups(
         open: server.open,
         window: server.window === true,
         reportedAt: server.reportedAt,
-        stale: staleKind(server.open, server.reportedAt),
-        room,
+        stale,
+        room: fallbackSessions ? { ...room, sessions: fallbackSessions } : room,
         ...(server.notify !== undefined ? { notify: server.notify } : {}),
         ...(fromHive ? hiveRemote(fromHive) : {}),
         ...(inRoom ? { agents: inRoom.agents } : {}),

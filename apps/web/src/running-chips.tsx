@@ -123,6 +123,7 @@ function questionTarget(
   const questions = [...invocations].filter(
     (item) =>
       item.roomId === current.roomId &&
+      item.sessionId === current.sessionId &&
       item.agentId === current.agentId &&
       item.status === "waiting_human",
   );
@@ -153,8 +154,10 @@ export function RunningChips({
   messageList,
   participants,
   invocations,
+  roomInvocations,
   messages,
   roomId,
+  sessionId,
   username,
   isOwner,
   jump,
@@ -162,16 +165,23 @@ export function RunningChips({
   messageList?: HTMLElement | null;
   participants: readonly Participant[];
   invocations: ReadonlyMap<string, Invocation>;
+  roomInvocations?: ReadonlyMap<string, Invocation> | undefined;
   messages: readonly ChatMessage[];
   roomId: string;
+  sessionId?: string | undefined;
   username: string;
   isOwner: boolean;
   jump: Jump;
 }) {
   const { processCardOf, cardHostOf } = useLiveCards(invocations, messages, roomId);
   const rows = useMemo(
-    () => agentActivity(participants, invocations.values(), roomId, { decide: isOwner }),
-    [participants, invocations, roomId, isOwner],
+    () =>
+      agentActivity(participants, invocations.values(), roomId, {
+        decide: isOwner,
+        sessionId,
+        ...(roomInvocations ? { roomInvocations: roomInvocations.values() } : {}),
+      }),
+    [participants, invocations, roomInvocations, roomId, sessionId, isOwner],
   );
   const working = rows.some((row) => !needsYou(row));
   const pinned = rows.filter(needsYou).length;

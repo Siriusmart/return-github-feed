@@ -4,7 +4,12 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WhiteboardEntry } from "@superhive/protocol";
-import { WhiteboardPanel, upsertWhiteboardEntry } from "./whiteboard";
+import {
+  WHITEBOARD_DIRECTORY_PAGE_SIZE,
+  WHITEBOARD_PAGE_SIZE,
+  WhiteboardPanel,
+  upsertWhiteboardEntry,
+} from "./whiteboard";
 
 const entry = (key: string, extra: Partial<WhiteboardEntry> = {}): WhiteboardEntry => ({
   id: key,
@@ -254,5 +259,40 @@ describe("WhiteboardPanel lifecycle", () => {
     await user.click(screen.getByRole("button", { name: "刷新历史" }));
     await waitFor(() => expect(callbacks.loadHistory).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("paginates large slots and task-directory entries while preserving full bulk pick", async () => {
+    const user = userEvent.setup();
+    const callbacks = props();
+    const items = Array.from({ length: WHITEBOARD_PAGE_SIZE + 12 }, (_, index) =>
+      entry(`item-${String(index).padStart(3, "0")}`, {
+        updatedAt: `2026-11-16T00:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+      }),
+    );
+    const directories = Array.from({ length: WHITEBOARD_DIRECTORY_PAGE_SIZE + 5 }, (_, index) =>
+      entry(`worktree:dir-${String(index).padStart(3, "0")}`, {
+        slot: "in_progress",
+        updatedAt: `2026-11-16T01:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}Z`,
+      }),
+    );
+    render(<WhiteboardPanel {...callbacks} entries={asMap([...items, ...directories])} />);
+    // 大分组与任务目录均按页渲染，不一次性挂载全部条目
+    expect(document.querySelectorAll(".whiteboard-entry")).toHaveLength(
+      WHITEBOARD_PAGE_SIZE + WHITEBOARD_DIRECTORY_PAGE_SIZE,
+    );
+    const more = screen.getByRole("button", { name: "显示更多（还有 12 条）" });
+    // 「选择可归档事项」仍覆盖全部可归档项，不受分页影响
+    await user.click(screen.getByRole("button", { name: "选择可归档事项" }));
+    expect(screen.getByText(`已选择 ${WHITEBOARD_PAGE_SIZE + 12} 条`)).toBeTruthy();
+    await user.click(more);
+    expect(document.querySelectorAll(".whiteboard-entry")).toHaveLength(
+      WHITEBOARD_PAGE_SIZE + 12 + WHITEBOARD_DIRECTORY_PAGE_SIZE,
+    );
+    // 展开「任务目录」后也能按页继续加载剩余目录登记
+    await user.click(screen.getByText("任务目录"));
+    await user.click(screen.getByRole("button", { name: "显示更多（还有 5 条）" }));
+    expect(document.querySelectorAll(".whiteboard-entry")).toHaveLength(
+      WHITEBOARD_PAGE_SIZE + 12 + WHITEBOARD_DIRECTORY_PAGE_SIZE + 5,
+    );
   });
 });

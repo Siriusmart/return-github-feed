@@ -22,7 +22,7 @@ import { Pressable } from "./pressable";
 export type AppDialogSize = "sm" | "md" | "lg" | "xl" | "full";
 
 const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), details > summary:first-of-type, [tabindex]:not([tabindex="-1"])';
 
 export function AppDialog({
   size,
@@ -40,6 +40,7 @@ export function AppDialog({
   dialogRef: outerDialogRef,
   placement = "center",
   initialFocus,
+  tabThroughButtons,
   onKeyDown,
   onClose,
 }: {
@@ -67,6 +68,8 @@ export function AppDialog({
   placement?: "center" | "top";
   /** 打开时先聚焦的元素（比如搜索框）；不给就聚焦弹窗本身，方向键、Esc 照常可用 */
   initialFocus?: RefObject<HTMLElement | null>;
+  /** 逐个聚焦，包括 WebKit 默认跳过的按钮。只用于没有自定义 Tab 行为的表单。 */
+  tabThroughButtons?: boolean;
   /** 面板自己的键盘操作（方向键选择、Enter 打开等），先于外壳的 Esc 处理；preventDefault 后外壳不再处理 */
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   onClose: () => void;
@@ -99,7 +102,7 @@ export function AppDialog({
       onClose();
       return;
     }
-    if (event.key === "Tab") trapTab(event, dialogRef.current);
+    if (event.key === "Tab") trapTab(event, dialogRef.current, tabThroughButtons);
   };
 
   return (
@@ -142,16 +145,40 @@ export function AppDialog({
 }
 
 /** Tab / Shift+Tab 在弹窗里循环，不跑到被遮住的页面上；焦点在弹出菜单（portal）里时不管 */
-export function trapTab(event: KeyboardEvent<HTMLElement>, dialog: HTMLElement | null) {
+export function trapTab(
+  event: KeyboardEvent<HTMLElement>,
+  dialog: HTMLElement | null,
+  tabThroughButtons = false,
+  visibleOnly = false,
+) {
   if (!dialog || !(event.target instanceof Node) || !dialog.contains(event.target)) return;
-  // 未选中的页签也是 button，但只能用方向键切过去，不能成为 Tab 循环的首尾。
-  const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (element) => element.tabIndex >= 0 && !element.closest("[inert], [hidden]"),
+  // 未选中的页签、收起的折叠块内部控件不参与循环。折叠标题始终可达。
+  const items = [
+    ...dialog.querySelectorAll<HTMLElement>(visibleOnly ? FOCUSABLE + ", iframe" : FOCUSABLE),
+  ].filter(
+    (element) =>
+      element.tabIndex >= 0 &&
+      (!visibleOnly || element.getClientRects().length > 0) &&
+      !element.closest("[inert], [hidden], details:not([open]) > :not(summary)"),
   );
   if (items.length === 0) return;
   const first = items[0]!;
   const last = items.at(-1)!;
   const active = document.activeElement;
+  // macOS WebKit 默认跳过按钮。只有输入框和按钮的弹窗里，Tab 可能直接离开弹窗。
+  if (tabThroughButtons && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    if (active === dialog) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return;
+    }
+    const index = items.findIndex((item) => item === active);
+    if (index >= 0) {
+      event.preventDefault();
+      items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]!.focus();
+      return;
+    }
+  }
   if (event.shiftKey && (active === first || active === dialog)) {
     event.preventDefault();
     last.focus();

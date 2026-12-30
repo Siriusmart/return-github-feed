@@ -3,7 +3,12 @@
   position: relative;
   width: min(100% - 48px, var(--thread-width));
   --radius-composer: var(--radius-xl);
-  flex: 0 0 auto;
+  /* 把任务状态、回底和发送按钮也算进去，给会话导航和消息至少留出两成高度。 */
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 80%;
   margin: 0 auto;
   padding-bottom: max(16px, env(safe-area-inset-bottom));
 }
@@ -11,6 +16,7 @@
 .composer-box {
   display: flex;
   flex-direction: column;
+  min-height: 0;
   border-radius: var(--radius-composer);
   background: var(--bg-main);
   box-shadow:
@@ -32,6 +38,9 @@
 /* 输入框本身无法给局部文字上色：文字画在背后的高亮层上，textarea 只保留光标与选区 */
 .composer-input {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .composer-highlight,
@@ -64,6 +73,8 @@
   width: 100%;
   min-height: 54px;
   max-height: 40vh;
+  /* 会话导航、附件等也会压缩草稿，交给浏览器随实际可用高度切换滚动。 */
+  overflow-y: auto;
   display: block;
   border: 0;
   background: transparent;
@@ -87,7 +98,13 @@
   outline: none;
 }
 
+.composer textarea:placeholder-shown {
+  white-space: var(--composer-placeholder-wrap, pre-wrap);
+  mask-image: var(--composer-placeholder-mask, none);
+}
+
 .composer textarea::placeholder {
+  white-space: var(--composer-placeholder-wrap, pre-wrap);
   color: var(--text-tertiary);
 }
 
@@ -196,12 +213,20 @@
   opacity: 0.5;
 }
 
+/* 回底按钮和末条回执共用这一行的尺寸，含上下间距。 */
+.chat-main {
+  --jump-button-size: 36px;
+  --jump-gap-before: 4px;
+  --jump-gap-after: 8px;
+  --jump-row-height: calc(var(--jump-gap-before) + var(--jump-button-size) + var(--jump-gap-after));
+}
+
 /* 翻阅历史时在输入框上方单独占一行。不能覆盖最后一行消息的「更多」等操作。 */
 .jump-to-bottom,
 .jump-pill {
   display: block;
-  height: 36px;
-  margin: 4px auto 8px;
+  height: var(--jump-button-size);
+  margin: var(--jump-gap-before) auto var(--jump-gap-after);
   border: 0;
   background: var(--bg-elevated);
   color: var(--text);
@@ -210,7 +235,7 @@
 }
 
 .jump-to-bottom {
-  width: 36px;
+  width: var(--jump-button-size);
   display: grid;
   place-items: center;
   border-radius: 50%;
@@ -501,8 +526,14 @@
 }
 
 .rich-composer.expanded {
-  min-height: max(176px, 50vh);
   max-height: max(176px, 70vh);
+}
+
+/* 空草稿仍按半屏展开，空间不够时让编辑区缩小并在内部滚动。 */
+.rich-composer.expanded > div {
+  flex-basis: max(176px, 50vh);
+  min-height: auto;
+  max-height: 100%;
 }
 
 /* EditorContent 的包装层和编辑器本体都纵向撑满：内容只有一行时编辑器也占满整个框，
@@ -629,7 +660,7 @@
 }
 
 /* 手机、平板只用手指时：输入框底部的小按钮放大一档，好点 */
-@media (hover: none) and (pointer: coarse) {
+@media (any-hover: none) and (pointer: coarse) {
   .composer-tool {
     height: 36px;
     min-width: 36px;

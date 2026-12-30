@@ -20,6 +20,22 @@ function describeFiles(files: string[] | undefined): string {
   return files.length === 1 ? files[0]! : t("{0} 等 {1} 个文件", { 0: files[0], 1: files.length });
 }
 
+function sameDevStatus(a: DevStatus | undefined, b: DevStatus): boolean {
+  if (!a) return false;
+  if (
+    a.generation !== b.generation ||
+    a.state !== b.state ||
+    a.error !== b.error ||
+    a.restartAttempt !== b.restartAttempt ||
+    a.restartDelayMs !== b.restartDelayMs ||
+    a.restartStopped !== b.restartStopped
+  )
+    return false;
+  const filesA = a.changedFiles ?? [];
+  const filesB = b.changedFiles ?? [];
+  return filesA.length === filesB.length && filesA.every((file, index) => file === filesB[index]);
+}
+
 /**
  * 开发模式下显示 dev supervisor 的更新进度；新代次更新成功后整页刷新，让页面和服务端都跑最新代码。
  * 没有 supervisor（状态文件不存在）或生产构建时不渲染任何东西。
@@ -44,7 +60,7 @@ export function DevStatusBanner() {
         window.location.reload();
         return;
       }
-      setStatus(next);
+      setStatus((current) => (sameDevStatus(current, next) ? current : next));
     };
 
     let cancelled = false;
@@ -57,10 +73,17 @@ export function DevStatusBanner() {
         })
         .catch(() => undefined);
     void poll();
-    const timer = window.setInterval(poll, POLL_MS);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void poll();
+    }, POLL_MS);
+    const onVisible = () => {
+      if (!document.hidden) void poll();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 

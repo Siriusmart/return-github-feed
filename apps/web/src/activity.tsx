@@ -1,3 +1,4 @@
+import { sessionReadKey } from "@superhive/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatMessage,
@@ -841,7 +842,8 @@ export function ActivityPanel({
     [invocations, participants, view],
   );
 
-  const isUnread = (message: ChatMessage) => message.seq > (readSeqs[message.roomId] ?? 0);
+  const isUnread = (message: ChatMessage) =>
+    message.seq > (readSeqs[sessionReadKey(message.roomId, message.sessionId)] ?? 0);
   const unreadMentions = mentions.filter(isUnread).length;
   const visibleMentions = mentionFilter === "unread" ? mentions.filter(isUnread) : mentions;
 

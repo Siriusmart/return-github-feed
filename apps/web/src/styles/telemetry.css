@@ -30,13 +30,12 @@
   overflow-wrap: anywhere;
 }
 
-/* 首次告知：和检查更新的轻提示同一套样子（灰色色条、左边小图标），只多一行「了解详情 / 知道了」 */
+/* 首次告知：和检查更新的轻提示同一套样子，只多一行「了解详情 / 知道了」 */
 .update-card.telemetry-notice {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   padding: 8px 8px 8px 12px;
-  border-left-color: var(--text-tertiary);
 }
 
 .telemetry-notice-body {

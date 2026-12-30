@@ -2,6 +2,7 @@ import type { ChatMessage, Invocation } from "@superhive/protocol";
 import { describe, expect, it } from "vitest";
 import {
   canCancelInvocation,
+  canSteerInvocation,
   currentPausedInvocations,
   delegationLines,
   delegationSummary,
@@ -179,6 +180,34 @@ describe("isUpstreamInterrupted", () => {
     expect(isUpstreamInterrupted(failed("连续失败 3 次：boom"))).toBe(false);
     expect(
       isUpstreamInterrupted({ ...failed("上游模型服务出错：x"), status: "running" } as Invocation),
+    ).toBe(false);
+  });
+});
+
+describe("canSteerInvocation", () => {
+  const base = {
+    roomId: "general",
+    agentId: "agent-1",
+    agentName: "rd-agy",
+    requesterName: "Alice",
+    requesterType: "human" as const,
+    attempts: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const running = { ...base, id: "r1", messageId: "m1", status: "running" } as Invocation;
+  const queued = { ...base, id: "q1", messageId: "m2", status: "queued" } as Invocation;
+
+  it("supports agy alongside existing steerable providers and rejects unsupported ones", () => {
+    expect(canSteerInvocation(queued, [running, queued], "agy")).toBe(true);
+    expect(canSteerInvocation(queued, [running, queued], "claude")).toBe(true);
+    expect(canSteerInvocation(queued, [running, queued], "gemini")).toBe(false);
+    expect(
+      canSteerInvocation(
+        { ...queued, requesterType: "agent" } as Invocation,
+        [running, queued],
+        "agy",
+      ),
     ).toBe(false);
   });
 });

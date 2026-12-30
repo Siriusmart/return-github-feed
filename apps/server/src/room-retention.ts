@@ -1,15 +1,18 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_ROOM_RETENTION,
   RETENTION_GRACE_DAYS,
   RETENTION_KEEP_RECENT,
+  sessionReadKey,
   serverText,
   zhText,
   type ChatMessage,
   type DataUsage,
   type Participant,
+  type RoomAttachmentPreview,
+  type RoomAttachmentPruneRequest,
   type RoomPrunePreview,
   type RoomPruneResult,
   type RoomRetention,
@@ -90,7 +93,7 @@ type Candidate = { seq: number; id: string; trace_id: string; created_at: string
  * 一次删除（或预览）开始时算一次、之后每批都用它：最近一段从哪条起（keepFrom 之前的才删）、
  * 当前话题的分隔线是哪条。删的过程中来了新消息，最近一段只会往后挪，用开始时的只会多留、不会多删
  */
-type Window = { keepFrom: number; topicSeq: number };
+type Window = { keepFrom: number; topicSeq: number; sessionTopics: Set<number> };
 
 type Log = {
   info: (object: Record<string, unknown>, message: string) => void;
@@ -136,6 +139,75 @@ export class RoomPruner {
     return this.busy.has(roomId);
   }
 
+  /** 手动删除整个子话题。检查和删除在同一个事务内，不能像按天清理那样跳过一部分再删。 */
+  deleteSession(roomId: string, id: string, latestSeq: number): void {
+    const { database } = this.deps;
+    if (this.pruning(roomId))
+      throw new HiveError("ROOM_PRUNE_BUSY", serverText("error.room.pruneBusy"));
+    const remove = this.db.transaction(() => {
+      if (id === "main" || !database.session(roomId, id))
+        throw new HiveError("SESSION_NOT_FOUND", serverText("error.session.missing"));
+      if (database.latestSeq(roomId, id) !== latestSeq)
+        throw new HiveError("SESSION_CHANGED", serverText("error.session.changed"));
+      const pending = this.db
+        .prepare(
+          `SELECT 1 FROM invocations WHERE room_id=? AND session_id=? AND
+           (status IN ${UNFINISHED} OR continuation='pending'
+            OR (resolved_at IS NULL AND (status IN ('blocked', 'timed_out')
+              OR (status='failed' AND CASE WHEN json_valid(detail_text)
+                 THEN json_extract(detail_text, '$.key')='bridge.upstreamFailed'
+                 ELSE detail LIKE '上游模型服务出错%' END)))) LIMIT 1`,
+        )
+        .get(roomId, id);
+      if (pending) throw new HiveError("SESSION_BUSY", serverText("error.session.busy"));
+      const scheduled = this.db
+        .prepare(
+          `SELECT 1 FROM schedules s JOIN messages m ON m.id=s.origin_message_id
+         WHERE s.room_id=? AND m.session_id=? AND s.status IN ('scheduled','paused','firing') LIMIT 1`,
+        )
+        .get(roomId, id);
+      const ids = this.db
+        .prepare("SELECT id FROM messages WHERE room_id=? AND session_id=?")
+        .pluck()
+        .all(roomId, id) as string[];
+      const approvals = new Set(this.deps.protectedMessageIds?.(roomId));
+      if (approvals.size && ids.some((messageId) => approvals.has(messageId)))
+        throw new HiveError("SESSION_BUSY", serverText("error.session.busy"));
+      const protectedIds = this.linkedIds(roomId);
+      if (scheduled || ids.some((messageId) => protectedIds.has(messageId)))
+        throw new HiveError("SESSION_LINKED", serverText("error.session.linked"));
+
+      const blobs: string[] = [];
+      // SQLite 一条语句可绑定的参数有限。其它子话题从这里开始时，只解除原消息链接。
+      this.db
+        .prepare(
+          `UPDATE room_sessions SET source_message_id=NULL WHERE room_id=? AND source_message_id IN
+         (SELECT id FROM messages WHERE room_id=? AND session_id=?)`,
+        )
+        .run(roomId, roomId, id);
+      for (let i = 0; i < ids.length; i += BATCH) {
+        const { files } = this.removeBatch(ids.slice(i, i + BATCH));
+        blobs.push(...files.blobs);
+      }
+      this.db.prepare("DELETE FROM read_positions WHERE room_id=?").run(sessionReadKey(roomId, id));
+      this.db.prepare("DELETE FROM room_sessions WHERE room_id=? AND id=?").run(roomId, id);
+      if (this.deps.database.tableExists("managed_worktree_session_focus")) {
+        this.db
+          .prepare("DELETE FROM managed_worktree_session_focus WHERE room_id=? AND session_scope=?")
+          .run(roomId, id);
+      }
+      return blobs;
+    });
+    // 提交成功后才回收没有其它消息引用的附件。
+    this.removeFiles(remove.immediate());
+  }
+
+  private removeBatch(ids: string[]) {
+    const files = this.deps.attachments.deleteForMessages(ids);
+    this.deps.forgetMessages?.(ids);
+    return { files, deleted: this.deps.database.deleteMessagesById(ids) };
+  }
+
   /**
    * 预览：会删多少条、多少个附件、大约多大（只读，不改库）。和删除一样分批挑，批与批之间让出主线程，
    * 几十万条的房间也不会把 Server 卡住；每批数完就丢，不把所有 id 攒在内存里
@@ -175,6 +247,110 @@ export class RoomPruner {
     return { before: request.before, messages, attachments, attachmentBytes, textBytes, skipped };
   }
 
+  /** 只清附件按发送时间算，包含子会话。保留未完任务等还在用的引用；不碰待发、撤回及别的房间。 */
+  private attachmentPlan(
+    roomId: string,
+    days: RoomAttachmentPreview["days"],
+    before: string,
+    rolling?: { needed: number; keep?: ReadonlySet<string> },
+  ) {
+    if (!this.deps.database.getRoom(roomId))
+      throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+    if (this.pruning(roomId))
+      throw new HiveError("ROOM_PRUNE_BUSY", serverText("error.room.pruneBusy"));
+    const traces = this.protectedTraces(roomId, "attachments");
+    const protectedIds = this.protectedIds(roomId);
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.seq, m.trace_id, a.id AS attachment, a.size
+         FROM attachments a JOIN messages m ON m.id = a.message_id AND m.room_id = a.room_id
+        WHERE a.room_id = ? AND a.revoked_at IS NULL AND m.deleted_at IS NULL
+          AND m.created_at < ? AND json_valid(m.meta)
+        ORDER BY m.created_at, m.seq, a.id`,
+      )
+      .iterate(roomId, before) as Iterable<{
+      id: string;
+      seq: number;
+      trace_id: string;
+      attachment: string;
+      size: number;
+    }>;
+    const messages = new Map<string, number>();
+    const revision = createHash("sha256").update(JSON.stringify([roomId, days, before]));
+    let attachments = 0,
+      attachmentBytes = 0,
+      skipped = 0;
+    for (const row of rows) {
+      // 消息是最小回收单位。同一条的附件一起处理，够这次上传就停。
+      if (rolling && attachmentBytes >= rolling.needed && !messages.has(row.id)) break;
+      // 空文件本身腾不出空间。与有内容的附件同条的仍会随整条一起清。
+      if (rolling && row.size === 0) continue;
+      if (traces.has(row.trace_id) || protectedIds.has(row.id) || rolling?.keep?.has(row.id)) {
+        skipped++;
+        continue;
+      }
+      messages.set(row.id, row.seq);
+      revision.update(JSON.stringify([row.id, row.attachment, row.size]));
+      attachments++;
+      attachmentBytes += row.size;
+    }
+    const preview: RoomAttachmentPreview = {
+      days,
+      before,
+      attachments,
+      attachmentBytes,
+      skipped,
+      revision: revision.digest("hex"),
+    };
+    return { messages, preview };
+  }
+
+  previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview {
+    const before = retentionCutoff(days, (this.deps.now ?? Date.now)());
+    return this.attachmentPlan(roomId, days, before).preview;
+  }
+
+  /** 在同一事务里核对预览并移除引用。额度立即释放，共享文件仍由 AttachmentStore.sweep 按引用回收。 */
+  pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest) {
+    return this.db.transaction(() => {
+      const cutoff = retentionCutoff(input.days, (this.deps.now ?? Date.now)());
+      const before = new Date(Math.min(Date.parse(input.before), Date.parse(cutoff))).toISOString();
+      const { messages, preview } = this.attachmentPlan(roomId, input.days, before);
+      if (input.revision !== preview.revision || input.before !== before)
+        throw new HiveError(
+          "ATTACHMENT_PREVIEW_CHANGED",
+          serverText("error.attachment.previewChanged"),
+        );
+      const result = this.clearAttachments(roomId, messages);
+      // 即使清完仍超过八成，上一次提醒的按钮也不再生效。
+      if (result.count)
+        this.db.prepare("UPDATE rooms SET attachment_notice=NULL WHERE id=?").run(roomId);
+      return result;
+    })();
+  }
+
+  /** 只在附件落库事务里调用。能腾够才动，最近七天和本次转发的原件始终保留。 */
+  rollAttachments(roomId: string, needed: number, keep?: ReadonlySet<string>) {
+    if (!this.db.inTransaction || needed <= 0 || this.pruning(roomId)) return;
+    const before = retentionCutoff(7, (this.deps.now ?? Date.now)());
+    const { messages, preview } = this.attachmentPlan(roomId, 7, before, {
+      needed,
+      ...(keep ? { keep } : {}),
+    });
+    if (preview.attachmentBytes < needed) return;
+    return this.clearAttachments(roomId, messages);
+  }
+
+  private clearAttachments(roomId: string, messages: Map<string, number>) {
+    const clear = this.db.prepare(
+      `UPDATE messages SET meta = json_set(json_remove(meta, '$.attachments'), '$.attachmentsCleared', json('true'))
+       WHERE room_id = ? AND id = ?`,
+    );
+    const count = this.deps.attachments.revokeForMessages(roomId, messages.keys());
+    for (const id of messages.keys()) clear.run(roomId, id);
+    return { seqs: [...messages.values()], count };
+  }
+
   /** 删：排在前面的删完再开始；结果里带上要广播的 seq 和提示 */
   prune(request: PruneRequest): Promise<PruneOutcome> {
     const run = this.queue.then(() => this.run(request));
@@ -190,7 +366,7 @@ export class RoomPruner {
   }
 
   private async run(request: PruneRequest): Promise<PruneOutcome> {
-    const { database, attachments } = this.deps;
+    const { database } = this.deps;
     this.busy.add(request.roomId);
     try {
       const removedSeqs: number[] = [];
@@ -202,13 +378,10 @@ export class RoomPruner {
       let freedAttachmentBytes = 0;
       let boundary: { seq: number; createdAt: string } | undefined;
       let after = 0;
-      const remove = this.db.transaction((rows: Candidate[]) => {
-        const ids = rows.map((row) => row.id);
-        const files = attachments.deleteForMessages(ids);
-        this.deps.forgetMessages?.(ids);
-        const deleted = database.deleteMessagesById(ids);
-        return { files, deleted };
-      });
+      const remove = this.db.transaction((rows: Candidate[]) =>
+        this.removeBatch(rows.map((row) => row.id)),
+      );
+      const fileRemovals: Array<Promise<void>> = [];
       let limit = this.deps.batchSize ?? FIRST_DELETE_BATCH;
       const window = this.window(request.roomId);
       for (;;) {
@@ -231,7 +404,7 @@ export class RoomPruner {
           if (!boundary || last.seq > boundary.seq)
             boundary = { seq: last.seq, createdAt: last.created_at };
           // 事务已提交：没人引用的文件删掉
-          freedAttachmentBytes += this.removeFiles(files.blobs);
+          freedAttachmentBytes += this.removeFiles(files.blobs, fileRemovals);
           // 按这一轮（挑、删、删文件）一共占了主线程多久调下一批的大小
           if (!this.deps.batchSize) {
             const elapsed = Math.max(1, performance.now() - started);
@@ -246,7 +419,7 @@ export class RoomPruner {
         await (this.deps.pause ?? defaultPause)();
       }
       // 删完的文件真从磁盘上没了再返回（腾出多少空间才算得准）
-      await Promise.all(this.fileRemovals.splice(0));
+      await Promise.all(fileRemovals);
       const notice =
         messages && boundary
           ? this.placeNotice(request, messages, boundary, removedSeqs)
@@ -268,19 +441,16 @@ export class RoomPruner {
     }
   }
 
-  /** 后台还在删的文件（见 AttachmentStore.moveOutUnreferencedFiles） */
-  private fileRemovals: Array<Promise<void>> = [];
-
   /**
    * 按引用计数删文件（别的消息、别的房间还用着同一个文件就留着），返回删掉的字节数。
    * 文件先挪走、后台删，不占主线程。这时这批的事务已经提交：删不掉的（Windows 上被别的程序占着）
    * 不抛，记一笔，留给附件的定期清理（sweep）下次删，这批照常收尾（留提示、通知网页）
    */
-  private removeFiles(blobs: string[]): number {
+  private removeFiles(blobs: string[], pending?: Array<Promise<void>>): number {
     if (!blobs.length) return 0;
     try {
       const { bytes, failed, done } = this.deps.attachments.moveOutUnreferencedFiles(blobs);
-      this.fileRemovals.push(done);
+      pending?.push(done);
       if (failed.length)
         this.deps.log?.warn(
           { files: failed.length, codes: [...new Set(failed.map((item) => item.code))] },
@@ -309,7 +479,16 @@ export class RoomPruner {
   private window(roomId: string): Window {
     return {
       keepFrom: this.keepFrom(roomId),
-      topicSeq: this.deps.database.currentTopicSeq(roomId),
+      topicSeq: this.deps.database.currentTopicSeq(roomId, "main"),
+      // 每个子会话的新话题也必须保留，否则清理后有机会恢复旧上下文。
+      sessionTopics: new Set(
+        this.db
+          .prepare(
+            "SELECT MAX(seq) FROM messages WHERE room_id=? AND kind='topic' AND session_id IS NOT NULL GROUP BY session_id",
+          )
+          .pluck()
+          .all(roomId) as number[],
+      ),
     };
   }
 
@@ -319,7 +498,7 @@ export class RoomPruner {
    */
   private nextBatch(
     request: PruneRequest,
-    { keepFrom, topicSeq }: Window,
+    { keepFrom, topicSeq, sessionTopics }: Window,
     after: number,
     limit = this.deps.batchSize ?? BATCH,
   ): { rows: Candidate[]; skipped: number; lastSeq: number } | undefined {
@@ -338,9 +517,11 @@ export class RoomPruner {
       )
       .all(request.roomId, after, keepFrom, topicSeq, request.before, limit) as Candidate[];
     if (!rows.length) return undefined;
-    const traces = this.protectedTraces(request.roomId);
+    const traces = this.protectedTraces(request.roomId, "messages");
     const ids = this.protectedIds(request.roomId);
-    const kept = rows.filter((row) => !traces.has(row.trace_id) && !ids.has(row.id));
+    const kept = rows.filter(
+      (row) => !sessionTopics.has(row.seq) && !traces.has(row.trace_id) && !ids.has(row.id),
+    );
     return { rows: kept, skipped: rows.length - kept.length, lastSeq: rows.at(-1)!.seq };
   }
 
@@ -356,11 +537,17 @@ export class RoomPruner {
     return recent ?? 0;
   }
 
-  /**
-   * 还有东西指着的单条消息：没完成的待办的来源消息、白板上进行中和阻塞的条目登记时的那条（跳过去要看得到），
-   * 加上内存里挂着的权限申请
-   */
+  /** 还有东西指着的单条消息，加上内存里挂着的权限申请 */
   private protectedIds(roomId: string): Set<string> {
+    const ids = this.linkedIds(roomId);
+    for (const id of this.deps.protectedMessageIds?.(roomId) ?? []) ids.add(id);
+    return ids;
+  }
+
+  /**
+   * 还有东西指着的单条消息：没完成的待办的来源消息、白板上进行中和阻塞的条目登记时的那条（跳过去要看得到）。
+   */
+  private linkedIds(roomId: string): Set<string> {
     const rows = this.db
       .prepare(
         `SELECT json_extract(data, '$.sourceMessageId') FROM room_todos
@@ -372,15 +559,17 @@ export class RoomPruner {
       )
       .pluck()
       .all(roomId, roomId) as string[];
-    return new Set([...rows, ...(this.deps.protectedMessageIds?.(roomId) ?? [])]);
+    return new Set(rows);
   }
 
   /** 还没结束的调用、还在走的定时任务所在的对话（trace） */
-  private protectedTraces(roomId: string): Set<string> {
+  private protectedTraces(roomId: string, target: "messages" | "attachments"): Set<string> {
     const rows = this.db
       .prepare(
         `SELECT DISTINCT t.trace_id FROM invocations i JOIN messages t ON t.id = i.message_id
           WHERE i.room_id = ? AND (i.status IN ${UNFINISHED} OR i.continuation = 'pending'
+            -- 单独清附件时，结果未知的任务仍可能恢复。只有人工收起才作数，自动标记 superseded 仍要保护。
+            OR (? AND i.status = 'timed_out' AND i.resolution_kind IS NOT 'dismissed')
             -- 被拦下等人确认的（访客派活等房主批准、Agent 来回对话等人放行）：人点「忽略」之前随时可能放行接着跑
             OR (i.status = 'blocked' AND i.resolved_at IS NULL))
          UNION
@@ -388,7 +577,7 @@ export class RoomPruner {
           WHERE s.room_id = ? AND s.status IN ('scheduled', 'paused', 'firing')`,
       )
       .pluck()
-      .all(roomId, roomId) as string[];
+      .all(roomId, Number(target === "attachments"), roomId) as string[];
     return new Set(rows);
   }
 
@@ -572,8 +761,6 @@ export type RoomRetentionServiceDeps = {
   pruneDeliveries?: (before: string, limit: number) => number;
   /** 删完一个房间：通知正在看它的网页 */
   onPruned: (roomId: string, outcome: PruneOutcome) => void;
-  /** 房间附件上限（显示用） */
-  attachmentQuotaBytes: number;
   log: Log;
   now?: () => number;
   pause?: () => Promise<void>;
@@ -700,7 +887,9 @@ export class RoomRetentionService {
       textBytes: counts.bytes,
       attachments: files.count,
       attachmentBytes: files.bytes,
-      attachmentQuotaBytes: this.deps.attachmentQuotaBytes,
+      attachmentQuotaBytes: this.deps.attachments.roomQuota(roomId),
+      defaultAttachmentQuotaBytes: this.deps.attachments.roomQuotaBytes,
+      attachmentRolling: this.deps.attachments.rollingEnabled(roomId),
       ...(counts.oldest ? { oldestAt: new Date(counts.oldest).toISOString() } : {}),
       ...(lastRun ? { lastRun } : {}),
       ...(hold?.kind === "until" ? { startsAt: new Date(hold.from).toISOString() } : {}),

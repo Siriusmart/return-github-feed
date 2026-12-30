@@ -4,19 +4,105 @@ import { createFrameClock, easeInOutCubic, easeOutQuint } from "./easing";
 import type { TimelineEntry } from "./timeline";
 import type { RoomScrollPosition } from "./room-cache";
 import { countsAsNewMessage } from "./read-state";
+import { EARLIER_AUTO_LOAD_PX } from "./use-earlier-messages";
 
 /** 自绘滚动动画单帧最多推进的时间：约两帧，主线程卡顿时动画放慢而不是跳跃 */
 const MAX_FRAME_STEP_MS = 32;
+
+type ReadingLine = { node: Node; offset: number; measure: () => DOMRect | null };
+
+// 有些浏览器无法在 Shadow DOM 内命中文字。只在切换分享时检查这条消息，
+// 用 Range 选中靠近视口中心的一个字，避免逐字测量长段落。
+function captureRangeLine(body: Element, view: DOMRect, height: number): ReadingLine | undefined {
+  const range = document.createRange();
+  if (typeof range.getBoundingClientRect !== "function") return;
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const { top } = view;
+  const middle = top + height / 2;
+  const x = view.left + view.width / 2;
+  let closest: ReadingLine | undefined;
+  let nearestY = Infinity;
+  let nearestX = Infinity;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!(node instanceof Text) || !node.data.trim()) continue;
+    range.selectNodeContents(node);
+    const bounds = range.getBoundingClientRect();
+    if (!bounds.width || bounds.bottom <= top || bounds.top >= top + height) continue;
+    if (bounds.bottom < middle - nearestY || bounds.top > middle + nearestY) continue;
+
+    // 一个节点可能跨好几屏，先二分找行。同一行可能有多个加粗或链接节点，
+    // 优先取靠近列表中央的字，以免重新换行时跟着行首跳到上一行。
+    let start = 0;
+    let end = node.length;
+    while (start < end) {
+      const index = Math.floor((start + end) / 2);
+      range.setStart(node, index);
+      range.setEnd(node, index + 1);
+      const line = range.getBoundingClientRect();
+      const dy = Math.abs((line.top + line.bottom) / 2 - middle);
+      const dx = Math.abs((line.left + line.right) / 2 - x);
+      const onLine = line.top <= middle && middle <= line.bottom;
+      if (
+        line.width &&
+        line.height &&
+        line.top >= top &&
+        line.bottom <= top + height &&
+        (dy < nearestY || (dy === nearestY && dx < nearestX))
+      ) {
+        const anchor = range.cloneRange();
+        closest = { node, offset: line.top - top, measure: () => anchor.getBoundingClientRect() };
+        nearestY = dy;
+        nearestX = dx;
+        if (onLine && line.left <= x && x <= line.right) return closest;
+      }
+      if (onLine ? line.right < x : line.bottom < middle) start = index + 1;
+      else end = index;
+    }
+  }
+  return closest;
+}
+
+// 读到一条跨屏消息的中间时，前后段落的换行数可能变化不同。
+// 记下视口中间的文字位置，不改变选区或焦点。
+function captureReadingLine(row: Element, view: DOMRect, height: number): ReadingLine | undefined {
+  const root = row.getRootNode();
+  const body = row.querySelector(".message-body");
+  if (!(root instanceof ShadowRoot) || !body) return;
+  const { top } = view;
+  const box = body.getBoundingClientRect();
+  try {
+    const caret = document.caretPositionFromPoint?.(box.left + box.width / 2, top + height / 2, {
+      shadowRoots: [root],
+    });
+    if (caret?.offsetNode.nodeType === Node.TEXT_NODE && body.contains(caret.offsetNode)) {
+      const line = caret.getClientRect?.();
+      if (line && line.height > 0 && line.top >= top && line.bottom <= top + height) {
+        return {
+          node: caret.offsetNode,
+          offset: line.top - top,
+          measure: () => caret.getClientRect(),
+        };
+      }
+    }
+  } catch {
+    // 部分实现不支持带 shadowRoots 的定位，继续用正文中的 Range。
+  }
+  return captureRangeLine(body, view, height);
+}
 
 /** 消息列表的滚动：贴底、新消息计数、「回到最新」，以及展开更早消息时保持阅读位置 */
 export function useMessageScroll({
   messages,
   username,
   timeline,
+  releaseWindow,
+  loadNewer,
 }: {
   messages: ChatMessage[];
   username: string;
   timeline: TimelineEntry[];
+  releaseWindow?: () => void;
+  loadNewer?: () => void;
 }) {
   const [pendingNewMessages, setPendingNewMessages] = useState(0);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
@@ -34,18 +120,30 @@ export function useMessageScroll({
   /** 上次看到的最后一条：只有末尾来了新消息才贴底、计新消息；往上插入更早的不算 */
   const lastSeqRef = useRef<number | undefined>(undefined);
   const roomScrollRestoreRef = useRef<RoomScrollPosition | undefined>(undefined);
-  const restoreRoomScroll = useCallback((position: RoomScrollPosition | undefined) => {
-    cancelAnimationFrame(bottomAnimationRef.current);
-    bottomAnimationRef.current = 0;
-    detachAnimationCancelRef.current?.();
-    roomScrollRestoreRef.current = position;
-    messageCountRef.current = 0;
-    nearBottomRef.current = position?.nearBottom ?? true;
-    pinReleasedRef.current = false;
-    earlierScrollAnchorRef.current = undefined;
-    setPendingNewMessages(0);
-    setShowJumpToBottom(false);
-  }, []);
+  const shareOriginRef = useRef<{
+    id: string;
+    offset: number;
+    height: number;
+    sharedOffset: number;
+    sharedHeight: number;
+  } | null>(null);
+  const restoreRoomScroll = useCallback(
+    (position: RoomScrollPosition | undefined) => {
+      cancelAnimationFrame(bottomAnimationRef.current);
+      bottomAnimationRef.current = 0;
+      detachAnimationCancelRef.current?.();
+      roomScrollRestoreRef.current = position;
+      shareOriginRef.current = null;
+      messageCountRef.current = 0;
+      nearBottomRef.current = position?.nearBottom ?? true;
+      pinReleasedRef.current = false;
+      releaseWindow?.();
+      earlierScrollAnchorRef.current = undefined;
+      setPendingNewMessages(0);
+      setShowJumpToBottom(false);
+    },
+    [releaseWindow],
+  );
   // 点「显示更早」把更早的消息插到上方：浏览器在贴顶（scrollTop=0，正是按钮的位置）时
   // 不会做滚动锚定，视口会落到插入内容的最顶部、读的位置被顶走。这里在点击瞬间记下
   // 「视口到内容底部的距离」（新消息只往上方插入，底部不动），渲染完成后按该距离恢复
@@ -79,7 +177,7 @@ export function useMessageScroll({
     pinReleasedRef.current = false;
     nearBottomRef.current = true;
     const reduceMotion = document.documentElement.dataset.reduceMotion === "true";
-    if (!animated || reduceMotion) {
+    if (!animated || reduceMotion || list.inert) {
       list.scrollTo({ top: list.scrollHeight, behavior: "instant" });
       return;
     }
@@ -149,6 +247,7 @@ export function useMessageScroll({
     const own = last.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
     if (nearBottomRef.current || own) {
       setPendingNewMessages(0);
+      releaseWindow?.();
       // 首屏（刷新、切换房间）：在首帧绘制前直接定位到底部，和 Slack / ChatGPT 打开会话一样，
       // 不从顶部播动画——那段动画正好落在启动渲染高峰里，任何长任务都会让它冻住再跳。
       // 随后 Markdown 替换占位导致的高度变化由下方 ResizeObserver 继续贴底
@@ -164,7 +263,7 @@ export function useMessageScroll({
       if (fresh > 0) setPendingNewMessages((current) => current + fresh);
     }
     return undefined;
-  }, [messages, username, scrollToBottom, scrollContentElement]);
+  }, [messages, username, scrollToBottom, scrollContentElement, releaseWindow]);
 
   const handleMessageListScroll = useCallback(() => {
     // 动画进行中的 scroll 事件是程序驱动的，不代表用户离开了底部
@@ -172,12 +271,19 @@ export function useMessageScroll({
     const list = messageListRef.current;
     if (!list) return;
     const distance = list.scrollHeight - list.scrollTop - list.clientHeight;
-    if (distance <= 1) pinReleasedRef.current = false;
+    if (loadNewer && distance < EARLIER_AUTO_LOAD_PX) {
+      loadNewer();
+      return;
+    }
+    if (distance <= 1) {
+      pinReleasedRef.current = false;
+      releaseWindow?.();
+    }
     const nearBottom = !pinReleasedRef.current && distance < 120;
     nearBottomRef.current = nearBottom;
     if (nearBottom) setPendingNewMessages(0);
     setShowJumpToBottom(distance > 320);
-  }, []);
+  }, [loadNewer, releaseWindow]);
 
   // 读者在底部附近点「展开全文」：内容变高时不能被贴底逻辑拉到底，停在原处继续读。
   // 之后滚回底部时 handleMessageListScroll 会恢复贴底
@@ -189,10 +295,92 @@ export function useMessageScroll({
     nearBottomRef.current = false;
   }, []);
 
+  // 进出分享会同时改变列表高度和消息换行。浏览器的滚动锚定可能先于
+  // ResizeObserver 触发 scroll，所以在切换前判断是否贴底，布局完成后再恢复。
+  function captureShareScroll(entering: boolean) {
+    const origin = shareOriginRef.current;
+    shareOriginRef.current = null;
+    const list = messageListRef.current;
+    if (!list) return;
+    if (!loadNewer && list.scrollHeight - list.clientHeight - list.scrollTop <= 1) {
+      return () => {
+        if (list === messageListRef.current) scrollToBottom(false);
+      };
+    }
+
+    // 即使只上翻了几行也保留正在读的那条，不能按新消息的 120px 阈值吸回底部。
+    releaseBottomPin();
+    const view = list.getBoundingClientRect();
+    const { top } = view;
+    const row = Array.from(messageScrollContentRef.current?.children ?? []).find(
+      (child) => child.getBoundingClientRect().bottom > top,
+    );
+    if (!row) return;
+    const id = row.getAttribute("data-message-id");
+    const before = row.getBoundingClientRect();
+    const offset = before.top - top;
+    const bottom = before.bottom - top;
+    const viewportHeight = list.clientHeight;
+    // 分享栏会缩短视口，现在看得到的末尾可能放不下。先记住屏中文字，
+    // 等布局完成后再判断能否保留下沿。
+    const reading = offset < 0 ? captureReadingLine(row, view, viewportHeight) : undefined;
+    return () => {
+      if (list !== messageListRef.current || !row.isConnected) return;
+      const after = row.getBoundingClientRect();
+      const reflowed = offset < 0 && before.height !== after.height;
+      let target = offset;
+      // 两次视口中央可能是不同的句子。分享期间位置和布局都没变时，
+      // 直接回到原偏移，避免每进出一次就多移动一行。
+      if (
+        !entering &&
+        origin?.id === id &&
+        origin.sharedHeight === before.height &&
+        origin.height === after.height &&
+        Math.abs(origin.sharedOffset - offset) <= 1
+      ) {
+        target = origin.offset;
+      } else if (reflowed) {
+        // 一行以内的小变化沿用原位置。多行重排或整条将移出视口时，
+        // 优先保住两边都可见的末段，否则跟随正在读的那一行。
+        const body = row.querySelector(".message-body") ?? row;
+        const lineHeight = parseFloat(getComputedStyle(body).lineHeight) || 0;
+        if (Math.abs(after.height - before.height) > lineHeight || offset + after.height <= 0) {
+          const line = reading && body.contains(reading.node) && reading.measure();
+          // 浏览器量不到文字时，原本可见的下沿比整条消息的阅读比例更可靠。
+          if (bottom <= viewportHeight && (bottom <= list.clientHeight || !line)) {
+            target = Math.min(0, bottom - after.height);
+          } else if (
+            reading &&
+            line &&
+            line.height > 0 &&
+            line.top >= after.top &&
+            line.bottom <= after.bottom
+          ) {
+            target = reading.offset - (line.top - after.top);
+          } else {
+            target = (offset / before.height) * after.height;
+          }
+        }
+      }
+      if (entering && id && reflowed) {
+        shareOriginRef.current = {
+          id,
+          offset,
+          height: before.height,
+          sharedOffset: target,
+          sharedHeight: after.height,
+        };
+      }
+      const delta = after.top - list.getBoundingClientRect().top - target;
+      if (Math.abs(delta) > 1) list.scrollTo({ top: list.scrollTop + delta, behavior: "instant" });
+    };
+  }
+
   const jumpToLatest = useCallback(() => {
     setPendingNewMessages(0);
+    releaseWindow?.();
     scrollToBottom(true);
-  }, [scrollToBottom]);
+  }, [scrollToBottom, releaseWindow]);
 
   // 消息内容异步变高（懒加载的 Markdown 渲染、图片等）时，若用户本就在底部附近则保持贴底。
   // 列表自己变矮也一样：输入框上方的胶囊冒出来、换行，输入框打字变高，最后一条不能被压到下面看不见。
@@ -240,9 +428,11 @@ export function useMessageScroll({
     nearBottomRef,
     messageCountRef,
     captureScrollAnchor,
+    captureShareScroll,
     scrollToBottom,
     handleMessageListScroll,
     releaseBottomPin,
+    releaseWindow,
     jumpToLatest,
     restoreRoomScroll,
   };

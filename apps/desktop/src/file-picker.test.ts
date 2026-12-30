@@ -132,6 +132,21 @@ describe("createWorkspaceLookup", () => {
     });
     expect(await broken("build")).toBeUndefined();
   });
+
+  it("传入 localSecret 时直接带 x-hive-owner 查工作区，不依赖 /api/local/session", async () => {
+    const fetch = vi.fn<FetchLike>(async (url, init) => {
+      expect(url).toBe(`${origin}/api/local/rooms/build/workspace`);
+      expect(init?.headers).toEqual({ "x-hive-owner": "local-secret-hex" });
+      return jsonResponse(200, { workspace: WORKSPACE });
+    });
+    const lookup = createWorkspaceLookup({
+      origin: () => origin,
+      fetch,
+      localSecret: () => "local-secret-hex",
+    });
+    expect(await lookup("build")).toBe(WORKSPACE);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("readPickedFiles", () => {

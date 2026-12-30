@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { WorktreeDiscardPreview, WorktreeStatus } from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
-import { ConfirmPopover } from "./confirm-popover";
+import { useWorktreeCleanup, WorktreeAutoCleanup } from "./worktree-auto-cleanup";
 import { SheetPanel } from "./sheet-panel";
 import { BranchGlyph, worktreeOperationLabel } from "./worktree-switcher";
 import { t } from "./i18n";
@@ -22,6 +22,19 @@ type WorktreeApi = Pick<
   | "canManage"
 >;
 
+// 旧版登记的工作树可能在同一路径、同一提交上被重建，不能沿用之前的选择或确认。
+function sameCheckout(previous: WorktreeStatus | undefined, current: WorktreeStatus | undefined) {
+  return (
+    previous &&
+    current &&
+    previous.worktree.branch === current.worktree.branch &&
+    previous.headCommit === current.headCommit &&
+    previous.legacyCheckout === current.legacyCheckout &&
+    // 丢弃失败过一次，之前打开的确认框就作废，要重新核对提交。
+    previous.worktree.discardRevision === current.worktree.discardRevision
+  );
+}
+
 function dependencyLabel(state: NonNullable<WorktreeStatus["dependencies"]>["state"]): string {
   switch (state) {
     case "preparing":
@@ -41,69 +54,55 @@ function dependencyLabel(state: NonNullable<WorktreeStatus["dependencies"]>["sta
  */
 export function WorktreePanel({
   roomId,
+  roomCreatedAt,
   roomName,
   api,
   onClose,
 }: {
   roomId: string;
+  roomCreatedAt?: string;
   roomName?: string;
   api: WorktreeApi;
   onClose: () => void;
 }) {
   const [rows, setRows] = useState<WorktreeStatus[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
-  const [automatic, setAutomatic] = useState(false);
-  const [confirmAuto, setConfirmAuto] = useState(false);
-  const autoRef = useRef<HTMLInputElement>(null);
-  const closeAutoConfirm = useCallback(() => {
-    setConfirmAuto(false);
-    autoRef.current?.focus();
-  }, []);
   const [confirmCleanup, setConfirmCleanup] = useState(false);
   const [keepBranch, setKeepBranch] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const [working, setBusy] = useState(false);
   const [result, setResult] = useState<string>();
   const [batch, setBatch] = useState<{ id: string; count: number } | null>();
-  const heads = useRef(new Map<string, string | undefined>());
-  const refreshVersion = useRef(0);
-  const refresh = useCallback(async () => {
-    const version = ++refreshVersion.current;
-    try {
-      const inventory = await api.worktrees(roomId);
-      const next = inventory.worktrees ?? [];
-      if (version !== refreshVersion.current) return;
-      setRows(next);
-      setAutomatic(inventory.autoCleanup);
-      setBatch(next.some((item) => item.removable) ? inventory.cleanupBatch : null);
-      const previousHeads = heads.current;
-      setSelected((current) =>
-        current.filter((id) =>
-          next.some(
-            (item) =>
-              item.worktree.id === id &&
-              item.removable &&
-              previousHeads.get(id) === item.headCommit,
-          ),
-        ),
-      );
-      heads.current = new Map(next.map((item) => [item.worktree.id, item.headCommit]));
-      setError(undefined);
-    } catch (reason) {
-      if (version === refreshVersion.current)
-        setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      if (version === refreshVersion.current) setLoading(false);
-    }
-  }, [api.worktrees, roomId]);
-  useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [refresh]);
+  const [discarding, setDiscarding] = useState<{
+    item: WorktreeStatus;
+    preview: WorktreeDiscardPreview;
+  }>();
+  const listed = useRef(new Map<string, WorktreeStatus>());
+  const applyInventory = useCallback((inventory: Awaited<ReturnType<WorktreeApi["worktrees"]>>) => {
+    const next = inventory.worktrees ?? [];
+    setRows(next);
+    setBatch(
+      !inventory.autoCleanup && next.some((item) => item.removable) ? inventory.cleanupBatch : null,
+    );
+    const previous = listed.current;
+    const updated = new Map(next.map((item) => [item.worktree.id, item]));
+    listed.current = updated;
+    setSelected((current) =>
+      current.filter(
+        (id) => updated.get(id)?.removable && sameCheckout(previous.get(id), updated.get(id)),
+      ),
+    );
+    setDiscarding((current) => {
+      if (!current) return;
+      const item = updated.get(current.item.worktree.id);
+      return item?.discardable && sameCheckout(current.item, item) ? current : undefined;
+    });
+  }, []);
+  const cleanup = useWorktreeCleanup(api, roomId, roomCreatedAt, applyInventory);
+  const { refresh, refreshVersion, loading, error, setError } = cleanup;
+  const busy = working || cleanup.saving;
+  // 开关保存后重新核对清单。回读失败时仍可刷新、取消，但不能按旧清单操作。
+  const actionsDisabled =
+    busy || !cleanup.listReady || !api.canManage || cleanup.automatic === undefined;
   const eligible = rows.filter((item) => item.removable);
   const picked = rows.filter(
     (item) => selected.includes(item.worktree.id) && item.removable && item.headCommit,
@@ -114,7 +113,11 @@ export function WorktreePanel({
     setResult(undefined);
     try {
       const response = await api.cleanupWorktrees(roomId, {
-        items: picked.map((item) => ({ id: item.worktree.id, headCommit: item.headCommit! })),
+        items: picked.map((item) => ({
+          id: item.worktree.id,
+          headCommit: item.headCommit!,
+          ...(item.legacyCheckout ? { legacyCheckout: item.legacyCheckout } : {}),
+        })),
         deleteBranch: !keepBranch,
       });
       const removed = response.results.filter((item) => item.removed).length;
@@ -152,16 +155,14 @@ export function WorktreePanel({
       setBusy(false);
     }
   };
-  const [discarding, setDiscarding] = useState<{
-    item: WorktreeStatus;
-    preview: WorktreeDiscardPreview;
-  }>();
   const previewDiscard = async (item: WorktreeStatus) => {
     setBusy(true);
     setResult(undefined);
     setError(undefined);
     try {
-      setDiscarding({ item, preview: await api.worktreeDiscardPreview(roomId, item.worktree.id) });
+      const preview = await api.worktreeDiscardPreview(roomId, item.worktree.id);
+      const current = listed.current.get(item.worktree.id);
+      if (current?.discardable && sameCheckout(item, current)) setDiscarding({ item, preview });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -175,7 +176,9 @@ export function WorktreePanel({
     setBusy(true);
     setResult(undefined);
     try {
-      const response = await api.discardWorktree(roomId, item.worktree.id, preview.headCommit);
+      const response = item.legacyCheckout
+        ? await api.discardWorktree(roomId, item.worktree.id, preview, item.legacyCheckout)
+        : await api.discardWorktree(roomId, item.worktree.id, preview);
       setResult(
         [
           t("已丢弃并删除 {0}，丢掉 {1} 个提交。", {
@@ -196,18 +199,6 @@ export function WorktreePanel({
       setBusy(false);
     }
   };
-  const configure = async (enabled: boolean) => {
-    setBusy(true);
-    try {
-      await api.configureWorktreeCleanup(roomId, enabled);
-      setAutomatic(enabled);
-      setConfirmAuto(false);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setBusy(false);
-    }
-  };
   return (
     <SheetPanel
       storageKey="superhive.worktrees"
@@ -219,7 +210,7 @@ export function WorktreePanel({
       closeLabel={t("关闭任务目录面板")}
       onClose={onClose}
       actions={
-        <IconButton label={t("刷新")} disabled={busy} onClick={() => void refresh()}>
+        <IconButton label={t("刷新")} disabled={busy} onClick={() => void refresh(true)}>
           <svg
             width="15"
             height="15"
@@ -241,48 +232,14 @@ export function WorktreePanel({
           {t("一条开发任务一个目录；合入后安全回收，不删除聊天记录。")}{" "}
           <DocsLink to="worktrees">{t("任务目录指南")}</DocsLink>
         </p>
-        {/* 这个房间的自动清理开关，管的就是下面这份清单，所以放在清单上面。
-            开启要确认：就地弹一个轻量确认气泡，确认后才勾上；关闭不用确认 */}
-        <div className="worktree-auto-setting">
-          <label className="worktree-auto">
-            <Checkbox
-              ref={autoRef}
-              checked={automatic}
-              aria-expanded={confirmAuto}
-              disabled={busy || !api.canManage}
-              onChange={(event) =>
-                event.target.checked ? setConfirmAuto(true) : void configure(false)
-              }
-            />
-            <span>
-              <strong>{t("自动清理已合入的任务目录")}</strong>
-              <small>
-                {t(
-                  "默认关闭；只回收已登记、干净且无任务占用的目录。node_modules 和构建产物随目录一起删，其他忽略文件会阻止删除。",
-                )}
-              </small>
-            </span>
-          </label>
-          {confirmAuto && (
-            <ConfirmPopover
-              ariaLabel={t("确认开启自动清理")}
-              message={t("开启后符合安全条件的目录会直接回收，不再逐次询问。")}
-              confirmLabel={t("开启")}
-              cancelLabel={t("取消")}
-              anchorRef={autoRef}
-              busy={busy}
-              onConfirm={() => void configure(true)}
-              onCancel={closeAutoConfirm}
-            />
-          )}
-        </div>
-        {batch && (
+        <WorktreeAutoCleanup state={cleanup} disabled={working || !api.canManage} />
+        {batch && !cleanup.automatic && (
           <div className="worktree-batch" role="status">
             <span>{t("{0} 个任务目录已合入，可清理。", { 0: batch.count })}</span>
             <Button
               variant="primary"
               size="sm"
-              disabled={busy || !api.canManage}
+              disabled={actionsDisabled}
               onClick={async () => {
                 setBusy(true);
                 try {
@@ -313,7 +270,7 @@ export function WorktreePanel({
                 <Checkbox
                   aria-label={`${t("选择目录")} ${item.worktree.branch}`}
                   checked={selected.includes(item.worktree.id)}
-                  disabled={!item.removable || busy || !api.canManage}
+                  disabled={!item.removable || actionsDisabled}
                   onChange={(event) =>
                     setSelected((current) =>
                       event.target.checked
@@ -358,6 +315,9 @@ export function WorktreePanel({
                     {item.activeInvocationIds.length > 0 && <span>{t("有任务占用")}</span>}
                     {item.removable && <span className="passed">{t("可清理")}</span>}
                   </div>
+                  {item.legacyCheckout && (
+                    <small>{t("旧版登记的目录不会自动清理。请房主核对路径后手动处理。")}</small>
+                  )}
                   {item.ignoredFiles && item.ignoredFiles.length > 0 && (
                     <small className="worktree-ignored">
                       {t("挡住清理的忽略文件：{0}", { 0: item.ignoredFiles.join(t("、")) })}
@@ -371,7 +331,7 @@ export function WorktreePanel({
                   <Button
                     size="sm"
                     tone="danger"
-                    disabled={busy || Boolean(discarding)}
+                    disabled={actionsDisabled || Boolean(discarding)}
                     onClick={() => void previewDiscard(item)}
                   >
                     {t("丢弃并删除")}
@@ -412,7 +372,7 @@ export function WorktreePanel({
                     <Button
                       variant="danger"
                       size="sm"
-                      disabled={busy || !api.canManage}
+                      disabled={actionsDisabled}
                       onClick={() => void discard()}
                     >
                       {t("确认丢弃并删除")}
@@ -437,8 +397,7 @@ export function WorktreePanel({
                     <Button
                       size="sm"
                       disabled={
-                        busy ||
-                        !api.canManage ||
+                        actionsDisabled ||
                         item.dirty ||
                         item.untracked ||
                         item.activeInvocationIds.length > 0
@@ -449,7 +408,7 @@ export function WorktreePanel({
                     </Button>
                     <Button
                       size="sm"
-                      disabled={busy || !api.canManage || item.activeInvocationIds.length > 0}
+                      disabled={actionsDisabled || item.activeInvocationIds.length > 0}
                       onClick={() => void repair(item, "adopt")}
                     >
                       {t("按当前分支重新登记")}
@@ -472,14 +431,14 @@ export function WorktreePanel({
           <div className="worktree-toolbar">
             <Button
               size="sm"
-              disabled={!eligible.length || busy || !api.canManage}
+              disabled={!eligible.length || actionsDisabled}
               onClick={() => setSelected(eligible.map((item) => item.worktree.id))}
             >
               {t("选择可清理项（{0}）", { 0: eligible.length })}
             </Button>
             <Button
               size="sm"
-              disabled={!picked.length || busy || !api.canManage}
+              disabled={!picked.length || actionsDisabled}
               onClick={() => setConfirmCleanup(true)}
             >
               {t("清理选中（{0}）", { 0: picked.length })}
@@ -508,7 +467,7 @@ export function WorktreePanel({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={busy || !picked.length || !api.canManage}
+                disabled={actionsDisabled || !picked.length}
                 onClick={() => void clean()}
               >
                 {t("确认清理")}

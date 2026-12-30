@@ -15,8 +15,13 @@ export type DevMarker = {
   pid: number;
   supervisorPid?: number;
   port: number;
+  /** 同一个 supervisor 启动的 Vite，旧版标记没有这两项。 */
+  webPort?: number;
+  viteId?: string;
   /** 仓库目录 */
   repo?: string;
+  /** 开发 Server 实际使用的数据目录（用于读取 local-secret） */
+  dataDir?: string;
   /** supervisor 的状态：starting / building / restarting / ready / failed / reloading … */
   state?: string;
   generation?: number;
@@ -70,6 +75,34 @@ export function devMarkerActive(
 /** 读这个端口的标记（过期的也不删：读的一方不动别人的文件，pnpm dev 下次启动会覆盖） */
 export function devMarkerFor(port: number, home?: string): DevMarker | undefined {
   return readDevMarker(devMarkerPath(port, home));
+}
+
+/** 只认当前仓库的启动器。来源由端口构造，不接受外部传入的 URL。 */
+export function devRenderer(
+  marker: DevMarker | undefined,
+  expected: { launcher: string; repo: string; server: string; alive: (pid: number) => boolean },
+): { origin: string; viteId: string } | undefined {
+  if (
+    !devMarkerActive(marker, expected.alive) ||
+    String(marker.pid) !== expected.launcher ||
+    marker.repo !== expected.repo ||
+    expected.server !== `http://127.0.0.1:${marker.port}` ||
+    !marker.supervisorPid ||
+    !expected.alive(marker.supervisorPid)
+  )
+    return;
+  const { webPort, viteId } = marker;
+  if (
+    !webPort ||
+    !Number.isInteger(webPort) ||
+    webPort < 1 ||
+    webPort > 65535 ||
+    webPort === marker.port ||
+    !viteId ||
+    typeof viteId !== "string"
+  )
+    return;
+  return { origin: `http://127.0.0.1:${webPort}`, viteId };
 }
 
 export type DevWait =

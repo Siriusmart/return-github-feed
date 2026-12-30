@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runtimeReasoningEfforts } from "@superhive/protocol";
 import { buildApp } from "./app.js";
 import type { SpawnAgent } from "./local-agents.js";
 import { contentHash, RuntimeConfigStore } from "./runtime-config.js";
@@ -35,6 +36,43 @@ function setup(env: NodeJS.ProcessEnv = {}) {
 const read = (file: string) => readFileSync(file, "utf8");
 
 describe("RuntimeConfigStore fields", () => {
+  it("rejects stale Codex effort writes before applying any other field in the batch", () => {
+    const { codexHome, store } = setup();
+    const file = path.join(codexHome, "config.toml");
+    const original = 'model = "small"\nmodel_reasoning_effort = "high"\n';
+    writeFileSync(file, original);
+    for (const expected of [null, "astra"]) {
+      expect(() =>
+        store.updateFields(
+          "codex",
+          { sandbox_mode: "read-only", model_reasoning_effort: "persistent" },
+          expected,
+        ),
+      ).toThrow(expect.objectContaining({ code: "RUNTIME_CONFIG_CHANGED" }));
+      expect(read(file)).toBe(original);
+    }
+    // 清空旧档位不需要模型仍匹配。
+    store.updateFields("codex", { model_reasoning_effort: null }, "astra");
+    expect(read(file)).toBe('model = "small"\n');
+  });
+
+  it("offers and round-trips the Codex effort options in the global config", () => {
+    const { codexHome, store } = setup();
+    const file = path.join(codexHome, "config.toml");
+    const field = () =>
+      store.get("codex").fields.find((item) => item.id === "model_reasoning_effort");
+    expect(field()?.options).toEqual(runtimeReasoningEfforts("codex"));
+    for (const effort of ["none", "max", "ultra", "persistent"]) {
+      store.updateFields("codex", { model_reasoning_effort: effort });
+      expect(field()?.value).toBe(effort);
+      expect(read(file)).toContain(`model_reasoning_effort = "${effort}"`);
+    }
+    expect(() => store.updateFields("codex", { model_reasoning_effort: "turbo" })).toThrow();
+    expect(field()?.value).toBe("persistent");
+    store.updateFields("codex", { model_reasoning_effort: null });
+    expect(field()?.value).toBeNull();
+  });
+
   it("edits Codex model settings in config.toml, keeping comments, and removes a value on null", () => {
     const { codexHome, store } = setup();
     const file = path.join(codexHome, "config.toml");
@@ -490,7 +528,13 @@ describe("runtime config routes", () => {
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };
@@ -519,6 +563,28 @@ describe("runtime config routes", () => {
       payload: { values: { model: "gpt-secret-model" } },
     });
     expect(update.statusCode).toBe(200);
+    const saveEffort = (expectedModel: string | null) =>
+      app.inject({
+        method: "PUT",
+        url: "/api/local/runtime-config/codex/fields",
+        headers: owner,
+        payload: { values: { model_reasoning_effort: "high" }, expectedModel },
+      });
+    expect((await saveEffort(null)).statusCode).toBe(409);
+    expect((await saveEffort("old-model")).statusCode).toBe(409);
+    expect((await saveEffort("gpt-secret-model")).statusCode).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: "/api/local/runtime-config/codex/fields",
+          headers: owner,
+          payload: { values: { model: null, model_reasoning_effort: null } },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect((await saveEffort("gpt-secret-model")).statusCode).toBe(409);
+    expect((await saveEffort(null)).statusCode).toBe(200);
     const all = logs.join("\n");
     expect(all).not.toContain(SECRET);
     expect(all).not.toContain("gpt-secret-model");
@@ -570,7 +636,13 @@ describe("runtime config routes", () => {
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };
@@ -655,7 +727,13 @@ describe("runtime config routes", () => {
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };
@@ -672,6 +750,7 @@ describe("runtime config routes", () => {
     expect((await models()).models.map((model) => model.id)).toEqual(["codex-model-1"]);
     expect(listModels).toHaveBeenLastCalledWith("codex", { cwd: home });
     expect((await models()).models[0]!.id).toBe("codex-model-1");
+    expect(await models()).toMatchObject({ configuredModel: "gpt-6.1-sol" });
     expect(listModels).toHaveBeenCalledTimes(1);
     expect((await models("?refresh=1")).models[0]!.id).toBe("codex-model-2");
 
@@ -726,5 +805,15 @@ describe("runtime config routes", () => {
       ).statusCode,
     ).toBe(400);
     expect(listModels).toHaveBeenCalledTimes(5);
+
+    const cleared = await app.inject({
+      method: "PUT",
+      url: "/api/local/runtime-config/codex/fields",
+      headers: owner,
+      payload: { values: { model: null } },
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(await models()).toMatchObject({ configuredModel: null });
+    expect(listModels).toHaveBeenCalledTimes(6);
   });
 });

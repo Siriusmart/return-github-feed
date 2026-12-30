@@ -66,7 +66,10 @@ export function devMarkerActive(marker, { isAlive = alive, now = Date.now() } = 
 export class DevPortMarker {
   constructor({
     port,
+    webPort,
+    viteId,
     repoRoot,
+    dataDir,
     pid = process.pid,
     supervisorPid = process.pid,
     file = devMarkerPath(port),
@@ -79,7 +82,10 @@ export class DevPortMarker {
       pid,
       supervisorPid,
       port,
+      webPort,
+      viteId,
       repo: repoRoot,
+      ...(dataDir ? { dataDir } : {}),
       state: "starting",
       generation: 0,
       startedAt: new Date().toISOString(),

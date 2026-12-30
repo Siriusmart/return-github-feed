@@ -224,7 +224,7 @@ export class RuntimeCredentialStore {
   readonly claudeDir: string;
   readonly codexHome: string;
   readonly beeDir: string;
-  private readonly managed: string;
+  readonly managed: string;
   readonly env: NodeJS.ProcessEnv;
   private readonly now: () => number;
   private readonly writeContent: (fd: number, content: string) => void;

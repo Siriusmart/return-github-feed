@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { createRef, useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -71,7 +73,7 @@ function props(patch: Partial<Props> = {}): Props {
     resizePanel: vi.fn(),
     collapsePanel: vi.fn(),
     roomNameOf: (id) => id,
-    roomStatusOf: () => ({ running: 0, attention: 0, unseenDone: 0, unread: false }),
+    roomStatusOf: () => ({ running: 0, attention: 0, unread: false }),
     roomReorder: {
       dragging: false,
       scrollRef: createRef(),
@@ -669,11 +671,12 @@ describe("sidebar schedules entry", () => {
         screen.getByRole("button", { name: "Schedules, 2 pending, 1 didn't finish normally" }),
       ).toBeTruthy();
       expect(screen.getByRole("button", { name: "Join someone else's room" })).toBeTruthy();
+      const incident = screen.getByRole("button", { name: "Incidents, 1 to handle" });
+      expect(incident.querySelector(".sidebar-tool-label")?.textContent).toBe("Issues");
+      const toolsRow = screen.getByRole("navigation", { name: "Room tools" });
       expect(
-        screen
-          .getByRole("button", { name: "Incidents, 1 to handle" })
-          .querySelector(".sidebar-tool-label")?.textContent,
-      ).toBe("Incidents");
+        [...toolsRow.querySelectorAll(".sidebar-tool-label")].map((el) => el.textContent),
+      ).toEqual(["Issues", "Timers", "Board", "IM", "Apps"]);
     } finally {
       setLocalePreference("zh-CN");
     }
@@ -769,7 +772,7 @@ const renderRoomItem = (item: RoomSummary) => (
   </div>
 );
 
-const idle: RoomRowStatus = { running: 0, attention: 0, unseenDone: 0, unread: false };
+const idle: RoomRowStatus = { running: 0, attention: 0, unread: false };
 
 function roomIds(container: ParentNode): string[] {
   return [...container.querySelectorAll<HTMLElement>("[data-room]")].map(
@@ -886,10 +889,10 @@ describe("sidebar 飞书房间分组", () => {
   it("折叠后组头汇总藏起来的房间：进行中、要处理的任务和有未读的房间数，读屏也念出来；展开时不汇总", () => {
     localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
     const statuses: Record<string, RoomRowStatus> = {
-      dafront: { running: 1, attention: 2, unseenDone: 0, unread: true },
-      ddd: { running: 0, attention: 1, unseenDone: 1, unread: true },
+      dafront: { running: 1, attention: 2, unread: true },
+      ddd: { running: 0, attention: 1, unread: true },
       // 当前房间露在外面，自己那一行有标记，不再算进组头
-      zbot: { running: 3, attention: 5, unseenDone: 0, unread: false },
+      zbot: { running: 3, attention: 5, unread: false },
     };
     render(
       <RoomSidebar
@@ -914,38 +917,26 @@ describe("sidebar 飞书房间分组", () => {
     expect(toggle.querySelector(".room-group-status")).toBeNull();
   });
 
-  it("没有要处理的任务时，做完没看的显示 ✓，和房间行一样", () => {
+  it("折叠的组头汇总藏起来房间的运行 Agent 图标，并在 aria-label 与悬停提示里列出名单", () => {
     localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
     render(
       <RoomSidebar
         {...props({
           renderRoomItem,
-          roomStatusOf: (item) => (item.id === "ddd" ? { ...idle, unseenDone: 2 } : idle),
-          sidebarRooms: entries(others),
-        })}
-      />,
-    );
-    const toggle = screen.getByRole("button", { name: /^飞书，3 个房间/ });
-    // 绿底的勾后面跟条数，勾是图标不是字
-    const mark = toggle.querySelector(".room-task.done");
-    expect(mark?.querySelector("svg")).not.toBeNull();
-    expect(mark?.textContent).toBe("2");
-    expect(toggle.getAttribute("aria-label")).toBe("飞书，3 个房间，2 个任务做完了，你还没看结果");
-  });
-
-  it("折叠的组头上的 ✓ 写清是谁做完的；点 ✓ 跳到藏起来的房间里没看的，点别处照旧展开", () => {
-    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
-    const openUnseenDone = vi.fn();
-    render(
-      <RoomSidebar
-        {...props({
-          renderRoomItem,
-          openUnseenDone,
+          currentRoomId: "zbot",
           roomStatusOf: (item) =>
-            item.id === "ddd"
-              ? { ...idle, unseenDone: 2, unseenAgents: ["codex", "claude"] }
-              : item.id === "zbot"
-                ? { ...idle, unseenDone: 1, unseenAgents: ["codex"] }
+            item.id === "dafront"
+              ? {
+                  ...idle,
+                  running: 1,
+                  runningAgents: [{ name: "rd-claude", logo: "claude" }],
+                }
+              : item.id === "ddd"
+                ? {
+                    ...idle,
+                    running: 1,
+                    runningAgents: [{ name: "Codex", logo: "codex" }],
+                  }
                 : idle,
           sidebarRooms: entries(others),
         })}
@@ -953,15 +944,87 @@ describe("sidebar 飞书房间分组", () => {
     );
     const toggle = screen.getByRole("button", { name: /^飞书，3 个房间/ });
     expect(toggle.getAttribute("aria-label")).toBe(
-      "飞书，3 个房间，codex、claude 做完了 3 个任务，你还没看结果",
+      "飞书，3 个房间，2 个任务进行中：rd-claude、Codex",
     );
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle.querySelector(".room-task.done svg")!);
-    expect(openUnseenDone).toHaveBeenCalledWith(["zbot", "ddd"]);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle.querySelector(".room-group-name")!);
-    expect(openUnseenDone).toHaveBeenCalledTimes(1);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const running = toggle.querySelector(".room-task.running");
+    expect(running?.querySelector(".room-task-spinner.has-icon")).not.toBeNull();
+    expect(running?.querySelector('.provider-logo[data-logo="claude"]')).not.toBeNull();
+    expect(running?.querySelector(".room-task-count")?.textContent).toBe("2");
+  });
+
+  it("减少动态效果下，折叠飞书组里的房间因普通消息重排时，组头图标与名单顺序保持稳定", () => {
+    localStorage.setItem("superhive.room-groups-collapsed", '["feishu"]');
+    document.documentElement.dataset.reduceMotion = "true";
+    try {
+      const roomStatusOf = (item: RoomSummary) =>
+        item.id === "dafront"
+          ? {
+              ...idle,
+              running: 1,
+              runningAgents: [
+                {
+                  id: "inv-early",
+                  name: "Gemini",
+                  logo: "gemini" as const,
+                  startedAt: "2026-12-28T03:00:01.000Z",
+                },
+              ],
+            }
+          : item.id === "ddd"
+            ? {
+                ...idle,
+                running: 1,
+                runningAgents: [
+                  {
+                    id: "inv-late",
+                    name: "Deepseek",
+                    logo: "deepseek" as const,
+                    startedAt: "2026-12-28T03:00:02.000Z",
+                  },
+                ],
+              }
+            : idle;
+      const reordered = [...others].reverse();
+      const { rerender } = render(
+        <RoomSidebar
+          {...props({
+            renderRoomItem,
+            currentRoomId: "zbot",
+            roomStatusOf,
+            sidebarRooms: entries(others),
+          })}
+        />,
+      );
+      const activeIcon = () =>
+        screen
+          .getByRole("button", { name: /^飞书，3 个房间/ })
+          .querySelector<HTMLElement>('.room-task-spinner-icon[data-active="true"]')
+          ?.getAttribute("data-running-logo");
+      expect(activeIcon()).toBe("gemini");
+      expect(
+        screen.getByRole("button", { name: /^飞书，3 个房间/ }).getAttribute("aria-label"),
+      ).toBe("飞书，3 个房间，2 个任务进行中：Gemini、Deepseek");
+
+      // 两个隐藏房间交替有新消息导致活跃顺序翻转，运行任务不变时组头图标与名单都不跳变
+      for (const list of [reordered, others, reordered]) {
+        rerender(
+          <RoomSidebar
+            {...props({
+              renderRoomItem,
+              currentRoomId: "zbot",
+              roomStatusOf,
+              sidebarRooms: entries(list),
+            })}
+          />,
+        );
+        expect(activeIcon()).toBe("gemini");
+        expect(
+          screen.getByRole("button", { name: /^飞书，3 个房间/ }).getAttribute("aria-label"),
+        ).toBe("飞书，3 个房间，2 个任务进行中：Gemini、Deepseek");
+      }
+    } finally {
+      delete document.documentElement.dataset.reduceMotion;
+    }
   });
 
   it("组放在跟着鼠标冻结顺序的那个列表里：停在飞书房间上时，新消息也不会把它们顶走", () => {
@@ -1078,9 +1141,11 @@ describe("sidebar 整组置顶的飞书组", () => {
       "pinned-feishu",
       "autoclaw",
     ]);
-    // 组头带图钉、写明能拖
+    // 置顶区标题统一带纤细图钉，整组置顶的组头不再重复挂图钉，仍保留快捷键与可拖提示
+    const pinnedGroup = screen.getByRole("group", { name: "已置顶" });
+    expect(pinnedGroup.querySelector(".room-pinned-heading .room-item-pin")).not.toBeNull();
     const toggle = within(groups[0]!).getByRole("button", { name: /^飞书，2 个房间/ });
-    expect(toggle.querySelector(".room-item-pin")).not.toBeNull();
+    expect(toggle.querySelector(".room-item-pin")).toBeNull();
     expect(toggle.getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
     expect(groups[0]!.classList.contains("pinned")).toBe(true);
   });
@@ -1322,5 +1387,119 @@ describe("sidebar 里别人的房间", () => {
     ).toBe("2");
     expect(document.querySelector(".remote-servers")).toBeNull();
     expect(document.querySelector(".remote-room")).toBeNull();
+  });
+});
+
+describe("侧栏房间行布局与置顶视觉（#25805）", () => {
+  const shellCss = readFileSync(path.join(import.meta.dirname, "styles/shell.css"), "utf8");
+  const sessionsCss = readFileSync(
+    path.join(import.meta.dirname, "styles/room-sessions.css"),
+    "utf8",
+  );
+
+  it("置顶区渲染轻标题与线性图钉，无置顶房间时不渲染标题", () => {
+    const { container, rerender } = render(
+      <RoomSidebar
+        {...props({
+          renderRoomItem: (item) => (
+            <div key={item.id} className="room-item" data-room={item.id}>
+              # {item.name}
+            </div>
+          ),
+          sidebarRooms: {
+            pinned: [
+              { kind: "room", id: "build", room: room("build", { pinned: 0 }) },
+              { kind: "room", id: "zwork", room: room("zwork", { pinned: 1 }) },
+            ],
+            others: [{ kind: "room", id: "docs", room: room("docs") }],
+          },
+        })}
+      />,
+    );
+    const pinnedGroup = screen.getByRole("group", { name: "已置顶" });
+    const heading = pinnedGroup.querySelector(".room-pinned-heading");
+    expect(heading?.textContent).toContain("已置顶");
+    expect(heading?.querySelector(".panel-meta")?.textContent).toBe("2");
+    const pinSvg = heading?.querySelector<SVGSVGElement>("svg.room-item-pin");
+    expect(pinSvg).not.toBeNull();
+    expect(pinSvg?.getAttribute("fill")).toBe("none");
+    expect(pinSvg?.getAttribute("stroke")).toBe("currentColor");
+
+    rerender(
+      <RoomSidebar
+        {...props({
+          renderRoomItem: (item) => (
+            <div key={item.id} className="room-item" data-room={item.id}>
+              # {item.name}
+            </div>
+          ),
+          sidebarRooms: {
+            pinned: [],
+            others: [{ kind: "room", id: "docs", room: room("docs") }],
+          },
+        })}
+      />,
+    );
+    expect(container.querySelector(".room-pinned-heading")).toBeNull();
+  });
+
+  it("操作按钮组默认绝对定位隐藏不占位，悬停或键盘聚焦才显现；触屏隐藏动作组只留「⋯」", () => {
+    expect(shellCss).toMatch(
+      /\.room-item-actions\s*\{[^}]*position:\s*absolute;[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/,
+    );
+    expect(shellCss).toMatch(
+      /\.room-item-row:is\(:hover,\s*:has\(:focus-visible\)\)\s*\.room-item-actions\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/,
+    );
+    // 禁止把齿轮放回文档流占死宽
+    expect(sessionsCss).not.toMatch(/\.room-item-manage\s*\{[^}]*position:\s*static/);
+    // 触屏下隐藏桌面动作组，避免满屏 + 和齿轮
+    const touchIdx = shellCss.indexOf(
+      "@media (any-hover: none) and (pointer: coarse) {\n  .room-item .btn.room-item-more",
+    );
+    expect(touchIdx).toBeGreaterThan(-1);
+    const touchSlice = shellCss.slice(touchIdx, touchIdx + 600);
+    expect(touchSlice).toMatch(/\.room-item\s+\.room-item-actions\s*\{[^}]*display:\s*none;/);
+  });
+
+  it("按实际行宽收起多个状态旁的双按钮，保留房间菜单和键盘入口", () => {
+    expect(shellCss).toMatch(/\.room-item-row\s*\{[^}]*container: room-row \/ inline-size;/);
+    const narrow = shellCss
+      .split("@container room-row (max-width: 224px)")[1]
+      ?.split("@container")[0];
+    expect(narrow).toContain("--room-action-space: 30px");
+    expect(narrow).toMatch(
+      /\.has-task-pair \.room-item-actions:has\(\.room-item-manage\)\s*\{\s*display: none/,
+    );
+    expect(narrow).toMatch(
+      /\.has-task-pair:has\(\.room-item-manage\) \.btn\.room-item-more\s*\{[^}]*display: inline-flex/,
+    );
+    expect(narrow).toContain(
+      ".has-task-pair:is(:hover, :has(:focus-visible)) .room-item-menu-slot",
+    );
+  });
+
+  it("飞书组头、已置顶标题、带子会话与普通房间共用左侧 20px 垂直基准线（#25819）", () => {
+    expect(shellCss).toMatch(/\.room-pinned-heading-icon\s*\{[^}]*width:\s*20px;/);
+    expect(shellCss).toMatch(/\.room-group-chevron\s*\{[^}]*width:\s*20px;/);
+    expect(shellCss).toMatch(/\.room-drag-handle\s*\{[^}]*width:\s*20px;/);
+    expect(shellCss).toMatch(/\.room-item-main\s*\{[^}]*padding:\s*0\s+10px\s+0\s+20px;/);
+    expect(sessionsCss).toMatch(
+      /\.room-item\s+\.btn\.session-expand\s*\{[^}]*--btn-height:\s*20px;/,
+    );
+    expect(sessionsCss).toMatch(
+      /\.room-item-row:has\(\.session-expand\)\s+\.room-item-main\s*\{[^}]*padding-left:\s*0;/,
+    );
+  });
+
+  it("触屏下置顶带子会话的房间与整组置顶的飞书组头不右偏，统一对齐 24px 左侧轨道（#25872）", () => {
+    expect(sessionsCss).not.toContain(".room-item-row:has(.room-drag-handle) .btn.session-expand");
+    expect(shellCss).not.toContain(".room-group.pinned .room-group-toggle");
+    expect(shellCss).not.toContain(".room-group.pinned .room-group-head .room-drag-handle");
+    expect(shellCss).toMatch(
+      /\.room-pinned-heading-icon,\s*\.room-group-chevron\s*\{[^}]*width:\s*24px;/,
+    );
+    expect(sessionsCss).toMatch(
+      /@media\s*\(any-hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{[^}]*\.room-item\s+\.btn\.session-expand\s*\{[^}]*--btn-height:\s*24px;/,
+    );
   });
 });

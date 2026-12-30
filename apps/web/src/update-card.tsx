@@ -12,7 +12,7 @@ import "./styles/update-corner.css";
 
 /**
  * 进度卡片：标题行右边是「—」收起（进行中）或「×」关闭（已经结束）。
- * 给了 badge 时是桌面端更新那种样子：左上角一个圆形状态标记（代替左边的色条），标题下面一行 detail，
+ * 给了 badge 时是桌面端更新那种样子：左上角一个圆形状态标记，标题下面一行 detail，
  * 标题右边是 aside（比如百分比）
  */
 export function UpdateCard({

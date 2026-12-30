@@ -3,7 +3,15 @@ import { chromium, expect, test, type Browser, type Page } from "@playwright/tes
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -247,9 +255,15 @@ test("release packages: fresh install, Bee MCP, upgrade and 20 quit/reopen cycle
           timeout: 20_000,
         });
         // 第二个数据目录的客户端连着外部 Hive，正是 SIGTERM 关了窗口却没有退出的场景。
+        // 共享同一台本机 Hive 的 local-secret，模拟默认数据目录下桌面端连上外部 Hive。
+        const connected = path.join(root, "connected");
+        const localSecret = path.join(data, "local-secret");
+        expect(existsSync(localSecret), "upgraded Hive local-secret").toBe(true);
+        mkdirSync(connected, { recursive: true });
+        copyFileSync(localSecret, path.join(connected, "local-secret"));
         for (let i = 0; i <= 20; i++) {
           await test.step(`connected desktop, reopen ${i}/20`, () =>
-            runApp(exe, path.join(root, "connected"), port, version, "connected", async (other) => {
+            runApp(exe, connected, port, version, "connected", async (other) => {
               if (i === 0) await enterRoom(other, username);
               await expect(other.locator("header.chat-header")).toBeVisible({ timeout: 30_000 });
               await expect(other.getByText(marker, { exact: true }).first()).toBeVisible({

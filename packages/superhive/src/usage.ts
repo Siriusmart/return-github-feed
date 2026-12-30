@@ -1,6 +1,19 @@
 import type { AgentUsage, UsageBuckets } from "./hive-protocol.js";
 
 const MAX_TOKENS = 1_000_000_000_000;
+const MAX_MODEL_LENGTH = 120;
+const MAX_EFFORT_LENGTH = 32;
+
+/** 与 agentUsageSchema 一致。脱敏可能让标签变长，超限时只省略该字段，避免整条终态和用量被拒。 */
+export function omitOversizedUsageLabels(usage: AgentUsage): AgentUsage {
+  const dropModel = (usage.model?.length ?? 0) > MAX_MODEL_LENGTH;
+  const dropEffort = (usage.effort?.length ?? 0) > MAX_EFFORT_LENGTH;
+  if (!dropModel && !dropEffort) return usage;
+  const result = { ...usage };
+  if (dropModel) delete result.model;
+  if (dropEffort) delete result.effort;
+  return result;
+}
 
 /** 单次请求：四个桶，外加 1 小时缓存写入与本机观测到的时间 */
 type RequestUsage = UsageBuckets & { cacheWrite1hTokens: number; firstAt: number; lastAt: number };
@@ -70,7 +83,7 @@ export class UsageAccumulator {
   setModel(model: unknown): void {
     // Claude Code 本地生成的错误提示用 <synthetic> 作模型名，不是真实调用
     if (typeof model === "string" && model.trim() && !model.startsWith("<")) {
-      this.model = model.trim().slice(0, 120);
+      this.model = model.trim().slice(0, MAX_MODEL_LENGTH);
     }
   }
 

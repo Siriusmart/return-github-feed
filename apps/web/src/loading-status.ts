@@ -57,6 +57,13 @@ export function mountLoadingStatus(root: HTMLElement, initial: LoadingStatus, el
     if (stopped) return;
     const slow = Date.now() - startedAt >= LOADING_SLOW_MS;
     root.dataset.failed = String(Boolean(status.error));
+    // 桌面端平时隐藏网页自带的 #boot-splash；只有入口模块阶段加载失败或超时才露出兜底，
+    // 避免 React 挂载后被房间连接状态误触叠加。
+    if (status.phase === "starting" && (Boolean(status.error) || slow)) {
+      root.dataset.bootFallback = "true";
+    } else {
+      delete root.dataset.bootFallback;
+    }
     title.textContent = translate(
       status.error
         ? status.retrying
@@ -128,4 +135,5 @@ export function failBootLoadingStatus(doc: Document = document): void {
 export function stopBootLoadingStatus(): void {
   bootController?.destroy();
   bootController = undefined;
+  bootStatus = { phase: "starting" };
 }

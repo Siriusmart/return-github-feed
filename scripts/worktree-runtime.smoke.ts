@@ -64,15 +64,11 @@ seed.createLocalAgent({
   cwd: repo,
   model: null,
 });
+const manager = new WorktreeManager({ database: seed, activeInvocations: () => [] });
+manager.setAutoCleanup("general", false);
 if (!createWithModel) {
   const actor = seed.upsertParticipant({ roomId: "general", username: "writer", type: "agent" });
-  await new WorktreeManager({ database: seed, activeInvocations: () => [] }).create(
-    repo,
-    actor,
-    "SmokeOwner",
-    [],
-    { slug: "sandbox-proof" },
-  );
+  await manager.create(repo, actor, "SmokeOwner", [], { slug: "sandbox-proof" });
 }
 seed.close();
 const token = randomBytes(24).toString("hex");
@@ -206,7 +202,11 @@ try {
   );
   assert.equal(notice.type, "worktree.cleanup");
   if (notice.type !== "worktree.cleanup") throw new Error("No cleanup notice");
-  const session = (await (await fetch(`${serverUrl}/api/local/session`)).json()) as {
+  const session = (await (
+    await fetch(`${serverUrl}/api/local/session`, {
+      headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+    })
+  ).json()) as {
     ownerToken: string;
   };
   const cleanup = await fetch(

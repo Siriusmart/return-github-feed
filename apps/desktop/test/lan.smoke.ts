@@ -13,7 +13,7 @@ import {
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { desktopDir, enterRoom } from "./flows.js";
+import { desktopDir, enterRoom, smokeEnv } from "./flows.js";
 
 const port = 18_300 + Math.floor(Math.random() * 150);
 const lanIp = Object.values(os.networkInterfaces())
@@ -34,12 +34,11 @@ async function reachable(host: string): Promise<boolean> {
 async function launch(dataDir: string): Promise<{ app: ElectronApplication; page: Page }> {
   const app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       HIVE_NO_OPEN: "1",
-    } as Record<string, string>,
+    }),
   });
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {

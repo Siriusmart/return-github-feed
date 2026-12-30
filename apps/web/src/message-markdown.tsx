@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { copyTextToClipboard } from "./clipboard";
 import { t } from "./i18n";
 import { maskQuotePairs } from "./mention-mask";
+import { MessageMention } from "./message-mention";
 import { RefLink, remarkWorkspaceRefs } from "./workspace-refs";
 import { ExternalImage, useRemoteContent } from "./remote-content";
 import { Checkbox } from "./checkbox";
@@ -286,11 +287,14 @@ const inertComponents: Components = {
 export const MessageMarkdown = memo(function MessageMarkdown({
   content,
   inert = false,
+  deferImages = false,
   onLocateMessage,
 }: {
   content: string;
   /** 链接不可点、图片不加载：用于展示 Agent 的思考和执行中说的话 */
   inert?: boolean;
+  /** 预览输出时也要点一下才请求外链图片。 */
+  deferImages?: boolean;
   onLocateMessage?: (target: { messageId: string; messageSeq: number }) => void;
 }) {
   // 别人的房间：外链图片点了才加载（见 remote-content.tsx）
@@ -313,7 +317,11 @@ export const MessageMarkdown = memo(function MessageMarkdown({
           ? inertComponents
           : {
               ...markdownComponents,
-              ...(remote
+              mark({ node, children }) {
+                const name = node ? collectNodeText(node).slice(1) : "";
+                return <MessageMention name={name}>{children}</MessageMention>;
+              },
+              ...(remote || deferImages
                 ? {
                     img(props) {
                       const { node, src, alt } = props;

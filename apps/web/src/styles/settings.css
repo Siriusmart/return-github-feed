@@ -759,14 +759,21 @@
   overflow-wrap: anywhere;
 }
 
-.network-proxy-restart {
+.network-proxy-restart,
+.desktop-update-settings-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
 
-.network-proxy-restart .settings-note {
+.desktop-update-settings-footer {
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.network-proxy-restart .settings-note,
+.desktop-update-settings-footer .settings-note {
   margin: 0;
 }
 
@@ -849,8 +856,6 @@
   margin: 4px 0 8px;
   padding: 10px 12px;
   border: 1px solid var(--border-light);
-  /* 提醒而不是报错：默认开着，只在本机用的人也会看到，用强调色不用警示色 */
-  border-left: 3px solid var(--accent);
   border-radius: var(--radius-md);
   background: var(--accent-soft);
 }
@@ -1053,4 +1058,46 @@
 
 .public-url-group .settings-note {
   margin: 0;
+}
+
+.mobile-access {
+  margin-block: 8px;
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.mobile-access-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-block: 12px;
+  overflow-wrap: anywhere;
+}
+
+.mobile-access-body > label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.mobile-access-body .owner-devices {
+  max-height: 184px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.mobile-access-body .owner-pair {
+  flex-wrap: wrap;
+}
+
+.mobile-access-body .owner-pair > div {
+  flex-basis: 180px;
+}
+
+.mobile-access-body .owner-pair-actions {
+  flex-wrap: wrap;
+}
+
+.mobile-access-body .owner-pair .settings-note.error {
+  margin: 8px 0 0;
 }

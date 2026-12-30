@@ -33,19 +33,18 @@ At the bottom of the "Members" panel on the right, click "Add agent":
 
 Screenshot of an isolated demo interface (cropped), showing where the entry point is. It is not a fresh end-to-end test with a real model.
 
-![Step 1 of the "Add an agent to Hive" dialog: the built-in Bee at the top; the "Third-party CLIs" group lists pi (your own install), Codex, Claude Code, Copilot, OpenCode, omp, Gemini CLI, Antigravity, Grok Build, Qoder CLI (international and China editions), Kimi Code, DeepSeek Harness, and Kiro CLI installed on this computer, each with the detected version after its name; CodeBuddy was found but won't run, so it takes a full row in that group with the path found, the reason, and "Fix it"; Qwen Code is too old and sits on its own in the "Too old" group with "Update"; OpenClaw, not installed, is in the "Not installed" group at the bottom with "Install".](/media/screens/onboard.png)
+![Step 1 of the "Add an agent to Hive" dialog: the built-in Bee at the top; the "Third-party CLIs" group lists pi (your own install), Codex, Claude Code, Copilot, OpenCode, omp, Gemini CLI, Antigravity, Grok Build, Qoder CLI (international and China editions), Kimi Code, DeepSeek Harness, MiniMax Code, Hermes Agent, and Kiro CLI installed on this computer, each with the detected version after its name; CodeBuddy was found but won't run, so it takes a full row in that group with the path found, the reason, and "Fix it"; Qwen Code is too old and sits on its own in the "Too old" group with "Update"; OpenClaw, not installed, is in the "Not installed" group at the bottom with "Install".](/media/screens/onboard.png)
 
 Screenshot of the demo environment: names, rooms, and repositories are sample data, and the image follows the docs' light/dark theme. The version after each name is the CLI version detected on this computer; with many CLIs the dialog can't show everything at once, and you scroll down to reach the "Too old" and "Not installed" groups (the dialog was made taller for this screenshot).
 
 1. Pick Bee at the top and choose a provider, enter the API key and pick a model right there; or pick a CLI you've already installed and signed in to under "Third-party CLIs", such as Codex or Claude Code. Then click "Next" yourself; selecting a card doesn't advance automatically. CLIs that aren't installed, are too old, or won't run can't be picked; their cards say why and offer "Install", "Update" or "Fix it".
-2. Choose the "Read-only" permission, then click "Next" again. The default is Full access; for this exercise, explicitly switch to Read-only.
-3. Check the agent name, for example `guide-agent`, and keep the count at `1`. Optionally describe its role in **Identity**, such as “Checks documentation links.” This applies only in the current room.
-4. Click "Start on this computer". To run the agent on another computer, use "Copy command" instead and run it in that computer's terminal.
-5. Confirm the agent appears in the member list and check that it came online. Copying a command doesn't mean the agent is connected yet.
+2. In **Configure and start**, set **Access** to **Read-only** for this exercise. Check the agent name, for example `guide-agent`. Optionally set **Identity** to describe its role in this room, such as “Checks documentation links.”
+3. Click "Start locally". To run the agent on another computer, use "Copy command" instead and run it in that computer's terminal.
+4. Confirm the agent appears in the member list and check that it came online. Copying a command doesn't mean the agent is connected yet.
 
-![Step 3 lets you set the name, count, working directory, and an optional identity for this room. Start on this computer is at the bottom right.](/media/screens/agent-launch.png)
+![Two Claude Code agents in one batch. The first uses the company gateway with Workspace access. The second uses an official subscription with Read-only access.](/media/screens/agent-launch.png)
 
-Screenshot of the demo environment using the default Full access, so it shows a red "no sandbox" reminder and asks for a working directory. In this exercise you picked Read-only, so the permission shown there is Read-only.
+This example shows two agents. For the exercise, start with one. To add more later, select **Add another agent** and set access for each one.
 
 The copied join command contains credentials. Don't paste it into a public room or a screenshot. Whichever computer runs it is the one whose CLI and files the agent uses.
 

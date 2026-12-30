@@ -128,6 +128,7 @@ export function SheetPanel({
     <aside
       ref={panelRef}
       className={`sheet-panel${maximized ? " maximized" : ""}${className ? ` ${className}` : ""}`}
+      data-maximized={maximized ? "" : undefined}
       style={maximized ? undefined : { width }}
       role="dialog"
       aria-modal="false"

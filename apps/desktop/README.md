@@ -37,7 +37,9 @@
 在仓库根目录先 `pnpm install`，然后：
 
 ```bash
-pnpm --filter @superhive/desktop dev     # 组装 .stage/app 并启动
+pnpm run dev                             # 启动开发服务，桌面窗口加载 Vite，支持前端热更新
+pnpm run dev-web                         # 只启动网页和后端，手动打开 http://localhost:5188
+pnpm --filter @superhive/desktop dev     # 单独组装并运行桌面端，加载 Hive 托管的构建产物
 pnpm --filter @superhive/desktop test    # 单元测试（IPC 校验、终端会话、端口发现、窗口位置、标题栏）
 pnpm --filter @superhive/desktop test:smoke   # 冒烟：真的启动应用、开终端执行命令、接入一个本机 Agent；所有面板和弹窗不压窗口按钮、Esc 和关闭按钮都能关、登录页不出滚动条
 ```
@@ -98,7 +100,9 @@ Mac 上再跑一遍 `test/keychain.smoke.ts`（同样设 `SUPERHIVE_DESKTOP_APP`
 
 ## 发版前要验证的：应用内更新
 
-应用内更新跑的是用户**已经装好那一版**的代码，坏了的话，装了那一版的人就没法在应用里更新，只能手动下载安装包。所以改过更新流程（`update-*.ts`、`win-update.ts`、`mac-update.ts`）之后，**第一个带这些改动的版本发出去之前**要真机走一遍下面几项。没做完不发版，做完在发版记录里写一句结果。
+在 GitHub 仓库的 Actions → Desktop release assets → Run workflow 选候选分支，勾选「仅在两台临时 Windows 上实测应用内更新」，把上传用的 run ID 留空。两台临时机器各自把当前代码打成 0.0.1，静默安装后从 GitHub 升级到最新正式版。一台通过本机代理模拟断线和停传，验证后台下载、取消、手动重试、两次续传和本地安装，再分别从开始菜单、桌面快捷方式启动新版。另一台检查代理不可用时的系统下载兜底。两台都核对重启后的版本。此模式没有上传步骤，正式标签构建不触发。
+
+应用内更新跑的是用户**已经装好那一版**的代码，坏了的话，装了那一版的人就没法在应用里更新，只能手动下载安装包。所以改过更新流程（`update-*.ts`、`win-update.ts`、`mac-update.ts`）之后，**第一个带这些改动的版本发出去之前**要真机走一遍下面几项（包括默认「自动下载更新」模式下的后台静默下载与「重启以更新」/退出生效）。没做完不发版，做完在发版记录里写一句结果。
 
 怎么在发版前就测「旧版 → 新版」：客户端只查 GitHub 上最新的正式版，所以把**新代码**临时打成一个**比 GitHub 最新正式版低**的版本号（比如最新是 0.6.0，就把 `apps/desktop/package.json` 的 `version` 改成 `0.5.99` 再打包，打完改回来、不提交），装上以后在应用里更新到 GitHub 上那一版。前提是那一版传了应用内更新要用的文件。
 

@@ -1,5 +1,6 @@
 import {
   supportsReadOnlyAccess,
+  type RoomSummary,
   type MetaResponse,
   type RemovedLocalAgent,
 } from "@superhive/protocol";
@@ -11,35 +12,41 @@ import {
   agentCommandFor,
   agentProviderLabel,
   selectableAgentProviders,
-  agentAccessOptions,
   AgentSetupStep,
   type AgentAccessMode,
 } from "./agent-setup";
 import { AgentIdentityField } from "./agent-identity";
 import { agentNameFor, agentNameProblem, type SelectableAgentProvider } from "./agent-name";
+import type { LaunchMemory } from "./local-launch";
+import { RuntimeLogo } from "./provider-logos";
 import { LocalLaunch, providerInfo, type LocalAgentsState } from "./local-agents";
 import { ProviderChoices, providerSelectable } from "./agent-setup-providers";
 import { apiKeyBillingNote } from "./agent-clis";
 import { hasRuntimeConfig } from "./runtime-credentials";
 import { LanShareNote } from "./host-settings";
-import { useCallback, useState, type RefObject, type Dispatch, type SetStateAction } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+  useRef,
+  type RefObject,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { Input } from "./input";
 import { SELECT_FILTER_THRESHOLD } from "./select";
-import { AccessSelector } from "./access-selector";
+import { AccessSelector, RuntimeAccessNote } from "./access-selector";
 import { ShareAddressSelect, useShareAddress, withServerUrl } from "./share-address";
 import { BeeCard, BeeCardShell } from "./bee-card";
 import { Pressable } from "./pressable";
-import { Disclosure } from "./disclosure";
+import { Popover } from "./popover";
+import { returnFocus } from "./focus-return";
 
 /** 第 1 步选中的第三方 CLI 要先登录（或配好 key）的说明；不用的返回 undefined */
-function cliLoginNote(provider: SelectableAgentProvider): string | undefined {
+function cliLoginNote(provider: SelectableAgentProvider, local: boolean): string | undefined {
   switch (provider) {
-    case "agy":
-      return t(
-        "agy 要先登录：在这台电脑的终端运行一次 agy，用 Google 账号登录。不想用 Google 账号的，可以在 ~/.gemini/.env 里配置 GEMINI_API_KEY（自建接口再加 GOOGLE_GEMINI_BASE_URL），Hive 会改用 API key。没登录时它会在房间里说明原因，不会卡住。",
-      );
     case "grok":
       return t(
         "Grok Build 要先登录：在这台电脑的终端运行一次 grok login。用 xAI API key 的，在启动 Hive 的环境里设好 XAI_API_KEY。没登录时它会在房间里说明原因，不会卡住。",
@@ -84,16 +91,17 @@ function cliLoginNote(provider: SelectableAgentProvider): string | undefined {
       return t(
         "这里跑的是你自己装的 pi（终端里的 pi 命令），不是内置的 Bee：模型、key、设置、扩展、skills、AGENTS.md 都用你 ~/.pi 里的，Hive 不改。先在终端运行一次 pi，用 /login 登录或配好 API key、选好模型。Hive 每次启动它时临时挂上房间的工具，不往 ~/.pi 里写东西。",
       );
+    case "agy":
     case "gemini":
-      return t(
-        "Gemini CLI 用 ~/.gemini/.env 里的 GEMINI_API_KEY（自建接口再加 GOOGLE_GEMINI_BASE_URL），Hive 启动它时会自动带上；也可以先在终端运行一次 gemini 完成登录。",
-      );
+      return local
+        ? t("可沿用 CLI 或当前 Google 登录。要单独使用 API，先点齿轮添加接口，再在下一步选择。")
+        : t("在运行 Agent 的电脑上接入时，沿用那台电脑的 CLI 认证。");
     default:
       return undefined;
   }
 }
 
-/** 接入 Agent 弹窗：选 Agent、设置权限、复制命令 */
+/** 接入 Agent 弹窗：选择运行时，在同一页配置权限并启动或复制命令 */
 export function AgentSetupDialog({
   agentAccess,
   agentConnected,
@@ -113,6 +121,7 @@ export function AgentSetupDialog({
   local,
   meta,
   openRuntimeSettings,
+  rooms,
   roomId,
   setAgentConnected,
   setAgentProvider,
@@ -145,6 +154,7 @@ export function AgentSetupDialog({
     provider: SelectableAgentProvider | undefined,
     returnFocus?: string,
   ) => void;
+  rooms?: RoomSummary[];
   roomId: string;
   setAgentConnected: Dispatch<SetStateAction<boolean>>;
   setAgentProvider: Dispatch<SetStateAction<SelectableAgentProvider>>;
@@ -155,7 +165,30 @@ export function AgentSetupDialog({
   lanBlocked?: { openSettings: () => void } | undefined;
 }) {
   const shareAddress = useShareAddress();
-  // 名字和身份都留在向导里，往返权限步骤不会丢；换运行时后重新建议。
+  // 名字和身份都留在向导里，返回运行时列表不会丢；换运行时后重新建议。
+  const launchMemory = useRef<LaunchMemory | null>(null);
+  const doneRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // 成功后启动按钮已经卸载。用户仍在查看连接信息时，不抢弹层的焦点。
+    if (agentConnected && document.activeElement === document.body) returnFocus(doneRef.current);
+  }, [agentConnected]);
+  const [showConnection, setShowConnection] = useState(false);
+  const connectionRef = useRef<HTMLButtonElement>(null);
+  const [launchBusy, setLaunchBusy] = useState(false);
+  // 提交时焦点可能已离开被禁用的按钮，Esc 和遮罩、关闭按钮要遵守同一个状态。
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      event.preventDefault();
+      if (showConnection) {
+        setShowConnection(false);
+        returnFocus(connectionRef.current);
+      } else if (!launchBusy) closeAgentDialog();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [launchBusy, closeAgentDialog, showConnection]);
+  const launchPage = agentStep === 2 && local.enabled;
   const [customName, setCustomName] = useState<string>();
   const [identity, setIdentity] = useState(rejoin?.identity ?? "");
   const name = rejoin?.name ?? customName ?? agentNameFor(username, agentProvider, takenAgentNames);
@@ -190,6 +223,7 @@ export function AgentSetupDialog({
     providerSelectable(local, agentProvider);
   // Claude Code 会按环境里的 API key 计费（不走订阅）：选中它时说一声
   const apiKeyEnv = providerInfo(local, agentProvider)?.apiKeyEnv;
+  const loginNote = cliLoginNote(agentProvider, local.enabled === true);
   const billingNote = apiKeyEnv ? apiKeyBillingNote(apiKeyEnv) : undefined;
   // 内置的 Bee 不用装，但要先有服务商、key 和模型：在这台电脑上能就地配的，配齐了才能下一步
   const [beeReady, setBeeReady] = useState(false);
@@ -197,15 +231,14 @@ export function AgentSetupDialog({
   // 默认值和上一个运行时的选择都不能代替用户给当前运行时授权。
   const [accessConfirmed, setAccessConfirmed] = useState(false);
   const accessBlocked =
-    agentStep === 2 &&
-    !supportsReadOnlyAccess(agentProvider) &&
-    (!accessConfirmed || agentAccess === "read-only");
+    !supportsReadOnlyAccess(agentProvider) && (!accessConfirmed || agentAccess === "read-only");
   const beeBlocked = agentStep === 1 && beeChosen && local.enabled === true && !beeReady;
   // Bee 卡片里选的模型：只给这次接入的 Bee 用（空串表示跟着 Bee 的默认模型）
   const [beeModel, setBeeModel] = useState("");
   const chooseProvider = useCallback(
     (provider: SelectableAgentProvider) => {
       if (provider !== agentProvider) {
+        launchMemory.current = null;
         setAccessConfirmed(false);
         setCustomName(undefined);
         setIdentity(rejoin?.identity ?? "");
@@ -216,125 +249,134 @@ export function AgentSetupDialog({
     [agentProvider, rejoin, setAgentProvider, setAgentProviderChosen],
   );
   const chooseBee = useCallback(() => chooseProvider("bee"), [chooseProvider]);
-  // 第 3 步「在本机启动」放进底栏，和前两步的「下一步」在同一个位置
+  // 启动按钮与「下一步」共用底栏位置。
   const [launchSlot, setLaunchSlot] = useState<HTMLElement | null>(null);
+  const steps = (
+    <ol className="agent-steps" aria-label={t("接入步骤")}>
+      {agentSetupSteps.map(({ step, label: baseLabel }) => {
+        const label = step === 2 && local.enabled ? t("配置并启动") : baseLabel;
+        const state = step === agentStep ? "current" : step < agentStep ? "done" : "upcoming";
+        return (
+          <li key={step} className={state} aria-current={state === "current" ? "step" : undefined}>
+            {state === "done" ? (
+              <Pressable
+                className="agent-step-back"
+                aria-label={t("返回第 {0} 步：{1}", { 0: step, 1: label })}
+                disabled={launchBusy}
+                onClick={() => {
+                  setShowConnection(false);
+                  goToAgentStep(step);
+                }}
+              >
+                <span className="agent-step-index" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+                <span>{label}</span>
+              </Pressable>
+            ) : (
+              <span>
+                <span className="agent-step-index" aria-hidden="true">
+                  {step}
+                </span>
+                <span>{label}</span>
+              </span>
+            )}
+          </li>
+        );
+      })}
+    </ol>
+  );
+
   return (
     <div className="agent-dialog-layer">
       <Pressable
         className="agent-dialog-scrim"
         aria-label={t("关闭 Agent 接入弹窗")}
+        disabled={launchBusy}
         onClick={closeAgentDialog}
       />
       <div
         ref={agentDialogRef}
-        className="agent-dialog"
+        className={launchPage ? "agent-dialog agent-launch-dialog" : "agent-dialog"}
         role="dialog"
         aria-modal="true"
+        aria-busy={launchBusy}
         aria-labelledby="agent-dialog-title"
         {...(rejoin ? { "aria-describedby": "agent-dialog-description" } : {})}
       >
         <header className="agent-dialog-header">
-          <div>
+          <div className={launchPage ? "launch-title" : undefined}>
+            {launchPage && <RuntimeLogo provider={agentProvider} />}
             <h2 id="agent-dialog-title">
-              {rejoin ? t("重新接入 {0}", { 0: rejoin.name }) : t("把 Agent 接入 Hive")}
+              {rejoin
+                ? t("重新接入 {0}", { 0: rejoin.name })
+                : launchPage
+                  ? agentProviderLabel(agentProvider)
+                  : t("把 Agent 接入 Hive")}
             </h2>
-            {/* 普通接入不另写说明：下面的步骤条就是 */}
-            {rejoin && (
+            {launchPage && (
+              <h3 id="agent-step-title" ref={agentStepHeadingRef} tabIndex={-1}>
+                {local.mode === "device"
+                  ? t("在 {0} 上启动", { 0: local.hostLabel ?? t("Server 所在电脑") })
+                  : t("在本机启动")}
+              </h3>
+            )}
+            {rejoin && !launchPage && (
               <p id="agent-dialog-description">
                 {t("重新确认运行时、权限和工作目录，然后用原名字接入。")}
               </p>
             )}
           </div>
+          {launchPage && steps}
           <IconButton
             ref={agentDialogCloseRef}
             className="dialog-close"
             label={t("关闭")}
+            disabled={launchBusy}
+            tooltip={launchBusy ? t("启动中，完成后可关闭。") : t("关闭")}
             onClick={closeAgentDialog}
           >
             <Icon name="close" />
           </IconButton>
         </header>
         {rejoin && (
-          <p className="agent-rejoin-note">
+          <p id={launchPage ? "agent-dialog-description" : undefined} className="agent-rejoin-note">
             {t("使用原名称重新接入，保留成员身份、历史消息和白板署名。请重新确认权限和工作目录。")}
           </p>
         )}
 
-        <ol className="agent-steps" aria-label={t("接入步骤")}>
-          {agentSetupSteps.map(({ step, label: baseLabel }) => {
-            const label = step === 3 && local.enabled ? t("启动 Agent") : baseLabel;
-            const state = step === agentStep ? "current" : step < agentStep ? "done" : "upcoming";
-            return (
-              <li
-                key={step}
-                className={state}
-                aria-current={state === "current" ? "step" : undefined}
-              >
-                {state === "done" ? (
-                  <Pressable
-                    className="agent-step-back"
-                    aria-label={t("返回第 {0} 步：{1}", { 0: step, 1: label })}
-                    onClick={() => goToAgentStep(step)}
-                  >
-                    <span className="agent-step-index" aria-hidden="true">
-                      <Icon name="check" size={12} />
-                    </span>
-                    <span>{label}</span>
-                  </Pressable>
-                ) : (
-                  <span>
-                    <span className="agent-step-index" aria-hidden="true">
-                      {step}
-                    </span>
-                    <span>{label}</span>
-                  </span>
-                )}
-              </li>
-            );
-          })}
-        </ol>
+        {!launchPage && steps}
 
-        <div className="agent-dialog-body">
-          <div className="agent-step-heading">
-            <div className="agent-step-title">
-              <h3 id="agent-step-title" ref={agentStepHeadingRef} tabIndex={-1}>
-                {agentStep === 1
-                  ? t("选择要接入的 Agent")
-                  : agentStep === 2
-                    ? t("允许 {0} 在本机做什么？", { 0: agentProviderLabel(agentProvider) })
-                    : local.enabled
-                      ? local.mode === "device"
-                        ? t("在 {0} 上启动", { 0: local.hostLabel ?? t("Server 所在电脑") })
-                        : t("在本机启动")
-                      : t("复制命令，到终端运行")}
-              </h3>
-              {agentStep === 1 && selectableAgentProviders.length > SELECT_FILTER_THRESHOLD && (
-                <Input
-                  className="provider-filter"
-                  type="search"
-                  size="sm"
-                  prefix={<Icon name="search" size={14} />}
-                  aria-label={t("过滤 Agent")}
-                  placeholder={t("过滤 Agent")}
-                  value={filter}
-                  onChange={(event) => setFilter(event.target.value)}
-                  onClear={() => setFilter("")}
-                />
+        <div className={"agent-dialog-body" + (launchPage ? " launch-step" : "")}>
+          {!launchPage && (
+            <div className="agent-step-heading">
+              <div className="agent-step-title">
+                <h3 id="agent-step-title" ref={agentStepHeadingRef} tabIndex={-1}>
+                  {agentStep === 1 ? t("选择要接入的 Agent") : t("复制命令，到终端运行")}
+                </h3>
+                {agentStep === 1 && selectableAgentProviders.length > SELECT_FILTER_THRESHOLD && (
+                  <Input
+                    className="provider-filter"
+                    type="search"
+                    size="sm"
+                    prefix={<Icon name="search" size={14} />}
+                    aria-label={t("过滤 Agent")}
+                    placeholder={t("过滤 Agent")}
+                    value={filter}
+                    onChange={(event) => setFilter(event.target.value)}
+                    onClear={() => setFilter("")}
+                  />
+                )}
+                {agentStep === 1 && <DocsLink to="agentSetup">{t("接入指南")}</DocsLink>}
+                {agentStep === 2 && !local.enabled && (
+                  <DocsLink to="permissions">{t("权限说明")}</DocsLink>
+                )}
+              </div>
+              {agentStep === 2 && !local.enabled && (
+                <p>{t("只在 Agent 所在的电脑上生效，Hive Server 只转发消息。")}</p>
               )}
-              {agentStep === 1 && <DocsLink to="agentSetup">{t("接入指南")}</DocsLink>}
-              {agentStep === 2 && <DocsLink to="permissions">{t("权限说明")}</DocsLink>}
             </div>
-            {agentStep === 2 && <p>{t("只在 Agent 所在的电脑上生效，Hive Server 只转发消息。")}</p>}
-            {agentStep === 3 && (
-              <p>
-                {local.enabled ? agentProviderLabel(agentProvider) : <code>{name}</code>}
-                {" · "}
-                <strong className={`agent-access-label ${agentAccess}`}>
-                  {agentAccessOptions.find((option) => option.id === agentAccess)?.label}
-                </strong>
-              </p>
-            )}
-          </div>
+          )}
 
           {agentStep === 1 && (
             <ProviderChoices
@@ -346,11 +388,9 @@ export function AgentSetupDialog({
               openRuntimeSettings={openRuntimeSettings}
               labelledBy="agent-step-title"
               cliNote={
-                chosen && (cliLoginNote(agentProvider) || billingNote) ? (
+                chosen && (loginNote || billingNote) ? (
                   <>
-                    {cliLoginNote(agentProvider) && (
-                      <p className="agent-setup-hint">{cliLoginNote(agentProvider)}</p>
-                    )}
+                    {loginNote && <p className="agent-setup-hint">{loginNote}</p>}
                     {billingNote && <p className="agent-setup-hint warning">{billingNote}</p>}
                   </>
                 ) : undefined
@@ -381,56 +421,36 @@ export function AgentSetupDialog({
             />
           )}
 
-          {agentStep === 2 && (
+          {agentStep === 2 && !local.enabled && (
             <>
+              <h4 id="command-access-title" className="command-access-title">
+                {t("允许 {0} 在本机做什么？", { 0: agentProviderLabel(agentProvider) })}
+              </h4>
               <AccessSelector
                 className="agent-access-choices"
                 value={accessBlocked ? undefined : agentAccess}
                 onChange={(access) => {
                   setAccessConfirmed(true);
+                  setAgentConnected(false);
                   chooseAgentAccess(access);
                 }}
                 provider={agentProvider}
                 hostPlatform={local.hostPlatform}
-                labelledBy="agent-step-title"
+                labelledBy="command-access-title"
               />
               {accessBlocked && (
                 <p className="openclaw-access-note">
                   {t("这个运行时不支持只读限制，请明确选择权限。")}
                 </p>
               )}
-              {agentProvider === "openclaw" && (
-                <p className="openclaw-access-note">
-                  {t(
-                    "OpenClaw 的实际权限还需在其 Agent / Gateway 中设置；Hive 不会自动改写全局策略。",
-                  )}
-                </p>
-              )}
-              {agentProvider === "bee" && agentAccess === "workspace" && (
-                <p className="openclaw-access-note">
-                  {t(
-                    "内置的 Bee 在工作区档只让 edit/write 改工作目录里的文件（越界的先问你），bash 命令不受目录限制；需要命令也隔离时请选择 Codex 或 Claude Code。",
-                  )}
-                </p>
-              )}
-              {agentProvider === "picli" && agentAccess === "workspace" && (
-                <p className="openclaw-access-note">
-                  {t(
-                    "你自己装的 pi 在工作区档只让 edit/write 改工作目录里的文件（越界的先问你），bash 命令不受目录限制；你装的扩展和 MCP 工具照常能用。需要命令也隔离时请选择 Codex 或 Claude Code。",
-                  )}
-                </p>
-              )}
-              {agentProvider === "omp" && agentAccess === "workspace" && (
-                <p className="openclaw-access-note">
-                  {t(
-                    "omp 不会把文件写入限制在当前目录内；需要目录隔离时请选择 OpenCode、Codex 或 Claude Code。",
-                  )}
-                </p>
-              )}
+              <RuntimeAccessNote
+                provider={agentProvider}
+                access={accessBlocked ? undefined : agentAccess}
+              />
             </>
           )}
 
-          {agentStep === 3 &&
+          {agentStep === 2 &&
             (() => {
               // 复制命令这一整段：本机模式下折叠为"或复制命令"，否则直接展示
               const commandSection = (
@@ -500,6 +520,13 @@ export function AgentSetupDialog({
               return local.enabled ? (
                 <>
                   <LocalLaunch
+                    memory={launchMemory}
+                    onBusy={setLaunchBusy}
+                    onAccessChange={(access) => {
+                      setAgentConnected(false);
+                      chooseAgentAccess(access);
+                    }}
+                    rooms={rooms}
                     local={local}
                     provider={agentProvider}
                     access={agentAccess}
@@ -541,7 +568,7 @@ export function AgentSetupDialog({
                     onChange={changeIdentity}
                     hint={t("选填，仅本房间")}
                   />
-                  {commandSection}
+                  {!accessBlocked && commandSection}
                 </>
               );
             })()}
@@ -569,62 +596,111 @@ export function AgentSetupDialog({
               </Button>
             </div>
           )}
-          {agentStep === 3 && (
+          {agentStep === 2 && (
             <div className="agent-dialog-links">
-              <Disclosure
-                className="connection-details"
-                chevron={false}
-                summary={t("查看连接信息")}
-              >
-                <dl>
-                  <div>
-                    <dt>{t("服务地址")}</dt>
-                    <dd>
-                      <code>{shareAddress.selected?.url ?? meta?.httpUrl ?? base}</code>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Hive MCP</dt>
-                    <dd>
-                      <code>{meta?.mcpUrl ?? `${base}/mcp`}</code>
-                    </dd>
-                  </div>
-                </dl>
-              </Disclosure>
-              <a className="agent-doc" href={`${base}/agent.md`} target="_blank" rel="noreferrer">
-                {t("行为与安全规则")} <Icon name="external" size={15} />
-              </a>
+              <Tooltip content={showConnection ? undefined : t("查看连接信息")}>
+                <Button
+                  ref={connectionRef}
+                  variant="ghost"
+                  aria-haspopup="dialog"
+                  aria-expanded={showConnection}
+                  aria-label={t("查看连接信息")}
+                  onClick={() => {
+                    if (showConnection) returnFocus(connectionRef.current);
+                    setShowConnection(!showConnection);
+                  }}
+                >
+                  <Icon name="info" size={16} />
+                  <span className="connection-label">{t("查看连接信息")}</span>
+                </Button>
+              </Tooltip>
+              {showConnection && (
+                <Popover
+                  label={t("查看连接信息")}
+                  className="connection-details"
+                  anchorRef={connectionRef}
+                  onClose={(outside) => {
+                    setShowConnection(false);
+                    if (outside) returnFocus(connectionRef.current);
+                  }}
+                >
+                  {local.mode === "device" && local.hostLabel && (
+                    <h3 dir="auto" aria-description={t("Server 所在电脑")}>
+                      {local.hostLabel}
+                    </h3>
+                  )}
+                  <dl>
+                    <div>
+                      <dt>{t("服务地址")}</dt>
+                      <dd>
+                        <code>{shareAddress.selected?.url ?? meta?.httpUrl ?? base}</code>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Hive MCP</dt>
+                      <dd>
+                        <code>{meta?.mcpUrl ?? `${base}/mcp`}</code>
+                      </dd>
+                    </div>
+                  </dl>
+                </Popover>
+              )}
+              <Tooltip content={t("行为与安全规则")}>
+                <a
+                  className="agent-doc"
+                  aria-label={t("行为与安全规则")}
+                  href={`${base}/agent.md`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Icon name="shield" size={16} />
+                  <span>{t("行为与安全规则")}</span>
+                </a>
+              </Tooltip>
             </div>
           )}
           <div className="agent-dialog-nav dialog-actions">
             {agentStep > 1 && (
-              <Button onClick={() => goToAgentStep((agentStep - 1) as AgentSetupStep)}>
-                {t("上一步")}
+              <Button
+                disabled={launchBusy}
+                aria-label={t("上一步")}
+                onClick={() => {
+                  setShowConnection(false);
+                  goToAgentStep(1);
+                }}
+              >
+                <span className="launch-back-label">{t("上一步")}</span>
+                <span className="launch-back-icon">
+                  <Icon name="arrow-left" size={16} />
+                </span>
               </Button>
             )}
-            {agentStep < 3 ? (
+            {agentStep === 1 ? (
               <Tooltip
                 content={
-                  agentStep === 1 && !chosen
+                  !chosen
                     ? t("先选一个 Agent")
                     : beeBlocked
                       ? t("先填好 Bee 的服务商、API key 和模型")
-                      : accessBlocked
-                        ? t("这个运行时不支持只读限制，请明确选择权限。")
-                        : undefined
+                      : undefined
                 }
               >
                 <Button
                   variant="primary"
-                  disabled={(agentStep === 1 && !chosen) || beeBlocked || accessBlocked}
-                  onClick={() => goToAgentStep((agentStep + 1) as AgentSetupStep)}
+                  disabled={!chosen || beeBlocked}
+                  onClick={() => goToAgentStep(2)}
                 >
                   <span>{t("下一步")}</span>
                   <Icon name="arrow-right" size={16} />
                 </Button>
               </Tooltip>
             ) : agentConnected ? (
-              <Button variant="primary" onClick={closeAgentDialog}>
+              <Button
+                ref={doneRef}
+                variant="primary"
+                disabled={launchBusy}
+                onClick={closeAgentDialog}
+              >
                 {t("完成")}
               </Button>
             ) : (

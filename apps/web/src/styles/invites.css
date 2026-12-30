@@ -1066,24 +1066,8 @@
   color: var(--text);
 }
 
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .guest-actions-trigger {
-    opacity: 1;
-  }
-}
-
-/* 离线行整体半透明，按钮悬停时才出现 */
-.member.muted .guest-actions-trigger {
-  opacity: 0;
-}
-
-.member.muted:hover .guest-actions-trigger {
-  opacity: 1;
-}
-
-/* 触屏没有悬停：离线行的入口也一直露着，不然点不到 */
-@media (hover: none) {
-  .member.muted .guest-actions-trigger {
     opacity: 1;
   }
 }

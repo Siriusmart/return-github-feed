@@ -330,7 +330,14 @@
   position: relative;
   border-radius: var(--radius-lg);
   padding: 8px 32px 8px 10px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
   transition: background var(--duration-fast);
+}
+
+.whiteboard-more {
+  width: 100%;
+  margin-top: 6px;
 }
 
 .whiteboard-entry:hover {
@@ -341,16 +348,10 @@
   padding-block: 6px;
 }
 
-/* 阻塞项：左侧 2px 警示条 */
-.whiteboard-slot.blocked .whiteboard-entry::before {
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 2px;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--warning);
-  content: "";
+/* 状态在分组标题标明，阻塞项加重摘要。 */
+.whiteboard-slot.blocked .whiteboard-summary {
+  color: var(--chat-amber);
+  font-weight: var(--weight-medium);
 }
 
 .whiteboard-entry p {
@@ -429,7 +430,7 @@
   opacity: 1;
 }
 
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .whiteboard-remove {
     opacity: 1;
   }

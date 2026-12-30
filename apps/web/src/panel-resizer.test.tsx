@@ -143,6 +143,17 @@ describe("panel widths", () => {
     ]);
   });
 
+  it("rooms panel defaults to 260, narrows to min 220, and double-click resets to 260", () => {
+    const resized: Array<[string, number]> = [];
+    render(
+      <PanelResizer panel="rooms" width={220} onResize={(panel, w) => resized.push([panel, w])} />,
+    );
+    const handle = screen.getByRole("separator", { name: "调整房间栏宽度" });
+    expect(handle.getAttribute("aria-valuemin")).toBe(String(PANEL_LIMITS.rooms.min));
+    fireEvent.doubleClick(handle);
+    expect(resized).toEqual([["rooms", PANEL_LIMITS.rooms.default]]);
+  });
+
   it("preview panel double-click resets to its own default width", () => {
     const resized: Array<[string, number]> = [];
     render(
@@ -303,23 +314,25 @@ describe("拖过头收起（rd-mini #1728）", () => {
   const min = PANEL_LIMITS.rooms.min;
 
   it("到最窄后没多拖够门槛：只是停在最窄，松手不收起", () => {
-    // 从 300 往左拖到 260 是调宽度，再往左 79px 还不到门槛
+    // 从 300 往左拖到最窄（220）是调宽度，再往左 79px 还不到门槛
+    const toMin = 300 - min;
     const result = drag("rooms", 300, [
       [500, 100],
-      [460, 100],
-      [500 - 40 - (COLLAPSE_OVERSHOOT - 1), 100],
+      [500 - toMin, 100],
+      [500 - toMin - (COLLAPSE_OVERSHOOT - 1), 100],
     ]);
-    expect(result.resized).toEqual([260, min - COLLAPSE_OVERSHOOT + 1]);
+    expect(result.resized).toEqual([min, min - COLLAPSE_OVERSHOOT + 1]);
     expect(result.armed).toEqual([false, false]);
     expect(result.collapsed).toEqual([]);
   });
 
   it("过了门槛：栏上写「松开收起」，松手收起，交回拖动前记下的宽度", () => {
     localStorage.setItem(PANEL_LIMITS.rooms.key, "300");
+    const toMin = 300 - min;
     const result = drag("rooms", 300, [
       [500, 100],
-      [460, 100],
-      [500 - 40 - COLLAPSE_OVERSHOOT, 100],
+      [500 - toMin, 100],
+      [500 - toMin - COLLAPSE_OVERSHOOT, 100],
       [200, 100],
     ]);
     expect(result.armed).toEqual([false, true, true]);
@@ -330,7 +343,7 @@ describe("拖过头收起（rd-mini #1728）", () => {
   });
 
   it("过了门槛又拖回来：提示撤掉，松手不收起", () => {
-    const result = drag("rooms", 260, [
+    const result = drag("rooms", min, [
       [500, 100],
       [500 - COLLAPSE_OVERSHOOT - 20, 100],
       [500 - COLLAPSE_OVERSHOOT + 10, 100],
@@ -342,7 +355,7 @@ describe("拖过头收起（rd-mini #1728）", () => {
   });
 
   it("拖动被系统打断（pointercancel）时不收起", () => {
-    const result = drag("rooms", 260, [[500, 100], [300, 100], "cancel"]);
+    const result = drag("rooms", min, [[500, 100], [300, 100], "cancel"]);
     expect(result.armed).toEqual([true]);
     expect(result.collapsed).toEqual([]);
     expect(result.hintAfter).toBe(false);
@@ -390,7 +403,7 @@ describe("拖过头收起（rd-mini #1728）", () => {
     cleanup();
     const horizontal = drag(
       "rooms",
-      260,
+      min,
       [
         [500, 100],
         [490, 102],

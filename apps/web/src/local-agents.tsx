@@ -1,20 +1,12 @@
-import { PLUGIN_ACCEPT } from "@superhive/protocol";
-import type { PluginApproval, PluginRoomOption } from "./plugin-access";
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { createPortal } from "react-dom";
-import { AgentIdentityField } from "./agent-identity";
+import type { AgentRoomScope } from "@superhive/protocol";
+import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
+import { PLUGIN_ACCEPT, runtimeLoginRecoverySchema } from "@superhive/protocol";
+import type { PluginRoomOption } from "./plugin-access";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeServerPayload, serverError } from "./server-text";
 import type {
   AgentCodeVersion,
+  AgentCliAction,
   AgentCliInfo,
   AgentCliJob,
   AgentCliTool,
@@ -24,7 +16,12 @@ import type {
   IncidentSettings,
   IncidentsResponse,
   LocalPlugin,
+  PluginApproval,
+  PluginInstallResponse,
+  PluginMarketResponse,
   PluginMcpProvider,
+  PluginOpenDirResponse,
+  PluginUninstallResponse,
   KeepAwakeSettings,
   KeepAwakeState,
   NetworkProxySettings,
@@ -42,6 +39,7 @@ import type {
   RemoteJoinRemoveResponse,
   RemoteJoinResponse,
   LocalAgent,
+  RemoveAgentMemberRequest,
   RemovedLocalAgent,
   LocalAgentsResponse,
   LocalAgentMcpResponse,
@@ -57,6 +55,9 @@ import type {
   RoomClearOptions,
   RoomDeletePreview,
   RoomDeleteResponse,
+  RoomAttachmentPreview,
+  RoomAttachmentSpace,
+  RoomAttachmentPruneRequest,
   RoomPrunePreview,
   RoomPruneResult,
   RoomRetention,
@@ -67,6 +68,7 @@ import type {
   RuleProposalDecisionRequest,
   RuntimeCredentialField,
   RuntimeCredentialProvider,
+  RuntimeProfileProvider,
   RuntimeConfig,
   RuntimeCredentials,
   McpCatalog,
@@ -84,6 +86,8 @@ import type {
   UpdateIncidentSettingsRequest,
   UpdateRuntimeCredentialsRequest,
   CreateRuntimeProfileRequest,
+  RuntimeLoginResponse,
+  RuntimeLoginRecovery,
   RuntimeProfiles,
   SwitchRuntimeProfileRequest,
   UpdateRuntimeProfileRequest,
@@ -93,14 +97,6 @@ import type {
 } from "@superhive/protocol";
 import { localized, t } from "./i18n";
 import { createGuestRoomsApi, type GuestRoomsApi } from "./guest-rooms-api";
-import { McpChecklist } from "./agent-settings-dialog";
-import { agentBatchNames } from "./agent-name";
-import { Stepper } from "./stepper";
-import { Button } from "./button";
-import { Input } from "./input";
-import { Disclosure } from "./disclosure";
-import { FolderField } from "./folder-field";
-import { keepFlagsWhole } from "./agent-clis";
 
 /**
  * 管理 Hive Server 所在电脑（本机 Agent、目录、保持在线…）：
@@ -129,15 +125,24 @@ export type RemoteJoinRequest = {
   model?: string;
 };
 
+type WorktreeCleanupInput = {
+  items: Array<{ id: string; headCommit: string; legacyCheckout?: string }>;
+  deleteBranch: boolean;
+};
+
 export type LocalAgentsState = {
-  worktrees(roomId: string): Promise<{
+  worktrees(
+    roomId: string,
+    options?: { notice?: boolean; fresh?: boolean },
+  ): Promise<{
     worktrees: WorktreeStatus[];
     autoCleanup: boolean;
+    roomCreatedAt?: string;
     cleanupBatch?: { id: string; count: number } | null;
   }>;
   cleanupWorktrees(
     roomId: string,
-    input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
+    input: WorktreeCleanupInput,
   ): Promise<{
     results: Array<{
       id: string;
@@ -147,17 +152,22 @@ export type LocalAgentsState = {
       error?: string;
     }>;
   }>;
-  configureWorktreeCleanup(roomId: string, autoCleanup: boolean): Promise<void>;
+  configureWorktreeCleanup(
+    roomId: string,
+    autoCleanup: boolean,
+    expectedCreatedAt?: string,
+  ): Promise<void>;
   cleanWorktreeBatch(roomId: string, batchId: string): Promise<void>;
   /** 被换了分支的任务目录：restore=切回登记分支，adopt=按当前分支重新登记 */
   repairWorktree(roomId: string, id: string, action: "restore" | "adopt"): Promise<void>;
   /** 尚未合入的任务线丢弃前要确认的提交 */
   worktreeDiscardPreview(roomId: string, id: string): Promise<WorktreeDiscardPreview>;
-  /** 丢弃并删除尚未合入的任务线；headCommit 是确认时看到的分支提交，变了 Server 会拒绝 */
+  /** 丢弃并删除尚未合入的任务线；预览之后要丢弃的提交有变化，Server 会拒绝 */
   discardWorktree(
     roomId: string,
     id: string,
-    headCommit: string,
+    preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+    legacyCheckout?: string,
   ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
   enabled: boolean | undefined;
@@ -173,8 +183,8 @@ export type LocalAgentsState = {
   /** 能不能启动 Agent、改设置：本机和房主凭据登录的设备都可以，确认过身份就是 true */
   canManage: boolean;
   /**
-   * 不用本机 Agent 的房主操作（消息保留、手动清理、数据占用）能不能用：确认过是房主就行，
-   * 本机 Agent 关着（--no-local-agents）时也可以——自动删照样在跑，改成永久的入口不能跟着没了
+   * 不用本机 Agent 的房主操作（在其他设备登录、房主密码、对外访问地址、消息保留、手动清理、数据占用）
+   * 能不能用：确认过是房主就行，本机 Agent 关着（--no-local-agents）时也可以
    */
   ownerAccess: boolean;
   /**
@@ -182,6 +192,8 @@ export type LocalAgentsState = {
    * 房主设备是 hod_ 设备令牌。不是房主、还没确认身份时为空
    */
   remoteToken: string | undefined;
+  /** 房间操作已有 Authorization，只有本机页面需要再带 X-Hive-Owner。 */
+  localOwnerToken: string | undefined;
   revokeAllOwnerDevices(): Promise<number>;
   /** 房主密码设了没有 */
   ownerPasswordStatus(): Promise<OwnerPasswordStatus>;
@@ -197,6 +209,8 @@ export type LocalAgentsState = {
   upgradeAgentCli(tool: AgentCliTool, command: string): Promise<AgentCliJob>;
   /** 本机：执行页面确认过的全局安装命令 */
   installAgentCli(tool: AgentCliTool, command: string): Promise<AgentCliJob>;
+  /** 只卸载服务端确认由 SuperHive 托管的那份 */
+  uninstallAgentCli(tool: AgentCliTool, command: string): Promise<AgentCliJob>;
   /** 本机：正在跑（或最近一次）的安装、升级任务 */
   /** 各 CLI 还没结束（或最近一次）的任务 */
   agentCliCurrent(): Promise<AgentCliJob[]>;
@@ -226,47 +240,94 @@ export type LocalAgentsState = {
   act(id: string, action: AgentAction, options?: { now?: boolean }): Promise<void>;
   /**
    * 给本机 Agent 在这个房间换新会话：丢掉它当前的会话，下一轮带完整上下文从新会话开始，聊天记录不动。
-   * 返回 true 表示已安排（它手上有任务，做完再换）；它不在线、还是不认这条消息的旧版程序、没回应时抛错
+   * queued 表示已安排（它手上有任务，做完再换）；scoped 表示这次确实只换了指定的单个子会话/主对话，
+   * 不支持并发的旧版或 OpenClaw Bridge 降级整房换新时为 false。它不在线、旧版不认或没回应时抛错
    */
-  newSession(id: string, roomId: string): Promise<boolean>;
+  newSession(
+    id: string,
+    roomId: string,
+    sessionId?: string,
+  ): Promise<{ queued: boolean; scoped: boolean }>;
   /**
    * 在 Server 所在电脑上开终端，接着 Agent 在这个房间的同一个会话（只限本机）；
    * 返回执行的命令。还没有会话、正在执行或在别的设备上时抛错，错误里带 command 时可以复制手动运行。
    */
-  openTerminal(id: string, roomId: string, force?: boolean): Promise<string>;
+  openTerminal(id: string, roomId: string, force?: boolean, sessionId?: string): Promise<string>;
   /** 接着这个会话要运行的命令（在别的设备上复制到 Server 所在电脑运行）；没有会话时为 undefined */
-  sessionCommand(id: string, roomId: string): Promise<string | undefined>;
+  sessionCommand(id: string, roomId: string, sessionId?: string): Promise<string | undefined>;
   /** 在这台电脑的访达 / 资源管理器里选中工作区里的文件（只限本机） */
   revealWorkspaceFile(roomId: string, source: string, path: string): Promise<void>;
   /** 产物 / 聊天附件：按原文件名放一份副本，用本机应用打开或在访达里选中（只限本机） */
   openAttachment(roomId: string, attachmentId: string, mode: "open" | "reveal"): Promise<void>;
-  remove(id: string): Promise<void>;
+  /** 变更成员范围前拉取最新配置，不使用上次轮询的状态。 */
+  refreshAgent(id: string): Promise<LocalAgent | undefined>;
+  /** 设置页直接管理配置。成员菜单必须携带本次连接的确认和范围。 */
+  remove(id: string, expected?: RemoveAgentMemberRequest): Promise<void>;
   logs(id: string): Promise<string[]>;
   /** 列目录；drives 是 Windows 的「此电脑」（列出所有盘，盘符根目录往上一级） */
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
-  /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用 */
+  /** 清空房间的消息和调用记录，默认同时归档白板；只有本机房主可用。expectedCreatedAt 对不上就不清空（ROOM_CHANGED） */
   clearRoom(roomId: string, username: string, options?: RoomClearOptions): Promise<void>;
-  /** 彻底删除前看一眼会删多少、什么会转走；只有房主（本机或房主设备）可用，不用先归档，默认房间不能删 */
-  roomDeletePreview(roomId: string): Promise<RoomDeletePreview>;
-  /** 彻底删除已归档的房间，confirmName 是人输入的房间名；不可恢复 */
+  /**
+   * 彻底删除前看一眼会删多少、什么会转走；只有房主（本机或房主设备）可用，不用先归档，默认房间不能删。
+   * 这个和下面几个都带上打开设置时的房间创建时间（expectedCreatedAt），对不上就不看也不改（ROOM_CHANGED）
+   */
+  roomDeletePreview(
+    roomId: string,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomDeletePreview>;
+  /** 彻底删除房间，confirmName 是人输入的房间名；不可恢复。expectedCreatedAt 对不上就不删（ROOM_CHANGED） */
   deleteRoom(
     roomId: string,
     username: string,
     confirmName: string,
+    expectedCreatedAt: string,
   ): Promise<RoomDeleteResponse["deleted"]>;
   /** 房间占多大、按什么保留（房间设置里的「消息保留」）；只有房主可用 */
-  roomStorage(roomId: string): Promise<RoomStorage>;
+  roomStorage(roomId: string, expectedCreatedAt: string | undefined): Promise<RoomStorage>;
+  roomStorageUpdates: ReturnType<typeof createRoomStorageUpdates>;
+  setAttachmentQuota(
+    roomId: string,
+    quotaBytes: number | null,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomStorage>;
+  setAttachmentRolling(
+    roomId: string,
+    enabled: boolean,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomStorage>;
+  dismissAttachmentNotice(
+    roomId: string,
+    id: string,
+    expectedCreatedAt: string | undefined,
+  ): Promise<void>;
+  previewAttachments(
+    roomId: string,
+    days: RoomAttachmentPreview["days"],
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomAttachmentPreview>;
+  pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest): Promise<RoomStorage>;
   /** 改消息保留；null 回到默认。改短了 Server 会马上按新设置删一次 */
-  setRoomRetention(roomId: string, retention: RoomRetention | null): Promise<RoomStorage>;
+  setRoomRetention(
+    roomId: string,
+    retention: RoomRetention | null,
+    expectedCreatedAt: string | undefined,
+  ): Promise<RoomStorage>;
   /** 删除 days 天前的消息之前：会删多少 */
   roomPrunePreview(
     roomId: string,
-    input: { days: number; scope: RoomRetentionScope },
+    input: { days: number; scope: RoomRetentionScope; expectedCreatedAt: string | undefined },
   ): Promise<RoomPrunePreview>;
   /** 删除 days 天前的消息；before 是预览时算的截止时间（之后过了一会儿也只删预览里说的） */
   pruneRoom(
     roomId: string,
-    input: { username: string; days: number; scope: RoomRetentionScope; before?: string },
+    input: {
+      username: string;
+      days: number;
+      scope: RoomRetentionScope;
+      before?: string;
+      expectedCreatedAt: string | undefined;
+    },
   ): Promise<RoomPruneResult>;
   /** 数据目录里数据库、附件、日志各多大 */
   dataUsage(): Promise<DataUsage>;
@@ -280,9 +341,16 @@ export type LocalAgentsState = {
     cwd: string | undefined,
     measure?: boolean,
   ): Promise<LocalAgentMcpResponse>;
+  updateRoomScope(id: string, scope: AgentRoomScope): Promise<void>;
   updateSettings(
     id: string,
     settings: {
+      expectedModel?: string | null;
+      expectedDefaultModel?: string | null;
+      expectedEffort?: string | null;
+      profileId?: string;
+      profileRevision?: string;
+      hiveTools?: "full" | "compact";
       mcpDisabled?: string[];
       autoSteer?: boolean;
       model?: string | null;
@@ -296,8 +364,8 @@ export type LocalAgentsState = {
   ): Promise<LocalAgent>;
   /** 改名：它手上有任务时 Server 拒绝；改好后用新名字重启 */
   rename(id: string, name: string): Promise<LocalAgent>;
-  /** 这个 Agent 的运行时能用的模型；refresh 时让 Server 重新拉 */
-  models(id: string, refresh?: boolean): Promise<LocalAgentModelsResponse>;
+  /** 成员设置按自己的目录列模型；重试时传原调用的房间，由 Server 解析工作区。 */
+  models(id: string, refresh?: boolean, roomId?: string): Promise<LocalAgentModelsResponse>;
   /** 房主自己用 hive join 接进来的 Agent：网页上设的模型、思考强度，它在不在线、Bridge 认不认 */
   remoteAgent(roomId: string, name: string): Promise<RemoteAgentState>;
   /** 改它的模型、思考强度：Server 存下、推给它的 Bridge，下一轮起生效 */
@@ -355,12 +423,23 @@ export type LocalAgentsState = {
   plugins(): Promise<{
     rooms?: PluginRoomOption[];
     dir: string;
+    canOpenDir?: boolean;
     mcpProviders: PluginMcpProvider[];
     plugins: LocalPlugin[];
   }>;
-  grantPlugin(id: string, approval?: PluginApproval): Promise<LocalPlugin>;
+  grantPlugin(id: string, approval: PluginApproval): Promise<LocalPlugin>;
   revokePlugin(id: string): Promise<void>;
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
+  pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
+  installPlugin(pluginId: string): Promise<PluginInstallResponse>;
+  installPluginFromGitHub(
+    spec: string,
+    options?: { subdir?: string; ref?: string },
+  ): Promise<PluginInstallResponse>;
+  installPluginFromFolder(dir: string): Promise<PluginInstallResponse>;
+  importPluginZip(file: File): Promise<PluginInstallResponse>;
+  openPluginsDir(): Promise<PluginOpenDirResponse>;
+  uninstallPlugin(id: string): Promise<PluginUninstallResponse>;
   /** 本机：故障单、经验库、规则提议与派修设置 */
   incidents(): Promise<IncidentsResponse>;
   updateIncidentSettings(patch: UpdateIncidentSettingsRequest): Promise<IncidentSettings>;
@@ -372,6 +451,9 @@ export type LocalAgentsState = {
   /** 房主在其他设备上的登录 */
   ownerDevices(): Promise<OwnerDevice[]>;
   revokeOwnerDevice(id: string): Promise<void>;
+  mobileDevices(signal?: AbortSignal): Promise<MobileAccess>;
+  pairMobile(input: MobilePair): Promise<MobilePairCode>;
+  revokeMobile(id: string, pendingOnly?: boolean): Promise<void>;
   /** origin：链接用哪个网页地址；不传用当前页面的（开在 localhost 上时 Server 换成它公布的地址） */
   pairOwnerDevice(origin?: string): Promise<{ url: string; expiresAt: string; qrDataUrl: string }>;
   ownerToken(): Promise<string>;
@@ -388,7 +470,14 @@ export type LocalAgentsState = {
   ): Promise<RuntimeCredentialsWithAgents>;
   /** 本机：Agent CLI 的配置面板（附加项、行为、MCP、提示词、原始文件） */
   runtimeConfig(provider: RuntimeCredentialProvider): Promise<RuntimeConfigResult>;
-  /** 本机：这个运行时按全局配置能选的模型（「接入」里的模型下拉）；refresh 让 Server 重新拉 */
+  /** 接入时按指定房间预览，cwd 仍为成员自己的工作目录。 */
+  launchModels(
+    provider: LocalAgentProvider,
+    profileId?: string,
+    cwd?: string,
+    roomId?: string,
+  ): Promise<LocalAgentModelsResponse>;
+  setHiveDefault(profileId: string): Promise<RuntimeProfilesResult>;
   runtimeModels(
     provider: RuntimeCredentialProvider,
     refresh?: boolean,
@@ -396,6 +485,7 @@ export type LocalAgentsState = {
   updateRuntimeFields(
     provider: RuntimeCredentialProvider,
     values: Record<string, string | boolean | null>,
+    expectedModel?: string | null,
   ): Promise<RuntimeConfigResult>;
   putRuntimeMcp(
     provider: RuntimeCredentialProvider,
@@ -423,18 +513,18 @@ export type LocalAgentsState = {
     baseHash: string | null,
   ): Promise<RuntimeConfigResult & { hash: string | null }>;
   /** 本机：运行时的多套供应商与官方订阅 */
-  runtimeProfiles(provider: RuntimeCredentialProvider): Promise<RuntimeProfilesResult>;
+  runtimeProfiles(provider: RuntimeProfileProvider): Promise<RuntimeProfilesResult>;
   createRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     input: CreateRuntimeProfileRequest,
   ): Promise<RuntimeProfilesResult>;
   updateRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
     input: UpdateRuntimeProfileRequest,
   ): Promise<RuntimeProfilesResult>;
   deleteRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
   ): Promise<RuntimeProfilesResult>;
   switchRuntimeProfile(
@@ -445,8 +535,21 @@ export type LocalAgentsState = {
     provider: RuntimeCredentialProvider,
     ids: string[],
   ): Promise<RuntimeProfilesResult>;
+  runtimeLoginRecovery(
+    provider: "claude" | "codex",
+    agentId: string,
+  ): Promise<RuntimeLoginRecovery>;
   /** 在这台电脑上开终端运行登录命令 */
   openRuntimeLogin(provider: RuntimeCredentialProvider): Promise<void>;
+  /** 在这台电脑上后台启动浏览器登录（目前仅 Claude Code 官方订阅） */
+  startRuntimeLogin(
+    provider: RuntimeCredentialProvider,
+    options?: { reopen?: boolean; reauthenticate?: boolean },
+  ): Promise<RuntimeLoginResponse>;
+  /** 查询后台浏览器登录进度 */
+  runtimeLoginStatus(provider: RuntimeCredentialProvider): Promise<RuntimeLoginResponse>;
+  /** 取消正在进行的后台浏览器登录 */
+  cancelRuntimeLogin(provider: RuntimeCredentialProvider): Promise<RuntimeLoginResponse>;
   /** 本机：各 CLI 的全局 skills */
   runtimeSkills(provider: RuntimeCredentialProvider): Promise<RuntimeSkillsResult>;
   readRuntimeSkill(
@@ -529,7 +632,7 @@ export type RuntimeConfigResult = {
   agents: RuntimeCredentialsWithAgents["agents"];
 };
 
-export type RuntimeProfilesResult = RuntimeConfigResult & {
+export type RuntimeProfilesResult = Partial<RuntimeConfigResult> & {
   profiles: RuntimeProfiles;
   /** 切换前自动存下的原配置的名字 */
   saved?: string;
@@ -586,6 +689,46 @@ async function readError(response: Response): Promise<LocalApiError> {
   );
 }
 
+/** 同一个登录会话中，房间设置和待发队列共享变更。写入完成时，发起操作的窗口可能已经关闭。 */
+const roomQuery = (expectedCreatedAt: string | undefined) =>
+  expectedCreatedAt ? `?expectedCreatedAt=${encodeURIComponent(expectedCreatedAt)}` : "";
+
+export function createRoomStorageUpdates() {
+  const listeners = new Set<(storage: RoomStorage) => void>();
+  const spaceListeners = new Set<() => void>();
+  let space: RoomAttachmentSpace | undefined;
+  return {
+    space: () => space,
+    watchSpace(notify: () => void) {
+      spaceListeners.add(notify);
+      return () => {
+        spaceListeners.delete(notify);
+      };
+    },
+    publishSpace(next: RoomAttachmentSpace | undefined) {
+      space = next;
+      for (const notify of spaceListeners) notify();
+    },
+    withLatestSpace(storage: RoomStorage, before: RoomAttachmentSpace | undefined) {
+      return space?.roomId === storage.roomId && space !== before
+        ? { ...storage, ...space }
+        : storage;
+    },
+    subscribe(roomId: string, notify: (storage: RoomStorage) => void) {
+      const listener = (storage: RoomStorage) => {
+        if (storage.roomId === roomId) notify(storage);
+      };
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish(storage: RoomStorage) {
+      for (const listener of listeners) listener(storage);
+    },
+  };
+}
+
 /**
  * active 为 true（接入面板打开）时每 2 秒刷新状态；关闭后保留最后一次结果。
  * authToken 是这个页面的登录凭证：房主设备的令牌（hod_）用来在其他设备上管理 Server 所在电脑。
@@ -607,6 +750,7 @@ export function useLocalAgents(
   const loadSession = useCallback(async () => {
     try {
       const response = await fetch(`${base}/api/local/session`, {
+        credentials: "include",
         ...(deviceToken ? { headers: { Authorization: `Bearer ${deviceToken}` } } : {}),
       });
       const value = response.ok
@@ -627,19 +771,22 @@ export function useLocalAgents(
     void loadSession();
   }, [loadSession]);
 
-  // 旧版 Server 不返回 mode：那时只有本机这一种
-  const mode = session?.enabled ? (session.mode ?? "local") : undefined;
-  // 带哪种凭证：本机 Agent 关着时按房主身份（owner）走，只用于不需要本机 Agent 的房主操作
-  const credentialMode = mode ?? (session && !session.enabled ? session.owner?.mode : undefined);
+  // 旧版 Server 不返回 mode：那时只有本机这一种；本机 Agent 关着时从 session.owner 读，
+  // 只用于不需要本机 Agent 的房主操作（在其他设备登录、房主密码、对外访问地址、消息保留）
+  const mode = session?.enabled ? (session.mode ?? "local") : session?.owner?.mode;
+  const credentialMode = mode;
   const request = useCallback(
     async (path: string, init: RequestInit = {}, extra: Record<string, string> = {}) => {
       const response = await fetch(`${base}${path}`, {
+        credentials: "include",
         ...init,
         headers: {
           ...(credentialMode === "device" && deviceRef.current
             ? { Authorization: `Bearer ${deviceRef.current}` }
             : { "X-Hive-Owner": tokenRef.current ?? "" }),
-          ...(init.body ? { "Content-Type": "application/json" } : {}),
+          ...(init.body && !(init.body instanceof FormData)
+            ? { "Content-Type": "application/json" }
+            : {}),
           ...extra,
         },
       });
@@ -648,26 +795,27 @@ export function useLocalAgents(
         // 设备被退出或会话过期：本机功能整体收起，停掉轮询
         if (error.code === "DEVICE_SESSION_INVALID") {
           setSession({ enabled: false, reason: error.message });
+        } else if (response.status === 401 && credentialMode === "local" && tokenRef.current) {
+          tokenRef.current = undefined;
+          void loadSession();
         }
         throw error;
       }
       return response;
     },
-    [base, credentialMode],
+    [base, credentialMode, loadSession],
   );
 
   const worktrees = useCallback(
-    async (roomId: string) => {
-      const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}`);
+    async (roomId: string, options?: { notice?: boolean; fresh?: boolean }) => {
+      const query = options?.notice ? "?notice=1" : options?.fresh ? "?fresh=1" : "";
+      const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}${query}`);
       return response.json();
     },
     [request],
   );
   const cleanupWorktrees = useCallback(
-    async (
-      roomId: string,
-      input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
-    ) => {
+    async (roomId: string, input: WorktreeCleanupInput) => {
       const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/cleanup`, {
         method: "POST",
         body: JSON.stringify(input),
@@ -677,10 +825,10 @@ export function useLocalAgents(
     [request],
   );
   const configureWorktreeCleanup = useCallback(
-    async (roomId: string, autoCleanup: boolean) => {
+    async (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => {
       await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/settings`, {
         method: "PUT",
-        body: JSON.stringify({ autoCleanup }),
+        body: JSON.stringify({ autoCleanup, expectedCreatedAt }),
       });
     },
     [request],
@@ -715,10 +863,15 @@ export function useLocalAgents(
     [request],
   );
   const discardWorktree = useCallback(
-    async (roomId: string, id: string, headCommit: string) => {
+    async (
+      roomId: string,
+      id: string,
+      { headCommit, confirmation }: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+      legacyCheckout?: string,
+    ) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/discard`,
-        { method: "POST", body: JSON.stringify({ headCommit }) },
+        { method: "POST", body: JSON.stringify({ headCommit, confirmation, legacyCheckout }) },
       );
       return response.json();
     },
@@ -728,15 +881,46 @@ export function useLocalAgents(
   const [autoUpdate, setAutoUpdateState] = useState<boolean | undefined>();
   const [currentVersion, setCurrentVersion] = useState<AgentCodeVersion | undefined>();
   const [agentsLoaded, setAgentsLoaded] = useState(false);
-  const refreshAgents = useCallback(async () => {
+  // 轮询和各项设置都返回完整成员快照。旧请求不能把已确认的认证或模型改回去。
+  const order = useRef({ next: 0, poll: 0, mutations: 0, applied: new Map<string, number>() });
+  const reloadAgents = useCallback(async () => {
+    const state = order.current;
+    const seq = ++state.next;
+    const mutations = state.mutations;
     const response = await request("/api/local/agents");
     const body = (await response.json()) as LocalAgentsResponse;
+    if (mutations !== state.mutations || seq < state.poll) return [];
+    state.poll = seq;
     setAgents(body.agents);
     setAgentsLoaded(true);
     setRemovedAgents(body.removedAgents ?? []);
     setAutoUpdateState(body.autoUpdate);
     setCurrentVersion(body.currentVersion);
+    return body.agents;
   }, [request]);
+  const refreshAgents = useCallback(async () => {
+    await reloadAgents();
+  }, [reloadAgents]);
+  const refreshAgent = useCallback(
+    async (id: string) => (await reloadAgents()).find((agent) => agent.id === id),
+    [reloadAgents],
+  );
+  const applyAgent = useCallback(
+    (agent: LocalAgent, seq: number) => {
+      const state = order.current;
+      if (seq < (state.applied.get(agent.id) ?? 0)) return;
+      state.applied.set(agent.id, seq);
+      state.mutations++;
+      if (seq < state.poll) {
+        // 保存和较新的轮询交错，重新取服务端已提交的结果。
+        void refreshAgents().catch(() => undefined);
+        return;
+      }
+      setAgents((current) => current.map((item) => (item.id === agent.id ? agent : item)));
+    },
+    [refreshAgents],
+  );
+
   const setAutoUpdate = useCallback(
     async (next: boolean) => {
       const response = await request("/api/local/agents/auto-update", {
@@ -781,6 +965,7 @@ export function useLocalAgents(
         body: JSON.stringify(input),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
+      order.current.mutations++;
       setAgents((current) => [...current.filter((item) => item.id !== agent.id), agent]);
       setRemovedAgents((current) =>
         current.filter((item) => item.name.toLocaleLowerCase() !== agent.name.toLocaleLowerCase()),
@@ -804,6 +989,7 @@ export function useLocalAgents(
 
   const act = useCallback(
     async (id: string, action: AgentAction, options: { now?: boolean } = {}) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/${action}`, {
         method: "POST",
         ...(action === "restart"
@@ -811,32 +997,38 @@ export function useLocalAgents(
           : {}),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
     },
-    [request],
+    [request, applyAgent],
   );
 
   const newSession = useCallback(
-    async (id: string, roomId: string) => {
+    async (id: string, roomId: string, sessionId?: string) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/new-session`, {
         method: "POST",
-        body: JSON.stringify({ roomId }),
+        body: JSON.stringify({ roomId, ...(sessionId ? { sessionId } : {}) }),
       });
-      const { agent, queued } = (await response.json()) as {
+      const { agent, queued, scoped } = (await response.json()) as {
         agent: LocalAgent;
         queued: boolean;
+        scoped?: boolean;
       };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
-      return queued;
+      applyAgent(agent, seq);
+      return { queued, scoped: scoped ?? Boolean(sessionId) };
     },
-    [request],
+    [request, applyAgent],
   );
 
   const openTerminal = useCallback(
-    async (id: string, roomId: string, force = false) => {
+    async (id: string, roomId: string, force = false, sessionId?: string) => {
       const response = await request(`/api/local/agents/${id}/terminal`, {
         method: "POST",
-        body: JSON.stringify({ roomId, ...(force ? { force } : {}) }),
+        body: JSON.stringify({
+          roomId,
+          ...(force ? { force } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        }),
       });
       return ((await response.json()) as { command: string }).command;
     },
@@ -864,9 +1056,10 @@ export function useLocalAgents(
   );
 
   const sessionCommand = useCallback(
-    async (id: string, roomId: string) => {
+    async (id: string, roomId: string, sessionId?: string) => {
+      const query = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : "";
       const response = await request(
-        `/api/local/agents/${id}/session?roomId=${encodeURIComponent(roomId)}`,
+        `/api/local/agents/${id}/session?roomId=${encodeURIComponent(roomId)}${query}`,
       );
       const body = (await response.json()) as { available: boolean; command?: string };
       return body.available ? body.command : undefined;
@@ -874,13 +1067,34 @@ export function useLocalAgents(
     [request],
   );
 
-  const remove = useCallback(
-    async (id: string) => {
-      await request(`/api/local/agents/${id}`, { method: "DELETE" });
+  const remove = useCallback<LocalAgentsState["remove"]>(
+    async (id, expected) => {
+      const agent = agents.find((item) => item.id === id);
+      if (expected) {
+        await request(`/api/local/agents/${id}/remove-member`, {
+          method: "POST",
+          body: JSON.stringify(expected),
+        });
+      } else {
+        await request(`/api/local/agents/${id}`, { method: "DELETE" });
+      }
+      order.current.mutations++;
+      if (expected?.scope === "room") {
+        void refreshAgents().catch(() => undefined);
+        return;
+      }
+      order.current.applied.delete(id);
       setAgents((current) => current.filter((item) => item.id !== id));
-      await refreshAgents();
+      if (!agent) return refreshAgents();
+      // 已经删成功，名单刷新失败也不提示删除失败。先按 Server 保留的三项信息显示「重新接入」。
+      const { name, provider, cwd } = agent;
+      setRemovedAgents((current) => [
+        ...current.filter((item) => item.name.toLocaleLowerCase() !== name.toLocaleLowerCase()),
+        { name, provider, cwd },
+      ]);
+      void refreshAgents().catch(() => undefined);
     },
-    [request, refreshAgents],
+    [agents, request, refreshAgents],
   );
 
   const hideMember = useCallback(
@@ -922,9 +1136,9 @@ export function useLocalAgents(
   );
 
   const roomDeletePreview = useCallback(
-    async (roomId: string) => {
+    async (roomId: string, expectedCreatedAt: string | undefined) => {
       const response = await request(
-        `/api/local/rooms/${encodeURIComponent(roomId)}/delete-preview`,
+        `/api/local/rooms/${encodeURIComponent(roomId)}/delete-preview${roomQuery(expectedCreatedAt)}`,
       );
       return localizeServerPayload((await response.json()) as RoomDeletePreview);
     },
@@ -932,29 +1146,105 @@ export function useLocalAgents(
   );
 
   const deleteRoom = useCallback(
-    async (roomId: string, username: string, confirmName: string) => {
+    async (roomId: string, username: string, confirmName: string, expectedCreatedAt: string) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/delete`, {
         method: "POST",
-        body: JSON.stringify({ username, confirmName }),
+        body: JSON.stringify({ username, confirmName, expectedCreatedAt }),
       });
       return ((await response.json()) as RoomDeleteResponse).deleted;
     },
     [request],
   );
 
+  const roomStorageUpdates = useMemo(createRoomStorageUpdates, [base, authToken]);
   const roomStorage = useCallback(
-    async (roomId: string) => {
-      const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/storage`);
+    async (roomId: string, expectedCreatedAt: string | undefined) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/storage${roomQuery(expectedCreatedAt)}`,
+      );
+      return (await response.json()) as RoomStorage;
+    },
+    [request],
+  );
+
+  const setAttachmentQuota = useCallback(
+    async (roomId: string, quotaBytes: number | null, expectedCreatedAt: string | undefined) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-quota`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ quotaBytes, expectedCreatedAt }),
+        },
+      );
+      return (await response.json()) as RoomStorage;
+    },
+    [request],
+  );
+
+  const setAttachmentRolling = useCallback(
+    async (roomId: string, enabled: boolean, expectedCreatedAt: string | undefined) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-rolling`,
+        { method: "PUT", body: JSON.stringify({ enabled, expectedCreatedAt }) },
+      );
+      return (await response.json()) as RoomStorage;
+    },
+    [request],
+  );
+  const dismissAttachmentNotice = useCallback(
+    async (roomId: string, id: string, expectedCreatedAt: string | undefined) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-notice/dismiss`,
+        { method: "POST", body: JSON.stringify({ id, expectedCreatedAt }) },
+      );
+      const next = (await response.json()) as RoomAttachmentSpace;
+      const current = roomStorageUpdates.space();
+      if (current?.roomId === roomId && current.notice?.id === id)
+        roomStorageUpdates.publishSpace(next);
+    },
+    [request, roomStorageUpdates],
+  );
+  const previewAttachments = useCallback(
+    async (
+      roomId: string,
+      days: RoomAttachmentPreview["days"],
+      expectedCreatedAt: string | undefined,
+    ) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachments-preview`,
+        {
+          method: "POST",
+          body: JSON.stringify({ days, expectedCreatedAt }),
+        },
+      );
+      return (await response.json()) as RoomAttachmentPreview;
+    },
+    [request],
+  );
+
+  const pruneAttachments = useCallback(
+    async (roomId: string, input: RoomAttachmentPruneRequest) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachments-prune`,
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
       return (await response.json()) as RoomStorage;
     },
     [request],
   );
 
   const setRoomRetention = useCallback(
-    async (roomId: string, retention: RoomRetention | null) => {
+    async (
+      roomId: string,
+      retention: RoomRetention | null,
+      expectedCreatedAt: string | undefined,
+    ) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/retention`, {
         method: "PUT",
-        body: JSON.stringify(retention ?? { reset: true }),
+        body: JSON.stringify({ ...(retention ?? { reset: true }), expectedCreatedAt }),
       });
       return (await response.json()) as RoomStorage;
     },
@@ -962,7 +1252,10 @@ export function useLocalAgents(
   );
 
   const roomPrunePreview = useCallback(
-    async (roomId: string, input: { days: number; scope: RoomRetentionScope }) => {
+    async (
+      roomId: string,
+      input: { days: number; scope: RoomRetentionScope; expectedCreatedAt: string | undefined },
+    ) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/prune-preview`,
         { method: "POST", body: JSON.stringify(input) },
@@ -975,7 +1268,13 @@ export function useLocalAgents(
   const pruneRoom = useCallback(
     async (
       roomId: string,
-      input: { username: string; days: number; scope: RoomRetentionScope; before?: string },
+      input: {
+        username: string;
+        days: number;
+        scope: RoomRetentionScope;
+        before?: string;
+        expectedCreatedAt: string | undefined;
+      },
     ) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/prune`, {
         method: "POST",
@@ -1022,9 +1321,12 @@ export function useLocalAgents(
   );
 
   const models = useCallback(
-    async (id: string, refresh = false) => {
+    async (id: string, refresh = false, roomId?: string) => {
+      const query = new URLSearchParams();
+      if (refresh) query.set("refresh", "1");
+      if (roomId) query.set("roomId", roomId);
       const response = await request(
-        `/api/local/agents/${id}/models${refresh ? "?refresh=1" : ""}`,
+        `/api/local/agents/${id}/models${refresh || roomId ? "?" + query : ""}`,
       );
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
     },
@@ -1058,43 +1360,45 @@ export function useLocalAgents(
     [request],
   );
 
-  const updateSettings = useCallback(
-    async (
-      id: string,
-      settings: {
-        mcpDisabled?: string[];
-        autoSteer?: boolean;
-        model?: string | null;
-        effort?: string | null;
-        compactWindow?: ClaudeCompactWindow | null;
-        cacheTtl?: ClaudeCacheTtl | null;
-        access?: LocalAgent["access"];
-        cwd?: string;
-        avatar?: AgentAvatar | null;
-      },
-    ) => {
+  const updateRoomScope = useCallback(
+    async (id: string, scope: AgentRoomScope) => {
+      const seq = ++order.current.next;
+      const response = await request(`/api/local/agents/${id}/rooms`, {
+        method: "PUT",
+        body: JSON.stringify(scope),
+      });
+      const { agent } = (await response.json()) as { agent: LocalAgent };
+      applyAgent(agent, seq);
+    },
+    [request, applyAgent],
+  );
+
+  const updateSettings = useCallback<LocalAgentsState["updateSettings"]>(
+    async (id, settings) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/settings`, {
         method: "PUT",
         body: JSON.stringify(settings),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
       return agent;
     },
-    [request],
+    [request, applyAgent],
   );
 
   const rename = useCallback(
     async (id: string, name: string) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/rename`, {
         method: "POST",
         body: JSON.stringify({ name }),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
       return agent;
     },
-    [request],
+    [request, applyAgent],
   );
 
   const [keepAwake, setKeepAwake] = useState<KeepAwakeState | undefined>();
@@ -1206,6 +1510,7 @@ export function useLocalAgents(
     const response = await request("/api/local/plugins", {}, { Accept: PLUGIN_ACCEPT });
     return (await response.json()) as {
       dir: string;
+      canOpenDir?: boolean;
       mcpProviders?: PluginMcpProvider[];
       rooms?: PluginRoomOption[];
       plugins: LocalPlugin[];
@@ -1216,10 +1521,10 @@ export function useLocalAgents(
     return { ...result, mcpProviders: result.mcpProviders ?? [] };
   }, [plugins]);
   const grantPlugin = useCallback(
-    async (id: string, approval?: PluginApproval) => {
+    async (id: string, approval: PluginApproval) => {
       const response = await request(`/api/local/plugins/${encodeURIComponent(id)}/grant`, {
         method: "POST",
-        ...(approval ? { body: JSON.stringify(approval) } : {}),
+        body: JSON.stringify(approval),
       });
       return ((await response.json()) as { plugin: LocalPlugin }).plugin;
     },
@@ -1238,6 +1543,84 @@ export function useLocalAgents(
         { method: "PUT", body: JSON.stringify({ providers }) },
       );
       return ((await response.json()) as { plugin: LocalPlugin }).plugin;
+    },
+    [request],
+  );
+  const pluginMarket = useCallback(
+    async (refresh = false) => {
+      const response = await request(
+        `/api/local/plugins/market${refresh ? "?refresh=1" : ""}`,
+        {},
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginMarketResponse;
+    },
+    [request],
+  );
+  const installPlugin = useCallback(
+    async (pluginId: string) => {
+      const response = await request(
+        "/api/local/plugins/install",
+        { method: "POST", body: JSON.stringify({ source: "registry", pluginId }) },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const installPluginFromGitHub = useCallback(
+    async (spec: string, options?: { subdir?: string; ref?: string }) => {
+      const response = await request(
+        "/api/local/plugins/install",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            source: "github",
+            spec,
+            ...(options?.subdir ? { subdir: options.subdir } : {}),
+            ...(options?.ref ? { ref: options.ref } : {}),
+          }),
+        },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const installPluginFromFolder = useCallback(
+    async (dir: string) => {
+      const response = await request(
+        "/api/local/plugins/install",
+        { method: "POST", body: JSON.stringify({ source: "folder", dir }) },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const importPluginZip = useCallback(
+    async (file: File) => {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await request(
+        "/api/local/plugins/import-zip",
+        { method: "POST", body: form },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const openPluginsDir = useCallback(async () => {
+    const response = await request("/api/local/plugins/open-dir", { method: "POST" });
+    return (await response.json()) as PluginOpenDirResponse;
+  }, [request]);
+  const uninstallPlugin = useCallback(
+    async (id: string) => {
+      const response = await request(`/api/local/plugins/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      return (await response.json()) as PluginUninstallResponse;
     },
     [request],
   );
@@ -1349,6 +1732,28 @@ export function useLocalAgents(
     [request],
   );
 
+  const mobileDevices = useCallback(
+    async (signal?: AbortSignal) =>
+      (await request("/api/local/mobile-devices", { signal })).json() as Promise<MobileAccess>,
+    [request],
+  );
+  const pairMobile = useCallback(
+    async (input: MobilePair) =>
+      (
+        await request("/api/local/mobile-devices", { method: "POST", body: JSON.stringify(input) })
+      ).json() as Promise<MobilePairCode>,
+    [request],
+  );
+  const revokeMobile = useCallback(
+    async (id: string, pendingOnly = false) => {
+      await request(
+        `/api/local/mobile-devices/${encodeURIComponent(id)}${pendingOnly ? "?pending=1" : ""}`,
+        { method: "DELETE" },
+      );
+    },
+    [request],
+  );
+
   const ownerDevices = useCallback(async () => {
     const response = await request("/api/local/owner-devices");
     return ((await response.json()) as { devices: OwnerDevice[] }).devices;
@@ -1416,7 +1821,7 @@ export function useLocalAgents(
     [request],
   );
   const startAgentCli = useCallback(
-    async (tool: AgentCliTool, action: "install" | "upgrade", command: string) => {
+    async (tool: AgentCliTool, action: AgentCliAction, command: string) => {
       const response = await request(`/api/local/agent-clis/${tool}/${action}`, {
         method: "POST",
         body: JSON.stringify({ command }),
@@ -1431,6 +1836,10 @@ export function useLocalAgents(
   );
   const installAgentCli = useCallback(
     (tool: AgentCliTool, command: string) => startAgentCli(tool, "install", command),
+    [startAgentCli],
+  );
+  const uninstallAgentCli = useCallback(
+    (tool: AgentCliTool, command: string) => startAgentCli(tool, "uninstall", command),
     [startAgentCli],
   );
   const agentCliCurrent = useCallback(async () => {
@@ -1459,6 +1868,16 @@ export function useLocalAgents(
     (provider: RuntimeCredentialProvider) => configRequest(provider),
     [configRequest],
   );
+  const launchModels = useCallback(
+    async (provider: LocalAgentProvider, profileId?: string, cwd?: string, roomId?: string) => {
+      const response = await request("/api/local/launch-models", {
+        method: "POST",
+        body: JSON.stringify({ provider, profileId, cwd, roomId }),
+      });
+      return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
+    },
+    [request],
+  );
   const runtimeModels = useCallback(
     async (provider: RuntimeCredentialProvider, refresh = false) => {
       const response = await request(
@@ -1469,8 +1888,15 @@ export function useLocalAgents(
     [request],
   );
   const updateRuntimeFields = useCallback(
-    (provider: RuntimeCredentialProvider, values: Record<string, string | boolean | null>) =>
-      configRequest(`${provider}/fields`, { method: "PUT", body: JSON.stringify({ values }) }),
+    (
+      provider: RuntimeCredentialProvider,
+      values: Record<string, string | boolean | null>,
+      expectedModel?: string | null,
+    ) =>
+      configRequest(`${provider}/fields`, {
+        method: "PUT",
+        body: JSON.stringify({ values, expectedModel }),
+      }),
     [configRequest],
   );
   const putRuntimeMcp = useCallback(
@@ -1547,16 +1973,16 @@ export function useLocalAgents(
     [request],
   );
   const runtimeProfiles = useCallback(
-    (provider: RuntimeCredentialProvider) => profilesRequest(`${provider}/profiles`),
+    (provider: RuntimeProfileProvider) => profilesRequest(`${provider}/profiles`),
     [profilesRequest],
   );
   const createRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, input: CreateRuntimeProfileRequest) =>
+    (provider: RuntimeProfileProvider, input: CreateRuntimeProfileRequest) =>
       profilesRequest(`${provider}/profiles`, { method: "POST", body: JSON.stringify(input) }),
     [profilesRequest],
   );
   const updateRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, id: string, input: UpdateRuntimeProfileRequest) =>
+    (provider: RuntimeProfileProvider, id: string, input: UpdateRuntimeProfileRequest) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, {
         method: "PUT",
         body: JSON.stringify(input),
@@ -1564,8 +1990,16 @@ export function useLocalAgents(
     [profilesRequest],
   );
   const deleteRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, id: string) =>
+    (provider: RuntimeProfileProvider, id: string) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    [profilesRequest],
+  );
+  const setHiveDefault = useCallback(
+    (profileId: string) =>
+      profilesRequest("claude/profiles/default", {
+        method: "POST",
+        body: JSON.stringify({ profileId }),
+      }),
     [profilesRequest],
   );
   const switchRuntimeProfile = useCallback(
@@ -1584,9 +2018,54 @@ export function useLocalAgents(
       }),
     [profilesRequest],
   );
+  const runtimeLoginRecovery = useCallback(
+    async (provider: "claude" | "codex", agentId: string) => {
+      const response = await request(
+        `/api/local/runtime-config/${provider}/login-recovery/${encodeURIComponent(agentId)}`,
+        {
+          cache: "no-store",
+        },
+      );
+      return runtimeLoginRecoverySchema.parse(await response.json());
+    },
+    [request],
+  );
   const openRuntimeLogin = useCallback(
     async (provider: RuntimeCredentialProvider) => {
       await request(`/api/local/runtime-config/${provider}/login`, { method: "POST" });
+    },
+    [request],
+  );
+  const startRuntimeLogin = useCallback(
+    async (
+      provider: RuntimeCredentialProvider,
+      options?: { reopen?: boolean; reauthenticate?: boolean },
+    ) => {
+      const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(options ?? {}),
+      });
+      return localizeServerPayload((await response.json()) as RuntimeLoginResponse);
+    },
+    [request],
+  );
+  const runtimeLoginStatus = useCallback(
+    async (provider: RuntimeCredentialProvider) => {
+      const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
+        cache: "no-store",
+      });
+      return localizeServerPayload((await response.json()) as RuntimeLoginResponse);
+    },
+    [request],
+  );
+  const cancelRuntimeLogin = useCallback(
+    async (provider: RuntimeCredentialProvider) => {
+      const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      return localizeServerPayload((await response.json()) as RuntimeLoginResponse);
     },
     [request],
   );
@@ -1797,11 +2276,18 @@ export function useLocalAgents(
     enabled,
     reason: session && !session.enabled ? session.reason : undefined,
     mode,
-    hostLabel: session?.enabled ? session.hostLabel : undefined,
+    hostLabel: session?.enabled ? session.hostLabel : session?.owner?.hostLabel,
     hostPlatform: session?.enabled ? session.hostPlatform : undefined,
-    deviceId: session?.enabled && session.mode === "device" ? session.deviceId : undefined,
+    deviceId: session?.enabled
+      ? session.mode === "device"
+        ? session.deviceId
+        : undefined
+      : session?.owner?.mode === "device"
+        ? session.owner.deviceId
+        : undefined,
     canManage,
     ownerAccess,
+    localOwnerToken: credentialMode === "local" ? remoteToken : undefined,
     remoteToken,
     revokeAllOwnerDevices,
     ownerPasswordStatus,
@@ -1810,6 +2296,7 @@ export function useLocalAgents(
     agentClis,
     upgradeAgentCli,
     installAgentCli,
+    uninstallAgentCli,
     agentCliCurrent,
     agentCliJob,
     keepAwake,
@@ -1829,6 +2316,13 @@ export function useLocalAgents(
     grantPlugin,
     revokePlugin,
     setPluginMcp,
+    pluginMarket,
+    installPlugin,
+    installPluginFromGitHub,
+    installPluginFromFolder,
+    importPluginZip,
+    openPluginsDir,
+    uninstallPlugin,
     createRemoteJoin,
     remoteJoinAction,
     removeRemoteJoin,
@@ -1842,12 +2336,17 @@ export function useLocalAgents(
     decideRuleProposal,
     ownerDevices,
     revokeOwnerDevice,
+    mobileDevices,
+    pairMobile,
+    revokeMobile,
     pairOwnerDevice,
     ownerToken,
     runtimeCredentials,
     revealRuntimeCredential,
     updateRuntimeCredentials,
     runtimeConfig,
+    launchModels,
+    setHiveDefault,
     runtimeModels,
     updateRuntimeFields,
     putRuntimeMcp,
@@ -1862,7 +2361,11 @@ export function useLocalAgents(
     deleteRuntimeProfile,
     switchRuntimeProfile,
     importCcSwitchProviders,
+    runtimeLoginRecovery,
     openRuntimeLogin,
+    startRuntimeLogin,
+    runtimeLoginStatus,
+    cancelRuntimeLogin,
     runtimeSkills,
     readRuntimeSkill,
     toggleRuntimeSkill,
@@ -1885,6 +2388,7 @@ export function useLocalAgents(
     removedAgents,
     hideMember,
     refreshAgents,
+    refreshAgent,
     autoUpdate,
     setAutoUpdate,
     currentVersion,
@@ -1904,6 +2408,12 @@ export function useLocalAgents(
     roomDeletePreview,
     deleteRoom,
     roomStorage,
+    roomStorageUpdates,
+    setAttachmentQuota,
+    setAttachmentRolling,
+    dismissAttachmentNotice,
+    previewAttachments,
+    pruneAttachments,
     setRoomRetention,
     roomPrunePreview,
     pruneRoom,
@@ -1911,6 +2421,7 @@ export function useLocalAgents(
     compactDatabase,
     mcpServers,
     mcpCandidates,
+    updateRoomScope,
     updateSettings,
     rename,
     models,
@@ -2013,376 +2524,4 @@ export function LogViewer({
   );
 }
 
-/** 第 3 步：在本机启动；下方保留"复制命令"作为备选 */
-/** 一次最多接入几个：再多就该考虑别的方式了，也避免手滑一次拉起几十个进程 */
-const MAX_BATCH = 5;
-
-export function LocalLaunch({
-  local,
-  provider,
-  access,
-  defaultName,
-  onNameChange,
-  identity,
-  takenNames,
-  providerLabel,
-  children,
-  onLaunched,
-  rejoin,
-  model,
-  submitSlot,
-}: {
-  /**
-   * 「在本机启动」放到哪：接入向导把它放进底栏，和前两步的「下一步」同一个位置（按钮用 form 属性
-   * 关联表单，回车照样提交）；不给就在表单最后占满一行
-   */
-  submitSlot?: HTMLElement | null;
-  rejoin?: { participantId: string; name: string; cwd: string | null; identity: string };
-  onNameChange?: (name: string) => void;
-  identity?: {
-    roomId: string;
-    ownerName: string;
-    value: string;
-    onChange: (value: string) => void;
-  };
-  /** 这次接入的 Agent 用的模型（写进它自己的模型设置）；不给就跟着运行时的默认模型 */
-  model?: string;
-  /** 房间里已有的成员名（小写）：一次接入多个时给后面几个自增取名用 */
-  takenNames?: ReadonlySet<string>;
-  /** 已经在本机启动：弹窗据此显示「完成」 */
-  onLaunched?: () => void;
-  local: LocalAgentsState;
-  provider: LocalAgentProvider;
-  access: "read-only" | "workspace" | "full";
-  defaultName: string;
-  providerLabel: string;
-  /** 命令区块，折叠在"或复制命令"里 */
-  children: ReactNode;
-}) {
-  const formId = useId();
-  const [name, setName] = useState(defaultName);
-  // 用户手动改过名字后，自动建议（含重名自增）不再覆盖输入；切换 provider 时重新采用建议
-  const nameEditedRef = useRef(false);
-  const lastProviderRef = useRef(provider);
-  const [cwd, setCwd] = useState(rejoin?.cwd ?? "");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string>();
-  const [launchedIds, setLaunchedIds] = useState<string[]>([]);
-  // 一次接入几个同类 Agent（同样的权限、目录和 MCP 设置），名字按第一个往后自增
-  const [count, setCount] = useState(1);
-  useEffect(() => {
-    if (provider !== lastProviderRef.current) {
-      lastProviderRef.current = provider;
-      nameEditedRef.current = false;
-    }
-    if (!nameEditedRef.current) setName(defaultName);
-  }, [defaultName, provider]);
-  // 默认用启动 Hive 服务的目录，省掉大多数情况下的输入
-  const { directories } = local;
-  useEffect(() => {
-    if (access === "read-only") return;
-    let cancelled = false;
-    directories().then(
-      (listing) => !cancelled && setCwd((current) => current || listing.defaults.launch),
-      () => undefined,
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [access, directories]);
-
-  const info = providerInfo(local, provider);
-  const beeProblem = builtinBeeProblem(info);
-  const launchedAgents = launchedIds
-    .map((id) => local.agents.find((agent) => agent.id === id))
-    .filter((agent): agent is NonNullable<typeof agent> => Boolean(agent));
-  const batchNames = rejoin
-    ? [rejoin.name]
-    : name.trim()
-      ? agentBatchNames(name.trim(), count, takenNames)
-      : [];
-  const nameTaken = rejoin && takenNames?.has(rejoin.name.toLocaleLowerCase());
-
-  // Claude Code / Codex 接入时就能选加载哪些本机 MCP，不必先接入再去设置里改
-  const mcpSelectable = provider === "claude" || provider === "codex";
-  const [mcpOpen, setMcpOpen] = useState(false);
-  const [mcpData, setMcpData] = useState<LocalAgentMcpResponse | undefined>();
-  const [mcpFailed, setMcpFailed] = useState(false);
-  const [mcpMeasuring, setMcpMeasuring] = useState(false);
-  const [mcpDisabled, setMcpDisabled] = useState<Set<string>>(() => new Set());
-  const { mcpCandidates, canManage } = local;
-  const mcpCwd = access === "read-only" ? undefined : cwd.trim() || undefined;
-  useEffect(() => {
-    if (!mcpSelectable || !mcpOpen) return;
-    let cancelled = false;
-    setMcpFailed(false);
-    const load = async () => {
-      try {
-        const listed = await mcpCandidates(provider, mcpCwd);
-        if (cancelled) return;
-        setMcpData(listed);
-        // 估算大小要在 Server 所在电脑上起进程：没有管理权的设备只列出来
-        if (!canManage) return;
-        setMcpMeasuring(true);
-        const measured = await mcpCandidates(provider, mcpCwd, true);
-        if (!cancelled) setMcpData(measured);
-      } catch {
-        if (!cancelled) setMcpFailed(true);
-      } finally {
-        if (!cancelled) setMcpMeasuring(false);
-      }
-    };
-    // 手输目录时等停下来再读
-    const timer = window.setTimeout(() => void load(), 400);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [canManage, mcpCandidates, mcpCwd, mcpOpen, mcpSelectable, provider]);
-
-  const submit = async () => {
-    setSubmitting(true);
-    setError(undefined);
-    const created: string[] = [];
-    const roomIdentity =
-      identity && identity.value.trim() !== (rejoin?.identity ?? "").trim()
-        ? {
-            roomId: identity.roomId,
-            ownerName: identity.ownerName,
-            identity: identity.value.trim(),
-          }
-        : undefined;
-    try {
-      // 逐个创建：某一个失败（比如重名）就停下，已经启动的照常显示
-      for (const agentName of batchNames) {
-        const agent = await local.create({
-          provider,
-          name: agentName,
-          access,
-          ...(rejoin ? { rejoinParticipantId: rejoin.participantId } : {}),
-          ...(roomIdentity ? { roomIdentity } : {}),
-          ...(access === "read-only" ? {} : { cwd: cwd.trim() }),
-          ...(model ? { model } : {}),
-          ...(mcpSelectable && mcpDisabled.size > 0 ? { mcpDisabled: [...mcpDisabled] } : {}),
-        });
-        created.push(agent.id);
-      }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (created.length) {
-        setLaunchedIds(created);
-        onLaunched?.();
-      }
-      setSubmitting(false);
-    }
-  };
-
-  const submitButton = (
-    <Button
-      type="submit"
-      form={formId}
-      variant="primary"
-      block={!submitSlot}
-      disabled={
-        submitting ||
-        !canManage ||
-        !name.trim() ||
-        Boolean(nameTaken) ||
-        // 工作区、完全访问要有工作目录：还没选文件夹时先别让点，免得点了再被 Server 拒
-        (access !== "read-only" && !cwd.trim()) ||
-        (info !== undefined && (!info.installed || Boolean(info.tooOld)))
-      }
-    >
-      {submitting
-        ? t("正在启动…")
-        : rejoin
-          ? t("确认重新接入")
-          : local.mode === "device"
-            ? t("在 {0} 上启动", { 0: local.hostLabel ?? t("Server 所在电脑") })
-            : t("在本机启动")}
-      {!submitting && count > 1 ? ` ×${count}` : ""}
-    </Button>
-  );
-
-  return (
-    <div className="local-launch">
-      {launchedAgents.length > 0 && (
-        <div className="local-launch-results">
-          {launchedAgents.map((launched) => (
-            <div
-              key={launched.id}
-              className={`local-launch-result ${launched.status}`}
-              role="status"
-            >
-              {launched.status === "running" ? (
-                <p>
-                  <strong>{launched.name}</strong> {t("已上线，在消息里输入")}{" "}
-                  <code>@{launched.name}</code> {t("试试。")}
-                </p>
-              ) : launched.status === "crashed" ? (
-                <p>
-                  <strong>{launched.name}</strong> {t("启动失败：")}
-                  {launched.lastError ?? t("请查看上方的日志")}
-                </p>
-              ) : (
-                <p>
-                  {t("正在启动")} <strong>{launched.name}</strong>
-                  {t("…首次启动可能需要十几秒。")}
-                </p>
-              )}
-            </div>
-          ))}
-          {error && (
-            <p className="local-agent-error" role="alert">
-              {error}
-            </p>
-          )}
-        </div>
-      )}
-      {launchedAgents.length === 0 && (
-        <form
-          id={formId}
-          className="local-launch-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
-        >
-          <div className="local-launch-name-row">
-            <label>
-              <span>{t("名称")}</span>
-              <Input
-                value={name}
-                readOnly={Boolean(rejoin)}
-                onChange={(event) => {
-                  nameEditedRef.current = true;
-                  setName(event.target.value);
-                  onNameChange?.(event.target.value);
-                }}
-                maxLength={32}
-                required
-                aria-label={t("Agent 名称")}
-              />
-            </label>
-            {!rejoin && (
-              <div className="local-launch-count">
-                <span aria-hidden="true">{t("数量")}</span>
-                <Stepper
-                  value={count}
-                  min={1}
-                  max={MAX_BATCH}
-                  onChange={setCount}
-                  label={t("一次接入几个")}
-                  disabled={submitting}
-                />
-              </div>
-            )}
-          </div>
-          {count > 1 && batchNames.length > 1 && (
-            <p className="local-launch-batch">
-              {t("将依次启动：{0}", { 0: batchNames.join("、") })}
-            </p>
-          )}
-          {identity && (
-            <AgentIdentityField
-              value={identity.value}
-              onChange={identity.onChange}
-              readOnly={submitting}
-              hint={count > 1 ? t("这批 Agent 共用，仅本房间") : t("选填，仅本房间")}
-            />
-          )}
-          {access === "full" && (
-            <p className="local-launch-warning" role="note">
-              {t(
-                "完全访问没有任何沙箱：Agent 可以执行你这个系统用户能做的一切，包括读写任意文件、运行命令和联网。",
-              )}
-            </p>
-          )}
-          {access !== "read-only" && (
-            <div className="local-launch-cwd">
-              <span>{t("工作目录")}</span>
-              <FolderField
-                label={t("工作目录")}
-                value={cwd}
-                onChange={setCwd}
-                load={local.directories}
-                native={local.mode !== "device"}
-                emptyText={t("还没选文件夹")}
-                placeholder={t("例如 ~/project")}
-              />
-            </div>
-          )}
-          {mcpSelectable && (
-            <Disclosure
-              className="local-launch-mcp"
-              onToggle={(event) => setMcpOpen((event.currentTarget as HTMLDetailsElement).open)}
-              summary={
-                mcpDisabled.size > 0
-                  ? t("本机 MCP：已关闭 {0} 个", { 0: mcpDisabled.size })
-                  : t("本机 MCP：全部加载（可选择）")
-              }
-            >
-              <McpChecklist
-                data={mcpData}
-                failed={mcpFailed}
-                disabled={mcpDisabled}
-                measuring={mcpMeasuring}
-                busy={submitting}
-                onToggle={(name) =>
-                  setMcpDisabled((current) => {
-                    const next = new Set(current);
-                    if (next.has(name)) next.delete(name);
-                    else next.add(name);
-                    return next;
-                  })
-                }
-              />
-              {mcpFailed && <p className="agent-mcp-hint">{t("没能读取 MCP 列表。")}</p>}
-            </Disclosure>
-          )}
-          {beeProblem && <p className="local-agent-error">{beeProblem}</p>}
-          {info && !info.installed && !beeProblem && info.error && (
-            <p className="local-agent-error">
-              {keepFlagsWhole(
-                t("找到了 {0}，但运行 {1} 失败：{2}", {
-                  0: info.path ?? info.command,
-                  1: "--version",
-                  2: info.error.trim().split("\n")[0]!,
-                }),
-              )}
-            </p>
-          )}
-          {info && !info.installed && !beeProblem && !info.error && (
-            <p className="local-agent-error">
-              {local.mode === "device"
-                ? t("{0} 上没有找到", { 0: local.hostLabel ?? t("Server 所在电脑") })
-                : t("本机没有找到")}{" "}
-              <code>{info.command}</code> {t("命令，请先安装")} {providerLabel} {t("并完成登录。")}
-            </p>
-          )}
-          {info?.installed && info.tooOld && (
-            <p className="local-agent-error">{cliTooOldText(providerLabel, info.tooOld)}</p>
-          )}
-          {error && (
-            <p className="local-agent-error" role="alert">
-              {error}
-            </p>
-          )}
-          {nameTaken && (
-            <p className="local-agent-error" role="alert">
-              {t("名称 {0} 已被占用，请关闭表单并刷新成员列表。", { 0: rejoin.name })}
-            </p>
-          )}
-          {!submitSlot && submitButton}
-        </form>
-      )}
-      {!rejoin && children && (
-        <Disclosure className="local-launch-command" summary={t("或复制命令，到其他终端运行")}>
-          {children}
-        </Disclosure>
-      )}
-      {submitSlot && launchedAgents.length === 0 && createPortal(submitButton, submitSlot)}
-    </div>
-  );
-}
+export { LocalLaunch } from "./local-launch";

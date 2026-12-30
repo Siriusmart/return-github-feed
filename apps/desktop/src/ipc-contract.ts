@@ -1,5 +1,5 @@
-import type { ProxyView } from "./update-install.js";
-import type { BringAgentAsk, RemoteRoomView } from "./remote-rooms.js";
+import type { InstallFailure, ProxyView } from "./update-install.js";
+import type { BringAgentAsk, LegacySession, RemoteRoomView } from "./remote-rooms.js";
 import type { TakeoverView } from "./version-skew.js";
 
 /** 主进程与 preload 共用的 IPC 通道名和数据形状（preload 只引类型和常量，打包时内联） */
@@ -55,6 +55,10 @@ export const IPC = {
   updateCancelRestart: "superhive:update:cancel-restart",
   /** 网页「检查更新」：马上查一次，结果交给网页自己显示（不弹系统对话框） */
   updateCheckNow: "superhive:update:check-now",
+  /** 自动更新模式（自动下载 / 仅提示 / 关闭）：读、改、状态变化时推给页面（见 update-mode.ts） */
+  updateSettingsGet: "superhive:update:settings:get",
+  updateSettingsSet: "superhive:update:settings:set",
+  updateSettingsChanged: "superhive:update:settings:changed",
   /** 主进程查到新版、安装进度变了（或提示该收起）时通知页面 */
   updateChanged: "superhive:update:changed",
   /** 打开过的别人的服务器 */
@@ -231,6 +235,8 @@ export type RemoteServerView = {
   shown?: boolean;
   /** 正显示在主窗口右边时，显示的是哪个房间（对方页面地址里的；停在登录页这类时没有） */
   shownRoom?: string;
+  /** 当前页面不支持会话汇报。仅内存有效，刷新后重新判断。 */
+  legacySession?: LegacySession;
   /** 对方 Hive 的名字（对方页面汇报的）；没有就只显示地址 */
   name?: string;
   /** 对方页面上次汇报的房间（你去过的、有访客身份的）：窗口没开时是上次的 */
@@ -301,6 +307,27 @@ export type RestartResult =
 /** 网页点新版提示里的哪个按钮 */
 export type UpdateOpenTarget = "download" | "release";
 export const UPDATE_OPEN_TARGETS: readonly UpdateOpenTarget[] = ["download", "release"];
+
+/**
+ * 桌面端自动更新模式：
+ * - auto（默认）：自动检查，有可原地安装的新版时在后台静默下载并校验，准备好后提示重启（不重启下次退出/打开生效）；
+ * - prompt：自动检查并提示有新版本，由用户手动点「下载并更新」；
+ * - off：关闭自动检查和后台下载（仍可手动点击「检查更新」）。
+ */
+export type UpdateMode = "auto" | "prompt" | "off";
+export const UPDATE_MODES: readonly UpdateMode[] = ["auto", "prompt", "off"];
+
+/** 交给网页的自动更新设置状态 */
+export type UpdateSettings = {
+  /** 当前安装是否支持更新检查（开发版、SUPERHIVE_DESKTOP_UPDATE_CHECK=0 为 false） */
+  supported: boolean;
+  reason?: "dev" | "disabled";
+  mode: UpdateMode;
+  /** 当前安装位置能否原地自动下载更新（Mac 在只读 dmg / App Translocation 或无写权限时为 false） */
+  canAutoDownload: boolean;
+  /** supported=true 且 canAutoDownload=false 时的原因，供设置页提示 */
+  autoDownloadReason?: InstallFailure;
+};
 
 export type TerminalCreateRequest = {
   /** 房间工作区目录；没有或不存在时用用户主目录。允许 ~ 开头 */

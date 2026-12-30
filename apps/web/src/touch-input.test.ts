@@ -32,11 +32,14 @@ describe("只用手指打字的判定", () => {
     expect(effectiveSendShortcut("modifier-enter")).toBe("modifier-enter");
   });
 
-  it("桌面、接了触控板的 iPad：照设置", () => {
+  it("桌面、接了触控板的 iPad 或带悬停指针的 Windows 触屏本：照设置", () => {
     device([]);
     expect(isFingerTyping()).toBe(false);
     expect(effectiveSendShortcut("enter")).toBe("enter");
     device([...phone, "(any-pointer: fine)"]);
+    expect(isFingerTyping()).toBe(false);
+    expect(effectiveSendShortcut("enter")).toBe("enter");
+    device([...phone, "(any-hover: hover)"]);
     expect(isFingerTyping()).toBe(false);
     expect(effectiveSendShortcut("enter")).toBe("enter");
   });

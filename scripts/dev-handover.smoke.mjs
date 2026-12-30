@@ -86,10 +86,12 @@ const home = path.join(root, "home");
 const require = createRequire(path.join(checkout, "apps/server/package.json"));
 
 function startDev(label) {
+  const childEnv = { ...process.env };
+  delete childEnv.HIVE_TRUST_LOOPBACK;
   const child = startProcess(process.execPath, [path.join(root, "scripts/dev.mjs")], {
     cwd: root,
     env: {
-      ...process.env,
+      ...childEnv,
       HOME: home,
       HIVE_HOST: "127.0.0.1",
       HIVE_PORT: String(serverPort),
@@ -170,9 +172,13 @@ async function human() {
   };
 }
 
+function readLocalSecret() {
+  return fs.readFileSync(path.join(root, "data/local-secret"), "utf8").trim();
+}
+
 /** 本机房主令牌每个 Server 进程各不相同：换代后要重新拿 */
 async function ownerToken() {
-  return (await api("GET", "/api/local/session")).body.ownerToken;
+  return (await api("GET", "/api/local/session", undefined, readLocalSecret())).body.ownerToken;
 }
 
 async function agentPid() {
@@ -259,7 +265,7 @@ try {
 
   dev = startDev("dev#1");
   await waitReady(1);
-  const session = await api("GET", "/api/local/session");
+  const session = await api("GET", "/api/local/session", undefined, readLocalSecret());
   const owner = session.body.ownerToken;
   assert.ok(owner, "local session gives the owner token");
   const created = await api(

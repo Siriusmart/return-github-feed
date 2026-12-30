@@ -8,6 +8,23 @@ describe("watchProtocolOutput", () => {
   let stop: (() => void) | undefined;
   afterEach(() => stop?.());
 
+  it("clears Vite's cached missing dependency on the first protocol build only", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "hive-protocol-cold-"));
+    const restart = vi.fn();
+    try {
+      stop = watchProtocolOutput(
+        { restart, moduleGraph: { idToModuleMap: new Map() } } as never,
+        root,
+        10,
+      );
+      writeFileSync(path.join(root, "index.js"), "export const a = 1;");
+      await vi.waitFor(() => expect(restart).toHaveBeenCalledOnce());
+    } finally {
+      stop?.();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("reloads the page when the protocol dist directory is swapped out", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "hive-protocol-"));
     const dist = path.join(root, "dist");

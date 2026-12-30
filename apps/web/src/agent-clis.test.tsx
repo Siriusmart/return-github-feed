@@ -27,6 +27,12 @@ const COMMAND =
 const INSTALL =
   "PATH='/usr/local/bin':\"$PATH\" '/usr/local/bin/npm' i -g @anthropic-ai/claude-code@latest";
 
+const uninstall = {
+  path: "/desktop/agent-clis/bin/codex",
+  command:
+    "'/runtime/node' '/runtime/npm-cli.js' uninstall -g --prefix '/desktop/agent-clis' --ignore-scripts --offline --no-audit @openai/codex",
+};
+
 const codex = (overrides: Partial<AgentCliWithAgents> = {}): AgentCliWithAgents => ({
   tool: "codex",
   name: "Codex",
@@ -96,6 +102,8 @@ function api(tools: AgentCliWithAgents[] = [codex(), claude()]) {
     installAgentCli: vi.fn<(tool: string, command: string) => Promise<AgentCliJob>>(async () =>
       job({ tool: "claude", action: "install", command: INSTALL, versionBefore: null }),
     ),
+    uninstallAgentCli: vi.fn(async () => job({ action: "uninstall", command: uninstall.command })),
+    refreshProviders: vi.fn(async () => undefined),
     agentCliJob: vi.fn<(id: string) => Promise<AgentCliJob>>(async () => job()),
     act: vi.fn(async () => undefined),
     // 配置面板用的接口：这些用例不打开面板
@@ -131,6 +139,122 @@ const unusedConfigApi = {
 };
 
 describe("AgentClisGroup", () => {
+  it("offers no uninstall for user installations, missing CLIs or built-in Bee", async () => {
+    const client = api([
+      codex(),
+      claude(),
+      codex({ tool: "bee", builtin: true, name: "Bee", installations: [] }),
+    ]);
+    render(<AgentClisGroup api={client} />);
+    await screen.findByRole("region", { name: "Bee" });
+    expect(screen.queryByRole("button", { name: /卸载/ })).toBeNull();
+    expect(screen.getByText(/自行安装的 CLI/)).toBeTruthy();
+  });
+
+  it("confirms the managed uninstall independently of upgrades, then keeps the user's CLI", async () => {
+    const client = api([codex({ uninstall, agents: [] })]);
+    render(<AgentClisGroup api={client} />);
+    const button = await screen.findByRole("button", { name: "卸载" });
+    button.focus();
+    fireEvent.click(button);
+    const dialog = screen.getByRole("alertdialog", { name: "卸载 SuperHive 托管的 Codex？" });
+    expect(dialog.classList.contains("danger")).toBe(true);
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+    expect(dialog.textContent).toContain(uninstall.path);
+    expect(dialog.textContent).toContain(uninstall.command);
+    expect(dialog.textContent).toContain("配置和历史记录");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(client.uninstallAgentCli).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(button);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(button);
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByRole("alertdialog")).getByRole("button", { name: "卸载" }),
+      );
+    });
+    expect(client.uninstallAgentCli).toHaveBeenCalledWith("codex", uninstall.command);
+    expect(client.upgradeAgentCli).not.toHaveBeenCalled();
+    expect(client.installAgentCli).not.toHaveBeenCalled();
+    expect(screen.getByText("正在卸载…", { selector: ".agent-cli-job > span" })).toBeTruthy();
+    expect(screen.queryByText("正在升级…")).toBeNull();
+    expect(button.hasAttribute("disabled")).toBe(true);
+    const done = job({
+      action: "uninstall",
+      command: uninstall.command,
+      state: "succeeded",
+      versionAfter: null,
+    });
+    client.agentCliJob.mockResolvedValue(done);
+    client.agentClis.mockResolvedValue({ tools: [codex()], job: done });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(JOB_POLL_MS);
+    });
+    expect(screen.getByText("已卸载 SuperHive 托管的 Codex。")).toBeTruthy();
+    expect(screen.getByText(codex().installations[0]!.path)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /卸载|重启/ })).toBeNull();
+    expect(client.refreshProviders).toHaveBeenCalledOnce();
+    expect(client.act).not.toHaveBeenCalled();
+  });
+
+  it("explains how to take active agents offline before uninstalling", async () => {
+    const client = api([codex({ uninstall })]);
+    render(<AgentClisGroup api={client} />);
+    const button = await screen.findByRole("button", { name: "卸载" });
+    expect(button.hasAttribute("disabled")).toBe(true);
+    const note = screen.getByText(/「下线」/);
+    expect(note.textContent).toContain("rd-codex");
+    expect(note.textContent).not.toContain("rd-codex2");
+    expect(client.act).not.toHaveBeenCalled();
+  });
+
+  it("never executes an old confirmation after another detection replaced the managed path", async () => {
+    const client = api([codex({ uninstall, agents: [] })]);
+    render(<AgentClisGroup api={client} />);
+    const button = await screen.findByRole("button", { name: "卸载" });
+    let finish!: (value: { tools: AgentCliWithAgents[]; job: null }) => void;
+    client.agentClis.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    fireEvent.click(button);
+    const dialog = screen.getByRole("alertdialog");
+    await act(async () => {
+      finish({ tools: [codex()], job: null });
+    });
+    expect(button.isConnected).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "卸载" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(client.uninstallAgentCli).not.toHaveBeenCalled();
+  });
+
+  it("resumes a pending uninstall and never routes its failure to the upgrade retry button", async () => {
+    const client = api([codex({ uninstall, agents: [] })]);
+    const pending = job({ action: "uninstall", command: uninstall.command });
+    client.agentCliCurrent.mockResolvedValue([pending]);
+    client.agentCliJob.mockResolvedValue({ ...pending, state: "failed", reason: "文件被占用" });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(<AgentClisGroup api={client} />);
+    await screen.findByText("正在卸载…", { selector: ".agent-cli-job > span" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(JOB_POLL_MS);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("卸载失败，文件被占用");
+    expect(screen.queryByRole("button", { name: "再试一次" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "卸载" }));
+    const dialog = screen.getByRole("alertdialog", { name: "卸载 SuperHive 托管的 Codex？" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(client.uninstallAgentCli).not.toHaveBeenCalled();
+  });
+
   it("shows the host app update guidance without reporting a failed version lookup", async () => {
     const path = "/Applications/ChatGPT.app/Contents/MacOS/codex";
     const info = codex({
@@ -390,7 +514,7 @@ describe("AgentClisGroup", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     render(<AgentClisGroup api={client} />);
     const geminiCard = await screen.findByRole("region", { name: "Gemini CLI" });
-    expect(geminiCard.textContent).toContain("排队中，等别的 CLI 升完…");
+    expect(geminiCard.textContent).toContain("排队中，等待其他 CLI 操作完成…");
     expect(screen.getByText("正在处理 Codex、Gemini CLI，可以同时操作其它 CLI。")).toBeTruthy();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(JOB_POLL_MS);

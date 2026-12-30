@@ -42,10 +42,10 @@ You need Node.js 22.12+ and pnpm 10. From the repository root, run:
 
 ```bash
 pnpm install
-pnpm dev
+pnpm run dev
 ```
 
-During development the Server defaults to port 8787 and the Vite web app to port 5188; if a port is taken, go by the actual output. Web changes hot-reload; the Server is swapped out by the dev supervisor, and Bridge changes usually require restarting the corresponding agent.
+`pnpm run dev` opens the desktop app. Use `pnpm run dev-web` for the web app and Server alone. Neither command opens a browser. Visit [http://localhost:5188](http://localhost:5188) manually. Both interfaces use Vite HMR. Restart Electron after main or preload changes. The Server defaults to port 8787 and restarts after changes pass validation.
 
 When several agents modify the repository in parallel, use [separate task workspaces](/en/guides/worktrees/). In particular, don't casually modify the Server or Bridge in a directory that hosts production or a running dev service, which triggers unnecessary restarts.
 

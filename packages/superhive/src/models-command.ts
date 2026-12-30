@@ -6,10 +6,12 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import {
   ACP_PROTOCOL_VERSION,
+  AcpRpcError,
   configOptionValues,
   sessionModelChoices,
   type AcpModelIds,
 } from "./acp-responder.js";
+import { agyProbeFailure } from "./agy-diagnostics.js";
 import { DSH_MODEL_IDS, dshArgs, dshEnv, writeDshHivePatch } from "./dsh-client.js";
 import { QWEN_MODEL_IDS, qwenArgs } from "./qwen-client.js";
 import {
@@ -27,6 +29,7 @@ import {
   type CodexConfig,
   type CodexConfigOptions,
 } from "./codex-models.js";
+import { googleProfile, verifyFixedAuth } from "./google-profile.js";
 import { geminiHomeEnv, hasGeminiApiKey } from "./gemini-client.js";
 import { PI_EFFORTS } from "./pi-client.js";
 import { listPiCliModels } from "./pi-cli-client.js";
@@ -58,7 +61,7 @@ bee（内置）用随包的模型表：默认服务商的在前，再列其它�
 自定义地址请求它的 /models。
 picli（你自己装的 pi）起一个不存会话、不连 MCP 的 pi --mode rpc，问它能用的模型（照你 ~/.pi 里配的 key、models.json
 和扩展登记的服务商），写成 服务商/模型，你在 pi 里的默认模型排最前。
-同时列出能选的思考强度（claude、codex、copilot、omp、grok、kimi、dsh、picli、bee 支持；codex、omp、grok、picli、bee 按模型列出）。
+同时列出能选的思考强度（claude、codex、copilot、omp、agy、grok、kimi、dsh、picli、bee 支持；codex、copilot、omp、agy、grok、picli、bee 按模型列出）。
 `;
 
 export type ModelProvider =
@@ -107,7 +110,7 @@ export type ModelList = {
   models: ModelEntry[];
   /** 运行时接受的全部思考强度；空数组表示不支持按 Agent 切换（与 @superhive/protocol 的 RUNTIME_REASONING_EFFORTS 一致） */
   efforts: string[];
-  /** 拉取失败的原因（这时 models 是常用选项） */
+  /** 拉取失败的原因；Codex 网关能列模型但 model/list 不可用时仍保留网关列表。 */
   error?: string;
   /**
    * 为什么只给常用选项（不算失败）：oauth=Claude 用账号登录、没有 API key；cloud=走 Bedrock / Vertex 等云平台；
@@ -121,7 +124,12 @@ export type ModelRunner = (command: string, args: string[]) => Promise<string>;
 /** 和 Codex app-server 说一次 model/list（测试注入） */
 export type CodexModelLister = (command: string) => Promise<unknown>;
 /** 起 ACP Agent 开一个空会话，返回 session/new 的结果（测试注入） */
-export type AcpModelLister = (provider: AcpListedProvider, command: string) => Promise<unknown>;
+export type AcpModelLister = (
+  provider: AcpListedProvider,
+  command: string,
+  stamp?: string,
+  workspace?: string,
+) => Promise<unknown>;
 
 /** 从 ACP 会话里读模型的运行时 */
 export type AcpListedProvider =
@@ -175,9 +183,10 @@ const PRESETS: Partial<Record<ModelProvider, ModelEntry[]>> = {
  */
 export const RUNTIME_EFFORTS: Partial<Record<ModelProvider, string[]>> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
-  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   copilot: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
+  agy: ["none", "low", "medium", "high", "xhigh", "max"],
   grok: ["low", "medium", "high", "xhigh"],
   kimi: ["off", "low", "medium", "high", "max"],
   mcode: ["default", "low", "medium", "high", "xhigh", "max"],
@@ -267,18 +276,22 @@ const defaultCodexLister: CodexModelLister = (command) =>
  * grok 的 initialize 就在 _meta.modelState 里列出模型和各自的思考强度，只握手、不开会话（开会话会在
  * ~/.grok/sessions 里留一条）
  */
-const defaultAcpLister: AcpModelLister = (provider, command) =>
+const defaultAcpLister: AcpModelLister = (provider, command, stamp, workspace) =>
   new Promise((resolve, reject) => {
+    const cwd = path.join(superhiveHome(), "models-probe");
+    const profile =
+      provider === "agy" || provider === "gemini"
+        ? googleProfile(provider, stamp, workspace ?? cwd)
+        : undefined;
     const env = {
       ...(provider === "gemini" || provider === "agy"
-        ? geminiHomeEnv()
+        ? (profile?.env ?? geminiHomeEnv())
         : provider === "dsh"
           ? dshEnv("read-only")
           : {}),
       // 问模型也会起 kimi acp、grok agent stdio：一样不让它借机换掉自己
       ...noSelfUpdateEnv(provider),
     };
-    const cwd = path.join(superhiveHome(), "models-probe");
     mkdirSync(cwd, { recursive: true });
     const args =
       provider === "gemini"
@@ -294,8 +307,11 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
                 : provider === "qwen"
                   ? qwenArgs("read-only")
                   : ["acp"];
+    profile?.auth?.check?.();
     const transport = spawnStdioTransport(command, args, {
+      ...(profile?.auth ? { silentStderr: true } : {}),
       cwd,
+      ...(provider === "agy" ? { forwardStderr: false } : {}),
       ...(Object.keys(env).length ? { env } : {}),
     });
     const pending = new Map<number, (message: any) => void>();
@@ -320,19 +336,32 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
     const call = (method: string, params: unknown) =>
       new Promise<any>((done, fail) => {
         const id = nextId++;
-        pending.set(id, (message) =>
-          message.error
-            ? fail(
-                Object.assign(new Error(String(message.error.message ?? `${method} 失败`)), {
-                  code: message.error.code,
-                }),
-              )
-            : done(message.result),
-        );
+        pending.set(id, ({ error, result }) => {
+          if (!error) return done(result);
+          // 先保留认证回退需要的错误码。对外只输出脱敏后的错误类型和状态。
+          if (provider === "agy")
+            return fail(
+              new AcpRpcError(
+                method,
+                typeof error.code === "number" ? error.code : undefined,
+                typeof error.message === "string" ? error.message : "",
+                error.data,
+              ),
+            );
+          fail(
+            Object.assign(new Error(String(error.message ?? `${method} 失败`)), {
+              code: error.code,
+            }),
+          );
+        });
         transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
       });
     transport.onExit((exit) =>
-      finish(exit.error ?? new Error(`${command} 提前退出：${exit.stderr.trim().slice(-300)}`)),
+      finish(
+        profile?.auth
+          ? new Error(profile.auth.hint)
+          : (exit.error ?? new Error(`${command} 提前退出：${exit.stderr.trim().slice(-300)}`)),
+      ),
     );
     transport.onLine((line) => {
       let message: any;
@@ -365,51 +394,79 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
         clientInfo: { name: "superhive", title: "SuperHive", version: "0" },
       });
       if (provider === "grok") return init;
+      if (profile?.auth) {
+        profile.auth.check?.();
+        await verifyFixedAuth(profile.auth, init?.authMethods, (methodId) =>
+          call("authenticate", { methodId }),
+        );
+      }
       const params = { cwd, mcpServers: [] };
+      let session: any;
       try {
-        const session = await call("session/new", params);
-        if (provider === "copilot" && typeof session?.sessionId === "string") {
-          const efforts = await probeCopilotEfforts(session, (method, params) =>
-            Promise.race([
-              call(method, params),
-              new Promise((_, fail) =>
-                setTimeout(() => fail(new Error(`${method} 超时`)), COPILOT_EFFORT_CALL_MS),
-              ),
-            ]),
-          );
-          if (efforts) session[COPILOT_MODEL_EFFORTS] = efforts;
-        }
-        // 读完就关掉这个空会话：Kimi Code 能直接删（session/delete），copilot、dsh 只能关，目录在进程结束后删
-        const closeWith =
-          provider === "kimi" && init?.agentCapabilities?.sessionCapabilities?.delete
-            ? "session/delete"
-            : provider === "copilot" ||
-                provider === "dsh" ||
-                (provider === "mcode" && init?.agentCapabilities?.sessionCapabilities?.close)
-              ? "session/close"
-              : undefined;
-        if (closeWith && typeof session?.sessionId === "string")
-          await Promise.race([
-            call(closeWith, { sessionId: session.sessionId }).catch(() => undefined),
-            new Promise((done) => setTimeout(done, 2_000)),
-          ]);
-        return session;
+        session = await call("session/new", params);
       } catch (error) {
         const methods: Array<{ id?: unknown }> = Array.isArray(init?.authMethods)
           ? init.authMethods
           : [];
         const canUseKey =
           provider === "agy" &&
+          !profile?.auth &&
           (error as { code?: unknown }).code === -32000 &&
           hasGeminiApiKey(env) &&
           methods.some((method) => method?.id === "gemini-api-key");
         if (!canUseKey) throw error;
         await call("authenticate", { methodId: "gemini-api-key" });
-        return await call("session/new", params);
+        session = await call("session/new", params);
       }
+      if (
+        (provider === "copilot" || provider === "agy") &&
+        typeof session?.sessionId === "string"
+      ) {
+        const efforts = await probeCopilotEfforts(
+          session,
+          (method, params) =>
+            Promise.race([
+              call(method, params),
+              new Promise((_, fail) =>
+                setTimeout(() => fail(new Error(`${method} 超时`)), COPILOT_EFFORT_CALL_MS),
+              ),
+            ]),
+          // agy 切模型时会继承前一个模型的 thought_level.currentValue，所以只把初始模型的 currentValue 记为默认档
+          { onlyInitialDefault: provider === "agy" },
+        );
+        if (efforts) session[COPILOT_MODEL_EFFORTS] = efforts;
+      }
+      // 仅检查实际展示和保存的值。即使是短密钥也不能漏掉，也不能误匹配协议字段名。
+      const key = profile?.env?.GEMINI_API_KEY;
+      if (
+        profile?.auth &&
+        key &&
+        parseAcpSession(session).some(({ id, label, description, efforts, defaultEffort }) =>
+          [id, label, description, defaultEffort, ...(efforts ?? [])].some((value) =>
+            value?.includes(key),
+          ),
+        )
+      )
+        throw new Error(profile.auth.hint);
+      // 读完就关掉这个空会话：Kimi Code 能直接删（session/delete），copilot、dsh、mcode、agy 只能关
+      const closeWith =
+        provider === "kimi" && init?.agentCapabilities?.sessionCapabilities?.delete
+          ? "session/delete"
+          : provider === "copilot" ||
+              provider === "dsh" ||
+              ((provider === "mcode" || provider === "agy") &&
+                init?.agentCapabilities?.sessionCapabilities?.close)
+            ? "session/close"
+            : undefined;
+      if (closeWith && typeof session?.sessionId === "string")
+        await Promise.race([
+          call(closeWith, { sessionId: session.sessionId }).catch(() => undefined),
+          new Promise((done) => setTimeout(done, 2_000)),
+        ]);
+      return session;
     })().then(
       (result) => finish(undefined, result),
-      (error: Error) => finish(error),
+      (error: Error) => finish(profile?.auth ? new Error(profile.auth.hint) : error),
     );
   });
 
@@ -436,13 +493,14 @@ function reasoningOption(configOptions: unknown): { efforts: string[]; defaultEf
 }
 
 /**
- * Copilot 各模型支持的思考强度不一样（例如 gemini 最高只到 xhigh，传 max 会直接报错），session/new 只给当前模型的。
- * 在这个用完就关的空会话里逐个切一下模型，读回各自的档位；切模型不写 Copilot 的配置文件。
+ * Copilot、agy 各模型支持的思考强度不一样（例如 gemini 最高只到 xhigh，agy 的 Orchestrator 无档位），session/new 只给当前模型的。
+ * 在这个用完就关的空会话里逐个切一下模型，读回各自的档位；切模型不写 CLI 的配置文件。
  * 读不到（老版本没有 set_config_option、超时）就返回已读到的部分，没读到的模型按全部档位处理
  */
 export async function probeCopilotEfforts(
   session: any,
   call: (method: string, params: unknown) => Promise<any>,
+  options: { onlyInitialDefault?: boolean } = {},
 ): Promise<CopilotModelEfforts | undefined> {
   const found = sessionModelChoices(session);
   if (!found || found.via !== "config") return undefined;
@@ -459,7 +517,8 @@ export async function probeCopilotEfforts(
         value: id,
       });
       if (!Array.isArray(reply?.configOptions)) break;
-      result[id] = reasoningOption(reply.configOptions);
+      const option = reasoningOption(reply.configOptions);
+      result[id] = options.onlyInitialDefault ? { efforts: option.efforts } : option;
     } catch {
       break;
     }
@@ -609,9 +668,10 @@ function configOptionItems(option: unknown): Array<{ value?: unknown; name?: unk
 
 /**
  * ACP session/new 的结果：configOptions 的 model 或 models.availableModels。给了 ids 时模型名按 Hive 的写法（dsh）。
- * withEffort：会话里的思考强度只对当前模型，标在当前模型上（Kimi Code、dsh）
+ * 默认自动读取会话 configOptions 里自带的 thought_level / reasoning_effort（以及逐模型探测到的档位），
+ * 避免新接入 ACP CLI 时因硬编码开关漏读思考强度
  */
-function parseAcpSession(result: unknown, ids?: AcpModelIds, withEffort = false): ModelEntry[] {
+export function parseAcpSession(result: unknown, ids?: AcpModelIds): ModelEntry[] {
   const found = sessionModelChoices(result, ids);
   if (!found) return [];
   const names = new Map<string, string>();
@@ -635,10 +695,21 @@ function parseAcpSession(result: unknown, ids?: AcpModelIds, withEffort = false)
       if (value && name) names.set(value, name);
     }
   }
-  const effort = withEffort ? reasoningOption(record.configOptions) : undefined;
+  const perModelEfforts = (result as Record<string, unknown> | undefined)?.[
+    COPILOT_MODEL_EFFORTS
+  ] as CopilotModelEfforts | undefined;
+  const effort = reasoningOption(record.configOptions);
   return found.options.map((id) => {
     const model = entry(id, names.get(id), id === found.current);
-    return effort && id === found.current && effort.efforts.length
+    const known = perModelEfforts?.[id];
+    if (known) {
+      return {
+        ...model,
+        efforts: [...new Set(known.efforts)],
+        ...(known.defaultEffort ? { defaultEffort: known.defaultEffort } : {}),
+      };
+    }
+    return id === found.current && effort.efforts.length
       ? withEfforts(model, effort.efforts, effort.defaultEffort)
       : model;
   });
@@ -696,11 +767,15 @@ function entry(id: string, label?: string, isDefault?: boolean): ModelEntry {
   };
 }
 
-function withEfforts(model: ModelEntry, efforts: string[], defaultEffort?: string): ModelEntry {
-  const list = [...new Set(efforts)];
+function withEfforts(
+  model: ModelEntry,
+  efforts: string[] | undefined,
+  defaultEffort?: string,
+): ModelEntry {
   return {
     ...model,
-    ...(list.length ? { efforts: list } : {}),
+    // 显式空列表表示不能调，只有缺少信息时才回退到运行时的通用档位。
+    ...(efforts ? { efforts: [...new Set(efforts)] } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
   };
 }
@@ -717,12 +792,12 @@ function parseCodex(result: unknown): ModelEntry[] {
   return data.flatMap((item) => {
     const id = text(item?.model) ?? text(item?.id);
     if (!id || item.hidden === true) return [];
-    const efforts = (
-      Array.isArray(item.supportedReasoningEfforts) ? item.supportedReasoningEfforts : []
-    ).flatMap((option: { reasoningEffort?: unknown } | null) => {
-      const effort = text(option?.reasoningEffort);
-      return effort ? [effort] : [];
-    });
+    const efforts = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts.flatMap((option: { reasoningEffort?: unknown } | null) => {
+          const effort = text(option?.reasoningEffort);
+          return effort ? [effort] : [];
+        })
+      : undefined;
     return [
       withEfforts(
         entry(id, text(item.displayName), item.isDefault === true),
@@ -785,6 +860,7 @@ function parseOpenClaw(stdout: string): ModelEntry[] {
  * 都没有就是账号默认，不知道是哪个
  */
 export function claudeConfiguredModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (env.HIVE_CLAUDE_PROFILE) return undefined;
   const fromEnv = env.ANTHROPIC_MODEL?.trim();
   if (fromEnv) return fromEnv;
   const dir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".claude");
@@ -860,6 +936,7 @@ function withDefault(models: ModelEntry[], id: string | undefined): ModelEntry[]
 
 export async function listModels(options: {
   provider: ModelProvider;
+  googleProfile?: string;
   command?: string;
   run?: ModelRunner;
   listCodex?: CodexModelLister;
@@ -911,7 +988,16 @@ export async function listModels(options: {
     if (provider === "opencode") models = parseLines(await run(command, ["models"]));
     else if (provider === "omp") models = parseOmp(await run(command, ["models", "--json"]));
     else if (provider === "gemini" || provider === "agy")
-      models = parseAcpSession(await (options.listAcp ?? defaultAcpLister)(provider, command));
+      models = parseAcpSession(
+        await (options.googleProfile === undefined
+          ? (options.listAcp ?? defaultAcpLister)(provider, command)
+          : (options.listAcp ?? defaultAcpLister)(
+              provider,
+              command,
+              options.googleProfile,
+              ...(provider === "gemini" && options.cwd ? [options.cwd] : []),
+            )),
+      );
     else if (
       provider === "qoder" ||
       provider === "qodercn" ||
@@ -924,23 +1010,22 @@ export async function listModels(options: {
       models = parseAcpSession(
         await (options.listAcp ?? defaultAcpLister)(provider, command),
         provider === "dsh" ? DSH_MODEL_IDS : provider === "qwen" ? QWEN_MODEL_IDS : undefined,
-        true,
       );
     else if (provider === "kiro") models = parseKiroModels(await run(command, KIRO_MODEL_ARGS));
     else if (provider === "codebuddy") models = parseCodebuddyHelp(await run(command, ["--help"]));
     else models = parseOpenClaw(await run(command, ["models", "list", "--json"]));
     models = unique(models);
     // 运行时列表里没标默认的，按它自己的配置文件标上
-    if (!models.some((model) => model.isDefault)) models = withDefault(models, fallback());
+    if (!options.googleProfile && !models.some((model) => model.isDefault))
+      models = withDefault(models, fallback());
     return { provider, source: "runtime", models, efforts };
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
     return {
       provider,
       source: "preset",
       models: [],
       efforts,
-      error: reason.replace(/\s+/g, " ").slice(0, 300),
+      error: provider === "agy" ? agyProbeFailure("models", error) : errorText(error),
     };
   }
 }
@@ -1059,17 +1144,23 @@ async function listCodex(
     catalog,
   ]);
   const known = listed.status === "fulfilled" ? listed.value : undefined;
-  const model = config?.model;
+  // 未显式指定时，CLI 的默认模型仍然决定首轮可用的档位，即使网关列表没有它。
+  const model = config?.model ?? known?.find((item) => item.isDefault)?.id;
   if (fetched.status === "fulfilled" && fetched.value) {
     const byId = new Map((known ?? []).map((entry) => [entry.id, entry]));
     const models = fetched.value
       .map((id) => byId.get(id) ?? entry(id))
       .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+    // 网关没列出配置里的默认模型时，也要带上 CLI 已知的档位。
+    if (model && !models.some((item) => item.id === model) && byId.has(model))
+      models.unshift(byId.get(model)!);
     return {
       provider: "codex",
       source: "runtime",
       models: withCodexDefault(unique(models), model),
       efforts,
+      // 列表可用，但不能缓存为完整结果或丢掉上次已知的模型限制。
+      ...(listed.status === "rejected" ? { error: "Codex model/list failed" } : {}),
     };
   }
   if (fetched.status === "rejected") gatewayError = errorText(fetched.reason);
@@ -1166,7 +1257,7 @@ export function parseGrokInitialize(result: unknown): { models: ModelEntry[]; lo
     models.push({
       ...entry(id, text(item?.name), id === current),
       ...(text(item?.description) ? { description: text(item?.description)! } : {}),
-      ...(efforts.length ? { efforts } : {}),
+      ...(Array.isArray(item?._meta?.reasoningEfforts) ? { efforts } : {}),
       ...(defaultEffort ? { defaultEffort } : {}),
       ...(typeof context === "number" && context > 0 ? { contextWindow: context } : {}),
     });
@@ -1230,6 +1321,7 @@ export async function modelsCommand(argv: string[]): Promise<void> {
       command: { type: "string" },
       cwd: { type: "string" },
       json: { type: "boolean" },
+      "google-profile": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -1245,6 +1337,9 @@ export async function modelsCommand(argv: string[]): Promise<void> {
   if (provider === "bee") adoptLegacyBeeHome();
   const result = await listModels({
     provider,
+    ...(parsed.values["google-profile"] !== undefined
+      ? { googleProfile: parsed.values["google-profile"] }
+      : {}),
     ...(parsed.values.command ? { command: parsed.values.command } : {}),
     ...(parsed.values.cwd ? { cwd: parsed.values.cwd } : {}),
   });
@@ -1252,7 +1347,12 @@ export async function modelsCommand(argv: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  if (result.error) console.log(`拉取模型列表失败：${result.error}`);
+  if (result.error)
+    console.log(
+      result.source === "runtime"
+        ? `未能读取模型的思考强度：${result.error}`
+        : `拉取模型列表失败：${result.error}`,
+    );
   if (result.presetReason === "oauth")
     console.log("（Claude 用账号登录、没有 API key，列不出完整列表，以下是常用选项，也可以手填）");
   else if (result.presetReason === "cloud")

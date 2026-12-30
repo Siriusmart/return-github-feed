@@ -26,6 +26,8 @@ pnpm docs:screens --locale en          # 英文界面，存成 名字.en.主题.
 
 飞书群宣传图（`public/media/promo/feishu-group.*.png`：16:9 中英、明暗四张，1:1 中文浅色一张）用 `pnpm --filter @superhive/docs promo:feishu` 重出，再跑 `pnpm --filter @superhive/docs home:media` 更新首页用的 WebP。右边的侧栏、消息流和成员栏是同一个演示 Server 里绑了飞书群的房间（房主名换成演示名字），左边的飞书手机群聊是画的示意；版式和中英文案在 `scripts/feishu-promo/layout.mjs`。演示数据里「今天」的消息按截图时刻往前排，凌晨跑会挤在零点之后，换个时区跑就行（如 `TZ=Europe/Berlin`）。
 
+仓库根目录三语 README 顶部的桌面客户端预览图（`docs/assets/readme-preview.{,en.}{light,dark}.webp`）用 `pnpm --filter @superhive/docs readme:preview` 重出：与 `docs:screens` 共用隔离演示 Server，启用真实 macOS 桌面端自定义标题栏布局（`data-desktop="mac"` / `data-titlebar="mac"`）截取全彩 2 倍界面后套上原生 macOS 窗口外壳并导出透明底 WebP。
+
 ## 中英双语
 
 中文是根语言，地址不变；英文页放在 `src/content/docs/en/` 下，地址带 `/en/`，两边文件一一对应（`verify-build` 会检查页数一致、每页有 hreflang、英文页没有中文残留）。改了中文正文，记得同步改英文页。

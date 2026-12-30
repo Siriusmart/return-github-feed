@@ -47,6 +47,7 @@ export type { FetchLike } from "./local-hive.js";
 export function createWorkspaceLookup(options: {
   origin: () => string | undefined;
   fetch: FetchLike;
+  localSecret?: () => string | undefined;
   timeoutMs?: number;
 }): (roomId: string) => Promise<string | undefined> {
   const get = createLocalHiveGet(options);

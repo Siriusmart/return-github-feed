@@ -705,6 +705,75 @@ describe("StatusBar", () => {
       fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
       await waitFor(() => expect(updateCenter().notice?.text).toBe("已是最新版本 0.4.9"));
       expect(checkNow).toHaveBeenCalledOnce();
+      // 老版本桌面端没有自动更新设置接口：不显示自动更新模式单选组
+      expect(screen.queryByRole("radiogroup", { name: "自动更新" })).toBeNull();
+    });
+
+    it("桌面端版本弹层里可直接切换三档自动更新模式，且关掉自动更新后仍可手动检查", async () => {
+      const fn = vi.fn();
+      let currentMode: "auto" | "prompt" | "off" = "auto";
+      const settingsListeners = new Set<
+        (settings: {
+          supported: boolean;
+          mode: "auto" | "prompt" | "off";
+          canAutoDownload: boolean;
+        }) => void
+      >();
+      const setMode = vi.fn(async (mode: "auto" | "prompt" | "off") => {
+        currentMode = mode;
+        const next = { supported: true, mode, canAutoDownload: true };
+        for (const listener of settingsListeners) listener(next);
+        return next;
+      });
+      const checkNow = vi.fn(async () => ({ status: "latest" as const, currentVersion: "0.9.13" }));
+      window.superhiveDesktop = {
+        version: 1,
+        platform: "darwin",
+        terminal: Object.fromEntries(
+          ["create", "write", "resize", "kill", "onData", "onExit", "onNewRequest"].map((name) => [
+            name,
+            fn,
+          ]),
+        ),
+        updates: {
+          get: vi.fn(async () => null),
+          open: fn,
+          dismiss: fn,
+          onChange: vi.fn(() => () => undefined),
+          checkNow,
+          getSettings: vi.fn(async () => ({
+            supported: true,
+            mode: currentMode,
+            canAutoDownload: true,
+          })),
+          setMode,
+          onSettingsChange: vi.fn((listener) => {
+            settingsListeners.add(listener);
+            return () => settingsListeners.delete(listener);
+          }),
+        },
+      };
+      renderBar();
+      open();
+      const group = await screen.findByRole("radiogroup", { name: "自动更新" });
+      expect(
+        within(group)
+          .getByRole("radio", { name: /自动下载更新（推荐）/ })
+          .getAttribute("aria-checked"),
+      ).toBe("true");
+      fireEvent.click(within(group).getByRole("radio", { name: /关闭自动更新/ }));
+      expect(setMode).toHaveBeenCalledWith("off");
+      await waitFor(() =>
+        expect(
+          within(group)
+            .getByRole("radio", { name: /关闭自动更新/ })
+            .getAttribute("aria-checked"),
+        ).toBe("true"),
+      );
+      // 关掉自动更新后，底部的手动「检查更新」仍可用
+      fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+      await waitFor(() => expect(updateCenter().notice?.text).toBe("已是最新版本 0.9.13"));
+      expect(checkNow).toHaveBeenCalledOnce();
     });
   });
 
@@ -1691,6 +1760,45 @@ describe("底栏额度", () => {
     bar.rerender({ participants: [{ ...one, quota: [fresh(44)] }] });
     expect(panel.getByText("44%")).toBeTruthy();
     expect(panel.queryByText("刷新失败，请稍后重试")).toBeNull();
+  });
+
+  it("多 Agent 折叠服务行直接提供刷新入口，优先选中空闲 Agent，全忙时禁用，展开后隐藏", async () => {
+    const busy = agent("rd-agy", "busy", { provider: "agy", quotaRefresh: "ready" });
+    const idle = agent("rd-agy2", "online", { provider: "agy", quotaRefresh: "ready" });
+    const off = agent("rd-agy3", "offline", { provider: "agy" });
+    const refreshQuota = vi.fn();
+    const bar = renderBar({ participants: [busy, idle, off], refreshQuota });
+    fireEvent.click(trigger());
+    const panel = within(screen.getByRole("dialog"));
+    const group = panel.getByRole("region", { name: "Antigravity" });
+    const groupBtn = () => within(group).getByRole("button", { name: "刷新 Antigravity 的额度" });
+    expect(groupBtn().hasAttribute("disabled")).toBe(false);
+    fireEvent.click(groupBtn());
+    expect(refreshQuota).toHaveBeenCalledExactlyOnceWith(idle.id);
+    // 不应触发展开折叠
+    expect(group.querySelector("details")?.open).toBe(false);
+    // 多个在线 Agent 时优先刷新当前摘要来源对应的 Agent
+    const onlineOther = agent("rd-agy-a", "online", { provider: "agy", quotaRefresh: "ready" });
+    const reported = agent("rd-agy-b", "online", {
+      provider: "agy",
+      quotaRefresh: "ready",
+      quota: [fresh(60)],
+    });
+    bar.rerender({ participants: [onlineOther, reported], refreshQuota });
+    fireEvent.click(groupBtn());
+    expect(refreshQuota).toHaveBeenLastCalledWith(reported.id);
+    // 刷新中显示 loading 状态
+    bar.rerender({ participants: [busy, { ...idle, quotaRefresh: "loading" }, off] });
+    expect(groupBtn().getAttribute("aria-busy")).toBe("true");
+    // 全部支持刷新的在线 Agent 都忙碌时禁用
+    bar.rerender({
+      participants: [busy, { ...idle, status: "busy", quotaRefresh: "ready" }, off],
+    });
+    expect(groupBtn().hasAttribute("disabled")).toBe(true);
+    // 展开后隐藏组级按钮，改为各自 Agent 行内按钮
+    await expand(group);
+    expect(within(group).queryByRole("button", { name: "刷新 Antigravity 的额度" })).toBeNull();
+    expect(within(group).getByRole("button", { name: "刷新 rd-agy 的额度" })).toBeTruthy();
   });
 
   it("旧值、已重置或没给比例的状态不当作现有余量", () => {

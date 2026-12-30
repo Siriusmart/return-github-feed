@@ -3,12 +3,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { AcpResponder, type AcpResponderDependencies, type AcpToolCall } from "./acp-responder.js";
 import { defaultCommandRunner, type CommandRunner } from "./command-runner.js";
+import { classifyText, isUpstreamKind } from "./failure.js";
 import { agyQuota } from "./quota.js";
 import { compareVersions } from "./update.js";
+import { googleProfile } from "./google-profile.js";
 import { geminiHomeEnv, hasGeminiApiKey } from "./gemini-client.js";
 import type { HiveMcpConnection } from "./hive-mcp-config.js";
-import { AgentUpstreamError, type AgentAccessMode } from "./responder.js";
+import { AgentSessionInvalidError, AgentUpstreamError, type AgentAccessMode } from "./responder.js";
 import { noSelfUpdateEnv } from "./cli-self-update.js";
+import { agyDiagnostics } from "./agy-diagnostics.js";
 
 /**
  * agy（Antigravity CLI）的权限：默认模式下读文件、写文件、跑命令、调 MCP 工具都发 session/request_permission，
@@ -46,6 +49,56 @@ export function agyEagerHiveMcpMeta(): Record<string, unknown> {
   return { antigravity: { eagerMcpServers: ["hive"] } };
 }
 
+/** agy 1.5+ 重试空回复时会把这段提示写进 agent_message_chunk；只剥离段首，不碰正文中间的引用 */
+const AGY_RETRY_NOTICE =
+  /^(?:\s*⚠\s*Model produced invalid output\.(?:\s*Retrying(?:\.\.\.|…))?\s*)+/i;
+
+/**
+ * agy 会把部分执行器、会话重建和鉴权失败直接写进 agent_message_chunk 并返回 end_turn；
+ * 只匹配段首，避免正常回答里引用报错示例时误拦
+ */
+const AGY_REPLY_ERROR =
+  /^(?:⚠\s*agent executor error:|⚠\s*UNAUTHENTICATED\b|(?:⚠\s*)?Failed to rebuild agent:|(?:⚠\s*)?API key not valid\.|(?:⚠\s*)?Agent execution error:)/i;
+
+/** 段首明确是认证拒绝：优先于正文里可能出现的 Session not found 等会话失效字样 */
+const AGY_AUTH_PREFIX = /^(?:⚠\s*UNAUTHENTICATED\b|(?:⚠\s*)?API key not valid\.)/i;
+
+/** 正文里明示的 401/403 状态码：认证拒绝优先于旧会话失效文案，避免丢弃会话重试或绕过固定认证提示 */
+const AGY_EXPLICIT_AUTH_STATUS =
+  /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|API error)[ :=]+|Request rejected \(|\(code\s+)(401|403)\b/i;
+
+const AGY_CONTEXT_OVERFLOW =
+  /maxMessageTokens must be positive|no messages fit within the context token budget/;
+
+export function sanitizeAgyReply(text: string): string {
+  return text.replace(AGY_RETRY_NOTICE, "");
+}
+
+export function classifyAgyReplyError(
+  text: string,
+  sessionId: string,
+  options: { executed?: boolean; authHint?: string } = {},
+): Error | undefined {
+  if (!AGY_REPLY_ERROR.test(text)) return undefined;
+  const executed = Boolean(options.executed);
+  if (AGY_AUTH_PREFIX.test(text)) {
+    return new AgentUpstreamError(options.authHint ?? text, sessionId, "auth", executed);
+  }
+  const kind = classifyText(text);
+  if (kind === "session_invalid") {
+    if (AGY_EXPLICIT_AUTH_STATUS.test(text)) {
+      return new AgentUpstreamError(options.authHint ?? text, sessionId, "auth", executed);
+    }
+    return new AgentSessionInvalidError(text, executed);
+  }
+  if (options.authHint && (kind === "auth" || AGY_EXPLICIT_AUTH_STATUS.test(text))) {
+    return new AgentUpstreamError(options.authHint, sessionId, "auth", executed);
+  }
+  if (AGY_CONTEXT_OVERFLOW.test(text))
+    return new AgentUpstreamError(text, sessionId, "context_overflow", executed);
+  return new AgentUpstreamError(text, sessionId, isUpstreamKind(kind) ? kind : undefined, executed);
+}
+
 export const AGY_AUTH_HINT =
   "请先在这台电脑的终端运行一次 agy，用 Google 账号登录；也可以在 ~/.gemini/.env 里配置 GEMINI_API_KEY（自建接口再加 GOOGLE_GEMINI_BASE_URL）改用 API key。然后再 @ 它";
 
@@ -75,7 +128,7 @@ async function readAgyUsage(
     // Agent 挂着时 CLI 也可能换版。旧版本不认识 usage，不能把它当成一条提示送进去。
     const version = await run(["--version"], 3000);
     if (!supportsUsage(version.stdout || version.stderr)) return;
-    const { stdout } = await run(["usage", "--json"], 9500);
+    const { stdout } = await run(["usage", "--json"], 19_500);
     return JSON.parse(stdout) as unknown;
   } catch {
     return;
@@ -88,6 +141,7 @@ export function createAgyResponder(
   options: {
     command: string;
     startupVersion?: string;
+    googleProfile?: string;
     cwd: string;
     hive: HiveMcpConnection;
     access?: AgentAccessMode;
@@ -99,8 +153,9 @@ export function createAgyResponder(
 ): AcpResponder {
   const access = options.access ?? "read-only";
   // 关掉自更新是兜底：agy acp 本身不更新（见 cli-self-update.ts）
-  const env = { ...geminiHomeEnv(), ...noSelfUpdateEnv("agy") };
-  const hasApiKey = hasGeminiApiKey(env);
+  const profile = googleProfile("agy", options.googleProfile, options.cwd);
+  const env = { ...(profile.env ?? geminiHomeEnv()), ...noSelfUpdateEnv("agy") };
+  const hasApiKey = profile.auth ? profile.auth.method === "gemini-api-key" : hasGeminiApiKey(env);
   return new AcpResponder(
     {
       label: "agy",
@@ -115,28 +170,36 @@ export function createAgyResponder(
       args: ["acp", ...agyAccessArgs(access)],
       ...(Object.keys(env).length ? { env } : {}),
       cwd: options.cwd,
-      hive: options.hive,
+      hive: {
+        ...options.hive,
+        ...(profile.compact ? { compactTools: true } : {}),
+        toolSchema: "gemini",
+      },
       access,
       isHiveTool: isAgyHiveTool,
-      // agy 1.5.30 把执行失败写进 agent_message_chunk，随后仍返回 end_turn。
-      replyError(text, sessionId) {
-        if (!text.startsWith("⚠ agent executor error:")) return;
-        const overflow =
-          /maxMessageTokens must be positive|no messages fit within the context token budget/.test(
-            text,
-          );
-        return new AgentUpstreamError(text, sessionId, overflow ? "context_overflow" : undefined);
+      sanitizeReply: sanitizeAgyReply,
+      // agy 会把部分执行失败、会话重建失败和鉴权失败写进 agent_message_chunk，随后仍返回 end_turn。
+      replyError(text, sessionId, executed) {
+        return classifyAgyReplyError(text, sessionId, {
+          ...(executed ? { executed } : {}),
+          ...(profile.auth ? { authHint: profile.auth.hint } : {}),
+        });
       },
       // 没登录 Google 账号时，环境里有 GEMINI_API_KEY 就用它登录（会连 GOOGLE_GEMINI_BASE_URL 指的接口）
-      auth: {
-        hint: AGY_AUTH_HINT,
-        apiKeyMethod: "gemini-api-key",
-        hasApiKey,
-      },
+      ...(profile.auth
+        ? { fixedAuth: profile.auth }
+        : {
+            auth: {
+              hint: AGY_AUTH_HINT,
+              apiKeyMethod: "gemini-api-key",
+              hasApiKey,
+            },
+          }),
       ...(options.model ? { defaultModel: options.model } : {}),
       systemPromptMeta: agySystemPromptMeta,
       sessionMeta: agyEagerHiveMcpMeta(),
-      ...(options.log ? { log: options.log } : {}),
+      promptSteer: true,
+      diagnostics: agyDiagnostics(AGY_AUTH_HINT, options.log),
     },
     dependencies,
   );

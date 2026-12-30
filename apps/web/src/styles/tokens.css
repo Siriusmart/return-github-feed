@@ -4,19 +4,19 @@
  */
 :root {
   color-scheme: light;
-  /* 主界面和聊天流共用，金色标当前房间与待答问题，蓝色标执行和链接 */
+  /* 当前房间用中性选中底色。金色留给待答和定位，蓝色标人类发言、执行和链接。 */
   --chat-ink: #20242b;
   --chat-meta: #566273;
   --chat-muted: #f1f3f5;
   --chat-paper: var(--bg-main);
   --chat-line: #dce1e6;
   --chat-blue: #095cb8;
+  --chat-human: rgb(0 122 255 / 0.12);
   --chat-danger: #b72d2a;
   --chat-amber: #8a4300;
   --chat-selected: #ffefc8;
   --chat-question: #fffbf0;
-  --chat-question-line: #f7cc72;
-  --chat-marker: #ffad12;
+  --chat-question-line: #e8d6ab;
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI",
     "Microsoft YaHei", system-ui, sans-serif;
@@ -118,12 +118,12 @@
   --chat-muted: var(--bg-subtle);
   --chat-line: var(--border);
   --chat-blue: #86c5ff;
+  --chat-human: rgb(24 136 240 / 0.25);
   --chat-danger: #ff958d;
   --chat-amber: #ffcd71;
   --chat-selected: #44331c;
   --chat-question: #2b251b;
-  --chat-question-line: #785c2b;
-  --chat-marker: #ffca59;
+  --chat-question-line: #695634;
   --bg-sidebar: #181818;
   --bg-main: #212121;
   --bg-elevated: #2f2f2f;

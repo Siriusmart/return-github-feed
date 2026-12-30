@@ -156,9 +156,8 @@
 /* ---------- 引用、分隔线、图片 ---------- */
 .doc-markdown blockquote {
   padding: 10px 16px;
-  border-left: 3px solid var(--accent);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
-  background: var(--accent-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
   color: var(--text-secondary);
 }
 
@@ -343,18 +342,15 @@
 .doc-toc ol {
   margin: 0;
   padding: 0;
-  border-left: 1px solid var(--border);
   list-style: none;
 }
 
 .doc-toc-item {
   display: block;
   width: 100%;
-  margin-left: -1px;
   padding: 4px 8px 4px 12px;
   border: 0;
-  border-left: 2px solid transparent;
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
@@ -374,13 +370,14 @@
 }
 
 .doc-toc-item:hover {
+  background: var(--bg-hover);
   color: var(--text);
 }
 
 .doc-toc-item[aria-current] {
-  border-left-color: var(--accent);
-  color: var(--accent);
-  font-weight: var(--weight-medium);
+  background: var(--bg-active);
+  color: var(--text);
+  font-weight: var(--weight-semibold);
 }
 
 /* 宽度不够时收起目录，正文优先 */

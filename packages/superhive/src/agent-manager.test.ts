@@ -174,6 +174,23 @@ describe("AgentManager", () => {
     expect(stacks.has("late")).toBe(false);
   });
 
+  it("没有获准加入的房间时保持等待，被移出最后一间后仍能再次加入", async () => {
+    vi.useFakeTimers();
+    let rooms: RoomSummary[] = [];
+    const { manager: m, createStack } = manager(async () => rooms, { reconcileIntervalMs: 60000 });
+    expect(await m.start()).toEqual([]);
+    rooms = [room("only")];
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(createStack).toHaveBeenCalledTimes(1);
+    hooksByRoom.get("only")!.onArchived();
+    rooms = [room("another")];
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(stacks.get("only")!.stop).toHaveBeenCalledOnce();
+    expect(stacks.get("another")!.start).toHaveBeenCalledOnce();
+    await m.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("reconciles missed room changes through polling", async () => {
     vi.useFakeTimers();
     let listing: RoomSummary[] = [room("general"), room("dev")];

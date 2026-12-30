@@ -6,6 +6,149 @@
   background: var(--bg-subtle);
 }
 
+.composer-uploads {
+  display: contents;
+}
+
+/* 额度和操作在缩略图外始终可见。大量失败附件在队列里滚动，不挤走输入框。 */
+.attachment-quota-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 14px 0;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.attachment-quota-notice > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.attachment-quota-notice > .btn:not(.btn-icon) {
+  margin-left: auto;
+}
+
+/* 页面最小宽度是 320px。窄于它时，暂缓按钮仍留在可视范围。 */
+@media (max-width: 319px) {
+  .attachment-quota-notice {
+    max-width: calc(100vw - 48px);
+  }
+}
+
+.attachment-quota-notice strong {
+  color: var(--warning);
+}
+
+.attachment-quota-notice span,
+.message-attachments-cleared {
+  color: var(--text-secondary);
+}
+
+.attachment-quota-notice + .composer-attachments {
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 68px;
+  max-height: 132px;
+}
+
+@media (max-height: 650px) {
+  .attachment-quota-notice + .composer-attachments {
+    max-height: 68px;
+  }
+}
+
+/* 高度受限时，编辑区可以收缩，避免压到下方的展开按钮。 */
+@media (max-height: 420px) {
+  .attachment-quota-notice {
+    margin-top: 6px;
+    line-height: 1.3;
+  }
+
+  .attachment-quota-notice + .composer-attachments {
+    padding-top: 4px;
+    min-height: 60px;
+    max-height: 60px;
+  }
+
+  .composer-uploads:has(> .attachment-quota-notice)
+    ~ .composer-input
+    :is(textarea, .rich-composer) {
+    min-height: 0;
+  }
+}
+
+/* 矮横屏把提示和附件并排，给长草稿至少留出一行。多张图片仍可在队列里滚动。 */
+@media (min-width: 390px) and (max-height: 420px) {
+  .composer-uploads:has(> .attachment-quota-notice) {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px 0;
+    container: uploads / inline-size;
+  }
+
+  .attachment-quota-notice {
+    flex: 1;
+    margin: 0;
+    min-width: 0;
+  }
+
+  .attachment-quota-notice + .composer-attachments {
+    padding: 0;
+    min-height: 56px;
+    max-height: 56px;
+    max-width: 34%;
+    min-width: 56px;
+  }
+
+  /* 文件卡要放下文件名和两项操作。多行队列还要避开滚动时浮出的滚动条。 */
+  .attachment-quota-notice + .composer-attachments:has(> .composer-attachment:not(.image)) {
+    width: clamp(156px, 40%, 240px);
+    max-width: none;
+  }
+
+  :root[data-scrollbars="overlay"]
+    .attachment-quota-notice
+    + .composer-attachments:has(> :nth-child(2)) {
+    padding-right: 16px;
+  }
+}
+
+.attachment-quota-notice + .composer-attachments .composer-attachment.image {
+  flex-shrink: 0;
+}
+
+.attachment-quota-notice + .composer-attachments .image .composer-attachment-remove {
+  top: 2px;
+}
+
+.attachment-quota-notice + .composer-attachments .image .btn.composer-attachment-retry {
+  bottom: 2px;
+}
+
+/* 侧栏展开后也按输入框可用宽度收起快捷键提示，保留预览、展开和发送。 */
+.composer-uploads:has(> .attachment-quota-notice) ~ .composer-footer {
+  container: quota-footer / inline-size;
+}
+
+@container quota-footer (max-width: 420px) {
+  .composer-footer > .composer-hint {
+    display: none;
+  }
+
+  .composer-footer .composer-actions {
+    margin-left: auto;
+  }
+}
+
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -148,6 +291,78 @@
   left: 0;
   width: fit-content;
   margin-inline: auto;
+}
+
+/* 矮横屏还要扣除侧栏。标题独占一行，文件名与移除在上，状态与重试在下。 */
+@container uploads (max-width: 600px) {
+  .attachment-quota-notice {
+    font-size: var(--text-xs);
+    line-height: 1.2;
+    text-wrap: balance;
+  }
+
+  .attachment-quota-notice:has(> button) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 4px;
+  }
+
+  .attachment-quota-notice:has(> button) > div {
+    display: contents;
+  }
+
+  .attachment-quota-notice strong {
+    grid-column: 1 / -1;
+  }
+
+  .attachment-quota-notice > .btn.btn-sm {
+    grid-column: 2;
+    --btn-pad: 6px;
+  }
+
+  .attachment-quota-notice:has(> .btn-icon) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .attachment-quota-notice > .btn.btn-icon {
+    grid-column: 3;
+  }
+
+  .composer-attachment:not(.image) {
+    display: grid;
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) auto 20px;
+    grid-template-rows: 20px 28px;
+    align-content: center;
+    gap: 2px 4px;
+    padding: 0 6px;
+  }
+
+  .composer-attachment-icon {
+    display: none;
+  }
+
+  .composer-attachment-copy {
+    display: contents;
+  }
+
+  .composer-attachment-copy strong {
+    grid-column: 1 / 3;
+  }
+
+  .composer-attachment-copy small {
+    grid-column: 1;
+  }
+
+  .composer-attachment:not(.image) .composer-attachment-retry {
+    grid-column: 2 / 4;
+    --btn-pad: 6px;
+  }
+
+  .composer-attachment:not(.image) .composer-attachment-remove {
+    position: static;
+    grid-area: 1 / 3;
+  }
 }
 
 .composer-attach {
@@ -318,16 +533,23 @@
 }
 
 .attachment-lightbox-nav,
-.attachment-lightbox-close {
-  position: absolute;
+.attachment-lightbox-close,
+.attachment-lightbox-step {
   display: grid;
   place-items: center;
   width: var(--diameter);
   height: var(--diameter);
   padding: 0;
-  border: 0;
   border-radius: 50%;
   appearance: none;
+  /* 分数坐标时让 Firefox 一起取整圆底和 SVG，避免高分屏上相差一个物理像素。 */
+  transform: translate(0);
+}
+
+.attachment-lightbox-nav,
+.attachment-lightbox-close {
+  position: absolute;
+  border: 0;
   background: rgb(255 255 255 / 0.15);
   color: #fff;
 }
@@ -342,6 +564,10 @@
   --diameter: 36px;
   top: 16px;
   right: 16px;
+}
+
+.attachment-lightbox-step {
+  --diameter: 30px;
 }
 
 .attachment-lightbox-nav:hover,
@@ -401,21 +627,24 @@
 
 .attachment-lightbox-toolbar button {
   flex: none;
-  min-width: 30px;
-  height: 30px;
   border: 0;
-  border-radius: var(--radius-pill);
-  padding: 0 8px;
   background: rgb(255 255 255 / 0.12);
   color: #fff;
-  font-size: 16px;
+}
+
+.attachment-lightbox-zoom,
+.attachment-lightbox-text {
+  min-width: 30px;
+  height: 30px;
+  border-radius: var(--radius-pill);
+  padding: 0 8px;
 }
 
 .attachment-lightbox-toolbar button:disabled {
   opacity: 0.35;
 }
 
-.attachment-lightbox-toolbar .attachment-lightbox-zoom {
+.attachment-lightbox-zoom {
   /* 三位数字、百分号和两侧内边距。100% ↔ 67% 时不能换行挪走指针下的加减键。 */
   width: calc(3ch + 1em + 16px);
   font-size: var(--text-xs);
@@ -427,11 +656,17 @@
   .attachment-lightbox {
     grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 10px 8px;
-    padding: 48px 8px 18px;
+    /* 窄屏上图片和关闭键共用右侧空间。放大到铺满舞台时也要留出整个圆和标题栏。 */
+    padding: calc(48px + var(--titlebar-safe-top, 0px)) 8px 18px;
   }
 
   .attachment-lightbox-stage {
     grid-column: 1 / -1;
+  }
+
+  .attachment-lightbox-close {
+    top: 8px;
+    right: 8px;
   }
 
   .attachment-lightbox-nav {

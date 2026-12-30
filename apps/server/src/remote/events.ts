@@ -36,6 +36,7 @@ export const RELAYED_EVENT_TYPES: ReadonlySet<string> = new Set([
   "message.updated",
   "room.cleared",
   "messages.pruned",
+  "attachments.pruned",
   "invocation.updated",
   "whiteboard.updated",
   "whiteboard.removed",

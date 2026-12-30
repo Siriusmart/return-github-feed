@@ -20,7 +20,13 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import type { GuestServer, RemoteJoin, RemoteMention } from "@superhive/protocol";
+import {
+  sessionReadKey,
+  type GuestServer,
+  type RemoteJoin,
+  type RemoteMention,
+  type RoomSummary,
+} from "@superhive/protocol";
 import { t } from "./i18n";
 import { Icon } from "./app-icons";
 import { Button, IconButton } from "./button";
@@ -44,7 +50,7 @@ import {
   type RemoteStaleKind,
 } from "./remote-servers-model";
 import type { LocalAgentsState } from "./local-agents";
-import { storedRemoteGroupsCollapsedKey } from "./app-storage";
+import { storedRemoteGroupsCollapsedKey, storedRemoteSessionPinsKey } from "./app-storage";
 import { Pressable } from "./pressable";
 import { useLongPress } from "./long-press";
 import { onGuestRoomsChanged, sanitizeGuestServers } from "./guest-rooms-api";
@@ -57,6 +63,13 @@ import {
 } from "./remote-mentions-model";
 import { openPendingTab } from "./pending-tab";
 import { ProviderLogo, providerLogoName } from "./provider-logos";
+import {
+  SessionBranch,
+  SessionChevron,
+  sessionStatusView,
+  type SessionDirectory,
+  type SessionStatus,
+} from "./room-sessions";
 
 /** 「带到别处的 Agent」清单多久拉一次（和设置里那一块一样） */
 const JOINS_POLL_MS = 5_000;
@@ -161,8 +174,8 @@ function useCollapsedRemoteServers() {
   return { isCollapsed: (origin: string) => collapsed.includes(origin), toggle };
 }
 
-/** 主窗口右边正显示的别人的房间 */
-export type RemoteShown = { origin: string; roomId?: string };
+/** 主窗口右边正显示的别人的房间（以及当前选中的子会话） */
+export type RemoteShown = { origin: string; roomId?: string; sessionId?: string };
 
 /** 打开别人的房间以后要跳到的那一条（点了 @ 你的提示、系统通知、飞书卡片） */
 export type RemoteRoomJump = { messageId: string; messageSeq?: number };
@@ -171,9 +184,15 @@ export type RemoteRoomJump = { messageId: string; messageSeq?: number };
  * 打开别人的房间时多给的：
  * - jump：桌面端打开对方页面以后让它跳到那一条（0.9.8 起的对方页面认，老版本页面、老版本桌面端停在房间里）；
  *   浏览器里开的新标签页跳不了，只打开房间；
+ * - sessionId / sessionAction：切到指定子会话或打开「全部会话 / 新建子会话」弹窗；
  * - sameTab：浏览器里就在这一页打开。飞书卡片刚开的这一页没有点击，开新标签页会被拦
  */
-export type RemoteOpenOptions = { jump?: RemoteRoomJump; sameTab?: boolean };
+export type RemoteOpenOptions = {
+  jump?: RemoteRoomJump;
+  sameTab?: boolean;
+  sessionId?: string;
+  sessionAction?: "all" | "create";
+};
 
 export type RemoteServersState = {
   /** 桌面端「别人的服务器」的能力；浏览器里打开、或老版本桌面端没有 */
@@ -237,16 +256,20 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
   useEffect(() => {
     if (!remote) return;
     let alive = true;
+    let pushed = false;
     void remote.list().then(
       (list) => {
         if (!alive) return;
-        setServers(sanitizeRemoteServers(list));
+        if (!pushed) setServers(sanitizeRemoteServers(list));
         setListed(true);
       },
       // 拉不到也不一直等着：当作到了，列表照常
       () => alive && setListed(true),
     );
-    const off = remote.onChange((list) => setServers(sanitizeRemoteServers(list)));
+    const off = remote.onChange((list) => {
+      pushed = true;
+      setServers(sanitizeRemoteServers(list));
+    });
     return () => {
       alive = false;
       off();
@@ -295,12 +318,26 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
     let alive = true;
     /** 旧版 Server 没有 @ 你的摘要（404）：以后不再问 */
     let mentionsMissing = false;
-    const refresh = () =>
-      Promise.all([
+    // 列表请求发出后收到的变更优先，尤其是删除最后一个子会话时的空列表。
+    let inflight: Map<string, GuestServer> | undefined;
+    const refresh = () => {
+      const changes = new Map<string, GuestServer>();
+      inflight = changes;
+      return Promise.all([
         guestApi.list().then(
-          (list) => alive && setHive(sanitizeGuestServers(list)),
+          (list) => {
+            if (!alive || inflight !== changes) return;
+            inflight = undefined;
+            let next = sanitizeGuestServers(list);
+            for (const server of changes.values()) next = replaceGuestServer(next, server);
+            setHive(next);
+          },
           // 拉不到（旧版 Server、一时连不上）：有上次的就留着，没有就当空的，房间列表照常
-          () => alive && setHive((current) => current ?? []),
+          () => {
+            if (!alive || inflight !== changes) return;
+            inflight = undefined;
+            setHive((current) => current ?? [...changes.values()]);
+          },
         ),
         // 后台连接记的最近 @ 你的：断线期间漏掉的 remote.mention 也补回来
         mentionsMissing
@@ -316,6 +353,7 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
               },
             ),
       ]);
+    };
     hiveRefresh.current = () => void refresh();
     void refresh();
     // 回到这一页时马上拉一次：刚在别的标签页里看过对方的房间，未读变了
@@ -334,7 +372,10 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
       }
       const [server] = sanitizeGuestServers([event.server]);
       // 列表还没到时不先放一台进去：免得列表到齐前就当到齐了
-      if (server) setHive((current) => current && replaceGuestServer(current, server));
+      if (server) {
+        inflight?.set(server.origin, server);
+        setHive((current) => current && replaceGuestServer(current, server));
+      }
     });
     return () => {
       alive = false;
@@ -345,7 +386,9 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
     };
   }, [guestApi]);
   // 有一台没有后台连接（太旧、太新的档位，沙箱预览）：它的未读只能靠轮询，照旧 30 秒
-  const relaxed = live && hiveAllLinked(hive ?? []);
+  // 旧页面的会话树只来自本机同步。两分钟的兜底间隔正好会跨过同步有效期，
+  // 让它和没有后台连接时一样按常规间隔取数，避免下一次同步前先收起整棵树。
+  const relaxed = live && hiveAllLinked(hive ?? []) && !servers.some((s) => s.legacySession);
   useEffect(() => {
     if (!guestApi) return;
     const timer = window.setInterval(
@@ -384,22 +427,88 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
 
   /** 点了、桌面端还没回话时先按点的显示（null 是点了本机房间）；undefined 是没在等，按桌面端说的 */
   const [optimistic, setOptimistic] = useState<RemoteShown | null>();
+  /**
+   * 刚点击了远程房间的某个子会话时，等对方页面 300ms 汇报回来之前先稳住选中高亮，避免闪回旧会话；
+   * 汇报追上或换了房间即自动清除
+   */
+  const [pendingSession, setPendingSession] = useState<{
+    origin: string;
+    roomId: string;
+    sessionId: string;
+  }>();
   const pending = useRef(0);
   const fromDesktop = useMemo(() => {
     const server = servers.find((item) => item.shown);
     if (!server) return undefined;
     // 对方页面地址里没有房间（停在登录页）时用它汇报的当前房间
-    const roomId = server.shownRoom ?? server.rooms?.find((room) => room.current)?.id;
-    return { origin: server.origin, ...(roomId ? { roomId } : {}) };
+    const currentRoom =
+      (server.shownRoom ? server.rooms?.find((room) => room.id === server.shownRoom) : undefined) ??
+      server.rooms?.find((room) => room.current);
+    const roomId = server.shownRoom ?? currentRoom?.id;
+    // 新建的会话还没同步、或超出摘要时，不能把实际选中的子会话当成主对话。
+    const legacy = server.legacySession;
+    const sessionId =
+      legacy && legacy.roomId === roomId
+        ? legacy.sessionId
+        : currentRoom?.sessions?.find((session) => session.current)?.id;
+    return {
+      origin: server.origin,
+      ...(roomId ? { roomId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    };
   }, [servers]);
-  const shown = optimistic === undefined ? fromDesktop : (optimistic ?? undefined);
+  useEffect(() => {
+    if (!pendingSession) return;
+    if (
+      !fromDesktop ||
+      fromDesktop.origin !== pendingSession.origin ||
+      fromDesktop.roomId !== pendingSession.roomId ||
+      fromDesktop.sessionId === pendingSession.sessionId
+    ) {
+      setPendingSession(undefined);
+      return;
+    }
+    const timer = window.setTimeout(() => setPendingSession(undefined), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [fromDesktop, pendingSession]);
+  const baseShown = optimistic === undefined ? fromDesktop : (optimistic ?? undefined);
+  const shown = useMemo(() => {
+    if (!baseShown) return undefined;
+    if (
+      pendingSession &&
+      baseShown.origin === pendingSession.origin &&
+      baseShown.roomId === pendingSession.roomId
+    )
+      return { ...baseShown, sessionId: pendingSession.sessionId };
+    return baseShown;
+  }, [baseShown, pendingSession]);
   const request = useCallback(
-    (target: RemoteShown | null, jump?: RemoteRoomJump) => {
+    (
+      target: RemoteShown | null,
+      options: { jump?: RemoteRoomJump; sessionAction?: "all" | "create" } = {},
+    ) => {
       if (!remote?.show) return;
       pending.current += 1;
       setOptimistic(target);
+      if (target?.roomId && target.sessionId)
+        setPendingSession({
+          origin: target.origin,
+          roomId: target.roomId,
+          sessionId: target.sessionId,
+        });
+      else setPendingSession(undefined);
+      const payload =
+        target === null
+          ? null
+          : {
+              origin: target.origin,
+              ...(target.roomId ? { roomId: target.roomId } : {}),
+              ...(options.jump ? options.jump : {}),
+              ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+              ...(options.sessionAction ? { sessionAction: options.sessionAction } : {}),
+            };
       void remote
-        .show(target && jump ? { ...target, ...jump } : target)
+        .show(payload)
         .catch(() => undefined)
         .finally(() => {
           pending.current -= 1;
@@ -410,16 +519,37 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
   );
   const openRoom = useCallback(
     (entry: RemoteGuestRoom, options: RemoteOpenOptions = {}) => {
-      const { jump, sameTab } = options;
-      const url = remoteRoomUrl(entry.origin, entry.room.id);
-      /** 桌面端打开这个地址；要跳到某一条时一起交过去，桌面端打开以后让那一页跳（老版本桌面端不认，只打开） */
-      const openOnDesktop = (target: string) =>
-        jump ? remote!.open(target, { roomId: entry.room.id, ...jump }) : remote!.open(target);
+      const { jump, sameTab, sessionId, sessionAction } = options;
+      const sessionOpt =
+        sessionId || sessionAction
+          ? {
+              ...(sessionId ? { sessionId } : {}),
+              ...(sessionAction ? { sessionAction } : {}),
+            }
+          : undefined;
+      const sessionTarget = sessionOpt
+        ? {
+            roomId: entry.room.id,
+            ...(sessionId ? { sessionId } : {}),
+            ...(sessionAction ? { action: sessionAction } : {}),
+          }
+        : undefined;
+      const url = remoteRoomUrl(entry.origin, entry.room.id, sessionOpt);
+      /** 桌面端打开这个地址；要跳到某一条或切子会话时一起交过去（老版本桌面端不认，只打开房间） */
+      const openOnDesktop = (target: string) => {
+        const jumpPayload = jump ? { roomId: entry.room.id, ...jump } : undefined;
+        if (sessionTarget) return remote!.open(target, jumpPayload, sessionTarget);
+        return jumpPayload ? remote!.open(target, jumpPayload) : remote!.open(target);
+      };
       // 本机 Hive 记着的：先向本机 Hive 要一个带交接码的地址，对方页面凭它换回身份，不用再填名字
       if (entry.via === "hive" && guestApi) {
+        const openViaHive = () =>
+          sessionOpt
+            ? guestApi.open(entry.origin, entry.room.id, sessionOpt)
+            : guestApi.open(entry.origin, entry.room.id);
         if (!remote) {
           if (sameTab) {
-            void guestApi.open(entry.origin, entry.room.id).then(
+            void openViaHive().then(
               (result) => window.location.assign(result.url),
               () => window.location.assign(url),
             );
@@ -427,16 +557,26 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
           }
           // 浏览器：新标签页要在点的这一刻开（等地址回来再开会被拦），拿到地址再跳过去
           const tab = openPendingTab();
-          void guestApi.open(entry.origin, entry.room.id).then(
+          void openViaHive().then(
             (result) => tab.navigate(result.url),
             () => tab.navigate(url),
           );
           return;
         }
-        const show = remote.show ? { origin: entry.origin, roomId: entry.room.id } : undefined;
-        if (show) setOptimistic(show);
-        void guestApi
-          .open(entry.origin, entry.room.id)
+        const show = remote.show
+          ? {
+              origin: entry.origin,
+              roomId: entry.room.id,
+              ...(sessionId ? { sessionId } : {}),
+            }
+          : undefined;
+        if (show) {
+          setOptimistic(show);
+          if (sessionId)
+            setPendingSession({ origin: entry.origin, roomId: entry.room.id, sessionId });
+          else setPendingSession(undefined);
+        }
+        void openViaHive()
           .then(
             (result) => openOnDesktop(result.url),
             () => openOnDesktop(url),
@@ -452,13 +592,26 @@ export function useRemoteServers(local: LocalAgentsStateLite | undefined): Remot
         void openOnDesktop(url);
         return;
       }
-      const target = { origin: entry.origin, roomId: entry.room.id };
+      const target: RemoteShown = {
+        origin: entry.origin,
+        roomId: entry.room.id,
+        ...(sessionId ? { sessionId } : {}),
+      };
       // 开着单独的窗口：桌面端切到那个窗口，主窗口右边不动
       if (servers.find((server) => server.origin === entry.origin)?.window) {
-        void remote.show(jump ? { ...target, ...jump } : target);
+        void remote.show({
+          origin: target.origin,
+          roomId: target.roomId,
+          ...(jump ? jump : {}),
+          ...(sessionId ? { sessionId } : {}),
+          ...(sessionAction ? { sessionAction } : {}),
+        });
         return;
       }
-      request(target, jump);
+      request(target, {
+        ...(jump ? { jump } : {}),
+        ...(sessionAction ? { sessionAction } : {}),
+      });
     },
     [remote, request, servers, guestApi],
   );
@@ -690,18 +843,63 @@ function RemoteServerSection({
   );
 }
 
+function readRemoteSessionPins(): Set<string> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(storedRemoteSessionPinsKey) ?? "[]");
+    return new Set(
+      Array.isArray(parsed) ? (parsed as unknown[]).filter((item) => typeof item === "string") : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/** 侧栏远程房间子会话的置顶列表（按 `${origin}#${sessionId}` 隔离存储，不与本机房间置顶混用） */
+export function useRemoteSessionPins() {
+  const [pins, setPins] = useState<Set<string>>(readRemoteSessionPins);
+  const toggle = useCallback((origin: string, sessionId: string) => {
+    const key = `${origin}#${sessionId}`;
+    setPins((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      try {
+        localStorage.setItem(storedRemoteSessionPinsKey, JSON.stringify([...next]));
+      } catch {
+        // 存不上只影响刷新后的置顶状态
+      }
+      return next;
+    });
+  }, []);
+  const pinsFor = useCallback(
+    (origin: string): ReadonlySet<string> => {
+      const prefix = `${origin}#`;
+      const out = new Set<string>();
+      for (const key of pins) {
+        if (key.startsWith(prefix)) out.add(key.slice(prefix.length));
+      }
+      return out;
+    },
+    [pins],
+  );
+  return { pinsFor, toggle };
+}
+
 /**
- * 房间列表里别人的房间：一行，和本机房间行一样高、同一套标记。名字右边一个 ↗ 小图标表示这是别人的房间，
- * 对方 Hive 的名字和地址在悬停里；列表里另有同名的房间（本机的、别的服务器上的）时图标后才写短服务器名。
+ * 房间列表里别人的房间：和本机房间行一样高、同一套标记；对方房间开启了子会话时，复用左侧 20px 展开箭头与
+ * `.session-branch` 缩进折叠树（支持主对话/子会话切换、状态、未读、置顶与「查看全部会话」，访客不展示归档和删除）。
+ * 名字右边一个 ↗ 小图标表示这是别人的房间，对方 Hive 的名字和地址在悬停里；列表里另有同名的房间时图标后才写短服务器名。
  * 对方页面没打开、或页面没汇报时图标后带个小时钟，显示的是上次记下的数；对方开着单独的窗口、窗口里正开着这个房间时带个小圆点。
- * 你带进来的 Agent 也在这个房间时不另占一行：都在线就什么都不显示，有不在线的在右边放一个小而淡的头像带状态点；
- * 是谁写在悬停里，管它们（离线、重新上线、退出房间）在右键菜单里。
- * 点一下在主窗口右边打开它（左侧栏不变），这时这一行和本机房间一样标成当前房间；
- * 老版本桌面端、或那个服务器开着单独的窗口时，切到那个窗口打开它
+ * 你带进来的 Agent 也在这个房间时不另占一行：都在线就什么都不显示，有不在线的在右边放一个小而淡的头像带状态点。
  */
 export function RemoteRoomRow({
   entry,
   active = false,
+  activeSessionId,
+  expanded: expandedProp,
+  onToggleExpand,
+  pinnedSessions,
+  onTogglePinSession,
   inWindow = false,
   showServer = false,
   canManage = true,
@@ -711,13 +909,21 @@ export function RemoteRoomRow({
   entry: RemoteGuestRoom;
   /** 主窗口右边正显示着这个房间 */
   active?: boolean;
+  /** 正显示这个房间时的当前会话 ID（"main" 或子会话 UUID） */
+  activeSessionId?: string | undefined;
+  /** 是否展开子会话树；省略时由组件按「当前打开的房间默认展开」管理 */
+  expanded?: boolean | undefined;
+  onToggleExpand?: (() => void) | undefined;
+  /** 当前服务器上已置顶的子会话 ID 集合 */
+  pinnedSessions?: ReadonlySet<string> | undefined;
+  onTogglePinSession?: ((sessionId: string) => void) | undefined;
   /** 点了会在单独的窗口里打开（老版本桌面端，或开着单独的窗口） */
   inWindow?: boolean;
   /** 列表里另有同名的房间（见 sidebar-remote-rooms 的 remoteNameClashes）：图标后写短服务器名才分得清 */
   showServer?: boolean | undefined;
   /** 这台设备能不能管本机：你的 Agent 不在线时那个小标记的悬停说明跟着写（管不了的只能去设置里看）；默认能 */
   canManage?: boolean | undefined;
-  onOpen: (entry: RemoteGuestRoom) => void;
+  onOpen: (entry: RemoteGuestRoom, options?: RemoteOpenOptions) => void;
   /** 右键、触屏的「⋯」和长按打开的菜单（菜单由 App 画：在新窗口打开、你的 Agent、忘掉这个服务器） */
   onMenu:
     | ((event: ReactMouseEvent<HTMLElement>, entry: RemoteGuestRoom, anchor?: HTMLElement) => void)
@@ -726,6 +932,8 @@ export function RemoteRoomRow({
   const longPress = useLongPress();
   const now = useClock(entry.stale !== undefined);
   const { room } = entry;
+  const [localExpanded, setLocalExpanded] = useState<boolean>();
+  const [localPins, setLocalPins] = useState<Set<string>>(() => new Set());
   const marks = [
     room.attention ? t("{0} 个任务需要处理", { 0: room.attention }) : undefined,
     room.mention ? t("有人 @ 你") : undefined,
@@ -734,6 +942,13 @@ export function RemoteRoomRow({
   ].filter((part): part is string => Boolean(part));
   // 本机 Hive 记的身份到期、被移出了：点开只会到对方的「需要邀请」页，改为弹出菜单（重新加入、忘掉）
   const ended = entry.via === "hive" && entry.hiveStatus === "ended";
+  const hasSessions = !ended && !!room.sessions?.length;
+  const expanded = hasSessions && (expandedProp ?? localExpanded ?? active);
+  const currentSession = active
+    ? (activeSessionId ?? room.sessions?.find((session) => session.current)?.id ?? "main")
+    : undefined;
+  const rowActive =
+    active && !expanded && (!hasSessions || !currentSession || currentSession === "main");
   const open = ended
     ? t("你在那边的访客身份已到期或被移出")
     : inWindow
@@ -754,99 +969,202 @@ export function RemoteRoomRow({
   const away = agents.filter((join) => join.status !== "online");
   const awayText = away.length ? awayHint(away, canManage) : undefined;
   const where = t("在 {0} 上", { 0: server });
+  const toggleExpand = () => {
+    if (onToggleExpand) onToggleExpand();
+    else setLocalExpanded((current) => !(current ?? active));
+  };
+  const pins = pinnedSessions ?? localPins;
+  const pinSession = (sessionId: string) => {
+    if (onTogglePinSession) {
+      onTogglePinSession(sessionId);
+      return;
+    }
+    setLocalPins((current) => {
+      const next = new Set(current);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  };
+  const directory = useMemo<SessionDirectory | undefined>(() => {
+    if (!hasSessions || !room.sessions) return undefined;
+    const summary: RoomSummary = {
+      id: room.id,
+      name: room.name,
+      createdAt: "",
+      latestSeq: 0,
+      onlineCount: 0,
+      sessions: room.sessions.map((item) => ({
+        id: item.id,
+        title: item.title,
+        archived: item.archived,
+        firstSeq: item.firstSeq,
+        latestSeq: item.latestSeq,
+        unreadSeq: item.unread ? 1 : 0,
+      })),
+    };
+    const status = new Map<string, SessionStatus>();
+    for (const item of room.sessions) {
+      if (item.status) status.set(sessionReadKey(room.id, item.id), sessionStatusView(item.status));
+    }
+    return {
+      room: summary,
+      readSeqs: {},
+      status,
+      pins,
+      current: currentSession,
+      select: (id) => {
+        if (id !== "main" && expandedProp === undefined) setLocalExpanded(true);
+        onOpen(entry, { sessionId: id });
+      },
+      // 访客不展示房主专属的归档和删除
+      canManage: false,
+      canCreate: false,
+      pin: pinSession,
+      write: async () => "",
+    };
+  }, [hasSessions, room, pins, currentSession, expandedProp, onOpen, entry]);
   return (
     <div
-      className={`room-item remote-room ${active ? "active" : ""} ${ended ? "ended" : ""}`}
+      className={`room-item remote-room ${rowActive ? "active" : ""} ${ended ? "ended" : ""}`}
       data-origin={entry.origin}
       data-room={room.id}
       {...longPress}
+      onPointerDown={(event) => {
+        if (
+          (event.target as Element).closest(
+            ".session-branch,.session-expand,.room-item-actions,.room-item-more",
+          )
+        )
+          return;
+        longPress.onPointerDown(event);
+      }}
       onContextMenu={(event) => onMenu?.(event, entry)}
     >
-      {/* 悬停分行写：打开哪个房间；在谁的 Hive 上；有什么标记；你的 Agent */}
-      <Tooltip content={[open, where, marks.join(t("，")), yours ?? ""].filter(Boolean).join("\n")}>
-        <Pressable
-          className="room-item-main"
-          aria-current={active}
-          aria-label={[
-            `# ${room.name}`,
-            server,
-            ...(showing ? [t("窗口已打开")] : []),
-            ...(ended ? [t("访客身份已到期")] : []),
-            ...marks,
-            ...(yours ? [yours] : []),
-          ].join(t("，"))}
-          {...(ended && onMenu ? { "aria-haspopup": "menu" as const } : {})}
-          onClick={(event) =>
-            ended && onMenu ? onMenu(event, entry, event.currentTarget) : onOpen(entry)
-          }
+      <div className="room-item-row">
+        {hasSessions && (
+          <IconButton
+            size="sm"
+            className="session-expand"
+            label={
+              expanded
+                ? t("收起 {0} 的会话", { 0: room.name })
+                : t("展开 {0} 的会话", { 0: room.name })
+            }
+            aria-expanded={expanded}
+            onClick={toggleExpand}
+          >
+            <SessionChevron />
+          </IconButton>
+        )}
+        {/* 悬停分行写：打开哪个房间；在谁的 Hive 上；有什么标记；你的 Agent */}
+        <Tooltip
+          content={[open, where, marks.join(t("，")), yours ?? ""].filter(Boolean).join("\n")}
         >
-          <span className="room-item-label">
-            <span className="room-item-title">
-              <span className="room-item-name"># {room.name}</span>
-              <Tooltip content={tag}>
+          <Pressable
+            className="room-item-main"
+            aria-current={rowActive}
+            aria-label={[
+              `# ${room.name}`,
+              server,
+              ...(showing ? [t("窗口已打开")] : []),
+              ...(ended ? [t("访客身份已到期")] : []),
+              ...marks,
+              ...(yours ? [yours] : []),
+            ].join(t("，"))}
+            {...(ended && onMenu ? { "aria-haspopup": "menu" as const } : {})}
+            onClick={(event) =>
+              ended && onMenu
+                ? onMenu(event, entry, event.currentTarget)
+                : hasSessions
+                  ? onOpen(entry, { sessionId: "main" })
+                  : onOpen(entry)
+            }
+          >
+            <span className="room-item-label">
+              <span className="room-item-title">
+                <span className="room-item-name"># {room.name}</span>
+                <Tooltip content={tag}>
+                  <span
+                    className={`room-item-remote ${showServer ? "named" : ""}`}
+                    role="img"
+                    aria-label={tag}
+                    {...(entry.stale ? { "data-stale": entry.stale } : {})}
+                  >
+                    <Icon name="external" size={12} />
+                    {showServer && (
+                      <span className="room-item-remote-name" aria-hidden="true">
+                        {shortServerName(entry)}
+                      </span>
+                    )}
+                    {showing && <span className="remote-server-open-dot" aria-hidden="true" />}
+                    {reason && <Icon name="clock" size={11} />}
+                  </span>
+                </Tooltip>
+              </span>
+            </span>
+            {awayText && (
+              <Tooltip content={awayText}>
                 <span
-                  className={`room-item-remote ${showServer ? "named" : ""}`}
+                  className={`room-agents-away local-agent ${away.some((join) => join.status === "stopped") ? agentDotClass.stopped : agentDotClass.connecting}`}
                   role="img"
-                  aria-label={tag}
-                  {...(entry.stale ? { "data-stale": entry.stale } : {})}
+                  aria-label={awayText}
                 >
-                  <Icon name="external" size={12} />
-                  {showServer && (
-                    <span className="room-item-remote-name" aria-hidden="true">
-                      {shortServerName(entry)}
+                  <span className="room-agents-away-avatar" aria-hidden="true">
+                    <AgentGlyph join={away[0]!} />
+                    <span className="local-agent-dot" />
+                  </span>
+                  {away.length > 1 && (
+                    <span className="room-agents-away-count" aria-hidden="true">
+                      {away.length}
                     </span>
                   )}
-                  {showing && <span className="remote-server-open-dot" aria-hidden="true" />}
-                  {reason && <Icon name="clock" size={11} />}
                 </span>
               </Tooltip>
-            </span>
-          </span>
-          {awayText && (
-            <Tooltip content={awayText}>
-              <span
-                className={`room-agents-away local-agent ${away.some((join) => join.status === "stopped") ? agentDotClass.stopped : agentDotClass.connecting}`}
-                role="img"
-                aria-label={awayText}
-              >
-                <span className="room-agents-away-avatar" aria-hidden="true">
-                  <AgentGlyph join={away[0]!} />
-                  <span className="local-agent-dot" />
-                </span>
-                {away.length > 1 && (
-                  <span className="room-agents-away-count" aria-hidden="true">
-                    {away.length}
-                  </span>
-                )}
+            )}
+            {room.running > 0 && (
+              <span className="room-task running" aria-hidden="true">
+                <span className="room-task-spinner" />
+                {room.running > 1 && room.running}
               </span>
-            </Tooltip>
-          )}
-          {room.running > 0 && (
-            <span className="room-task running" aria-hidden="true">
-              <span className="room-task-spinner" />
-              {room.running > 1 && room.running}
-            </span>
-          )}
-          {room.attention > 0 && (
-            <span className="room-task attention" aria-hidden="true">
-              {room.attention > 99 ? "99+" : room.attention}
-            </span>
-          )}
-          {room.mention && <span className="room-task mention">@</span>}
-          {room.unread && <span className="room-unread" aria-hidden="true" />}
-        </Pressable>
-      </Tooltip>
-      {/* 触屏没有右键：和本机房间行一样给一个「⋯」打开同一份菜单 */}
-      {onMenu && (
-        <IconButton
-          className="room-item-more"
-          label={t("{0} 房间的更多操作", { 0: room.name })}
-          tooltip={false}
-          aria-haspopup="menu"
-          onClick={(event) => onMenu(event, entry, event.currentTarget)}
-        >
-          <Icon name="more" size={16} />
-        </IconButton>
+            )}
+            {room.attention > 0 && (
+              <span className="room-task attention" aria-hidden="true">
+                {room.attention > 99 ? "99+" : room.attention}
+              </span>
+            )}
+            {room.mention && <span className="room-task mention">@</span>}
+            {room.unread && <span className="room-unread" aria-hidden="true" />}
+          </Pressable>
+        </Tooltip>
+        {hasSessions && (
+          <div className="room-item-actions" data-no-long-press="">
+            <IconButton
+              size="sm"
+              className="session-add"
+              label={t("在 {0} 新建子会话", { 0: room.name })}
+              aria-haspopup="dialog"
+              onClick={() => onOpen(entry, { sessionAction: "create" })}
+            >
+              <Icon name="plus" size={14} />
+            </IconButton>
+          </div>
+        )}
+        {/* 触屏没有右键：和本机房间行一样给一个「⋯」打开同一份菜单 */}
+        {onMenu && (
+          <IconButton
+            className="room-item-more"
+            label={t("{0} 房间的更多操作", { 0: room.name })}
+            tooltip={false}
+            aria-haspopup="menu"
+            onClick={(event) => onMenu(event, entry, event.currentTarget)}
+          >
+            <Icon name="more" size={16} />
+          </IconButton>
+        )}
+      </div>
+      {expanded && directory && (
+        <SessionBranch directory={directory} open={() => onOpen(entry, { sessionAction: "all" })} />
       )}
     </div>
   );

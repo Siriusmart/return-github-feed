@@ -39,11 +39,13 @@ async function setup(change: Partial<NpmUpdateInfo> = {}) {
   };
   const app = await buildApp({ databasePath: ":memory:", token: "owner", npmUpdates: manager });
   apps.push(app);
+  const localSecret = (app as unknown as { localSecret: string }).localSecret;
   const session = await app.inject({
     url: "/api/local/update/session",
     remoteAddress: "127.0.0.1",
-    headers: { host: "localhost" },
+    headers: { host: "localhost", "x-hive-owner": localSecret },
   });
+  expect(session.headers["cache-control"]).toBe("no-store");
   const headers = { host: "localhost", "x-hive-owner": session.json().ownerToken as string };
   return { app, manager, headers };
 }

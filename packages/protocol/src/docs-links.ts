@@ -20,8 +20,8 @@ export const DOCS_LINKS = {
   agentSetup: {
     path: "guides/agents/",
     anchor: {
-      "zh-CN": "从网页手动完成三步接入",
-      en: "add-an-agent-from-the-web-app-in-three-steps",
+      "zh-CN": "从网页手动完成两步接入",
+      en: "add-an-agent-from-the-web-app-in-two-steps",
     },
   },
   permissions: {

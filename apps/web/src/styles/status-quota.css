@@ -105,6 +105,18 @@
   margin-inline: -6px;
   padding: 10px 6px;
 }
+.quota-fold-wrap {
+  position: relative;
+}
+.quota-group-refresh {
+  position: absolute;
+  top: -4px;
+  right: 18px;
+  z-index: 1;
+}
+.quota-fold-wrap:has(> .quota-group-refresh) .quota-members {
+  padding-right: 52px;
+}
 .quota-toggle {
   position: relative;
   padding: 7px 6px;

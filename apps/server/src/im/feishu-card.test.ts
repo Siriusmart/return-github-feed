@@ -144,16 +144,20 @@ describe("飞书卡片", () => {
     expect(empty.body.elements[0].content).toBe("x");
   });
 
-  it("只有一句话的卡片（群里说「从现在起会同步」「已解绑」）：不画标题栏，整句放进正文，没有「（无内容）」", () => {
+  it("只有一句话的卡片：不画标题栏，整句放进正文，没有「（无内容）」", () => {
+    const samples: Record<"zh-CN" | "en", string[]> = {
+      "zh-CN": [
+        imText(imLocaleOf("zh-CN"), "im.group.unbound", { room: "DDD" }),
+        "这是一句超过八十个字的单行提示卡片测试文案，用来确认只有标题没有正文时不会画标题栏也不会把整句话截断到八十个字，更不会在卡片正文里补出无内容占位。",
+      ],
+      en: [
+        imText(imLocaleOf("en"), "im.group.unbound", { room: "DDD" }),
+        "This is a single-line notice card longer than eighty characters to verify that it renders in the body without a header, without truncation, and without an empty placeholder.",
+      ],
+    };
     for (const locale of ["zh-CN", "en"] as const) {
-      for (const key of [
-        "im.group.syncStarted",
-        "im.group.syncStopped",
-        "im.group.unbound",
-        "im.group.roomDeleted",
-      ] as const) {
-        // 和中枢发的一样：标题、预览都是这句，别的什么都没有
-        const text = imText(imLocaleOf(locale), key, { room: "DDD" });
+      for (const text of samples[locale]) {
+        // 标题、预览都是这句，别的什么都没有
         const card = renderFeishuCard({
           title: text,
           tone: "digest",

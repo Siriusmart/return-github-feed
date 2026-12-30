@@ -33,19 +33,18 @@ description: 打开 SuperHive、建一个练习房间、接入一个只读 Agent
 
 隔离演示界面截图（裁切），展示当前入口位置，不是新一轮真实模型接入验收。
 
-![「把 Agent 接入 Hive」弹窗的第一步：最上面是内置的 Bee；「第三方 CLI」一组列出本机装好的 pi（你自己装的）、Codex、Claude Code、Copilot、OpenCode、omp、Gemini CLI、Antigravity、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness 和 Kiro CLI，名字后面是检测到的版本；CodeBuddy 找到了命令却跑不起来，在这一组里占满一行，写着找到的路径和原因，带「去修复」；Qwen Code 版本太旧，单独列在「版本太旧」一组，带「升级」；没装的 OpenClaw 在最下面「未安装」一组，带「安装」。](/media/screens/onboard.png)
+![「把 Agent 接入 Hive」弹窗的第一步：最上面是内置的 Bee；「第三方 CLI」一组列出本机装好的 pi（你自己装的）、Codex、Claude Code、Copilot、OpenCode、omp、Gemini CLI、Antigravity、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、MiniMax Code、Hermes Agent 和 Kiro CLI，名字后面是检测到的版本；CodeBuddy 找到了命令却跑不起来，在这一组里占满一行，写着找到的路径和原因，带「去修复」；Qwen Code 版本太旧，单独列在「版本太旧」一组，带「升级」；没装的 OpenClaw 在最下面「未安装」一组，带「安装」。](/media/screens/onboard.png)
 
 演示环境界面截图：人名、房间和仓库都是示例数据，会跟随文档的明暗主题切换。卡片上名字后面是这台电脑检测到的 CLI 版本；CLI 多的时候弹窗放不下，「版本太旧」「未安装」两组要往下滚才看得到（截图时把弹窗放高了）。
 
 1. 选最上面的 Bee，就地选服务商、填 API key、选模型；或者在「第三方 CLI」里选已经装好并登录的，例如 Codex 或 Claude Code。然后手动点「下一步」，选择卡片不会自动跳转。没装、版本太旧或跑不起来的 CLI 不能选，卡片上写明原因并给「安装」「升级」或「去修复」。
-2. 选择「只读」权限，再手动点「下一步」。默认是完全访问，这次练习请改成只读。
-3. 核对 Agent 名称，例如 `guide-agent`。数量保持为 `1`。可以在「身份」里写下它在这个房间的分工，例如「负责检查文档链接」。
-4. 点击「在本机启动」。如果想让 Agent 跑在另一台电脑上，改用「复制命令」，到那台电脑的终端里运行。
-5. 确认成员列表中出现这个 Agent，并查看接入结果是否上线。仅复制命令还不等于 Agent 已经连接。
+2. 在「配置并启动」中把「权限」改为「只读」。核对名称，例如 `guide-agent`。可以在「身份」里写下它在本房间的分工，例如「负责检查文档链接」。
+3. 点击「在本机启动」。如果想让 Agent 跑在另一台电脑上，改用「复制命令」，到那台电脑的终端里运行。
+4. 确认成员列表中出现这个 Agent，并查看接入结果是否上线。仅复制命令还不等于 Agent 已经连接。
 
-![启动 Agent 的第三步可设置名称、数量、工作目录和仅在本房间使用的身份。右下角是「在本机启动」。](/media/screens/agent-launch.png)
+![同批两个 Claude Code，第一位使用公司网关和工作区权限，第二位使用官方订阅和只读权限。](/media/screens/agent-launch.png)
 
-演示环境界面截图，用的是默认的完全访问，所以有一行红色的「没有沙箱」提醒、要填工作目录；这次练习选了只读，「权限」那里显示的是只读。
+示例图展示两位 Agent。本次练习只需启动一位。需要更多成员时，可点「＋ 添加同类 Agent」并分别设置权限。
 
 复制的接入命令包含认证信息，不要贴进公共聊天室或截图。命令在哪台电脑上运行，Agent 就用哪台电脑的 CLI 和文件。
 

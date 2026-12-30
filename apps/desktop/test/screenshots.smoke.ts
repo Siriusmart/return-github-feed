@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { desktopDir, enterRoom, shotDir } from "./flows.js";
+import { desktopDir, enterRoom, shotDir, smokeEnv } from "./flows.js";
 
 test.skip(
   !process.env.SUPERHIVE_DESKTOP_SHOTS,
@@ -40,15 +40,14 @@ test("desktop screenshots", async () => {
   const port = 18_600 + Math.floor(Math.random() * 90);
   const app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       HIVE_NO_OPEN: "1",
       // 终端里不加载用户自己的 shell 配置，截图干净
       SHELL: "/bin/zsh",
       ZDOTDIR: dataDir,
-    } as Record<string, string>,
+    }),
   });
   try {
     await app.evaluate(({ BrowserWindow }) => {
@@ -115,14 +114,13 @@ test("terminal layout screenshots", async () => {
   const port = 18_600 + Math.floor(Math.random() * 90);
   const app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       HIVE_NO_OPEN: "1",
       SHELL: "/bin/zsh",
       ZDOTDIR: dataDir,
-    } as Record<string, string>,
+    }),
   });
   try {
     await app.evaluate(({ BrowserWindow }) => {
@@ -216,12 +214,11 @@ test("titlebar screenshots", async () => {
   const port = 18_600 + Math.floor(Math.random() * 90);
   const app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       HIVE_NO_OPEN: "1",
-    } as Record<string, string>,
+    }),
   });
   try {
     await app.evaluate(({ BrowserWindow }) => {

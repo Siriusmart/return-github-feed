@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorktreeStatus } from "@superhive/protocol";
 import { WorktreePanel } from "./worktree-panel";
+import { RoomWorktreeCleanup } from "./worktree-auto-cleanup";
 
 afterEach(cleanup);
 const row = (id: string, removable: boolean): WorktreeStatus => ({
@@ -32,34 +33,118 @@ const row = (id: string, removable: boolean): WorktreeStatus => ({
   activeInvocationIds: [],
   headCommit: "b".repeat(40),
 });
-const api = (canManage = true) => ({
-  canManage,
-  worktrees: vi.fn(async () => ({
-    worktrees: [row("clean", true), row("dirty", false)],
-    autoCleanup: false,
-    cleanupBatch: null as { id: string; count: number } | null,
-  })),
-  cleanupWorktrees: vi.fn(async () => ({
-    results: [{ id: "clean", removed: true, branchDeleted: true }],
-  })),
-  configureWorktreeCleanup: vi.fn(async () => undefined),
-  cleanWorktreeBatch: vi.fn(async () => undefined),
-  repairWorktree: vi.fn(async () => undefined),
-  worktreeDiscardPreview: vi.fn(async () => ({
-    headCommit: "d".repeat(40),
-    total: 22,
-    commits: Array.from({ length: 20 }, (_, index) => ({
-      hash: `${index}`.padStart(2, "0") + "e".repeat(38),
-      subject: `commit ${index}`,
+const api = (canManage = true) => {
+  const preferences = new Map<string, boolean>();
+  return {
+    canManage,
+    worktrees: vi.fn<
+      (
+        roomId: string,
+        options?: { fresh?: boolean; notice?: boolean },
+      ) => Promise<{
+        worktrees: WorktreeStatus[];
+        roomCreatedAt?: string;
+        autoCleanup: boolean;
+        cleanupBatch: { id: string; count: number } | null;
+      }>
+    >(async (roomId) => ({
+      worktrees: [row("clean", true), row("dirty", false)],
+      autoCleanup: preferences.get(roomId) ?? false,
+      cleanupBatch: null as { id: string; count: number } | null,
     })),
-  })),
-  discardWorktree: vi.fn(async () => ({
-    branchDeleted: true,
-    discarded: Array.from({ length: 22 }, () => "e".repeat(40)),
-  })),
-});
+    cleanupWorktrees: vi.fn(async () => ({
+      results: [{ id: "clean", removed: true, branchDeleted: true }],
+    })),
+    configureWorktreeCleanup: vi.fn(async (roomId: string, enabled: boolean) => {
+      preferences.set(roomId, enabled);
+      return undefined;
+    }),
+    cleanWorktreeBatch: vi.fn(async () => undefined),
+    repairWorktree: vi.fn(async () => undefined),
+    worktreeDiscardPreview: vi.fn(async () => ({
+      headCommit: "d".repeat(40),
+      total: 22,
+      commits: Array.from({ length: 20 }, (_, index) => ({
+        hash: `${index}`.padStart(2, "0") + "e".repeat(38),
+        subject: `commit ${index}`,
+      })),
+      confirmation: "c".repeat(64),
+    })),
+    discardWorktree: vi.fn(async () => ({
+      branchDeleted: true,
+      discarded: Array.from({ length: 22 }, () => "e".repeat(40)),
+    })),
+  };
+};
 
 describe("WorktreePanel", () => {
+  it("synchronizes both entry points and ignores a stale list in the other panel", async () => {
+    const client = api();
+    const screenView = (editing: string) => (
+      <>
+        <WorktreePanel roomId="project" api={client} onClose={() => undefined} />
+        <RoomWorktreeCleanup key={editing} roomId={editing} api={client} busy={false} />
+      </>
+    );
+    const { rerender } = render(screenView("project"));
+    const switches = () =>
+      screen.getAllByRole("checkbox", { name: /自动清理已合入的任务目录/ }) as HTMLInputElement[];
+    await waitFor(() => expect(switches().every((item) => !item.disabled)).toBe(true));
+    let finish!: () => void;
+    client.worktrees.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { worktrees: [], autoCleanup: false, cleanupBatch: null };
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    fireEvent.click(switches()[1]!);
+    fireEvent.click(screen.getByRole("button", { name: "开启" }));
+    await waitFor(() => expect(switches().map((item) => item.checked)).toEqual([true, true]));
+    await act(async () => finish());
+    expect(switches().map((item) => item.checked)).toEqual([true, true]);
+    fireEvent.click(switches()[0]!);
+    await waitFor(() => expect(switches().map((item) => item.checked)).toEqual([false, false]));
+    rerender(screenView("other"));
+    await waitFor(() => expect(switches()[1]!.disabled).toBe(false));
+    fireEvent.click(switches()[1]!);
+    fireEvent.click(screen.getByRole("button", { name: "开启" }));
+    await waitFor(() => expect(switches().map((item) => item.checked)).toEqual([false, true]));
+    expect(client.configureWorktreeCleanup.mock.calls).toEqual([
+      ["project", true],
+      ["project", false],
+      ["other", true],
+    ]);
+  });
+
+  it("loads the directory list when opening the panel during a pending room save", async () => {
+    const client = api();
+    let finish!: () => void;
+    client.configureWorktreeCleanup.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          finish = () => resolve(undefined);
+        }),
+    );
+    const { unmount } = render(<RoomWorktreeCleanup roomId="room" api={client} busy={false} />);
+    const checkbox = () => screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    fireEvent.click(checkbox());
+    fireEvent.click(screen.getByRole("button", { name: "开启" }));
+    unmount();
+    render(<WorktreePanel roomId="room" api={client} onClose={() => undefined} />);
+    expect(checkbox()).toHaveProperty("disabled", true);
+    expect(client.worktrees).toHaveBeenCalledTimes(1);
+    client.worktrees.mockResolvedValue({
+      autoCleanup: true,
+      worktrees: [row("clean", true)],
+      cleanupBatch: null,
+    });
+    await act(async () => finish());
+    await screen.findByText("feat/clean");
+    expect(checkbox()).toHaveProperty("checked", true);
+    expect(client.configureWorktreeCleanup).toHaveBeenCalledTimes(1);
+  });
   it("opens as the 任务目录 sheet with the room name, and closes on Escape unless a confirmation is open", async () => {
     const client = api();
     const onClose = vi.fn();
@@ -230,6 +315,223 @@ describe("WorktreePanel", () => {
     await screen.findByText("分支 feat/x 已被另一条任务线登记或占用");
   });
 
+  it("refreshes the list after a cleanup finishes during a save in room settings", async () => {
+    const client = api();
+    let cleaned!: () => void;
+    let saved!: () => void;
+    client.cleanupWorktrees.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        cleaned = resolve;
+      });
+      return { results: [{ id: "clean", removed: true, branchDeleted: true }] };
+    });
+    client.configureWorktreeCleanup.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        saved = resolve;
+      });
+      return undefined;
+    });
+    render(
+      <>
+        <WorktreePanel roomId="general" api={client} onClose={() => undefined} />
+        <RoomWorktreeCleanup roomId="general" api={client} busy={false} />
+      </>,
+    );
+    await screen.findByText("feat/clean");
+    fireEvent.click(screen.getByText("选择可清理项（1）"));
+    fireEvent.click(screen.getByText("清理选中（1）"));
+    fireEvent.click(screen.getByText("确认清理"));
+    fireEvent.click(screen.getAllByRole("checkbox", { name: /自动清理已合入的任务目录/ })[1]!);
+    fireEvent.click(screen.getByRole("button", { name: "开启" }));
+    await act(async () => cleaned());
+    expect(client.worktrees).toHaveBeenCalledTimes(2);
+    client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });
+    await act(async () => saved());
+    await waitFor(() => expect(screen.queryByText("feat/clean")).toBeNull());
+    expect(client.worktrees).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([false, true])(
+    "refreshes again if the cleanup list is in flight when settings change from %s",
+    async (initial) => {
+      const client = api();
+      const original = {
+        worktrees: [row("clean", true)],
+        autoCleanup: initial,
+        cleanupBatch: null,
+      };
+      client.worktrees.mockResolvedValueOnce(original).mockResolvedValueOnce(original);
+      render(
+        <>
+          <WorktreePanel roomId="general" api={client} onClose={() => undefined} />
+          <RoomWorktreeCleanup roomId="general" api={client} busy={false} />
+        </>,
+      );
+      await screen.findByText("feat/clean");
+      let release!: () => void;
+      client.worktrees.mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return { ...original, worktrees: [] };
+      });
+      fireEvent.click(screen.getByText("选择可清理项（1）"));
+      fireEvent.click(screen.getByText("清理选中（1）"));
+      fireEvent.click(screen.getByText("确认清理"));
+      await screen.findByText("已清理 1 个目录，保留 0 个。");
+      expect(client.worktrees).toHaveBeenCalledTimes(3);
+      client.worktrees.mockResolvedValue({
+        worktrees: [],
+        autoCleanup: !initial,
+        cleanupBatch: null,
+      });
+      const switches = screen.getAllByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      fireEvent.click(switches[1]!);
+      if (!initial) fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      await waitFor(() => expect(screen.queryByText("feat/clean")).toBeNull());
+      await act(async () => release());
+      for (const item of switches) expect(item).toHaveProperty("checked", !initial);
+      expect(screen.queryByText("feat/clean")).toBeNull();
+    },
+  );
+
+  it.each([true, false])(
+    "reconciles both controls if a second window reverts %s between reads",
+    async (enabled) => {
+      const client = api();
+      let current = !enabled;
+      let race = false;
+      let release!: () => void;
+      client.configureWorktreeCleanup.mockImplementation(async (_, value) => {
+        current = value;
+        race = true;
+        return undefined;
+      });
+      client.worktrees.mockImplementation(async (_, options) => {
+        const autoCleanup = current;
+        if (race && options?.notice) {
+          race = false;
+          current = !enabled;
+        } else if (options?.notice && client.configureWorktreeCleanup.mock.calls.length) {
+          await new Promise<void>((finish) => {
+            release = finish;
+          });
+        }
+        return { worktrees: [], autoCleanup, cleanupBatch: null };
+      });
+      render(
+        <>
+          <RoomWorktreeCleanup roomId="general" api={client} busy={false} />
+          <WorktreePanel roomId="general" api={client} onClose={() => undefined} />
+        </>,
+      );
+      const controls = screen.getAllByRole("checkbox", { name: /自动清理已合入/ });
+      for (const input of controls)
+        await waitFor(() => expect(input).toHaveProperty("disabled", false));
+      await act(async () => {
+        fireEvent.click(controls[0]!);
+        if (enabled) fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      });
+      expect(client.configureWorktreeCleanup).toHaveBeenCalledTimes(1);
+      expect(current).toBe(!enabled);
+      for (const input of controls) expect(input).toHaveProperty("disabled", true);
+      await act(async () => release());
+      for (const input of controls) {
+        expect(input).toHaveProperty("checked", current);
+        expect(input).toHaveProperty("disabled", false);
+      }
+    },
+  );
+
+  it("reads the current preference in both panels after another window overtakes a successful save", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });
+    let release!: () => void;
+    client.configureWorktreeCleanup.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          release = () => resolve(undefined);
+        }),
+    );
+    render(
+      <>
+        <WorktreePanel roomId="general" api={client} onClose={() => undefined} />
+        <RoomWorktreeCleanup roomId="general" api={client} busy={false} />
+      </>,
+    );
+    const switches = screen.getAllByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    await waitFor(() => expect(switches[1]).toHaveProperty("checked", true));
+    fireEvent.click(switches[1]!);
+    expect(client.configureWorktreeCleanup).toHaveBeenCalledWith("general", false);
+    // 另一窗口已重新开启，再放行本窗口关闭成功的回执。
+    await act(async () => release());
+    expect(client.worktrees).toHaveBeenCalledTimes(4);
+    for (const item of switches) {
+      expect(item).toHaveProperty("checked", true);
+      expect(item).toHaveProperty("disabled", false);
+    }
+  });
+
+  it("isolates pending saves and late replies when a room id is reused", async () => {
+    const client = api();
+    const old = "2026-02-01T00:00:00.000Z";
+    const current = "2026-02-02T00:00:00.000Z";
+    const snapshot = { worktrees: [], autoCleanup: true, cleanupBatch: null };
+    client.worktrees
+      .mockResolvedValueOnce({ ...snapshot, roomCreatedAt: old })
+      .mockResolvedValue({ ...snapshot, roomCreatedAt: current });
+    let release!: () => void;
+    client.configureWorktreeCleanup.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          release = () => resolve(undefined);
+        }),
+    );
+    const settings = (createdAt: string) => (
+      <RoomWorktreeCleanup
+        key={createdAt}
+        roomId="project"
+        roomCreatedAt={createdAt}
+        api={client}
+        busy={false}
+      />
+    );
+    const { rerender } = render(settings(old));
+    const checkbox = () => screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    await waitFor(() => expect(checkbox()).toHaveProperty("checked", true));
+    fireEvent.click(checkbox());
+    expect(client.configureWorktreeCleanup).toHaveBeenCalledWith("project", false, old);
+    rerender(settings(current));
+    await waitFor(() => expect(checkbox()).toHaveProperty("disabled", false));
+    await act(async () => release());
+    expect(checkbox()).toHaveProperty("checked", true);
+    expect(client.worktrees).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks a stale room dialog when the inventory belongs to another room with the same id", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValue({
+      worktrees: [],
+      autoCleanup: false,
+      cleanupBatch: null,
+      roomCreatedAt: "2026-02-02T00:00:00.000Z",
+    });
+    render(
+      <RoomWorktreeCleanup
+        roomId="project"
+        roomCreatedAt="2026-02-01T00:00:00.000Z"
+        api={client}
+        busy={false}
+      />,
+    );
+    expect((await screen.findByRole("alert")).textContent).toContain("原房间已删除或重建");
+    expect(screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(client.configureWorktreeCleanup).not.toHaveBeenCalled();
+  });
+
   it("only selects eligible checkouts and requires confirmation with an exact commit snapshot", async () => {
     const client = api();
     render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
@@ -246,6 +548,63 @@ describe("WorktreePanel", () => {
       }),
     );
     await screen.findByText("已清理 1 个目录，保留 0 个。");
+  });
+
+  it("requires a new selection after a legacy checkout is rebuilt at the same commit", async () => {
+    const client = api();
+    const legacy = { ...row("legacy", true), legacyCheckout: "1".repeat(64) };
+    const current = row("new", true);
+    const inventory = { worktrees: [legacy, current], autoCleanup: true, cleanupBatch: null };
+    client.worktrees.mockResolvedValue(inventory);
+    client.cleanupWorktrees.mockResolvedValue({
+      results: [legacy, current].map(({ worktree }) => ({
+        id: worktree.id,
+        removed: true,
+        branchDeleted: true,
+      })),
+    });
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    await screen.findByText(/旧版登记的目录不会自动清理/);
+    const checkbox = screen.getByLabelText("选择目录 feat/legacy");
+    fireEvent.click(screen.getByText("选择可清理项（2）"));
+    fireEvent.click(screen.getByText("清理选中（2）"));
+    client.worktrees.mockResolvedValue({
+      ...inventory,
+      worktrees: [{ ...legacy, legacyCheckout: "2".repeat(64) }, current],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", false));
+    expect(screen.getByLabelText("选择目录 feat/new")).toHaveProperty("checked", true);
+    expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByText("确认清理"));
+    expect(client.cleanupWorktrees).toHaveBeenCalledWith("general", {
+      items: [
+        { id: "legacy", headCommit: legacy.headCommit, legacyCheckout: "2".repeat(64) },
+        { id: "new", headCommit: current.headCommit },
+      ],
+      deleteBranch: true,
+    });
+    await screen.findByText("已清理 2 个目录，保留 0 个。");
+  });
+
+  it("shows the room's enabled setting and lets the owner turn it off without confirmation", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValueOnce({
+      worktrees: [],
+      autoCleanup: true,
+      cleanupBatch: null,
+    });
+    render(<WorktreePanel roomId="project" api={client} onClose={() => undefined} />);
+    const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    expect(checkbox).toHaveProperty("disabled", true);
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+    expect(screen.getByText(/新房间默认开启，已有房间保留原设置/)).toBeTruthy();
+    expect(client.configureWorktreeCleanup).not.toHaveBeenCalled();
+    fireEvent.click(checkbox);
+    expect(client.configureWorktreeCleanup).toHaveBeenCalledWith("project", false);
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", false));
+    expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
   });
 
   it("keeps automatic cleanup off until explicitly confirmed", async () => {
@@ -271,6 +630,76 @@ describe("WorktreePanel", () => {
     );
     await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
     expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+  });
+
+  it.each([false, true])(
+    "ignores a late refresh after switching cleanup from %s",
+    async (initial) => {
+      const client = api();
+      const snapshot = {
+        worktrees: [row("clean", true)],
+        autoCleanup: initial,
+        cleanupBatch: null,
+      };
+      client.worktrees.mockResolvedValueOnce(snapshot);
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      await screen.findByText("feat/clean");
+      let release!: () => void;
+      const delayed = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      client.worktrees.mockImplementationOnce(async () => {
+        await delayed;
+        return snapshot;
+      });
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      fireEvent.click(checkbox);
+      if (!initial) fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      await waitFor(() => expect(checkbox).toHaveProperty("checked", !initial));
+      await act(async () => {
+        release();
+        await delayed;
+      });
+      expect(checkbox).toHaveProperty("checked", !initial);
+      // 之后主动刷新的结果仍生效，例如另一台设备刚改过。
+      client.worktrees.mockResolvedValueOnce(snapshot);
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await waitFor(() => expect(checkbox).toHaveProperty("checked", initial));
+    },
+  );
+
+  it("pauses polling during a save and re-reads the setting after a lost reply", async () => {
+    const client = api();
+    let fail!: (reason: Error) => void;
+    client.configureWorktreeCleanup.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await act(async () => {
+        render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      });
+      const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+      fireEvent.click(checkbox);
+      fireEvent.click(screen.getByRole("button", { name: "开启" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(client.worktrees).toHaveBeenCalledTimes(1);
+      client.worktrees.mockResolvedValue({ worktrees: [], autoCleanup: true, cleanupBatch: null });
+      await act(async () => fail(new Error("lost reply")));
+      expect(client.worktrees).toHaveBeenCalledTimes(2);
+      expect(checkbox).toHaveProperty("checked", true);
+      expect(screen.queryByRole("dialog", { name: "确认开启自动清理" })).toBeNull();
+      expect(screen.getByText("lost reply")).toBeTruthy();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("invalidates a selection when a branch tip changes during review", async () => {
@@ -302,6 +731,41 @@ describe("WorktreePanel", () => {
       (screen.getByRole("button", { name: "选择可清理项（1）" }) as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+  });
+
+  it("keeps stale batch and directory actions disabled until a failed settings read is retried", async () => {
+    const client = api();
+    client.worktrees.mockResolvedValueOnce({
+      worktrees: [row("clean", true)],
+      autoCleanup: false,
+      cleanupBatch: { id: "batch", count: 1 },
+    });
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    const batch = await screen.findByRole("button", { name: "清理这批目录" });
+    fireEvent.click(screen.getByText("选择可清理项（1）"));
+    fireEvent.click(screen.getByText("清理选中（1）"));
+    const confirm = screen.getByRole("button", { name: "确认清理" });
+    let fail!: () => void;
+    client.worktrees.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = () => reject(new Error("read failed"));
+        }),
+    );
+    const checkbox = screen.getByRole("checkbox", { name: /自动清理已合入的任务目录/ });
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole("button", { name: "开启" }));
+    await waitFor(() => expect(client.worktrees).toHaveBeenCalledTimes(2));
+    for (const item of [checkbox, batch, confirm]) expect(item).toHaveProperty("disabled", true);
+    await act(async () => fail());
+    await screen.findByText("read failed");
+    for (const item of [checkbox, batch, confirm]) expect(item).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(checkbox).toHaveProperty("checked", true));
+    expect(screen.queryByText("清理这批目录")).toBeNull();
+    expect(confirm).toHaveProperty("disabled", false);
+    expect(client.cleanupWorktrees).not.toHaveBeenCalled();
+    expect(client.cleanWorktreeBatch).not.toHaveBeenCalled();
   });
 
   it("removes a stale batch action after the last eligible checkout is cleaned", async () => {
@@ -391,7 +855,11 @@ describe("WorktreePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "丢弃并删除" }));
     fireEvent.click(await screen.findByRole("button", { name: "确认丢弃并删除" }));
     await waitFor(() =>
-      expect(client.discardWorktree).toHaveBeenCalledWith("general", "rebased", "d".repeat(40)),
+      expect(client.discardWorktree).toHaveBeenCalledWith(
+        "general",
+        "rebased",
+        expect.objectContaining({ headCommit: "d".repeat(40), confirmation: "c".repeat(64) }),
+      ),
     );
     await screen.findByText("已丢弃并删除 feat/rebased，丢掉 22 个提交。");
     await waitFor(() => expect(screen.queryByText("feat/rebased")).toBeNull());
@@ -411,5 +879,98 @@ describe("WorktreePanel", () => {
     await screen.findByText("分支在你确认后又有了新提交");
     expect(screen.queryByText("确认丢弃 feat/rebased？")).toBeNull();
     expect(screen.getByText("feat/rebased")).toBeTruthy();
+  });
+
+  it.each(["before", "after"])(
+    "invalidates discard if a legacy checkout changes %s the preview arrives",
+    async (when) => {
+      const client = api();
+      const unmerged = {
+        ...row("legacy", false),
+        dirty: false,
+        merged: false,
+        discardable: true,
+        legacyCheckout: "1".repeat(64),
+      };
+      const inventory = { worktrees: [unmerged], autoCleanup: true, cleanupBatch: null };
+      client.worktrees.mockResolvedValue(inventory);
+      let release!: () => void;
+      if (when === "before") {
+        client.worktreeDiscardPreview.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return {
+            headCommit: "d".repeat(40),
+            total: 0,
+            commits: [],
+            confirmation: "c".repeat(64),
+          };
+        });
+      }
+      render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+      fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
+      if (when === "after") await screen.findByText("确认丢弃 feat/legacy？");
+      client.worktrees.mockResolvedValue({
+        ...inventory,
+        worktrees: [{ ...unmerged, legacyCheckout: "2".repeat(64) }],
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      if (when === "before") await act(async () => release());
+      expect(screen.queryByText("确认丢弃 feat/legacy？")).toBeNull();
+      expect(client.discardWorktree).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "丢弃并删除" }));
+      fireEvent.click(await screen.findByRole("button", { name: "确认丢弃并删除" }));
+      expect(client.discardWorktree).toHaveBeenCalledWith(
+        "general",
+        "legacy",
+        expect.objectContaining({ headCommit: "d".repeat(40), confirmation: "c".repeat(64) }),
+        "2".repeat(64),
+      );
+      await screen.findByText("已丢弃并删除 feat/legacy，丢掉 22 个提交。");
+    },
+  );
+
+  it("closes an open discard confirmation once another window's discard failed", async () => {
+    const client = api();
+    const unmerged = { ...row("rebased", false), dirty: false, merged: false, discardable: true };
+    const inventory = { worktrees: [unmerged], autoCleanup: false, cleanupBatch: null };
+    client.worktrees.mockResolvedValue(inventory);
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    fireEvent.click(await screen.findByRole("button", { name: "丢弃并删除" }));
+    await screen.findByText("确认丢弃 feat/rebased？");
+    // 普通刷新、内容没变：确认框留着
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(client.worktrees).toHaveBeenCalledTimes(2));
+    await screen.findByText("确认丢弃 feat/rebased？");
+    client.worktrees.mockResolvedValue({
+      ...inventory,
+      worktrees: [
+        {
+          ...unmerged,
+          worktree: {
+            ...unmerged.worktree,
+            phase: "error" as const,
+            discardFailed: true as const,
+            discardRevision: "7c1c1d5e-3f0b-4a53-9f0e-0d6f3c1b2a11",
+          },
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(screen.queryByText("确认丢弃 feat/rebased？")).toBeNull());
+    expect(client.discardWorktree).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "丢弃并删除" })).toBeTruthy();
+  });
+
+  it("requests a fresh worktree scan only when clicking manual refresh", async () => {
+    const client = api();
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    await screen.findByText("feat/clean");
+    expect(client.worktrees).toHaveBeenCalledWith("general");
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(client.worktrees).toHaveBeenCalledWith("general", { fresh: true }));
   });
 });

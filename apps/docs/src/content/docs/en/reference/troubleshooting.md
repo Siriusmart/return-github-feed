@@ -99,7 +99,7 @@ For identity and security boundaries, see the [Security reference](/en/reference
 
 **Check**:
 
-- **Ordinary questions**: `hive_ask_human` moves into Waiting for your answer. You can still answer after the asking turn ends normally, and the stuck-while-running timeout doesn't apply.
+- **Ordinary questions** sent with `hive_ask_human` show "Waiting for your answer" once the card appears. For a decision about next steps, the card appears after the analysis. You can still answer after the turn ends normally, and the stuck-while-running timeout doesn't apply.
 - **Tool approvals**: The permission goes back to the turn that is still running. If it isn't handled within 10 minutes, or the task ends or is stopped, or the server restarts, it's treated as denied.
 - Whether you replied to the original request and have the right to approve it; a valid guest can only approve agents they brought in.
 - "Yes, but don't delete anything yet" isn't a clear approval; a conditional reply can't be turned into a safe, executable tool scope.

@@ -70,7 +70,7 @@
 
 /* ---------- Agent 接入弹窗 ---------- */
 /*
- * 宽屏下第 1 步的 Agent 排 3 列、少滚动；第 2、3 步也用这个宽度。
+ * 宽屏下第 1 步的 Agent 排 3 列、少滚动；本机配置页按表单收窄。
  * 上下三段：标题和步骤条、可以滚的正文、底栏；正文上下各一条细线，滚动时分得清
  */
 .agent-dialog {
@@ -725,7 +725,18 @@
   background: var(--text);
 }
 
-/* 接入向导第 2 步：三档和第 1 步的卡片同一套外框、选中描边、实心的勾；宽了并排，窄了竖排 */
+/* 只能复制命令时，权限和命令在同一页。 */
+.command-access-title {
+  margin: 0 0 8px;
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+}
+.agent-dialog-body > .agent-access-choices {
+  margin-bottom: 14px;
+}
+.agent-dialog-body > .command {
+  margin-top: 14px;
+}
 .agent-access-choices {
   gap: 10px;
 }
@@ -772,25 +783,109 @@
   }
 }
 
-/* 接入向导第 3 步：宽了「名称、数量」和「工作目录」并排，其余（提醒、MCP、出错）各占一整行 */
-@container agent-step (min-width: 900px) {
-  .agent-dialog .local-launch-form {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px 20px;
+/* 本机接入：运行时、步骤与关闭按钮同一行，只有中间的成员和表单滚动。 */
+.agent-dialog.agent-launch-dialog {
+  width: min(864px, 100%);
+}
+.agent-launch-dialog:has(.launch-complete, .launch-rejoin, .launch-single) {
+  width: min(640px, 100%);
+}
+.agent-launch-dialog .agent-dialog-header {
+  align-items: center;
+  padding: 17px 22px;
+}
+.launch-title {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+}
+.launch-title .provider-logo {
+  grid-row: 1 / 3;
+  width: 32px;
+  height: 32px;
+  margin-inline-end: 12px;
+}
+.launch-title :is(h2, h3) {
+  grid-column: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.launch-title h3 {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: normal;
+  outline: none;
+}
+.agent-launch-dialog .dialog-close {
+  margin-block-start: 0;
+}
+.agent-launch-dialog .agent-steps {
+  margin: 0 10px 0 0;
+}
+.agent-launch-dialog .agent-steps li:not(:last-child) {
+  flex: 0 1 auto;
+}
+.agent-launch-dialog .agent-steps li.done::after {
+  width: 26px;
+  background: var(--border-heavy);
+}
+.agent-dialog-body.launch-step {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.launch-step .local-launch {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}
+@media (max-width: 720px) {
+  .agent-launch-dialog .agent-dialog-header {
+    padding: 12px 16px;
+    gap: 8px;
   }
-
-  .agent-dialog .local-launch-form > * {
-    grid-column: 1 / -1;
+  .agent-launch-dialog .agent-steps {
+    margin: 0;
+    gap: 4px;
   }
-
-  .agent-dialog .local-launch-form:has(> .local-launch-cwd) > .local-launch-name-row {
-    grid-row: 1;
-    grid-column: 1;
+  .agent-launch-dialog .agent-steps li > * {
+    padding: 0 3px;
   }
-
-  .agent-dialog .local-launch-form > .local-launch-cwd {
-    grid-row: 1;
-    grid-column: 2;
+  .agent-launch-dialog .agent-steps li {
+    gap: 4px;
+  }
+  .agent-launch-dialog .agent-steps li.done::after {
+    width: 16px;
+  }
+  .agent-launch-dialog .agent-steps li > * > span:last-child {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+@media (max-width: 365px) {
+  .agent-launch-dialog .agent-dialog-header {
+    gap: 4px;
+    padding-inline: 12px;
+  }
+  .launch-title .provider-logo {
+    width: 24px;
+    height: 24px;
+    margin-inline-end: 7px;
+  }
+  .agent-launch-dialog .agent-steps li.done::after {
+    display: none;
+  }
+}
+@media (max-height: 440px) {
+  .agent-launch-dialog .agent-dialog-header,
+  .agent-launch-dialog .agent-dialog-footer {
+    padding-block: 7px;
   }
 }
 
@@ -929,7 +1024,7 @@
   padding: 12px 24px;
 }
 
-/* 底栏左边的链接（第 1 步「升级 Agent 或调整配置」，第 3 步「查看连接信息」等）：往左收，文字和正文对齐 */
+/* 底栏左边的链接（第 1 步「升级 Agent 或调整配置」，第 2 步「查看连接信息」等）：往左收，文字和正文对齐 */
 .agent-dialog-links {
   min-width: 0;
   display: flex;
@@ -944,53 +1039,59 @@
   margin-left: auto;
 }
 
-/* 第 3 步的「在本机启动」从表单里放进来：按钮直接排在「上一步」后面 */
+/* 第 2 步的「在本机启动」从表单里放进来：按钮直接排在「上一步」后面 */
 .agent-launch-slot {
   display: contents;
 }
 
-.connection-details {
-  position: relative;
-  flex: 0 0 auto;
+/* 设备名不定长，给返回、启动动作和人数留出固定空间。 */
+.agent-dialog-footer:has(.launch-device-label) .agent-dialog-links {
+  flex-shrink: 0;
+}
+.agent-launch-dialog .agent-dialog-nav:has(.launch-device-label) {
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.agent-launch-dialog .agent-dialog-nav:has(.launch-device-label) > .btn {
+  flex-shrink: 0;
+}
+.agent-launch-dialog .agent-launch-slot > .btn:has(.launch-device-label) {
+  flex-shrink: 1;
+}
+.launch-device-label {
+  display: inline-flex;
+  min-width: 0;
+  white-space: pre;
+}
+.launch-device-label bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.connection-details summary {
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  border-radius: var(--radius-pill);
-  padding: 0 12px;
-  color: var(--text-secondary);
-  font-size: var(--text-sm);
-  cursor: pointer;
-  list-style: none;
-  transition:
-    background var(--duration-fast),
-    color var(--duration-fast);
-}
-
-.connection-details summary::-webkit-details-marker {
+.launch-back-icon {
   display: none;
 }
-
-.connection-details summary:hover,
-.connection-details[open] summary {
-  background: var(--bg-hover);
-  color: var(--text);
+@media (max-width: 365px) {
+  .agent-launch-dialog .launch-back-label {
+    display: none;
+  }
+  .agent-launch-dialog .launch-back-icon {
+    display: grid;
+  }
+  .agent-launch-dialog .agent-dialog-nav .btn {
+    --btn-pad: 9px;
+  }
+}
+.connection-details h3 {
+  margin: 0 0 10px;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
 }
 
-.connection-details[open] dl {
-  position: absolute;
-  z-index: 2;
-  bottom: calc(100% + 8px);
-  left: 0;
-  width: 320px;
+.connection-details dl {
+  min-width: 0;
   margin: 0;
-  border-radius: var(--radius-xl);
-  padding: 12px 14px;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-popover);
-  animation: pop-in var(--duration-fast) var(--ease-out);
 }
 
 .connection-details dl > div + div {
@@ -1194,6 +1295,88 @@
 
 .room-storage-controls .room-storage-prune-trigger {
   margin-left: auto;
+}
+
+.room-storage-attachments,
+.attachment-storage-usage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.attachment-storage-usage {
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 从房间设置打开时，管理窗口要盖在设置之上。 */
+.app-dialog-layer:has(> .attachment-storage-dialog) {
+  z-index: 85;
+}
+
+@media (max-width: 720px) {
+  .app-dialog.attachment-storage-dialog {
+    align-self: end;
+    height: auto;
+    padding-bottom: env(safe-area-inset-bottom);
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+  }
+}
+
+.attachment-storage-dialog .app-dialog-header h2 {
+  overflow-wrap: anywhere;
+}
+
+.attachment-storage,
+.attachment-storage section {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.attachment-storage section {
+  margin-top: 8px;
+}
+
+.attachment-storage section + section {
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.attachment-storage section > .btn {
+  justify-self: start;
+}
+
+.attachment-rolling {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.attachment-storage small,
+.attachment-storage-usage span {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.attachment-storage [role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.attachment-storage-meter {
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--bg-muted);
+}
+
+.attachment-storage-meter > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
 }
 
 .room-field small.room-storage-done {
@@ -1452,6 +1635,34 @@
     margin-left: 0;
   }
 
+  .agent-launch-dialog .agent-dialog-footer {
+    padding-inline: 12px;
+    gap: 4px;
+  }
+  .agent-launch-dialog .agent-dialog-links {
+    flex: 0 0 auto;
+    gap: 0;
+    margin-inline: -6px 0;
+  }
+  .agent-dialog-links:has(.connection-label) .btn {
+    --btn-pad: 8px;
+  }
+  .agent-dialog-links .connection-label,
+  .agent-dialog-links .agent-doc span {
+    display: none;
+  }
+  .agent-launch-dialog .agent-dialog-nav {
+    flex-direction: row;
+    flex: 1;
+    gap: 6px;
+    width: auto;
+    margin-left: auto;
+  }
+  .agent-launch-dialog .agent-dialog-nav .btn {
+    width: auto;
+    flex: 0 1 auto;
+  }
+
   .agent-dialog-nav > .btn,
   .agent-dialog-nav > .agent-launch-slot > .btn {
     /* 520px 以下操作区改为竖排，保留按钮自己的高度。 */
@@ -1470,17 +1681,15 @@
   }
 }
 
-@media (max-width: 430px) {
-  .agent-dialog-header h2 {
-    font-size: var(--text-lg);
-  }
-
+@media (max-width: 365px) {
   .agent-steps li:not(.current) > * > span:last-child {
     display: none;
   }
+}
 
-  .connection-details[open] dl {
-    width: min(320px, calc(100vw - 32px));
+@media (max-width: 430px) {
+  .agent-dialog-header h2 {
+    font-size: var(--text-lg);
   }
 }
 

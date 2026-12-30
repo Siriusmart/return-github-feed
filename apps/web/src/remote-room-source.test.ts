@@ -8,7 +8,8 @@ import {
   remoteEnded,
   RemoteSourceError,
 } from "./remote-room-source";
-import { remoteRouteFromHash, remoteRouteHash, roomIdFromHash } from "./rooms";
+import { remoteRouteFromHash, remoteRouteHash, roomIdFromHash, roomRouteFromHash } from "./rooms";
+import { parseDesktopSession } from "./desktop-jump";
 import { buildRemoteGroups, canOpenNatively, remoteGuestRooms } from "./remote-servers-model";
 
 const LOCAL = "http://hive.test";
@@ -125,7 +126,39 @@ describe("#@编号/房间", () => {
     expect(remoteRouteHash({ key: KEY, roomId: "design", messageId: id })).toBe(`#@${KEY}/design`);
     window.location.hash = `#@${KEY}/design`;
     expect(roomIdFromHash()).toBeUndefined();
+    expect(roomRouteFromHash()).toBeUndefined();
     window.location.hash = "";
+  });
+
+  it("房间 hash 支持 session 和 sessions=all|new，兼容旧 #roomId 写法", () => {
+    const subId = "11111111-2222-4333-8444-55555555555A";
+    expect(roomRouteFromHash("#design")).toEqual({ roomId: "design" });
+    expect(roomRouteFromHash(`#design?session=${subId}`)).toEqual({
+      roomId: "design",
+      sessionId: subId.toLowerCase(),
+    });
+    expect(roomRouteFromHash("#design?session=main")).toEqual({
+      roomId: "design",
+      sessionId: "main",
+    });
+    expect(roomRouteFromHash("#design?sessions=all")).toEqual({
+      roomId: "design",
+      sessionAction: "all",
+    });
+    expect(roomRouteFromHash("#design?sessions=new")).toEqual({
+      roomId: "design",
+      sessionAction: "create",
+    });
+    expect(roomRouteFromHash("#design?session=bad&sessions=drop")).toEqual({ roomId: "design" });
+    expect(parseDesktopSession({ roomId: "design", sessionId: subId })).toEqual({
+      roomId: "design",
+      sessionId: subId.toLowerCase(),
+    });
+    expect(parseDesktopSession({ roomId: "design", action: "all" })).toEqual({
+      roomId: "design",
+      action: "all",
+    });
+    expect(parseDesktopSession({ roomId: "design" })).toBeUndefined();
   });
 });
 

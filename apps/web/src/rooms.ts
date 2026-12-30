@@ -1,11 +1,53 @@
 import type { RoomSummary } from "@superhive/protocol";
 import { storedRoomKey } from "./app-storage";
+import { t } from "./i18n";
+
+/** 房间 ID 还在，用户打开设置时的那个房间却可能已经不存在了。 */
+export function isRoomChanged(error: unknown): boolean {
+  return !!error && typeof error === "object" && "code" in error && error.code === "ROOM_CHANGED";
+}
+
+export function roomChangedError() {
+  return Object.assign(new Error(t("原房间已删除或重建，请重新打开当前房间的设置。")), {
+    code: "ROOM_CHANGED",
+  });
+}
 
 export const roomIdPattern = /^[A-Za-z0-9_-]{1,64}$/;
+const sessionHashIdPattern =
+  /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/** 地址 hash 里的房间与可选会话定位：`#roomId`、`#roomId?session=<id>`、`#roomId?sessions=all|new` */
+export type RoomHashRoute = {
+  roomId: string;
+  sessionId?: string;
+  sessionAction?: "all" | "create";
+};
+
+export function roomRouteFromHash(hash = window.location.hash): RoomHashRoute | undefined {
+  const value = hash.replace(/^#/, "");
+  const [roomPart = "", query] = value.split("?", 2);
+  if (!roomIdPattern.test(roomPart)) return undefined;
+  if (query === undefined) return { roomId: roomPart };
+  const params = new URLSearchParams(query);
+  const rawSession = params.get("session");
+  const sessionId =
+    rawSession && sessionHashIdPattern.test(rawSession)
+      ? rawSession === "main"
+        ? "main"
+        : rawSession.toLowerCase()
+      : undefined;
+  const rawAction = params.get("sessions");
+  const sessionAction = rawAction === "all" ? "all" : rawAction === "new" ? "create" : undefined;
+  return {
+    roomId: roomPart,
+    ...(sessionId ? { sessionId } : {}),
+    ...(sessionAction ? { sessionAction } : {}),
+  };
+}
 
 export function roomIdFromHash(): string | undefined {
-  const value = window.location.hash.replace(/^#/, "");
-  return roomIdPattern.test(value) ? value : undefined;
+  return roomRouteFromHash()?.roomId;
 }
 
 /**

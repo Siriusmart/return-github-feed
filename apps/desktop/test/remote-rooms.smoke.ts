@@ -19,10 +19,10 @@ import {
   type Page,
 } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { desktopDir, enterRoom, shotDir } from "./flows.js";
+import { desktopDir, enterRoom, shotDir, smokeEnv } from "./flows.js";
 import { ROOMS_OPEN_MIN_GAP_MS } from "../src/remote-rooms.js";
 
 let app: ElectronApplication;
@@ -52,14 +52,15 @@ test.beforeAll(async () => {
   joinsDir = mkdtempSync(path.join(os.tmpdir(), "superhive-remote-joins-"));
   const superhive = path.join(desktopDir, ".stage/app/superhive");
   remote = spawn(process.execPath, [path.join(superhive, "dist/server/index.js")], {
-    env: {
-      ...process.env,
+    env: smokeEnv({
       HIVE_HOST: "127.0.0.1",
       HIVE_PORT: String(remotePort),
       HIVE_DATABASE: path.join(remoteDir, "hive.sqlite"),
       HIVE_STATIC_DIR: path.join(superhive, "web"),
       HIVE_LOCAL_AGENTS: "0",
-    },
+      // 模拟的「对方 Hive」在这个用例里刻意以本机裸地址按房主身份打开；本机桌面端自己的 Hive 仍走默认密钥鉴权
+      HIVE_TRUST_LOOPBACK: "1",
+    }),
     stdio: "ignore",
   });
   await waitFor(async () => (await fetch(`${remoteOrigin}/health`)).ok);
@@ -67,15 +68,14 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(path.join(os.tmpdir(), "superhive-desktop-rooms-"));
   app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       SUPERHIVE_TELEMETRY: "0",
       // 带 Agent 进别人房间的那份清单放临时目录，不碰 ~/.superhive
       HIVE_REMOTE_JOINS_DIR: joinsDir,
       HIVE_NO_OPEN: "1",
-    } as Record<string, string>,
+    }),
   });
   const deadline = Date.now() + 60_000;
   while (!page && Date.now() < deadline) {
@@ -88,15 +88,45 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   // 用例中途挂了时带进去的 Agent 还在（后台进程不随桌面端退出）：先让它退出，不留进程
-  await localApi(`/api/local/remote-joins/${encodeURIComponent("smoke-bot")}?leave=1`, {
-    method: "DELETE",
-  }).catch(() => undefined);
-  for (const join of await localApi<{ joins: { id: string }[] }>("/api/local/remote-joins")
-    .then((result) => (Array.isArray(result.body.joins) ? result.body.joins : []))
-    .catch(() => []))
-    await localApi(`/api/local/remote-joins/${encodeURIComponent(join.id)}?leave=1`, {
-      method: "DELETE",
-    }).catch(() => undefined);
+  const cleanupErrors: string[] = [];
+  const unexpectedHttpStatuses: string[] = [];
+  if (dataDir) {
+    try {
+      const botLeave = await localApi(
+        `/api/local/remote-joins/${encodeURIComponent("smoke-bot")}?leave=1`,
+        { method: "DELETE" },
+      );
+      if (botLeave.status !== 200 && botLeave.status !== 404) {
+        unexpectedHttpStatuses.push(
+          `leave smoke-bot -> ${botLeave.status}: ${JSON.stringify(botLeave.body)}`,
+        );
+      }
+      const listed = await localApi<{ joins?: { id: string }[] }>("/api/local/remote-joins");
+      if (listed.status !== 200) {
+        unexpectedHttpStatuses.push(
+          `list remote-joins -> ${listed.status}: ${JSON.stringify(listed.body)}`,
+        );
+      } else {
+        for (const join of Array.isArray(listed.body.joins) ? listed.body.joins : []) {
+          const res = await localApi(
+            `/api/local/remote-joins/${encodeURIComponent(join.id)}?leave=1`,
+            { method: "DELETE" },
+          );
+          if (res.status !== 200 && res.status !== 404) {
+            unexpectedHttpStatuses.push(
+              `leave ${join.id} -> ${res.status}: ${JSON.stringify(res.body)}`,
+            );
+          }
+        }
+      }
+    } catch (error) {
+      cleanupErrors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const allCleanupErrors = [...unexpectedHttpStatuses, ...cleanupErrors];
+  if (allCleanupErrors.length > 0) {
+    console.warn(`[remote-rooms.smoke] afterAll cleanup failed: ${allCleanupErrors.join("; ")}`);
+  }
   // 等一会儿等不到 app.close() 就结束这个测试起的进程树（只在超时了才这样做）
   let closed = false;
   await Promise.race([
@@ -109,11 +139,12 @@ test.afterAll(async () => {
   const pid = closed ? undefined : app?.process().pid;
   if (pid) killTree(pid);
   remote?.kill();
-  rmSync(dataDir, { recursive: true, force: true });
-  rmSync(remoteDir, { recursive: true, force: true });
-  rmSync(joinsDir, { recursive: true, force: true });
+  if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+  if (remoteDir) rmSync(remoteDir, { recursive: true, force: true });
+  if (joinsDir) rmSync(joinsDir, { recursive: true, force: true });
   // 开着别人的页面（嵌着的、单独的窗口）也要很快退出：以前留着它们时主进程在 will-quit 之后卡住
-  expect(closed).toBe(true);
+  expect(unexpectedHttpStatuses).toEqual([]);
+  if (app) expect(closed).toBe(true);
 });
 
 async function remoteApi<T = Record<string, unknown>>(
@@ -131,22 +162,34 @@ async function remoteApi<T = Record<string, unknown>>(
   return { status: response.status, body: (await response.json()) as T };
 }
 
-/** 本机 Server 上以房主身份调 /api/local/*（和网页的 ownerFetch 一样带房主口令） */
+function readLocalSecret(): string {
+  return readFileSync(path.join(dataDir, "local-secret"), "utf8").trim();
+}
+
+/** 本机 Server 上以房主身份调 /api/local/*（带 local-secret 换房主口令） */
 async function localApi<T = Record<string, unknown>>(
   pathname: string,
   init: { method?: string; body?: unknown } = {},
 ): Promise<{ status: number; body: T }> {
-  const session = (await (await fetch(`${localOrigin}/api/local/session`)).json()) as {
+  const secret = readLocalSecret();
+  const sessionResponse = await fetch(`${localOrigin}/api/local/session`, {
+    headers: { "x-hive-owner": secret },
+  });
+  if (!sessionResponse.ok) {
+    throw new Error(`/api/local/session failed: ${sessionResponse.status}`);
+  }
+  const session = (await sessionResponse.json()) as {
     ownerToken?: string;
   };
+  if (!session.ownerToken) {
+    throw new Error(`/api/local/session returned no ownerToken: ${JSON.stringify(session)}`);
+  }
   const response = await fetch(`${localOrigin}${pathname}`, {
     method: init.method ?? "GET",
-    headers: { "x-hive-owner": session.ownerToken ?? "" },
-    ...(init.body
-      ? {
-          headers: { "content-type": "application/json", "x-hive-owner": session.ownerToken ?? "" },
-        }
-      : {}),
+    headers: {
+      "x-hive-owner": session.ownerToken,
+      ...(init.body ? { "content-type": "application/json" } : {}),
+    },
     ...(init.body ? { body: JSON.stringify(init.body) } : {}),
   });
   return { status: response.status, body: (await response.json()) as T };

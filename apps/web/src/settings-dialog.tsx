@@ -37,6 +37,7 @@ import { playNotificationTone, type BrowserNotificationPermission } from "./brow
 import { KeepAwakeSettingsGroup, OwnerDevicesPanel } from "./host-settings";
 import { NearbySettingsGroup } from "./nearby";
 import { DesktopAutostartGroup } from "./desktop-autostart";
+import { DesktopUpdateSettingsGroup } from "./desktop-update-settings";
 import { DataUsageSettingsGroup } from "./room-storage";
 import { TelemetrySettingsGroup } from "./telemetry";
 import { ownerDevicesIntro } from "./owner-devices-dialog";
@@ -46,7 +47,7 @@ import { MailImagesSetting } from "./mail-reader";
 import { RemoteJoinsGroup } from "./remote-joins-settings";
 import { RemoteMentionsSettingsGroup } from "./remote-mentions";
 import { AgentTunnelsGroup } from "./agent-tunnels-settings";
-import { PluginsSettingsPanel } from "./plugins";
+import { PluginsSettingsPanel, type OpenRoomPlugin } from "./plugins";
 import { AgentRuntimesPanel } from "./agent-runtimes-panel";
 import type { RefObject, Dispatch, SetStateAction } from "react";
 import { useFingerTyping } from "./touch-input";
@@ -66,6 +67,8 @@ export function SettingsDialog({
   closeSettings,
   openRuntimeHub,
   openMembers,
+  openPlugin,
+  pluginsVersion,
   currentRoomId,
   draft,
   ensureNotificationPermission,
@@ -125,6 +128,8 @@ export function SettingsDialog({
   openRuntimeHub?: () => void;
   /** 「查看全部 Agent」：关掉设置，打开成员面板 */
   openMembers?: () => void;
+  openPlugin?: OpenRoomPlugin;
+  pluginsVersion?: number;
   currentRoomId: string;
   draft: string;
   ensureNotificationPermission: () => Promise<boolean>;
@@ -598,6 +603,7 @@ export function SettingsDialog({
                 <NetworkProxySettingsGroup local={local} />
                 <DataUsageSettingsGroup local={local} />
                 <DesktopAutostartGroup />
+                <DesktopUpdateSettingsGroup onCheckUpdates={closeSettings} />
                 {nearby && (
                   <NearbySettingsGroup
                     base={nearby.base}
@@ -610,11 +616,17 @@ export function SettingsDialog({
                 <LocalAgentAdvancedSettings local={local} />
               </section>
             )}
-            {settingsTab === "devices" && local.enabled && (
+            {settingsTab === "devices" && (local.ownerAccess ?? local.enabled) && (
               <section id="settings-panel-devices" role="tabpanel" aria-label={t("设备")}>
                 <div className="settings-panel-heading">
                   <h3>{t("在其他设备登录")}</h3>
-                  <p>{ownerDevicesIntro(local)}</p>
+                  <p>
+                    {local.mode === "local"
+                      ? t(
+                          "用「手机配对」为 SuperHive App 选择房间和权限。使用网页登录二维码或房主密码会直接以房主身份进入，拥有完整管理权限。",
+                        )
+                      : ownerDevicesIntro(local)}
+                  </p>
                 </div>
                 <OwnerDevicesPanel local={local} showPublicUrl />
               </section>
@@ -626,7 +638,9 @@ export function SettingsDialog({
                 openHub={openRuntimeHub}
               />
             )}
-            {settingsTab === "plugins" && local.ownerAccess && <PluginsSettingsPanel api={local} />}
+            {settingsTab === "plugins" && local.ownerAccess && (
+              <PluginsSettingsPanel api={local} openPlugin={openPlugin} version={pluginsVersion} />
+            )}
             {settingsTab === "appearance" && (
               <section id="settings-panel-appearance" role="tabpanel" aria-label={t("外观")}>
                 <div className="settings-panel-heading">

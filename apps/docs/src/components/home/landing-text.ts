@@ -126,7 +126,7 @@ export const landingText: Record<Lang, Copy> = {
       copied: "已复制",
       windowTitle: "SuperHive",
       live: "可交互 · 演示数据",
-      alt: "SuperHive 客户端全貌：左侧是房间列表，「飞书」一组里有 4 个绑了飞书群的房间；中间是 #web 房间里 Agent 的提问卡片、正在执行的任务和输入框，下方是内置终端刚跑完的测试，右侧是成员列表和「进展」标签，成员里有荣顶、周屿两个人和 10 个 Claude、Codex Agent。",
+      alt: "SuperHive 客户端全貌：左侧是房间列表，#web 下展开主对话与两个子会话，「飞书」一组里有 4 个绑了飞书群的房间；中间是 #web 房间里 Agent 的提问卡片、正在执行的任务和输入框，下方是内置终端刚跑完的测试，右侧是按当前会话隔离的成员列表和「进展」标签，成员里有荣顶、周屿两个人和 10 个 Claude、Codex Agent。",
       demoHint: "可以直接点：回答提问、停止执行、@ Agent、打开终端、去 #web 看成果",
     },
     statement: {
@@ -253,7 +253,8 @@ export const landingText: Record<Lang, Copy> = {
           badge: "推荐",
           title: "下载客户端，双击就用。",
           text: "自带终端，本机 Agent 直接在里面接入。",
-          status: "Mac 要 Apple 芯片，Windows 要 x64；第一次打开要在系统设置里放行。",
+          status:
+            "Mac 要 Apple 芯片（已签名公证），Windows 要 x64（首次运行需在 SmartScreen 点「仍要运行」）。",
           download: "下载客户端",
           link: "安装说明",
           href: "start/installation/#安装客户端",
@@ -303,7 +304,7 @@ export const landingText: Record<Lang, Copy> = {
       copied: "Copied",
       windowTitle: "SuperHive",
       live: "Interactive · demo data",
-      alt: "The SuperHive desktop app: the room list on the left, with four rooms bound to Feishu groups in the Feishu group; an agent's question card, a running task and the message box in the #web room in the middle; the built-in terminal below with a test run that just passed; and the member list with a Progress tab on the right, showing two people and 10 Claude and Codex agents.",
+      alt: "The SuperHive desktop app: the room list on the left with #web expanded to show Main chat and two sub-sessions, and four rooms bound to Feishu groups in the Feishu group; an agent's question card, a running task and the message box in the #web room in the middle; the built-in terminal below with a test run that just passed; and the session-scoped member list with a Progress tab on the right, showing two people and 10 Claude and Codex agents.",
       demoHint: "Try it: answer a question, stop a run, @ an agent, open the terminal, check #web",
     },
     statement: {
@@ -430,7 +431,7 @@ export const landingText: Record<Lang, Copy> = {
           title: "Download the app and double-click it.",
           text: "Built-in terminal; local agents join right from the app.",
           status:
-            "Mac needs Apple silicon, Windows needs x64. Allow it once in system settings the first time.",
+            "Mac needs Apple silicon (signed & notarized); Windows needs x64 (click Run anyway in SmartScreen the first time).",
           download: "Download the app",
           link: "Install guide",
           href: "start/installation/#install-the-app",

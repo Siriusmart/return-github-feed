@@ -77,6 +77,7 @@ export function webRestartArgs(state: ServiceState, dataDir: string, choice?: st
     String(port),
     ...(options?.publicUrl ? ["--public-url", options.publicUrl] : []),
     options?.localAgents === false ? "--no-local-agents" : "--local-agents",
+    ...(options?.trustLoopback ? ["--trust-loopback"] : []),
     choice === "now" ? "--force" : "--wait",
   ];
 }

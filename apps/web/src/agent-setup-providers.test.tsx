@@ -328,10 +328,22 @@ describe("agent setup step 1: providers", () => {
   it("puts a config button on each CLI card that has settings, opening that CLI's config without choosing it", async () => {
     const { chosenLog, openRuntimeSettings } = setup();
     const clis = screen.getByRole("group", { name: "第三方 CLI" });
-    // 网页上能配置的才有：Claude Code、Codex 有，Gemini CLI 没有
+    // 只有提供配置面板的运行时才有入口，Google 两种 CLI 只管理独立 API 配置。
     const claude = within(clis).getByRole("button", { name: "配置 Claude Code" });
     expect(within(clis).getByRole("button", { name: "配置 Codex CLI" })).toBeTruthy();
-    expect(within(clis).queryByRole("button", { name: "配置 Gemini CLI" })).toBeNull();
+    expect(within(clis).queryByRole("button", { name: "配置 Grok Build" })).toBeNull();
+    for (const [provider, name] of [
+      ["gemini", "Gemini CLI"],
+      ["agy", "Antigravity"],
+    ]) {
+      const button = within(clis).getByRole("button", { name: "配置 " + name });
+      expect(await hoverTooltip(button)).toBe("管理 " + name + " 的 API 配置");
+      fireEvent.click(button);
+      expect(openRuntimeSettings).toHaveBeenCalledWith(
+        provider,
+        '[data-config-for="' + provider + '"]',
+      );
+    }
     // 不套在单选项里（按钮里不能有按钮），单选项照样是 18 个
     expect(claude.closest('[role="radio"]')).toBeNull();
     expect(within(clis).getAllByRole("radio")).toHaveLength(18);
@@ -618,13 +630,21 @@ describe("agent setup dialog step 1", () => {
     provider: SelectableAgentProvider;
     chosen: boolean;
     providers?: LocalProviderInfo[];
+    create?: LocalAgentsState["create"];
+    hostLabel?: string;
   }) {
     const openRuntimeSettings = vi.fn();
     const chooseAgentAccess = vi.fn();
+    const closeAgentDialog = vi.fn();
     const local = {
       enabled: true,
-      mode: "local",
+      mode: options.hostLabel ? "device" : "local",
+      hostLabel: options.hostLabel,
       providers: options.providers ?? providersWithout("openclaw"),
+      agents: [],
+      canManage: true,
+      create: options.create,
+      directories: vi.fn(async () => ({ defaults: { launch: "/work/project" } })),
       refreshProviders: vi.fn(async () => undefined),
       agentClis: vi.fn(async () => ({ tools: [cli()], job: null, jobs: [] })),
       agentCliCurrent: vi.fn(async () => []),
@@ -649,7 +669,7 @@ describe("agent setup dialog step 1", () => {
         agentStepHeadingRef={{ current: null }}
         base="http://127.0.0.1:8787"
         chooseAgentAccess={chooseAgentAccess}
-        closeAgentDialog={noop}
+        closeAgentDialog={closeAgentDialog}
         copiedCommand={undefined}
         copyCommand={async () => undefined}
         copyError={undefined}
@@ -665,8 +685,81 @@ describe("agent setup dialog step 1", () => {
         username="rd"
       />,
     );
-    return { openRuntimeSettings, chooseAgentAccess };
+    return { openRuntimeSettings, chooseAgentAccess, closeAgentDialog };
   }
+
+  it.each(["Escape", "Tab", "再次点击", "点空白处"])(
+    "用 %s 收起连接信息，只关闭一层并回焦",
+    async (action) => {
+      const { closeAgentDialog } = renderDialog({
+        provider: "claude",
+        chosen: true,
+        access: "read-only",
+      });
+      const button = screen.getByRole("button", { name: "查看连接信息" });
+      fireEvent.click(button);
+      const panel = await screen.findByRole("dialog", { name: "查看连接信息" });
+      await waitFor(() => expect(document.activeElement).toBe(panel));
+      expect(panel.textContent).toContain("http://127.0.0.1:8787/mcp");
+      if (action === "再次点击") fireEvent.click(button);
+      else if (action === "点空白处") fireEvent.pointerDown(document.body);
+      else fireEvent.keyDown(panel, { key: action });
+      expect(screen.queryByRole("dialog", { name: "查看连接信息" })).toBeNull();
+      expect(document.activeElement).toBe(button);
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(closeAgentDialog).not.toHaveBeenCalled();
+    },
+  );
+
+  it("只允许设备名省略，保留启动人数，连接信息能查看完整设备名", async () => {
+    const hostLabel = "engineering-macbook-pro-staging";
+    renderDialog({ provider: "claude", chosen: true, access: "read-only", hostLabel });
+    for (let i = 0; i < 2; i++)
+      fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    const start = screen.getByRole("button", { name: `在 ${hostLabel} 上启动 ×3` });
+    expect(within(start).getByText(hostLabel).textContent).toBe(hostLabel);
+    expect(screen.getByRole("button", { name: "上一步" })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: "查看连接信息" }));
+    const panel = await screen.findByRole("dialog", { name: "查看连接信息" });
+    expect(within(panel).getByRole("heading", { name: hostLabel })).toBeTruthy();
+  });
+
+  it("keeps the batch and its retry action visible until the outstanding creation settles", async () => {
+    let reject!: (error: Error) => void;
+    const create = vi.fn<LocalAgentsState["create"]>().mockImplementationOnce(
+      () =>
+        new Promise((_resolve, fail) => {
+          reject = fail;
+        }),
+    );
+    const { closeAgentDialog } = renderDialog({
+      provider: "claude",
+      chosen: true,
+      access: "read-only",
+      create,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.getAttribute("aria-busy")).toBe("true");
+    const close = screen.getByRole("button", { name: "关闭" });
+    const backdrop = screen.getByRole("button", { name: "关闭 Agent 接入弹窗" });
+    for (const button of [close, backdrop, screen.getByRole("button", { name: "上一步" })]) {
+      expect(button).toHaveProperty("disabled", true);
+      fireEvent.click(button);
+    }
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(closeAgentDialog).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledTimes(1);
+    await act(async () => reject(new Error("暂时无法接入")));
+    expect((await screen.findByRole("alert")).textContent).toBe("暂时无法接入");
+    expect(screen.getByRole("button", { name: /重试剩余 2 个/ })).toHaveProperty("disabled", false);
+    expect(dialog.getAttribute("aria-busy")).toBe("false");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(closeAgentDialog).toHaveBeenCalledOnce();
+    fireEvent.click(close);
+    expect(closeAgentDialog).toHaveBeenCalledTimes(2);
+  });
 
   const next = () => screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement;
 
@@ -721,13 +814,17 @@ describe("agent setup dialog step 1", () => {
 
   it.each(["hermes", "mcode"] as const)(
     "requires an explicit access choice even if the previous runtime had full access (%s)",
-    (provider) => {
+    async (provider) => {
       const { chooseAgentAccess } = renderDialog({ provider, chosen: true, access: "full" });
-      expect(next().disabled).toBe(true);
-      expect(screen.queryByRole("radio", { checked: true })).toBeNull();
-      fireEvent.click(screen.getByRole("radio", { name: /^完全访问/ }));
+      const launch = screen.getByRole("button", { name: "在本机启动" });
+      expect(launch).toHaveProperty("disabled", true);
+      const access = screen.getByRole("combobox", { name: "权限" });
+      expect(access.textContent).toBe("请选择权限");
+      fireEvent.click(access);
+      expect(screen.queryByRole("option", { selected: true })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /^完全访问/ }));
       expect(chooseAgentAccess).toHaveBeenCalledWith("full");
-      expect(next().disabled).toBe(false);
+      await waitFor(() => expect(launch).toHaveProperty("disabled", false));
     },
   );
 
@@ -755,15 +852,18 @@ describe("agent setup dialog step 1", () => {
     "does not silently grant write access when switching to %s from read-only",
     (provider) => {
       const { chooseAgentAccess } = renderDialog({ provider, chosen: true, access: "read-only" });
-      expect(next().disabled).toBe(true);
-      expect(screen.getAllByRole("radio")).toHaveLength(2);
-      expect(screen.queryByRole("radio", { name: /只读/ })).toBeNull();
+      const launch = screen.getByRole("button", { name: "在本机启动" });
+      expect(launch).toHaveProperty("disabled", true);
+      const access = screen.getByRole("combobox", { name: "权限" });
+      access.focus();
+      fireEvent.click(access);
+      expect(screen.getAllByRole("option")).toHaveLength(2);
+      expect(screen.queryByRole("option", { name: /只读/ })).toBeNull();
       expect(screen.getByText(/终端命令不受工作目录限制/)).toBeTruthy();
-      const [workspace, full] = screen.getAllByRole("radio");
       expect(chooseAgentAccess).not.toHaveBeenCalled();
-      workspace!.focus();
-      fireEvent.keyDown(workspace!, { key: "ArrowRight" });
-      expect(document.activeElement).toBe(full);
+      fireEvent.keyDown(access, { key: "End" });
+      fireEvent.keyDown(access, { key: "Enter" });
+      expect(document.activeElement).toBe(access);
       expect(chooseAgentAccess).toHaveBeenCalledWith("full");
     },
   );

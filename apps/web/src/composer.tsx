@@ -1,6 +1,8 @@
-import { Suspense, lazy, type ReactNode } from "react";
+import { Suspense, lazy, useLayoutEffect, useRef, type ReactNode } from "react";
 import { MAX_MESSAGE_LENGTH, MESSAGE_LENGTH_WARNING_RATIO } from "./collapsible-message";
 import { highlightDraft } from "./draft-highlight";
+import { AttachmentQuotaNotice } from "./attachment-storage";
+import type { LocalAgentsState } from "./local-agents";
 import { ComposerAttachments, PaperclipIcon } from "./attachments";
 import { KeyCombo } from "./key-combo";
 import { participantStatusLabel } from "./agent-setup";
@@ -20,9 +22,70 @@ import { Pressable } from "./pressable";
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
 
+// 只让结果入口跟随输入栏的实际高度。场地、取景和滚动范围不参与这次布局。
+function useStudioComposer(studio: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    const main = bar?.parentElement;
+    if (!studio || !bar || !main) return;
+    const measure = () =>
+      main.style.setProperty("--studio-composer-height", `${bar.offsetHeight}px`);
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(bar, { box: "border-box" });
+
+    // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
+    const focus = ({ target }: FocusEvent) => {
+      if (!(target instanceof Element) || target.closest(".office-replay")) return;
+      bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
+    };
+    main.addEventListener("focusin", focus);
+    return () => {
+      main.removeEventListener("focusin", focus);
+      observer?.disconnect();
+      main.style.removeProperty("--studio-composer-height");
+      bar.removeAttribute("data-floor-focus");
+    };
+  }, [studio]);
+  return ref;
+}
+
+// 候选贴着 @，靠右时收回输入区。3D 悬浮输入栏在转屏和开关侧栏时也要重新定位。
+function useMentionPosition(mention: ComposerState["mentionContext"], studio: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    const parent = menu?.offsetParent;
+    if (!menu || !(parent instanceof HTMLElement)) return;
+    if (!studio && mention?.anchorX === undefined) {
+      menu.style.left = "";
+      return;
+    }
+    const position = () => {
+      const bounds = parent.getBoundingClientRect();
+      const room = parent.clientWidth - menu.offsetWidth;
+      const left = mention?.anchorX === undefined ? 0 : mention.anchorX - bounds.left - 12;
+      menu.style.left = `${Math.max(0, Math.min(left, room))}px`;
+      if (studio) menu.style.setProperty("--studio-menu-space", `${bounds.top - 16}px`);
+    };
+    position();
+    if (!studio || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(position);
+    observer.observe(parent, { box: "border-box" });
+    window.addEventListener("resize", position);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", position);
+    };
+  }, [mention, studio]);
+  return ref;
+}
+
 /** 对话区底部：回到最新、@ 成员候选、回答提问提示、输入框和发送按钮 */
 export function Composer({
   composer,
+  studio = false,
   showJumpToBottom,
   pendingNewMessages,
   jumpToLatest,
@@ -31,10 +94,13 @@ export function Composer({
   fingerTyping = false,
   richComposer,
   currentRoomId,
+  roomCreatedAt,
+  storageOwner,
   onOpenSendSettings,
   status,
 }: {
   composer: ComposerState;
+  studio?: boolean;
   showJumpToBottom: boolean;
   pendingNewMessages: number;
   jumpToLatest: () => void;
@@ -44,6 +110,9 @@ export function Composer({
   fingerTyping?: boolean;
   richComposer: boolean;
   currentRoomId: string;
+  /** 「管理空间」用它核对还是不是这个房间 */
+  roomCreatedAt?: string | undefined;
+  storageOwner?: LocalAgentsState;
   /** 点输入框下的「发送 · 换行」提示：打开设置里的「发送消息」 */
   onOpenSendSettings?: () => void;
   /** 输入框正上方的一排状态（谁在干活，见 running-chips.tsx）：不随消息滚动；「回到最新」浮在它上面 */
@@ -51,7 +120,9 @@ export function Composer({
 }) {
   const {
     answering,
-    setAnswering,
+    answerNotice,
+    failedAnswer,
+    cancelAnswer,
     draft,
     setDraft,
     mentionContext,
@@ -75,7 +146,6 @@ export function Composer({
     addAttachments,
     openFilePicker,
     mentionSuggestions,
-    mentionMenuRef,
     draftTooLong,
     steerTargets,
     canSend,
@@ -85,8 +155,23 @@ export function Composer({
     handleComposerKey,
     chooseMention,
   } = composer;
+  const studioRef = useStudioComposer(studio);
+  const mentionMenuRef = useMentionPosition(mentionContext, studio);
   const composerPlaceholder =
     fingerTyping && !composer.leadAgent ? composer.shortPlaceholder : composer.composerPlaceholder;
+  // 3D 房间的空输入栏收为一行。仍是同一个编辑器，输入或展开后留出完整工具栏。
+  const compact =
+    studio &&
+    !draft &&
+    !composerExpanded &&
+    !composerPreview &&
+    !answering &&
+    !answerNotice &&
+    !failedAnswer &&
+    !attachmentQueue.items.length &&
+    !attachmentNotice &&
+    !dragActive &&
+    !steerTargets.length;
   const plainComposerInput = (
     <>
       <div
@@ -135,6 +220,13 @@ export function Composer({
           updateMentionContext(event.currentTarget.value, event.currentTarget.selectionStart);
         }}
         onSelect={(event) => {
+          // 粘贴触发的延迟选区事件可能和 Esc 同批到达，不能把刚关闭的候选再打开。
+          if (
+            studio &&
+            event.nativeEvent instanceof KeyboardEvent &&
+            event.nativeEvent.key === "Escape"
+          )
+            return;
           // 翻到的旧消息以 @某人 结尾时不弹成员列表，否则方向键会被列表接走
           if (!composingRef.current && event.currentTarget.value !== browsingHistoryRef.current) {
             updateMentionContext(event.currentTarget.value, event.currentTarget.selectionStart);
@@ -187,7 +279,11 @@ export function Composer({
     </>
   );
   return (
-    <div className="composer">
+    <div
+      ref={studioRef}
+      className="composer"
+      data-studio={studio ? (compact ? "compact" : "editing") : undefined}
+    >
       {showJumpToBottom && !mentionContext && (
         <Tooltip content={t("回到最新消息")}>
           <Pressable className="jump-to-bottom" aria-label={t("滚动到底部")} onClick={jumpToLatest}>
@@ -272,6 +368,31 @@ export function Composer({
         </div>
       )}
       {status}
+      {studio && failedAnswer && !answering && !answerNotice && (
+        <div className="composer-answering" role="status">
+          <strong>{t("回答未送达")}</strong>
+          {failedAnswer.error && (
+            <Tooltip content={failedAnswer.error} overflowOnly>
+              <span>{failedAnswer.error}</span>
+            </Tooltip>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => composer.restorePending(failedAnswer.clientMessageId)}
+          >
+            {t("放回输入框")}
+          </Button>
+        </div>
+      )}
+      {answerNotice && (
+        <div className="composer-answering" role="status">
+          <strong>{answerNotice}</strong>
+          <Button size="sm" variant="ghost" onClick={cancelAnswer}>
+            {t("转为普通草稿")}
+          </Button>
+        </div>
+      )}
       {answering && answering.roomId === currentRoomId && (
         <div className="composer-answering" role="status">
           <strong>{t("回答 @{0} 的提问", { 0: answering.senderName })}</strong>
@@ -280,7 +401,7 @@ export function Composer({
             size="sm"
             label={t("取消回答")}
             tooltip={t("取消回答，改为普通消息")}
-            onClick={() => setAnswering(undefined)}
+            onClick={cancelAnswer}
           >
             <Icon name="close" size={14} />
           </IconButton>
@@ -308,11 +429,22 @@ export function Composer({
           addAttachments([...event.dataTransfer.files]);
         }}
       >
-        <ComposerAttachments
-          items={attachmentQueue.items}
-          onRemove={attachmentQueue.remove}
-          onRetry={attachmentQueue.retry}
-        />
+        <div className="composer-uploads">
+          <AttachmentQuotaNotice
+            key={currentRoomId}
+            roomId={currentRoomId}
+            roomCreatedAt={roomCreatedAt}
+            focusComposer={() => textareaRef.current?.focus({ preventScroll: true })}
+            local={storageOwner}
+            items={attachmentQueue.items}
+            updateQuota={attachmentQueue.updateQuota}
+          />
+          <ComposerAttachments
+            items={attachmentQueue.items}
+            onRemove={attachmentQueue.remove}
+            onRetry={attachmentQueue.retry}
+          />
+        </div>
         <div className="composer-input">
           {composerPreview && (
             <Tooltip content={t("点一下回到编辑")}>
@@ -400,7 +532,8 @@ export function Composer({
               event.target.value = "";
             }}
           />
-          {(attachmentNotice || attachmentQueue.failed) && (
+          {(attachmentNotice ||
+            attachmentQueue.items.some((item) => item.status === "error" && !item.quota)) && (
             <span className="composer-notice" role="status">
               {attachmentNotice ?? t("有附件上传失败，请重试或移除后再发送")}
             </span>
@@ -444,7 +577,16 @@ export function Composer({
               <span>{composerExpanded ? t("收起") : t("展开")}</span>
             </Pressable>
           </Tooltip>
-          {!fingerTyping && (
+          {!fingerTyping && studio && (
+            <IconButton
+              label={t("更改发送快捷键")}
+              disabled={!onOpenSendSettings}
+              onClick={onOpenSendSettings}
+            >
+              <Icon name="keyboard" size={16} />
+            </IconButton>
+          )}
+          {!fingerTyping && !studio && (
             <span className="composer-hint">
               <Tooltip content={t("更改发送快捷键")}>
                 <Button
@@ -473,7 +615,8 @@ export function Composer({
               </Tooltip>
             </span>
           )}
-          <div className="composer-actions">
+          {/* 切换会话时换掉按钮，避免在旧会话按下、在新会话松开时发送另一份草稿。 */}
+          <div className="composer-actions" key={composer.draftRoom}>
             {draftTooLong ? (
               <span className="char-count danger" role="alert">
                 {t("超出 {0} 字，无法发送", {
@@ -503,7 +646,7 @@ export function Composer({
               </Tooltip>
             )}
             <Tooltip
-              content={t("发送")}
+              content={answerNotice ?? t("发送")}
               shortcut={sendShortcut === "modifier-enter" ? ["Mod", "Enter"] : ["Enter"]}
             >
               <Pressable

@@ -287,7 +287,7 @@ export function DesktopUpdateEntry({
       aria-haspopup="dialog"
       onClick={() => {
         // 下载中、下好了：展开右下角的进度卡片；还没开始、失败：打开弹窗看说明
-        if (inProgress(state)) expandUpdateCard();
+        if (inProgress(state)) expandUpdateCard(info.version);
         else openDesktopUpdateDialog();
       }}
     >
@@ -338,7 +338,7 @@ export async function checkDesktopUpdatesNow(api: DesktopUpdatesApi): Promise<vo
   if (!api.checkNow || updateCheckPending()) return;
   const known = await api.get().catch(() => null);
   if (known && inProgress(installOf(known, api)?.state)) {
-    expandUpdateCard();
+    expandUpdateCard(known.version);
     return;
   }
   const notice = showUpdateNotice("pending", t("正在检查更新…"));
@@ -350,7 +350,7 @@ export async function checkDesktopUpdatesNow(api: DesktopUpdatesApi): Promise<vo
         // 之前在这个页面里点过「忽略这个版本」：人主动来查，重新提示
         setDesktopDismissed(undefined);
         const next = await api.get().catch(() => null);
-        if (next && inProgress(installOf(next, api)?.state)) expandUpdateCard();
+        if (next && inProgress(installOf(next, api)?.state)) expandUpdateCard(next.version);
         else openDesktopUpdateDialog();
         return;
       }
@@ -385,7 +385,9 @@ export function DesktopUpdateLayer({
   const { info, api } = useDesktopUpdate(injected ?? desktopBridge()?.updates);
   const center = useUpdateCenter();
   const install = info && api ? installOf(info, api) : undefined;
+  const version = info?.version;
   const phase = install?.state.phase;
+  const isAuto = Boolean(install && "auto" in install.state && install.state.auto === true);
   const wait = restartWaitOf(install);
   const previous = useRef(phase);
   const previousWait = useRef(wait?.phase);
@@ -397,18 +399,24 @@ export function DesktopUpdateLayer({
     const before = previous.current;
     previous.current = phase;
     if ((before === "downloading" || before === "verifying") && phase !== before) {
-      expandUpdateCard();
-      // 匿名使用统计：这次下载准备好了还是失败了（只记失败类别）
-      if (phase === "ready") reportDesktopUpdate("success");
-      else if (phase === "failed") reportDesktopUpdate("failure", failure);
+      // 下载就绪总是温和展开「重启以更新」；后台自动下载中途切到校验或失败时保持静默不打扰
+      if (phase === "ready") {
+        expandUpdateCard(version);
+        reportDesktopUpdate("success");
+      } else if (phase === "failed") {
+        if (!isAuto) expandUpdateCard(version);
+        reportDesktopUpdate("failure", failure);
+      } else if (!isAuto) {
+        expandUpdateCard(version);
+      }
     }
-  }, [phase, failure]);
+  }, [phase, failure, isAuto, version]);
   useEffect(() => {
     // 开始等（包括从菜单选的）、等到上限：卡片收起着也展开，免得错过
     const before = previousWait.current;
     previousWait.current = wait?.phase;
-    if (wait && wait.phase !== before) expandUpdateCard();
-  }, [wait]);
+    if (wait && wait.phase !== before) expandUpdateCard(version);
+  }, [wait, version]);
   if (!api || !info || center.desktopDismissed === info.version) return null;
   const state = install?.state ?? { phase: "idle" as const };
   const restart = async (choice: DesktopRestartChoice) => {
@@ -418,7 +426,7 @@ export function DesktopUpdateLayer({
       const result = await api.restart(choice);
       if (typeof result === "object" && result.status === "busy") {
         setAsking(result.agents);
-        expandUpdateCard();
+        expandUpdateCard(version);
       } else {
         setAsking(undefined);
       }
@@ -431,11 +439,25 @@ export function DesktopUpdateLayer({
   /** 「取消」下载：回到「有新版本」，右下角说一句（误点了点入口就能重新下载，所以不再确认） */
   const cancel = async () => {
     if (!api.cancel) return;
+    const wasAuto = isAuto;
     const ok = await api.cancel().catch(() => false);
-    if (ok) showUpdateNotice("info", t("已取消下载，可以随时重新下载。"));
+    if (ok) {
+      showUpdateNotice(
+        "info",
+        wasAuto
+          ? t("已取消下载，本版不再自动下载，可随时手动下载。")
+          : t("已取消下载，可以随时重新下载。"),
+      );
+    }
   };
+  const silentAuto =
+    isAuto &&
+    (state.phase === "downloading" || state.phase === "verifying" || state.phase === "failed");
   const showCard =
-    !center.notice && !center.cardCollapsed && (inProgress(state) || state.phase === "failed");
+    !center.notice &&
+    !center.cardCollapsed &&
+    (!silentAuto || center.autoCardVersion === info.version) &&
+    (inProgress(state) || state.phase === "failed");
   return (
     <>
       {showCard && (
@@ -462,10 +484,11 @@ export function DesktopUpdateLayer({
             info={info}
             api={api}
             platform={platform}
+            openProxySettings={openProxySettings}
             onRestart={() => {
               // 进度和要不要等 Agent 都在右下角的卡片里看
               closeDesktopUpdateDialog();
-              expandUpdateCard();
+              expandUpdateCard(info.version);
               void restart("check");
             }}
             onCancel={() => {
@@ -702,7 +725,11 @@ function DesktopUpdateCard({
         <UpdateProgress label={installing ? t("安装进度") : t("校验进度")} />
         <div className="update-card-actions">
           <span className="update-card-text">
-            {installing ? t("这一步不能中断，马上就好") : t("马上就好")}
+            {installing
+              ? t("这一步不能中断，马上就好")
+              : state.auto
+                ? t("后台自动校验，马上就好")
+                : t("马上就好")}
           </span>
           {cancel}
         </div>
@@ -761,7 +788,17 @@ function DesktopUpdateCard({
       <UpdateProgress label={t("下载进度")} value={progress} />
       <div className="update-card-actions">
         <span className="update-card-text">
-          {stalled ? t("网络卡住了，正在重试…") : connecting ? t("正在连接…") : remaining}
+          {stalled
+            ? t("网络卡住了，正在重试…")
+            : connecting
+              ? downloading?.auto
+                ? t("后台自动下载，正在连接…")
+                : t("正在连接…")
+              : downloading?.auto
+                ? remaining
+                  ? t("后台自动下载 · {0}", { 0: remaining })
+                  : t("后台自动下载")
+                : remaining}
         </span>
         {cancel}
       </div>
@@ -774,12 +811,14 @@ function DesktopUpdateDialog({
   info,
   api,
   platform,
+  openProxySettings,
   onRestart,
   onCancel,
 }: {
   info: DesktopUpdateInfo;
   api: DesktopUpdatesApi;
   platform: string | undefined;
+  openProxySettings: (() => void) | undefined;
   /** 「重启以更新」：弹窗关掉，要不要等 Agent 在右下角卡片里问 */
   onRestart: () => void;
   /** 「取消下载」 */
@@ -800,7 +839,7 @@ function DesktopUpdateDialog({
   const startInstall = () => {
     void api.install?.(info.version);
     close();
-    expandUpdateCard();
+    expandUpdateCard(info.version);
   };
 
   // 不能直接更新或失败时的主按钮：下载安装包
@@ -874,14 +913,21 @@ function DesktopUpdateDialog({
         );
   }
   // 为什么只能手动下载：位置不对、开发版这些要说；Release 没传更新包就不打扰了
+  const failureSummary =
+    state.phase === "failed"
+      ? (state.proxy
+          ? `${failureText(state)}${t("（{0}）", { 0: proxyText(state.proxy) })}`
+          : failureText(state)) + (fellBack(state) ? fallbackFailedText() : "")
+      : "";
   const reasonText =
     state.phase === "failed"
-      ? t("没能直接更新：{0}当前版本不受影响，可以下载安装包手动更新。", {
-          0:
-            (state.proxy
-              ? `${failureText(state)}${t("（{0}）", { 0: proxyText(state.proxy) })}`
-              : failureText(state)) + (fellBack(state) ? fallbackFailedText() : ""),
-        })
+      ? state.auto
+        ? t("后台自动下载没成功：{0}当前版本不受影响，可以重试或下载安装包手动更新。", {
+            0: failureSummary,
+          })
+        : t("没能直接更新：{0}当前版本不受影响，可以下载安装包手动更新。", {
+            0: failureSummary,
+          })
       : install && !install.available && install.reason && install.reason !== "no-package"
         ? installReasonText(install.reason)
         : undefined;
@@ -901,6 +947,17 @@ function DesktopUpdateDialog({
           {primary}
           {state.phase === "failed" && install?.available && (
             <Button onClick={startInstall}>{t("重试")}</Button>
+          )}
+          {networkFailure(state) && openProxySettings && (
+            <Button
+              variant="link"
+              onClick={() => {
+                close();
+                openProxySettings();
+              }}
+            >
+              {t("网络代理设置")}
+            </Button>
           )}
           {canCancel(state, api) && <Button onClick={onCancel}>{t("取消下载")}</Button>}
           {(state.phase === "idle" || state.phase === "failed") && (

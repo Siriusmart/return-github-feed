@@ -1,7 +1,7 @@
 /* 首屏可交互演示（hero-demo.ts）：盖在首屏截图上，整体按容器宽度缩放（字号跟着容器走，其余尺寸都用 em） */
 
 .hd {
-  /* 窗口内沿用客户端 styles/tokens.css 的中性底色，暖色留给当前房间、提问和演示引导。 */
+  /* 窗口内沿用客户端 styles/tokens.css 的中性选中底色，暖色留给待答和演示引导。 */
   --bg: #212121;
   --side: #181818;
   --panel: var(--bg);
@@ -16,15 +16,16 @@
   --composer: #2f2f2f;
   --composer-line: var(--divider);
   --hover: rgb(255 255 255 / 0.07);
+  --active: rgb(255 255 255 / 0.11);
   --term: var(--side);
   --ok: #3fcf8e;
   --warm: #ffcd71;
   --red: #ff958d;
   --blue: #86c5ff;
   --selected: #44331c;
-  --marker: #ffca59;
+  --badge: #f0b45b;
   --question: #2b251b;
-  --question-line: #785c2b;
+  --question-line: #695634;
   --tab-track: #303030;
   --tab-active: rgb(255 255 255 / 0.11);
 
@@ -51,14 +52,15 @@
   --composer: var(--bg);
   --composer-line: var(--line);
   --hover: rgb(0 0 0 / 0.05);
+  --active: rgb(0 0 0 / 0.08);
   --ok: #107454;
   --warm: #8a4300;
   --red: #b72d2a;
   --blue: #095cb8;
   --selected: #ffefc8;
-  --marker: #ffad12;
+  --badge: #f0a020;
   --question: #fffbf0;
-  --question-line: #f7cc72;
+  --question-line: #e8d6ab;
   --tab-track: #e8e8e8;
   --tab-active: var(--bg);
 }
@@ -278,10 +280,10 @@
 .hd-room-scroll {
   flex: 1;
   min-height: 0;
-  padding: 0.5em;
-  margin-inline: -0.2em;
+  padding: 0.5em 0.85em;
+  margin-inline: -0.55em;
+  overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .hd-rooms,
@@ -323,12 +325,11 @@
 }
 
 .hd-rooms button[aria-current="true"] {
-  background: var(--selected);
-  box-shadow: inset 3px 0 var(--marker);
-  color: var(--warm);
+  background: var(--active);
+  color: var(--text);
+  font-weight: 650;
 }
 
-.hd-rooms button[aria-current="true"],
 .hd-rooms button:has(.hd-unread) {
   font-weight: 600;
 }
@@ -473,7 +474,7 @@
   left: calc(50% + 0.25em);
   min-width: 1.4em;
   border-radius: 999px;
-  background: var(--marker);
+  background: var(--badge);
   color: #201700;
   font-size: 0.9em;
   font-style: normal;
@@ -578,7 +579,6 @@
   min-height: 0;
   padding: 1.2em 1.3em 0.6em;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .hd-msgs[hidden] {
@@ -640,10 +640,37 @@
   overflow-wrap: anywhere;
 }
 
-.hd-bubble.is-question {
-  border: 1px solid var(--question-line);
-  border-left: 3px solid var(--marker);
+.hd-question {
+  padding: 0.85em 1em;
+  border-radius: 0.85em;
+  border: 1px solid var(--line);
+}
+
+.hd-question:has([data-option]:enabled) {
+  border-color: var(--question-line);
   background: var(--question);
+}
+
+.hd-question .hd-msg-meta {
+  flex-wrap: wrap;
+}
+
+.hd-question .hd-bubble {
+  padding: 0;
+  background: none;
+  font-weight: 500;
+}
+
+.hd-question:has([data-option]:enabled) .hd-options-note {
+  padding: 0.1em 0.55em;
+  border-radius: 999px;
+  background: var(--selected);
+  color: var(--warm);
+  font-weight: 600;
+}
+
+.hd-question .hd-options button:enabled:not(:hover) {
+  border-color: var(--question-line);
 }
 
 /* 飞书群消息名字后面的「来自飞书群」，群里别的机器人再加一个「机器人」 */
@@ -782,6 +809,13 @@
 .hd-options-note {
   color: var(--dim);
   font-size: 0.82em;
+}
+
+/* 给选项上方的引导留出一行，悬停、键盘聚焦和触屏显示时都不挤动题干。 */
+.hd-options > small {
+  display: flex;
+  align-items: center;
+  min-height: 2rem;
 }
 
 .hd-options button {
@@ -1212,7 +1246,6 @@
   min-height: 0;
   padding: 0 0.6em 0.6em;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .hd-tabs[hidden],
@@ -1554,6 +1587,15 @@
   display: grid;
   gap: 0.35em;
   border-radius: 0.7em;
+}
+
+/* 选项可能有多行。光环从右上角缩放，提示随窄窗口的字号缩小。 */
+.hd-choices > .hd-dot {
+  transform-origin: top right;
+}
+
+.hd-choices .hd-tip {
+  font-size: min(1em, 0.82rem);
 }
 
 @keyframes hd-ring-in {

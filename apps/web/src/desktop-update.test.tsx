@@ -921,5 +921,196 @@ describe("DesktopUpdateEntry", () => {
       fireEvent.click(await screen.findByRole("button", { name: "有新版本 0.4.8" }));
       expect(screen.queryByRole("button", { name: /下载并更新/ })).toBeNull();
     });
+
+    describe("后台自动下载（auto: true）", () => {
+      it("后台下载和校验阶段不弹右下角卡片；点入口才展开，完成后温和弹出「重启以更新」", async () => {
+        const { api, push } = fakeApi(
+          withInstall({
+            available: true,
+            size: 156_000_000,
+            state: {
+              phase: "downloading",
+              received: 39_000_000,
+              total: 156_000_000,
+              bytesPerSecond: 3_200_000,
+              cancelable: true,
+              auto: true,
+            },
+          }),
+          true,
+          undefined,
+          async () => true,
+        );
+        renderDesktop(api);
+        // 入口安静显示下载进度，但右下角不自动弹窗或卡片
+        const entry = await screen.findByRole("button", { name: "正在下载新版本 25%" });
+        expect(screen.queryByRole("region")).toBeNull();
+
+        // 切到校验阶段依然静默不弹出卡片
+        act(() =>
+          push(
+            withInstall({
+              available: true,
+              size: 156_000_000,
+              state: { phase: "verifying", cancelable: true, auto: true },
+            }),
+          ),
+        );
+        expect(screen.queryByRole("region")).toBeNull();
+
+        // 点入口才展开查看详情
+        fireEvent.click(entry);
+        const verifyingCard = screen.getByRole("region", { name: "正在校验 0.4.8" });
+        expect(verifyingCard.textContent).toContain("后台自动校验，马上就好");
+
+        // 收起后，下载就绪时再温和展开「重启以更新」
+        fireEvent.click(within(verifyingCard).getByRole("button", { name: "收起到状态栏" }));
+        expect(screen.queryByRole("region")).toBeNull();
+        act(() =>
+          push(
+            withInstall({
+              available: true,
+              size: 156_000_000,
+              state: { phase: "ready", auto: true },
+            }),
+          ),
+        );
+        expect(screen.getByRole("region", { name: "新版本 0.4.8 已下载好" })).toBeTruthy();
+      });
+
+      it("后台下载失败静默降级：不弹红色报错卡片，点入口打开弹窗说明原因并可跳代理设置或重试", async () => {
+        const openProxySettings = vi.fn();
+        const { api, push } = fakeApi(
+          withInstall({
+            available: true,
+            size: 156_000_000,
+            state: {
+              phase: "downloading",
+              received: 10_000_000,
+              total: 156_000_000,
+              cancelable: true,
+              auto: true,
+            },
+          }),
+          true,
+        );
+        renderDesktop(api, "darwin", openProxySettings);
+        await screen.findByRole("button", { name: "正在下载新版本 6%" });
+        expect(screen.queryByRole("region")).toBeNull();
+
+        act(() =>
+          push(
+            withInstall({
+              available: true,
+              size: 156_000_000,
+              state: {
+                phase: "failed",
+                reason: "proxy",
+                proxy: { source: "manual", url: "http://127.0.0.1:7890" },
+                auto: true,
+              },
+            }),
+          ),
+        );
+        // 仍然不弹红卡片打扰用户，入口回到「有新版本」
+        expect(screen.queryByRole("region")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "有新版本 0.4.8" }));
+        const dialog = screen.getByRole("dialog", { name: "有新版本 0.4.8" });
+        expect(dialog.textContent).toContain("后台自动下载没成功");
+        expect(dialog.textContent).toContain("代理：手动 http://127.0.0.1:7890");
+        expect(within(dialog).getByRole("button", { name: "重试" })).toBeTruthy();
+        fireEvent.click(within(dialog).getByRole("button", { name: "网络代理设置" }));
+        expect(openProxySettings).toHaveBeenCalledTimes(1);
+        expect(screen.queryByRole("dialog")).toBeNull();
+      });
+
+      const downloading = (version: string) => ({
+        ...withInstall({
+          available: true,
+          size: 156_000_000,
+          state: { phase: "downloading", received: 39_000_000, total: 156_000_000, auto: true },
+        }),
+        version,
+      });
+
+      it("进度刚出现就点（effect 还没跑），卡片照常展开", async () => {
+        const { api } = fakeApi(downloading("0.4.8"), true);
+        // act 会把 effect 一起跑完，真实浏览器里不会：关掉它，按钮一进页面就点
+        const env = globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean };
+        env.IS_REACT_ACT_ENVIRONMENT = false;
+        onTestFinished(() => {
+          env.IS_REACT_ACT_ENVIRONMENT = true;
+        });
+        const clicked = new Promise<void>((done) => {
+          const observer = new MutationObserver(() => {
+            const entry = screen.queryByRole("button", { name: "正在下载新版本 25%" });
+            if (!entry) return;
+            observer.disconnect();
+            fireEvent.click(entry);
+            done();
+          });
+          observer.observe(document.body, { childList: true, subtree: true });
+        });
+        renderDesktop(api);
+        await clicked;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(screen.getByRole("region", { name: "正在下载 0.4.8" })).toBeTruthy();
+      });
+
+      it("入口先拿到状态、点开后右下角才拿到，卡片照常展开", async () => {
+        const { api: entryApi } = fakeApi(downloading("0.4.8"), true);
+        const { api: cornerApi, push } = fakeApi(null, true);
+        render(
+          <>
+            <DesktopUpdateEntry api={entryApi} />
+            <UpdateCorner desktopApi={cornerApi} platform="darwin" />
+          </>,
+        );
+        fireEvent.click(await screen.findByRole("button", { name: "正在下载新版本 25%" }));
+        act(() => push(downloading("0.4.8")));
+        expect(screen.getByRole("region", { name: "正在下载 0.4.8" })).toBeTruthy();
+      });
+
+      it("点开过上一版的卡片，换成新版本后台下载时不自动弹出，再点才展开", async () => {
+        const { api, push } = fakeApi(downloading("0.4.8"), true);
+        renderDesktop(api);
+        fireEvent.click(await screen.findByRole("button", { name: "正在下载新版本 25%" }));
+        act(() => push(downloading("0.4.9")));
+        expect(screen.queryByRole("region")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "正在下载新版本 25%" }));
+        expect(screen.getByRole("region", { name: "正在下载 0.4.9" })).toBeTruthy();
+      });
+
+      it("取消正在查看的后台自动下载后提示本版不再自动下载", async () => {
+        const { api, push } = fakeApi(
+          withInstall({
+            available: true,
+            size: 156_000_000,
+            state: {
+              phase: "downloading",
+              received: 39_000_000,
+              total: 156_000_000,
+              bytesPerSecond: 3_200_000,
+              cancelable: true,
+              auto: true,
+            },
+          }),
+          true,
+          undefined,
+          async () => {
+            push(withInstall({ available: true, size: 156_000_000, state: idle }));
+            return true;
+          },
+        );
+        renderDesktop(api);
+        fireEvent.click(await screen.findByRole("button", { name: "正在下载新版本 25%" }));
+        const card = screen.getByRole("region", { name: "正在下载 0.4.8" });
+        expect(card.textContent).toContain("后台自动下载 · 还剩 40 秒");
+        await act(async () => {
+          fireEvent.click(within(card).getByRole("button", { name: "取消" }));
+        });
+        expect(screen.getByRole("status").textContent).toContain("本版不再自动下载");
+      });
+    });
   });
 });

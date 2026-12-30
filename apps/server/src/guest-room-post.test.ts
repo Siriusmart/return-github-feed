@@ -160,7 +160,14 @@ describe("hive_room_post 发到别的 Hive 上的房间", () => {
       },
     });
     const a = await listen(local);
-    const session = (await local.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (local as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await local.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const joined = await local.inject({
@@ -395,7 +402,11 @@ describe("hive_room_post 发到别的 Hive 上的房间", () => {
   it("只记下了房间、没有身份（对方是老版本）：说清要先在对方页面上加入", async () => {
     const { client, local } = await setup();
     // 本机 Hive 记下一台只有房间、没有令牌的（网页版加入老版本对方时就是这样）
-    const response = await local.inject({ method: "GET", url: "/api/local/session" });
+    const response = await local.inject({
+      method: "GET",
+      url: "/api/local/session",
+      headers: { "x-hive-owner": (local as unknown as { localSecret: string }).localSecret },
+    });
     const owner = { "x-hive-owner": (response.json() as { ownerToken?: string }).ownerToken ?? "" };
     const legacy = await buildApp({
       databasePath: ":memory:",

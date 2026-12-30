@@ -47,21 +47,46 @@ function priorityOf(invocation: Invocation, decide: boolean): number | undefined
 }
 
 /**
- * 消息列表底部的「谁在干活」：当前房间每个有进行中调用（或显示忙碌）的 Agent 一个小胶囊，
- * 等你回答、等你决定的排最前。没有调用、只是显示忙碌的（例如旧版 Bridge）也算，标「正在思考」。
+ * 消息列表底部的「谁在干活」：当前会话每个有进行中调用（或显示忙碌）的 Agent 一个小胶囊，
+ * 等你回答、等你决定的排最前。没有调用、只是显示忙碌的（例如旧版 Bridge）只在主对话且没有别的会话在办任务时
+ * 才回退为「正在思考」，避免把别的子会话的忙碌漏成当前空闲子会话的灰色假胶囊。
  * decide：把中途中断、等人点「继续」的也列进来（只给房主，继续、忽略的按钮在房主那边）
  */
 export function agentActivity(
   participants: readonly Participant[],
   invocations: Iterable<Invocation>,
   roomId: string,
-  { decide = false }: { decide?: boolean } = {},
+  {
+    decide = false,
+    sessionId,
+    roomInvocations,
+  }: {
+    decide?: boolean;
+    sessionId?: string | undefined;
+    roomInvocations?: Iterable<Invocation> | undefined;
+  } = {},
 ): AgentActivityRow[] {
+  const scopeFiltered = sessionId !== undefined || roomInvocations !== undefined;
   const byAgent = new Map<string, { invocation: Invocation; priority: number }>();
+  const activeInOtherSession = new Set<string>();
+  const scanOther = (source: Iterable<Invocation>) => {
+    for (const invocation of source) {
+      if (invocation.roomId !== roomId) continue;
+      if (invocation.sessionId === sessionId) continue;
+      if (priorityOf(invocation, decide) !== undefined) {
+        activeInOtherSession.add(invocation.agentId);
+      }
+    }
+  };
+  if (roomInvocations) scanOther(roomInvocations);
   for (const invocation of invocations) {
     if (invocation.roomId !== roomId) continue;
     const priority = priorityOf(invocation, decide);
     if (priority === undefined) continue;
+    if (scopeFiltered && invocation.sessionId !== sessionId) {
+      activeInOtherSession.add(invocation.agentId);
+      continue;
+    }
     const current = byAgent.get(invocation.agentId);
     if (
       !current ||
@@ -84,7 +109,11 @@ export function agentActivity(
     )
       continue;
     if (!invocation) {
-      if (participant.status === "busy") {
+      if (
+        participant.status === "busy" &&
+        sessionId === undefined &&
+        !activeInOtherSession.has(participant.id)
+      ) {
         rows.push({ participant, state: "thinking", label: STATE_TEXT.thinking });
       }
       continue;

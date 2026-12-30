@@ -12,6 +12,7 @@ import { localizeServerPayload } from "./server-text";
  * 大多经当前房间的 WebSocket 发出
  */
 export function useMessageActions({
+  sessionId,
   socketRef,
   setError,
   authToken,
@@ -23,6 +24,7 @@ export function useMessageActions({
   authToken: string | undefined;
   base: string;
   username: string;
+  sessionId?: string | undefined;
 }) {
   // 已点选提交、等服务端确认的提问 ID → 幂等键（重发沿用同一个键，只续接一次）
   const [pendingAnswers, setPendingAnswers] = useState<ReadonlyMap<string, string>>(new Map());
@@ -197,7 +199,10 @@ export function useMessageActions({
   }
 
   function startNewTopic() {
-    sendClientEvent({ type: "topic.start" }, t("无法开启新话题。"));
+    sendClientEvent(
+      { type: "topic.start", ...(sessionId ? { sessionId } : {}) },
+      t("无法开启新话题。"),
+    );
   }
 
   return {

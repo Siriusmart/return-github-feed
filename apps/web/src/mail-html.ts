@@ -106,7 +106,7 @@ const BASE_CSS = [
   "a{color:#0969da}",
   "a:not([href]){color:inherit;text-decoration:none;cursor:default}",
   "pre{white-space:pre-wrap}",
-  "blockquote{margin:0 0 0 .4em;padding-left:.8em;border-left:3px solid #d0d7de;color:#57606a}",
+  "blockquote{margin:.4em 0;padding:.5em .8em;border-radius:8px;background:#0000000d;color:#57606a}",
 ].join("");
 
 export type PreparedMailHtml = {

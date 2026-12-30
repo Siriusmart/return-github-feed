@@ -9,7 +9,7 @@
     <title>SuperHive · 多人 Agent 协作空间</title>
     <script src="/boot-theme.js"></script>
     <!-- 首屏加载占位：蜂巢 logo 描边画出、点亮中心、信号往外扩散（和桌面端启动动画同一套）。
-         纯 CSS + 内联 SVG，不等脚本；网页画好后由 src/boot-splash.ts 淡出移除。桌面端由窗口自己盖加载层，这里藏起来。 -->
+         纯 CSS + 内联 SVG，不等脚本；网页画好后由 src/boot-splash.ts 淡出移除。桌面端正常启动时由窗口自己盖加载层，这里藏起来；入口模块加载失败或超时时再露出，避免静默白屏。 -->
     <style>
       #boot-splash {
         --bs-bg: #ffffff;
@@ -44,6 +44,26 @@
       }
       :root[data-desktop] #boot-splash {
         display: none;
+        -webkit-app-region: drag;
+      }
+      :root[data-desktop] #boot-splash[data-boot-fallback="true"] {
+        display: grid;
+      }
+      :root[data-desktop] #boot-splash:not([data-managed]) {
+        display: grid;
+        visibility: hidden;
+        pointer-events: none;
+        animation: bs-desktop-fallback 0s 4s forwards;
+      }
+      :root[data-desktop] #boot-splash a,
+      :root[data-desktop] #boot-splash .loading-copy {
+        -webkit-app-region: no-drag;
+      }
+      @keyframes bs-desktop-fallback {
+        to {
+          visibility: visible;
+          pointer-events: auto;
+        }
       }
       #boot-splash svg {
         width: 88px;

@@ -101,4 +101,39 @@ describe("DevStatusBanner", () => {
     await act(async () => {});
     expect(container.textContent).toBe("");
   });
+
+  it("后台隐藏时暂停轮询，回到前台立即补查一次", async () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    const descriptor = Object.getOwnPropertyDescriptor(document, "hidden");
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(() => Promise.resolve(new Response(JSON.stringify(ready(7)))));
+      render(<DevStatusBanner />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      hidden = true;
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+        await Promise.resolve();
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      hidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (descriptor) Object.defineProperty(document, "hidden", descriptor);
+      else delete (document as { hidden?: boolean }).hidden;
+      vi.useRealTimers();
+    }
+  });
 });

@@ -17,7 +17,7 @@ import type { ImChannelDriver } from "./im/types.js";
 import { lanAddresses } from "./lan-address.js";
 import { shareUrlCandidates, tailscaleAddresses, TailscaleDnsName } from "./share-urls.js";
 import { PublicUrlSetting, publicUrlOptions } from "./public-url-setting.js";
-import { isLauncherRequest } from "./local-access.js";
+import { LOCAL_SECRET_FILENAME, isLauncherRequest } from "./local-access.js";
 import { telemetryDir } from "./telemetry-core.js";
 
 import type { AgentCli } from "./local-agents.js";
@@ -193,6 +193,9 @@ const pendingAttachmentQuotaBytes = megabytes(process.env.HIVE_PENDING_ATTACHMEN
  */
 const ownerPassword = process.env.HIVE_OWNER_PASSWORD;
 delete process.env.HIVE_OWNER_PASSWORD;
+const trustLoopback =
+  process.env.HIVE_TRUST_LOOPBACK === "1" || process.argv.includes("--trust-loopback");
+delete process.env.HIVE_TRUST_LOOPBACK;
 const shutdownToken = process.env.HIVE_SHUTDOWN_TOKEN;
 
 const app = await buildApp({
@@ -214,6 +217,10 @@ const app = await buildApp({
         remoteJoins: { dir: remoteJoinsDir() },
       }),
   imKeyPath: path.join(path.dirname(databasePath), "im-secret.key"),
+  ...(databasePath === ":memory:"
+    ? {}
+    : { localSecretPath: path.join(path.dirname(databasePath), LOCAL_SECRET_FILENAME) }),
+  ...(trustLoopback ? { trustLoopback: true } : {}),
   // 匿名使用统计：同一台电脑上的 Server、桌面端、CLI 共用 ~/.superhive/telemetry；沙箱里一律不记
   ...(sandbox ? {} : { telemetry: { dir: telemetryDir() } }),
   publicUrl,
@@ -238,6 +245,9 @@ const app = await buildApp({
           ),
           hostVersion:
             process.env.HIVE_PLUGIN_HOST_VERSION ?? (await feedbackInfo())?.version ?? "0.0.0",
+          ...(process.env.HIVE_PLUGIN_REGISTRY_URL
+            ? { registryUrl: process.env.HIVE_PLUGIN_REGISTRY_URL }
+            : {}),
         },
       }),
   ...(instanceId ? { instanceId } : {}),

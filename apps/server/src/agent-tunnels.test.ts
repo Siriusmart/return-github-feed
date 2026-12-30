@@ -305,7 +305,14 @@ describe("agent tunnels", () => {
       // 重启那条用例里第二次建：房间已经在了
       expect([200, 201, 409], created.body).toContain(created.statusCode);
     }
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };

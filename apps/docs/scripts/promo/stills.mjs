@@ -113,17 +113,18 @@ export const SHOTS = [
       `__shot.click("button", (el) => el.textContent.trim() === "接入 Agent")`,
       `__shot.click("[role=radio]", (el) => /Claude Code/.test(el.textContent))`,
       `__shot.click("button", (el) => el.textContent.trim().startsWith("下一步"))`,
-      `__shot.find("[role=radiogroup]")`,
+      `__shot.click(".launch-access-heading + [role=combobox]")`,
+      `__shot.find(".select-panel [role=option]")`,
     ],
   },
   {
     name: "agent-launch",
-    title: "接入 Agent · 第 3 步：核对名称和工作目录，一键在本机启动，也可以复制命令到别的电脑运行",
+    title: "接入 Agent · 第 2 步：添加同类 Agent，分别核对名称、工作目录和权限",
     prepare: [
       `__shot.click("button", (el) => el.textContent.trim() === "接入 Agent")`,
       `__shot.click("[role=radio]", (el) => /Claude Code/.test(el.textContent))`,
       `__shot.click("button", (el) => el.textContent.trim().startsWith("下一步"))`,
-      `__shot.click("button", (el) => el.textContent.trim().startsWith("下一步"))`,
+      `__shot.click(".folder-field-type")`,
       `new Promise((resolve) => setTimeout(resolve, 800))`,
       // 工作目录预填的是演示 Server 临时目录的真实路径：换成文档里的示例路径
       `__shot.find("input[aria-label='工作目录']").then((el) => {
@@ -131,6 +132,8 @@ export const SHOTS = [
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.blur();
       })`,
+      `__shot.click(".folder-field-type")`,
+      `__shot.click(".launch-add")`,
       `new Promise((resolve) => setTimeout(resolve, 500))`,
     ],
   },

@@ -34,7 +34,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 12px;
-  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md);
   background: var(--bg-hover);
   color: var(--text-secondary);
   font-size: 12px;

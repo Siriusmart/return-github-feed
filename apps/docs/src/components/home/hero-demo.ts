@@ -556,9 +556,10 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
   const shop = lists.api;
   const ask = message(shop, me, t.api.ask, "15:02");
   const setAsk = chip(ask, "codex", "waiting");
-  const question = el(`<article class="hd-msg">${avatar(member("codex"))}<div class="hd-msg-body">
-      <p class="hd-msg-meta"><b>codex</b><em>${esc(t.agentTag)}</em><time>15:03</time></p>
-      <div class="hd-bubble is-question">${rich(t.api.question)}</div>
+  const question =
+    el(`<article class="hd-msg">${avatar(member("codex"))}<div class="hd-msg-body hd-question">
+      <p class="hd-msg-meta"><b>codex</b><small class="hd-options-note">${esc(t.api.waiting)}</small><time>15:03</time></p>
+      <div class="hd-bubble">${rich(t.api.question)}</div>
       <div class="hd-options" role="group"><small>${esc(t.api.single)}</small><div class="hd-choices">
         ${t.api.options
           .map(
@@ -566,7 +567,7 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
               `<button type="button" data-option="${index}"><b>${"ABC"[index]}</b>${esc(option)}</button>`,
           )
           .join("")}
-      </div></div><small class="hd-options-note">${esc(t.api.waiting)}</small></div></article>`);
+      </div></div></div></article>`);
   shop.append(question);
   const zhou = message(shop, member("zhou"), t.api.zhou, "15:04");
   const setZhou = chip(zhou, "claude-2", "running");

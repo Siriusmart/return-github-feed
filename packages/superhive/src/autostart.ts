@@ -25,7 +25,7 @@ const usage = `
   hive autostart status                 查看是否已开启
 
 选项（on）：
-  --host / --port / --public-url / --no-local-agents  同 hive start；都不写时沿用正在运行的
+  --host / --port / --public-url / --no-local-agents / --trust-loopback  同 hive start；都不写时沿用正在运行的
                      Server 上次的启动配置
   --data-dir PATH    数据目录（默认 ~/.superhive）
 
@@ -159,6 +159,7 @@ export async function autostartCommand(argv: string[]): Promise<void> {
       port: { type: "string" },
       "public-url": { type: "string" },
       "no-local-agents": { type: "boolean" },
+      "trust-loopback": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -174,6 +175,7 @@ export async function autostartCommand(argv: string[]): Promise<void> {
     ...(parsed.values.port ? ["--port", parsed.values.port] : []),
     ...(parsed.values["public-url"] ? ["--public-url", parsed.values["public-url"]] : []),
     ...(parsed.values["no-local-agents"] ? ["--no-local-agents"] : []),
+    ...(parsed.values["trust-loopback"] ? ["--trust-loopback"] : []),
   ];
   const startArgs = explicit.length
     ? [...explicit, ...(dataDir ? ["--data-dir", path.resolve(dataDir)] : [])]

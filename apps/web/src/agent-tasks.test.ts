@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { Invocation } from "@superhive/protocol";
-import { agentTaskAttention, agentTasks, isRunningTask, nextAgentTaskIndex } from "./agent-tasks";
+import {
+  agentsActiveInOtherSessions,
+  agentTaskAttention,
+  agentTasks,
+  isRunningTask,
+  nextAgentTaskIndex,
+} from "./agent-tasks";
 
 function invocation(
   id: string,
@@ -107,6 +113,86 @@ describe("agentTasks", () => {
     );
     expect(tasks).toHaveLength(1);
     expect(tasks[0]!.status).toBe("running");
+  });
+
+  it("传入 sessionId 时严格按当前会话隔离，不混入其它子会话的运行或待处理任务", () => {
+    const mainRun = invocation("01", { status: "running", createdAt: "2026-11-22T09:00:00.000Z" });
+    const subRun = invocation("02", {
+      status: "running",
+      sessionId: "s1",
+      createdAt: "2026-11-22T10:00:00.000Z",
+    });
+    const mainAsk = invocation("03", {
+      status: "waiting_human",
+      createdAt: "2026-11-22T11:00:00.000Z",
+    });
+    const sub2Ask = invocation("04", {
+      status: "waiting_human",
+      sessionId: "s2",
+      createdAt: "2026-11-22T12:00:00.000Z",
+    });
+    // 查看子会话 s1：只返回 s1 的任务，主对话的运行中/等你回答与 s2 的等你回答均不混入
+    expect(
+      agentTasks([mainRun, subRun, mainAsk, sub2Ask], "helper", "general", {
+        username: "rd",
+        isOwner: true,
+        sessionId: "s1",
+      }).map((task) => task.id),
+    ).toEqual(["02"]);
+    // 查看主对话（sessionId: undefined）：只返回主对话的任务，不混入 s1 / s2
+    expect(
+      agentTasks([subRun, mainRun, mainAsk, sub2Ask], "helper", "general", {
+        username: "rd",
+        isOwner: true,
+        sessionId: undefined,
+      }).map((task) => task.id),
+    ).toEqual(["03", "01"]);
+    // 查看空闲子会话 s3：没有任何当前会话任务
+    expect(
+      agentTasks([mainRun, subRun, mainAsk, sub2Ask], "helper", "general", {
+        username: "rd",
+        isOwner: true,
+        sessionId: "s3",
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("agentsActiveInOtherSessions", () => {
+  it("只收集当前房间里其它会话仍有活跃调用的 Agent，并以同 ID 最新记录为准", () => {
+    const all = [
+      // 主对话中正在运行（查看主对话时不算「其它会话」）
+      invocation("01", { agentName: "MainBot", status: "running" }),
+      // 子会话 s1 正在运行
+      invocation("02", { agentName: "SubBot", sessionId: "s1", status: "running" }),
+      // 子会话 s1 先是 running、后来同 ID 更新为 completed：不再算活跃
+      invocation("03", { agentName: "DoneBot", sessionId: "s1", status: "running" }),
+      invocation("03", { agentName: "DoneBot", sessionId: "s1", status: "completed" }),
+      // 子会话 s2 等人回答、排队、停止中都算其它会话活跃
+      invocation("04", { agentName: "AskBot", sessionId: "s2", status: "waiting_human" }),
+      invocation("05", { agentName: "QueueBot", sessionId: "s2", status: "queued" }),
+      invocation("06", { agentName: "StopBot", sessionId: "s2", status: "cancelling" }),
+      // 其它房间的调用不计入
+      invocation("07", {
+        roomId: "other",
+        agentName: "OtherRoomBot",
+        sessionId: "s1",
+        status: "running",
+      }),
+    ];
+
+    expect([...agentsActiveInOtherSessions(all, "general", undefined)].sort()).toEqual([
+      "askbot",
+      "queuebot",
+      "stopbot",
+      "subbot",
+    ]);
+    expect([...agentsActiveInOtherSessions(all, "general", "s1")].sort()).toEqual([
+      "askbot",
+      "mainbot",
+      "queuebot",
+      "stopbot",
+    ]);
   });
 });
 

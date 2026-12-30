@@ -1,0 +1,44 @@
+{
+  "expo": {
+    "name": "SuperHive",
+    "slug": "superhive-mobile",
+    "version": "0.1.0",
+    "icon": "../desktop/build/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "com.superhive.mobile",
+      "infoPlist": { "NSLocalNetworkUsageDescription": "连接你选择的 SuperHive 电脑。" }
+    },
+    "android": {
+      "package": "com.superhive.mobile",
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "扫描电脑上生成的手机配对码。",
+          "recordAudioAndroid": false,
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "选择发到房间的图片。",
+          "cameraPermission": "扫描电脑上生成的手机配对码。",
+          "microphonePermission": false
+        }
+      ],
+      "expo-secure-store",
+      "expo-video"
+    ]
+  }
+}

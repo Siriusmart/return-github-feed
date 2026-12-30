@@ -650,7 +650,12 @@ describe("接线（app.ts）", () => {
       return { status: response.status, body: (await response.json()) as any };
     };
     /** 本机房主才能调的 /api/local/guest-rooms/*（带本机凭证） */
-    const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json() as {
+    const { ownerToken } = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const local = async (method: string, url: string, body?: unknown) =>

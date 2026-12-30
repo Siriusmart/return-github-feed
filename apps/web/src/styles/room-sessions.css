@@ -1,0 +1,255 @@
+/* 展开箭头占据左侧 20px 轨道，使有/无子会话的房间「#」严格对齐同一垂线 */
+.room-item .btn.session-expand {
+  --btn-height: 20px;
+  flex: none;
+}
+.session-expand svg {
+  width: 12px;
+  height: 12px;
+  transition: transform var(--duration-fast);
+}
+.session-expand[aria-expanded="false"] svg {
+  transform: rotate(-90deg);
+}
+.room-item-row:has(.session-expand) .room-item-main {
+  padding-left: 0;
+}
+@media (any-hover: none) and (pointer: coarse) {
+  .room-item .btn.session-expand {
+    --btn-height: 24px;
+  }
+}
+.session-branch {
+  position: relative;
+  padding: 2px 0 4px 20px;
+}
+/* 缩进也属于会话列表，空白处右击不能落在父房间上；连接线对齐上方展开箭头中心 */
+.session-branch::before {
+  content: "";
+  position: absolute;
+  inset: 2px auto 6px 9.5px;
+  border-left: 1px solid var(--border);
+}
+.session-row,
+.session-trigger {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  border: 0;
+  padding: 0;
+}
+.session-row {
+  flex: 1;
+  width: 100%;
+  padding: 5px 8px;
+  min-height: 30px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  border-radius: var(--radius-sm);
+}
+.session-row:hover,
+.session-trigger:hover {
+  background: var(--bg-hover);
+}
+.session-row[aria-current="true"] {
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  background: var(--bg-active);
+}
+.session-row svg,
+.session-status,
+.session-row .room-unread,
+.session-trigger svg {
+  flex: none;
+}
+.session-name,
+.session-parent {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-row .session-name {
+  flex: 1;
+}
+.session-status {
+  font-size: var(--text-xs);
+  color: var(--chat-blue);
+}
+.session-status[data-priority="4"] {
+  color: var(--chat-amber);
+}
+.session-status[data-priority="1"],
+.session-error {
+  color: var(--chat-danger);
+}
+.session-heading {
+  display: flex;
+  align-items: center;
+}
+.session-trigger {
+  max-width: 100%;
+  font: inherit;
+  border-radius: var(--radius-sm);
+  min-height: 28px;
+}
+.session-parent {
+  max-width: 40%;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+.session-summary {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-bottom: 1px solid var(--border-light);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.session-link {
+  min-width: 0;
+  flex-shrink: 1;
+}
+.session-entry {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-block: 2px;
+}
+.session-dialog .session-row {
+  height: 32px;
+  padding-block: 0;
+  font-size: var(--text-base);
+}
+.session-branch .session-entry {
+  position: relative;
+  gap: 2px;
+  padding: 0;
+}
+.session-branch .session-row {
+  min-height: 28px;
+  padding-block: 3px;
+  transition: padding-right var(--duration-fast) var(--ease-out);
+}
+.session-entry .session-more {
+  flex: none;
+}
+/* 侧栏子会话行的「⋯」与父房间动作一致：桌面默认隐藏不占位，悬停、键盘聚焦或菜单展开时显现 */
+.session-branch .btn.btn-sm.session-more {
+  --btn-height: 22px;
+}
+.session-branch .session-more {
+  position: absolute;
+  inset-block: 0;
+  right: 4px;
+  margin-block: auto;
+  opacity: 0;
+  pointer-events: none;
+}
+.session-branch
+  .session-entry:is(:hover, :has(:focus-visible), :has([aria-expanded="true"]))
+  .session-more {
+  opacity: 1;
+  pointer-events: auto;
+}
+.session-branch
+  .session-entry:has(.session-more):is(:hover, :has(:focus-visible), :has([aria-expanded="true"]))
+  .session-row {
+  padding-right: 28px;
+}
+@media (any-hover: none) and (pointer: coarse) {
+  .session-branch .btn.btn-sm.session-more {
+    --btn-height: 28px;
+  }
+  .session-branch .session-more {
+    position: static;
+    margin-block: 0;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .session-branch
+    .session-entry:has(.session-more):is(:hover, :has(:focus-visible), :has([aria-expanded="true"]))
+    .session-row {
+    padding-right: 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-expand svg,
+  .session-branch .session-row {
+    transition: none;
+  }
+}
+
+.session-dialog .app-dialog-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.session-dialog .app-dialog-header h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-dialog .session-note {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  margin: 10px 0 0;
+}
+.session-dialog .session-error {
+  overflow-wrap: anywhere;
+  padding: 4px 0 8px;
+}
+.session-archived {
+  display: flex;
+  justify-content: center;
+  padding: 10px;
+}
+@container chat-header (max-width: 540px) {
+  .session-parent {
+    display: none;
+  }
+}
+@media (max-width: 420px) {
+  .session-entry .session-row {
+    gap: 3px;
+    padding-inline: 4px;
+  }
+}
+.room-item:has(.session-branch) .session-branch {
+  min-width: 0;
+}
+
+/* 长会话名只占一行。WebKit 不会给 textarea 的提示加省略号，末尾淡出。 */
+.session-summary ~ .composer {
+  --composer-placeholder-wrap: nowrap;
+  --composer-placeholder-mask: linear-gradient(
+    to right,
+    #000 calc(100% - 36px),
+    transparent calc(100% - 8px)
+  );
+}
+@media (max-width: 460px) {
+  .session-summary ~ .composer .composer-expand > span {
+    display: none;
+  }
+  .session-summary ~ .composer .composer-footer {
+    gap: 2px;
+    padding-inline: 4px;
+  }
+  .session-summary ~ .composer .composer-hint-button {
+    gap: 2px;
+    padding-inline: 0;
+    font-size: 11px;
+  }
+  .session-summary ~ .composer .key-combo kbd {
+    min-width: 16px;
+    padding-inline: 2px;
+  }
+}

@@ -23,6 +23,50 @@ export function parseImLocale(value: string): ImLocale | undefined {
 }
 
 export const imTexts = {
+  "im.space.warning": { zh: "附件空间已用八成以上", en: "Attachment storage is at least 80% full" },
+  "im.space.full": { zh: "房间附件空间不足", en: "Not enough room for attachments" },
+  "im.space.usage": {
+    zh: "已用 {used} / {limit}，剩余 {left}。",
+    en: "{used} of {limit} used, {left} left.",
+  },
+  "im.space.hint": {
+    zh: "也可在房间设置 → 消息保留 → 管理空间调整上限或开启滚动清理。处理后请重传失败的附件。",
+    en: "Set a limit or enable rolling cleanup in Room settings → Message retention → Manage storage. Retry failed uploads after making space.",
+  },
+  "im.space.expand": { zh: "扩到 {mb} MB", en: "Raise to {mb} MB" },
+  "im.space.preview": { zh: "预览清理", en: "Preview cleanup" },
+  "im.space.later": { zh: "暂不处理", en: "Not now" },
+  "im.space.back": { zh: "取消", en: "Cancel" },
+  "im.space.confirm": { zh: "清理 7 天前的附件？", en: "Clear attachments older than 7 days?" },
+  "im.space.impact": {
+    zh: "将永久移除 {count} 个附件（{size}），产物里也会移除。保留消息正文和 {skipped} 个仍在使用的附件。",
+    en: {
+      one: "Permanently remove {count} attachment ({size}), including from Artifacts. Keep message text. In use and protected: {skipped}.",
+      other:
+        "Permanently remove {count} attachments ({size}), including from Artifacts. Keep message text. In use and protected: {skipped}.",
+    },
+  },
+  "im.space.delete": { zh: "永久清理附件", en: "Delete permanently" },
+  "im.space.empty": {
+    zh: "没有可清理的 7 天前附件",
+    en: "No eligible attachments older than 7 days",
+  },
+  "im.space.stale": {
+    zh: "操作已失效，请重新预览或在房间设置里查看。",
+    en: "This action is no longer valid. Preview again or check room settings.",
+  },
+  "im.space.deferred": { zh: "已暂缓本次提醒", en: "Notice dismissed for now" },
+  "im.space.expanded": {
+    zh: "已扩到 {mb} MB，请重试上传",
+    en: "Limit raised to {mb} MB. Retry the upload.",
+  },
+  "im.space.cleared": {
+    zh: "已清理 {count} 个附件，正文保留",
+    en: {
+      one: "Cleared {count} attachment. Messages kept.",
+      other: "Cleared {count} attachments. Messages kept.",
+    },
+  },
   "im.worktree.ready": {
     zh: "{count} 个任务目录已合入，可安全清理",
     en: {
@@ -99,6 +143,13 @@ export const imTexts = {
   /* ---------- 机器人菜单：单聊输入框左边那个菜单里的按钮 ---------- */
   "im.botMenu.more": { zh: "更多", en: "More" },
   "im.botMenu.pending": { zh: "待处理", en: "Pending" },
+  "im.botMenu.allRooms": { zh: "查看全部房间", en: "View all rooms" },
+  "im.botMenu.allAgents": { zh: "查看全部成员", en: "View all agents" },
+  "im.botMenu.noTarget": { zh: "不指定对象", en: "No preference" },
+  "im.botMenu.stale": {
+    zh: "这个选项已失效，请重新打开菜单再选。",
+    en: "This option has expired. Reopen the menu and choose again.",
+  },
   "im.button.switchAgent": { zh: "切换对象", en: "Switch agent" },
   "im.button.switchRoom": { zh: "切换房间", en: "Switch room" },
   "im.button.pickAgent": { zh: "选对话对象", en: "Pick agent" },
@@ -281,8 +332,8 @@ export const imTexts = {
     en: "The text was posted to the room, but {what} couldn't be saved: {reason}.",
   },
   "im.inbound.notSaved.roomFull": {
-    zh: "文字已发进房间，{what}没存下：{reason}。房主可以在房间设置的「消息保留」里删掉旧消息腾出空间。",
-    en: 'The text was posted to the room, but {what} couldn\'t be saved: {reason}. The owner can delete old messages under "Message retention" in the room settings to free up space.',
+    zh: "文字已发进房间，{what}没存下：{reason}。房主可在房间设置 → 消息保留 → 管理空间扩容或清理旧附件。",
+    en: "The text was posted to the room, but {what} couldn't be saved: {reason}. The owner can raise the limit or clear old attachments in Room settings → Message retention → Manage storage.",
   },
   "im.inbound.reason.roomFull": {
     zh: "房间附件已满",
@@ -705,8 +756,8 @@ export const imTexts = {
   },
   "im.helpCard.menu.title": { zh: "📌 菜单按钮", en: "📌 Menu buttons" },
   "im.helpCard.menu.body": {
-    zh: "和机器人单聊时，点输入框左边的菜单按钮，上方出一排按钮：切换房间、选对话对象，「更多」里是谁在忙、控制面板、待处理、打开网页和使用说明，点了和发命令一样。旧连接点「更新授权」后出现（要飞书 7.22 以上）。还没更新授权的连接，可以在飞书开发者后台 → 机器人 → 自定义菜单里自己配：菜单项选「推送事件」，事件 key 填 `menu`（控制面板）、`to`、`room`、`who`、`level`、`help`、`pending`（待处理）",
-    en: 'In a direct chat with the bot, tap the menu button to the left of the input box and a row of buttons appears above it: switch room, pick agent, and "More" with who\'s busy, control panel, pending, open web app and help. Tapping one is the same as sending the command. On older connections it appears after "Update access" (Feishu 7.22 or newer). Until then you can set your own in the Feishu developer console → Bot → Custom menu: choose "Push event" and set the event key to `menu` (control panel), `to`, `room`, `who`, `level`, `help` or `pending`',
+    zh: "单聊时点输入框左边的菜单按钮，展开「切换房间」或「选对话对象」。点名称直接切换，✓ 标出当前选择，成功后不发消息。选项多时点「查看全部房间」或「查看全部成员」打开列表。「更多」里有谁在忙、控制面板、待处理、打开网页和使用说明。旧连接点「更新授权」后出现（要飞书 7.22 以上）。也可以在飞书开发者后台 → 机器人 → 自定义菜单里选「推送事件」，事件 key 填 `menu`（控制面板）、`to`、`room`、`who`、`level`、`help` 或 `pending`（待处理）",
+    en: 'In a direct chat, tap the menu button to the left of the input box, then "Switch room" or "Pick agent". Tap a name to switch silently. A ✓ marks your selection. For longer lists, tap "View all rooms" or "View all agents". "More" shows who is busy, the control panel, pending items, the web app and help. For older connections, choose "Update permissions" (Feishu 7.22 or newer). You can also go to Feishu developer console → Bot → Custom menu, choose "Push event" and set the event key to `menu` (control panel), `to`, `room`, `who`, `level`, `help` or `pending`',
   },
   "im.helpCard.note": {
     zh: "重新扫码连接飞书后，提问、提醒卡片上会出现可以点的按钮",
@@ -922,6 +973,10 @@ export const imTexts = {
     zh: "修改了熄屏后保持在线的设置",
     en: "changed the stay-online-when-asleep setting",
   },
+  "im.audit.agentRooms": {
+    zh: "更改了本机 Agent {name} 加入的房间",
+    en: "changed room membership for local agent {name}",
+  },
   "im.audit.agentCreated": {
     zh: "启动了本机 Agent {name}（{provider}，{access}）",
     en: "started local agent {name} ({provider}, {access})",
@@ -952,6 +1007,26 @@ export const imTexts = {
   "im.audit.agentDeleted": { zh: "删除了本机 Agent {name}", en: "deleted local agent {name}" },
   "im.audit.roomCleared": { zh: "清空了房间 {room}", en: "cleared the room {room}" },
   "im.audit.roomDeleted": { zh: "彻底删除了房间 {room}", en: "deleted the room {room}" },
+  "im.audit.roomAttachmentsPruned": {
+    zh: "清理了房间 {room} 里 {age}前的 {count} 个附件，保留消息正文",
+    en: {
+      one: "cleared {count} attachment older than {age} in the room {room}, keeping the messages",
+      other:
+        "cleared {count} attachments older than {age} in the room {room}, keeping the messages",
+    },
+  },
+  "im.audit.attachmentRollingOn": {
+    zh: "开启了房间 {room} 的附件滚动清理（保留最近 7 天）",
+    en: "enabled rolling cleanup of attachments older than 7 days in {room}",
+  },
+  "im.audit.attachmentRollingOff": {
+    zh: "关闭了房间 {room} 的附件滚动清理",
+    en: "disabled rolling attachment cleanup in {room}",
+  },
+  "im.audit.roomAttachmentQuota": {
+    zh: "把房间 {room} 的附件上限改为 {mb} MB",
+    en: "set the attachment limit in the room {room} to {mb} MB",
+  },
   "im.audit.roomPruned": {
     zh: "删掉了房间 {room} 里 {age}前的 {count} 条消息",
     en: {
@@ -1248,26 +1323,6 @@ export const imTexts = {
     en: 'There are no cards to repost here. Things waiting for you are under "Needs you" on the web',
   },
   /* ---------- 一个群对应一个房间 ---------- */
-  "im.group.welcome.title": {
-    zh: "这个群已连接到房间「{room}」",
-    en: 'This group is now connected to the room "{room}"',
-  },
-  "im.group.welcome.body": {
-    zh: "在群里 **@我** 说要做的事，就会发进房间，交给房间里的 Agent；任务的进度、提问和结果会回到群里。\n- 回复我发的卡片也能接着说\n- 群里除了房主，其他人第一次 @我 时要房主同意\n- 发 **@我 /help** 看能用的命令",
-    en: "**@ me** in this group with what you need and it goes into the room for its agents; progress, questions and results come back here.\n- You can also reply to my cards to continue\n- Members other than the owner need the owner's OK the first time they @ me\n- Send **@me /help** to see the commands",
-  },
-  "im.group.welcome.syncAll": {
-    zh: "群里的消息会同步到 SuperHive 房间「{room}」，房间里的人和 Agent 都能看到；只有 **@我** 的消息才会派活。",
-    en: 'Messages in this group are synced to the SuperHive room "{room}", where its members and agents can read them. Only messages that **@ me** start a task.',
-  },
-  "im.group.syncStarted": {
-    zh: "从现在起，这个群的消息会同步到 SuperHive 房间「{room}」，房间里的人和 Agent 都能看到；只有 @我 的消息才会派活。房主可以在房间设置里关掉。",
-    en: 'From now on, messages in this group are synced to the SuperHive room "{room}", where its members and agents can read them. Only messages that @ me start a task. The owner can turn this off in the room settings.',
-  },
-  "im.group.syncStopped": {
-    zh: "这个群的消息不再同步到房间「{room}」，只有 @我 的消息才会发进去。",
-    en: 'Messages in this group are no longer synced to "{room}"; only messages that @ me go in.',
-  },
   "im.group.backfilledNotice": {
     zh: "补进了飞书群「{group}」最近的 {count} 条消息（从 {since} 起），只是记录，不会派活。",
     en: {
@@ -1275,10 +1330,6 @@ export const imTexts = {
       other:
         "Added {count} recent messages from the Feishu group \"{group}\" (since {since}). They're only a record and won't start any task.",
     },
-  },
-  "im.group.welcome.noWorkspace": {
-    zh: "房间还没设工作区，Agent 会在自己的默认目录里工作；房主可以在网页「管理房间」里设置。",
-    en: "The room has no workspace yet, so agents work in their own default folders. The owner can set one under Manage room on the web.",
   },
   "im.group.unbound.ownerText": {
     zh: "这个群还没绑定房间，消息没有发出去。已私聊你绑定选项；也可以在群里发「/bind 房间名」绑定到已有房间，或「/bind new」用群名新建一个房间。",
@@ -1335,10 +1386,6 @@ export const imTexts = {
   "im.group.unbound": {
     zh: "已解绑：这个群的消息不再进房间「{room}」，房间和记录都保留。",
     en: 'Disconnected: messages here no longer go into "{room}". The room and its history are kept.',
-  },
-  "im.group.roomDeleted": {
-    zh: "房间「{room}」已被房主删除，这个群已解绑，消息不再进 Hive。",
-    en: 'The owner deleted "{room}". This group is disconnected and messages no longer go into Hive.',
   },
   "im.group.notBound": { zh: "这个群没有绑定房间。", en: "This group isn't connected to a room." },
   "im.group.roomNotFound": {

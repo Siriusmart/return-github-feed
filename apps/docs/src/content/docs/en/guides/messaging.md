@@ -51,7 +51,7 @@ When an agent is busy, a normal message usually joins its queue and doesn't chan
 3. Click "Steer" to deliver the message as extra input to the current run instead of a queued message.
 4. Check task details to confirm the steer was accepted. Don't assume every Runtime acts on it just because you clicked the button.
 
-The input offers this for running tasks in Claude Code, Codex, OpenCode, omp, the built-in Bee, and your own pi, though what each Runtime actually accepts can differ. Local agents also have an "Auto-steer messages from people" setting, off by default; understand that it changes how a normal send behaves before turning it on.
+The input offers this for running tasks in Claude Code, Codex, OpenCode, omp, agy, the built-in Bee, and your own pi, though what each Runtime actually accepts can differ. Local agents also have an "Auto-steer messages from people" setting, off by default; understand that it changes how a normal send behaves before turning it on.
 
 ![Message handling diagram: a normal send enters the task queue, a supported steer adds to the current run, and attachments finish uploading before sending](/media/codex2/message-flow.svg)
 
@@ -72,9 +72,13 @@ Search, jump, and task reminders help you find existing records; they don't run 
 
 When focus isn't in the input, you can also press `?` to open help, or choose "Keyboard shortcuts" in the user menu at the bottom left. By default `Enter` sends and `Shift+Enter` inserts a new line; to make `Enter` insert a new line instead, choose "Send with shortcut" under Settings → Chat and input. In an empty input, `↑/↓` cycles through messages you've sent. In the jump menu, `Tab` switches scope, arrow keys select, `Enter` opens, and `Esc` closes.
 
-Below the search box you can filter by room and by member; pick a member without typing a keyword to list what they said across rooms. Results show the sender and room, clicking one jumps to the original, and scrolling to the end loads older results.
+Below the search box you can filter by room and by member; pick a member without typing a keyword to list what they said across rooms. Results show the sender and room, clicking one jumps to the original, and scrolling to the end loads older results. Clicking an idle or offline agent in the member list on the right also jumps straight to its latest valid message in the current room or session, fetching earlier history if needed.
 
-"Mentions" gathers messages that @ you. "Agent tasks" lists tasks across rooms, with the ones that need you (questions waiting for an answer, approvals, failures, unknown results, unseen completions) listed first. The number on a room row is how many items in that room need you. A green ✓ means a task finished and you haven't looked at its result yet; the number after it is how many, and hovering shows which agents finished them. Click ✓ to jump to the earliest reply, and click again for the next one; a reply counts as seen once it stays on screen for a moment, and the ✓ count goes down. To clear them all at once, right-click the room and choose "Mark as seen" (on a group heading it's "Mark all as seen"); they disappear on your other devices too. The sidebar doesn't list "Needs you" separately by default; to show it above the room list, turn on "Show “Needs you” in the sidebar" under Settings → Notifications. When "Filter actionable tasks by agent" on the same page is set to one agent, room numbers and reminders only count that agent, and the "Rooms" heading shows "Only xx ×"; click it to go back to all agents. "Agent tasks" still lists everything. Whether system notifications pop up also depends on browser permissions and notification settings.
+"Mentions" gathers messages that @ you. "Agent tasks" lists tasks across rooms, with questions and items that need your attention first. Room rows and collapsed groups in the sidebar show running tasks, an orange count for items that need you, and unread message indicators.
+
+If you miss a completion notification, click "Go" in the sidebar, search for "Finished, not viewed", and select a task to jump to its result. To mark several results as seen at once, right-click a room and choose "Mark as seen" or right-click a group heading and choose "Mark all as seen". This also clears the corresponding reminders on your other devices and leaves unread messages untouched.
+
+To list "Needs you" above the room list, turn on "Show “Needs you” in the sidebar" under Settings → Notifications. Use "Filter actionable tasks by agent" on the same page to filter counts, reminders, and unviewed results in "Go" by agent. "Agent tasks" still lists tasks for all agents. Click "Only xx ×" in the sidebar to clear the filter.
 
 Work an Agent forwarded to another room for you, and subtasks delegated from your work, also remind you when they stop to ask you something. Reminders for questions, approvals and decisions stay until they are handled: viewing them, switching to that room or reloading does not clear them. They close on their own once answered or approved; otherwise close them with ×. They also pop up while you are in that room, because the question card may be above what you are looking at. After a reload or on another computer, anything still waiting for you comes back; reminders you closed with × stay closed in that browser. When several reminders pile up, questions stay at the top.
 
@@ -108,7 +112,7 @@ Whether system notifications can pop up depends on how you opened the page:
 | Total attachment size per message | 50 MB                     |
 | Uploads never sent with a message | Cleaned up after 24 hours |
 
-Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload.
+Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload. When a room hits its quota, the owner can click **Manage storage** on the notice or in room settings to adjust that room's attachment limit or clear older attachments (7, 30, or 90 days) without removing message text.
 
 ### Preview and download
 

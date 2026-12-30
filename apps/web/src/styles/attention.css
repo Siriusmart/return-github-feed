@@ -1,27 +1,4 @@
-/* 「需要你处理」：侧栏分组、房间上的「完成未看」标记、页面内提示、首次使用引导 */
-
-/* 做完了你还没看：绿底的勾，多条时勾后面跟条数。能点（跳到那条回复），鼠标移上去底色加深 */
-.room-task.done {
-  min-width: 16px;
-  height: 16px;
-  justify-content: center;
-  gap: 2px;
-  border-radius: var(--radius-pill);
-  padding: 0 4px;
-  background: var(--success-soft);
-  color: var(--success);
-  cursor: pointer;
-  transition: background var(--duration-fast);
-}
-
-.room-task.done svg {
-  flex: 0 0 auto;
-  stroke-width: 3;
-}
-
-.room-task.done:hover {
-  background: color-mix(in srgb, var(--success) 24%, transparent);
-}
+/* 「需要你处理」侧栏分组、页面内提示、首次使用引导 */
 
 .attention-group {
   margin: 4px 0 2px;
@@ -131,7 +108,7 @@
   font-size: 11px;
 }
 
-/* 页面内提示：右下角一列（位置见 update-corner.css 的 .corner-dock），下面是更新的提示 / 进度卡片 */
+/* 页面内提示与更新卡片共用 .corner-dock 浮层（见 update-corner.css） */
 .attention-toasts {
   display: flex;
   flex-direction: column;
@@ -152,7 +129,18 @@
   padding: 0 4px;
   color: var(--text-tertiary);
   font-size: 11px;
+}
+
+/* 空白处仍能操作浮层下的内容。 */
+.attention-toasts-bar > * {
   pointer-events: auto;
+}
+
+.attention-toasts-bar > span:not(:empty) {
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
 }
 
 .attention-toast {
@@ -162,7 +150,6 @@
   padding: 0 6px 0 0;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--warning);
   border-radius: var(--radius-lg);
   background: var(--bg-elevated);
   box-shadow: var(--shadow-popover);
@@ -170,21 +157,10 @@
   animation: attention-toast-in var(--duration) var(--ease-out);
 }
 
-.attention-toast.question,
-.attention-toast.approval {
-  border-left-color: var(--accent);
-}
-
-.attention-toast.failed {
-  border-left-color: var(--danger);
-}
-
-.attention-toast.unseen {
-  border-left-color: var(--success);
-}
-
+/* 由图标和标题区分提醒，卡片统一用中性边框。 */
 .attention-toast.question .attention-toast-icon,
-.attention-toast.approval .attention-toast-icon {
+.attention-toast.approval .attention-toast-icon,
+.attention-toast.mention .attention-toast-icon {
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -203,16 +179,6 @@
 .attention-toast.unseen .attention-toast-icon {
   background: var(--success-soft);
   color: var(--success);
-}
-
-/* 别人房间里 @ 你的（remote-mentions.tsx）：和侧栏的 @ 角标同一个颜色 */
-.attention-toast.mention {
-  border-left-color: var(--accent);
-}
-
-.attention-toast.mention .attention-toast-icon {
-  background: var(--accent-soft);
-  color: var(--accent);
 }
 
 .attention-toast-icon {
@@ -239,16 +205,25 @@
   color: var(--text);
   font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
 }
 
-/* 长名字只省略名字，给「等你决定」和下一行的房间名留位置。 */
-.attention-toast.decide strong {
-  display: flex;
+.attention-toast-short {
+  display: none;
+}
+
+/* 姓名可以省略，状态要完整。 */
+.attention-toast.decide strong,
+.attention-toast-short {
   gap: 6px;
   white-space: nowrap;
 }
 
-.attention-toast.decide bdi {
+.attention-toast.decide strong {
+  display: flex;
+}
+
+.attention-toast-text bdi {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -285,261 +260,222 @@
   align-self: center;
 }
 
-@media (max-width: 1100px) {
-  /* 抽屉盖在提醒上时也让 Tab 跳过背后的按钮。保留原位和滚动位置，关抽屉后继续显示。 */
-  .members-panel.mobile-open ~ .corner-dock-anchor .attention-toasts.docked {
-    visibility: hidden;
-  }
-
-  /* 横滑时单张卡片变窄，连续的字母也要能在关闭按钮前换行。 */
-  .attention-toasts.docked .attention-toast.question strong {
-    overflow-wrap: anywhere;
-  }
-}
-
-/* 常驻提醒在工作区自己占一格。优先用成员栏底部，右栏收起或变成抽屉时用房间栏。
-   其他栏跨两行，输入框和状态栏不用跟着挪。没有常显侧栏才用对话下方的一行。 */
-.workspace:has(
-  > .corner-dock-anchor > .corner-dock:not(.beside-remote) > .attention-toasts.docked
-) {
-  position: relative;
-  grid-template-rows: minmax(0, 1fr) auto;
-
-  /* 远程房间绝对定位在工作区上，也要避开底下的提醒。 */
-  > :is(.remote-native-room, .remote-room-frame) {
-    grid-row: 1;
-  }
-
-  @media (width > 720px) {
-    &:not(.rooms-collapsed, .remote-shown, .remote-native-shown) {
-      > .rooms-panel {
-        grid-row: 1;
-        /* 多条提醒会让房间栏比窗口矮，按实际可用高度滚动。 */
-        overflow-y: auto;
-        position: static;
-
-        .room-scroll {
-          min-height: 88px;
-        }
-
-        /* 让分隔线相对工作区定位，避免滚动容器裁掉伸进对话区的半边。 */
-        > :is(.panel-resizer, .panel-collapse-hint) {
-          margin-right: calc(100% - var(--sidebar-width));
-        }
-      }
-
-      > .chat-panel {
-        grid-row: 1 / -1;
-      }
-
-      .corner-dock {
-        grid-column: 1;
-        background: var(--bg-sidebar);
-      }
-    }
-  }
-
-  @media (width > 1100px) {
-    &:not(.members-collapsed, .remote-shown, .remote-native-shown) {
-      > :is(.rooms-panel, .chat-panel) {
-        grid-row: 1 / -1;
-      }
-
-      .corner-dock {
-        grid-column: -2 / -1;
-        border-left: 1px solid var(--chat-line);
-        background: var(--chat-paper);
-      }
-    }
-  }
-}
-
-.corner-dock-anchor > .corner-dock:not(.beside-remote):has(> .attention-toasts.docked) {
-  position: static;
-  z-index: auto;
-  grid-area: 2 / 1 / 3 / -1;
-  container: attention-dock / inline-size;
-  width: 100%;
-  max-height: 36dvh;
-  pointer-events: auto;
+/* 沿用 .corner-dock 的固定定位。没有常显成员栏时浮在消息列表顶部，避开会话导航和多行草稿。
+   桌面端的独立窗口和旧版左下角浮层仍用各自的位置。 */
+.corner-dock-anchor > .corner-dock:not(.beside-remote):has(.attention-toast-list > *) {
+  inset: var(--message-list-top, calc(var(--header-height) + env(safe-area-inset-top))) 0 auto auto;
+  width: min(480px, 100%);
+  container: toast-space / size;
+  height: min(var(--message-list-height, 40dvh), 40dvh);
+  padding: 0 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 0 8px max(6px, env(safe-area-inset-bottom));
+  --shadow-popover: 0 3px 10px rgb(0 0 0 / 0.16);
+}
 
-  /* 同列的更新卡片等仍按原来的宽度靠右。 */
-  > :not(.attention-toasts.docked) {
-    flex: none;
+.corner-dock-anchor > .corner-dock:not(.beside-remote) > * {
+  flex: none;
+}
+
+@media (width > 1100px) and (height > 480px) {
+  /* 右栏展开时保持原来的右下角悬浮位置，给底部的邀请按钮和状态栏留空。 */
+  .workspace:not(.members-collapsed)
+    > .corner-dock-anchor
+    > .corner-dock:not(.beside-remote):has(.attention-toast-list > *) {
+    container-type: normal;
+    top: auto;
+    bottom: 84px;
+    height: auto;
+    max-height: 40dvh;
+    padding-block: 6px 12px;
+    width: min(384px, var(--panel-width));
+  }
+}
+
+@media (max-width: 1100px) {
+  /* 抽屉打开时，点按和 Tab 都不能落到背后的提醒上。 */
+  .workspace.preview-docked > .corner-dock-anchor,
+  .mobile-open ~ .corner-dock-anchor {
+    visibility: hidden;
+  }
+}
+
+/* 浮在消息区时只占一排，保留横滑和键盘逐条查看。 */
+@container toast-space (height > 0px) {
+  /* 默认保持卡片原宽，避免向左挡住消息的作者和时间。 */
+  .corner-dock > * {
     align-self: flex-end;
     width: min(360px, 100%);
   }
 
-  /* 单栏时横向排列，多条左右滑动。 */
-  > .attention-toasts.docked {
-    flex: none;
+  .attention-toasts:has(.attention-toast-list) {
     flex-direction: row;
     align-items: center;
     gap: 4px;
+    padding-block: 6px;
+  }
 
-    .attention-toasts-bar {
-      flex: none;
-      flex-direction: column;
-      gap: 0;
-      padding: 0;
-    }
+  .attention-toasts-bar:has(+ .attention-toast-list) {
+    flex: none;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+  }
 
-    .attention-toast-list {
-      display: flex;
-      flex: 1;
-      min-width: 0;
-      gap: 6px;
-      overflow-x: auto;
-      overscroll-behavior-x: contain;
-      scroll-snap-type: x proximity;
-      pointer-events: auto;
-    }
+  .attention-toast-list {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    gap: 6px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    pointer-events: auto;
+  }
 
-    .attention-toast {
-      flex: 1 0 min(320px, calc(100% - 24px));
-      box-shadow: none;
-      scroll-snap-align: start;
-    }
+  .attention-toast-list > .attention-toast {
+    flex: 1 0 calc(100% - 24px);
+    box-shadow: none;
+    scroll-snap-align: start;
+  }
 
-    /* 下一张露出一角时，浏览器可能判定它已可见。用键盘时只吸附到当前整张卡片。 */
-    .attention-toast-list:has(:focus-visible) {
-      scroll-snap-type: x mandatory;
+  /* 下一张露出一角时，浏览器可能判定它已可见。用键盘时只吸附到当前整张卡片。 */
+  .attention-toast-list:has(:focus-visible) {
+    scroll-snap-type: x mandatory;
+  }
 
-      .attention-toast:not(:focus-within) {
-        scroll-snap-align: none;
-      }
-    }
+  .attention-toast-list:has(:focus-visible) .attention-toast:not(:focus-within) {
+    scroll-snap-align: none;
+  }
 
-    .attention-toast-open {
-      padding-block: 5px;
-    }
-
-    /* 侧栏宽度放不下横向列表和操作栏，沿用原来的纵向排列。 */
-    @media (width > 720px) {
-      @container attention-dock (max-width: 600px) {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 6px;
-
-        .attention-toasts-bar {
-          flex-direction: row;
-        }
-
-        .attention-toast-list {
-          display: contents;
-        }
-
-        .attention-toast {
-          flex: none;
-        }
-      }
-    }
+  .attention-toast-list .attention-toast-open {
+    padding-block: 5px;
   }
 }
 
-/* 提醒、状态栏和桌面终端占掉的高度不固定。按对话面板实际剩余高度给任务留出
-   操作空间，让多行草稿在编辑器内滚动，避免新消息和返回按钮浮在操作上。 */
-.app-shell:has(.corner-dock:not(.beside-remote) > .attention-toasts.docked) {
-  .message-list {
-    min-height: min(144px, 32%);
+/* 把横向滚动条放进下方已有的 6px 留白，避免横滑时拦截详情上的点击。 */
+@container toast-space (height >= 112px) {
+  .attention-toast-list {
+    margin-bottom: -6px;
+    padding-bottom: 6px;
+  }
+}
+
+/* 常规提醒可能占去 82px。放不下它和一行正文时，把提醒压到 36px。 */
+@container toast-space (height < 112px) {
+  .attention-toasts:has(.attention-toast-list) {
+    height: 36px;
+    padding-block: 0;
   }
 
-  .composer {
-    flex-shrink: 1;
-    min-height: 0;
-    display: grid;
-    grid-template-columns: auto auto minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
+  /* 「还有 n 条」和「全部关闭」上下叠放会把按钮挤出这一行。 */
+  .attention-toasts-bar:has(+ .attention-toast-list) {
+    flex-direction: row;
+  }
+
+  .attention-toast-list {
+    height: 100%;
+    /* 横滑时滚动条会盖住详情和关闭按钮。紧凑行仍可横滚和用键盘切换。 */
+    scrollbar-width: none;
+  }
+
+  .attention-toast-list > .attention-toast {
     align-items: center;
-
-    &:has(> .composer-answering) {
-      grid-template-rows: auto auto minmax(0, 1fr);
-    }
-
-    > :is(.jump-to-bottom, .jump-pill) {
-      position: static;
-      grid-row: 1;
-      margin: 0 6px 4px 0;
-      transform: none;
-      animation: none;
-    }
-
-    > .typing {
-      grid-area: 1 / 3;
-      margin-bottom: 4px;
-    }
-
-    .typing-agents.wrap {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-    }
-
-    .typing-agents.wrap > li {
-      flex: none;
-    }
-
-    > :is(.composer-answering, .composer-box, .readonly-note) {
-      grid-column: 1 / -1;
-    }
-
-    > :is(.composer-box, .readonly-note) {
-      grid-row: -2;
-      align-self: stretch;
-      overflow-y: auto;
-      overscroll-behavior-y: contain;
-    }
-
-    .composer-input {
-      display: flex;
-      flex-direction: column;
-      min-height: 54px;
-    }
-
-    .rich-composer.expanded {
-      /* 沿用展开时的半屏高度，空间不足时可以跟随输入区缩小。 */
-      height: max(176px, 50vh);
-      min-height: 54px;
-    }
+    min-width: min(160px, 100%);
   }
 
-  /* resizeComposer 的行内样式只考虑窗口高度，面板收缩后纯文本草稿仍须能滚动到末行。 */
-  .composer textarea {
-    overflow-y: auto !important;
+  .attention-toast-list .attention-toast-open {
+    height: 100%;
+    gap: 4px;
+    padding: 0 0 0 6px;
+  }
+
+  /* 保留问号和感叹号，把长句换成姓名和短状态，详情另起一行。 */
+  .attention-toast-list strong:has(+ .attention-toast-short) {
+    display: none;
+  }
+
+  .attention-toast-list .attention-toast-short {
+    display: flex;
+  }
+
+  .attention-toast-list .attention-toast-text {
+    line-height: 1.2;
+  }
+
+  .attention-toast-list strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 
-/* 矮窗把发送按钮排在草稿旁，附件队列和提示保留纵向排版。 */
-@media (max-height: 480px) {
-  .app-shell:has(.corner-dock:not(.beside-remote) > .attention-toasts.docked) .composer {
-    padding-bottom: 8px;
+/* 展开长草稿后连一行正文也放不下，仍让提醒用满浮层宽度。 */
+@container toast-space (height < 62px) {
+  .attention-toasts:has(.attention-toast-list) {
+    width: 100%;
+    height: min(100cqh, 40px);
+  }
+}
 
-    .composer-box:not(:has(.composer-attachments, .composer-notice, .char-count)) {
-      flex-direction: row;
-      align-items: center;
+@container toast-space (height < 112px) and (width < 400px) {
+  .attention-toast-list .attention-toast-icon {
+    width: 16px;
+    height: 16px;
+  }
 
-      .composer-input {
-        flex: 1;
-        min-width: 0;
-        align-self: stretch;
-      }
+  .attention-toasts-bar:has(+ .attention-toast-list) > span:not(:empty) {
+    padding-inline: 2px;
+  }
 
-      .composer-footer {
-        padding: 4px 8px;
-      }
+  .attention-toasts-bar:has(+ .attention-toast-list) .btn.btn-sm {
+    --btn-pad: 4px;
+  }
+}
 
-      .composer-hint {
-        display: none;
-      }
+/* 长草稿挤到只剩一行时，按钮和计数也要放得下，避免浮层出现纵向滚动条。 */
+@container toast-space (height < 36px) {
+  /* 单行要同时容纳图标、姓名、状态和房间，左右各留 6px。 */
+  .attention-toasts:has(.attention-toast-list) {
+    align-self: stretch;
+    width: auto;
+    margin-inline: -6px;
+  }
 
-      @media (max-width: 480px) {
-        .composer-expand > span {
-          display: none;
-        }
-      }
-    }
+  .attention-toasts-bar:has(+ .attention-toast-list) > span:not(:empty) {
+    padding: 0;
+  }
+
+  .attention-toasts:has(.attention-toast-list) .btn.btn-sm {
+    --btn-height: min(28px, 100cqh - 2px);
+  }
+
+  .attention-toast-list > .attention-toast {
+    min-width: min(200px, 100%);
+    padding-right: 2px;
+  }
+
+  .attention-toast-list .attention-toast-open {
+    padding-left: 2px;
+    gap: 2px;
+  }
+
+  .attention-toast-list .attention-toast-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  .attention-toast-list .attention-toast-text {
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .attention-toast-list strong {
+    flex-shrink: 0;
+    gap: 2px;
+    max-width: calc(100% - 4.5em);
+    font-size: var(--text-xs);
   }
 }
 

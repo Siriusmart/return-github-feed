@@ -76,7 +76,7 @@ const schema = {
     .map(({ tag: Tag, attrs, content }) => <Tag {...attrs} set:html={content} />)
 }
 <script is:inline>
-  // 探测常驻滚动条还是悬浮滚动条：custom.css 的细滚动条只在 classic 下生效，macOS 默认的悬浮滚动条保持原样
+  // 探测常驻滚动条还是悬浮滚动条：classic 下走 custom.css 的 ::-webkit-scrollbar 细条，overlay 下保持系统悬浮并套柔和主题色
   (() => {
     const probe = document.createElement("div");
     probe.style.cssText =

@@ -26,6 +26,7 @@ const { AgentCliManager } = await import(path.join(SERVER, "src/agent-clis.ts"))
 const { WorktreeManager } = await import(path.join(SERVER, "src/worktrees.ts"));
 const { IncidentStore } = await import(path.join(SERVER, "src/incident-store.ts"));
 const { RuntimeCredentialStore } = await import(path.join(SERVER, "src/runtime-credentials.ts"));
+const { RuntimeProfileStore } = await import(path.join(SERVER, "src/runtime-profiles.ts"));
 const { ImStore } = await import(path.join(SERVER, "src/im/im-store.ts"));
 const { SecretBox } = await import(path.join(SERVER, "src/im/secret-box.ts"));
 const { AccessStore } = await import(path.join(SERVER, "src/access-store.ts"));
@@ -73,7 +74,7 @@ export const OWNER = "荣顶";
 const AGENTS = {
   claude: { provider: "claude", persona: "架构设计与代码 review" },
   "claude-2": { provider: "claude", persona: "前端页面与交互" },
-  "claude-3": { provider: "claude", persona: "补测试与回归检查" },
+  "claude-3": { provider: "claude", persona: "补测试与回归检查", concurrent: true },
   "claude-4": { provider: "claude", persona: "文档与小改动" },
   codex: { provider: "codex", persona: "写代码、修 bug、补测试" },
   "codex-2": { provider: "codex", persona: "运维脚本与环境巡检" },
@@ -483,6 +484,8 @@ async function seedWorktrees(database, repo) {
   const room = "web";
   const codex = database.upsertParticipant({ roomId: room, username: "codex", type: "agent" });
   const manager = new WorktreeManager({ database, activeInvocations: () => [] });
+  // 演示手动确认清理，保留已合入的示例和提醒。
+  manager.setAutoCleanup(room, false);
   const merged = await manager.create(repo, codex, OWNER, [], { slug: "coupon-negative" });
   commit(merged.worktree.path, "codex", "fix: 优惠券叠加后金额不再变负", 3 * HOUR + 20 * MINUTE, {
     "src/checkout/coupon.ts":
@@ -874,8 +877,7 @@ function seedFeishu(database, keyPath) {
       roomId: room.id,
       syncedName: room.name,
     });
-    for (const key of ["announced", "backfill"])
-      store.kvSet(connection.id, `${key}:${chatId}`, new Date().toISOString());
+    store.kvSet(connection.id, `backfill:${chatId}`, new Date().toISOString());
     store.kvSet(connection.id, `chatType:${chatId}`, "group");
 
     const members = new Map();
@@ -994,7 +996,12 @@ function seedDatabase(databasePath, repo) {
   );
   // 演示房间已有成员，按已读当前版本处理，避免更新提示遮住截图中的成员栏和终端。
   database.setSetting("whats-new", require("../../packages/superhive/package.json").version);
-  return database;
+  // #web 挂两个子会话：展示最新侧栏子会话折叠树、跨子会话并发执行与右侧成员栏按当前会话隔离。
+  const webSessions = {
+    coupon: database.createSession("web", "优惠券边界核对"),
+    audit: database.createSession("web", "移动端金额走查"),
+  };
+  return { database, webSessions };
 }
 
 /* ---------------- 经真实协议上线的假成员 ---------------- */
@@ -1029,7 +1036,15 @@ class Member {
       participantType: this.type,
       roomId: this.room,
       token: this.token,
-      ...(this.agent ? { provider: this.agent.provider, persona: this.agent.persona } : {}),
+      ...(this.agent
+        ? {
+            provider: this.agent.provider,
+            persona: this.agent.persona,
+            features: this.agent.concurrent
+              ? ["room-sessions", "concurrent-sessions"]
+              : ["room-sessions"],
+          }
+        : {}),
     });
     await this.next((event) => event.type === "room.snapshot");
     // 心跳：不发的话超时后会被当成离线
@@ -1143,7 +1158,7 @@ class Member {
 }
 
 /** 一段对话：人 @ Agent，Agent 开工、回复或提问；返回各条消息，之后统一改时间 */
-async function playScenario(url, token, assets) {
+async function playScenario(url, token, assets, webSessions) {
   const members = [];
   const join = async (room, name, type) => {
     const member = await new Member(url, token, room, name, type, AGENTS[name]).connect();
@@ -1398,6 +1413,60 @@ async function playScenario(url, token, assets) {
     ],
   });
 
+  // #web 子会话 1：优惠券边界核对（已完成，留未读蓝点）
+  const couponAsk = await zhou.say(
+    "@codex-3 优惠券叠加满减时，如果单品均摊有 1 分尾差，最后一件会不会变成负数？",
+    { sessionId: webSessions.coupon },
+  );
+  at(couponAsk, 24 * MINUTE);
+  const researcher = online["web:codex-3"];
+  const couponTask = await researcher.mentioned((message) => message.id === couponAsk.id);
+  researcher.report(couponTask.id, "running");
+  const couponReply = await researcher.say(
+    "查过 applyCoupon 了：尾差先记到最后一件，再过一层 Math.max(0, ...) 兜底，单品和合计都不会变负；已顺手补了 2 条边界用例。",
+    { parentMessageId: couponTask.id, sessionId: webSessions.coupon },
+  );
+  researcher.report(couponTask.id, "completed", { replyMessageId: couponReply.id });
+  at(couponReply, 21 * MINUTE);
+
+  // #web 子会话 2：移动端金额走查（claude-3 正在该子会话中并行执行；主对话的右侧成员栏按会话隔离，不误标蓝点）
+  const auditAsk = await zhou.say(
+    "@claude-3 对照金额显示规范，再巡检一遍移动端结算页和优惠明细组件。",
+    { sessionId: webSessions.audit },
+  );
+  at(auditAsk, 14 * MINUTE);
+  const auditTask = await testers.mentioned((message) => message.id === auditAsk.id);
+  testers.report(auditTask.id, "running");
+  testers.send({
+    type: "agent.typing",
+    active: true,
+    turnsBySession: { [webSessions.audit]: [{ messageId: auditTask.id, attempt: 1 }] },
+  });
+  const auditStarted = Date.now() - 13 * MINUTE;
+  const auditStep = (offset) => new Date(auditStarted + offset * 1000).toISOString();
+  testers.send({
+    type: "invocation.trace",
+    messageId: auditTask.id,
+    steps: [
+      {
+        id: "a1",
+        kind: "tool",
+        tool: "search",
+        name: "rg",
+        summary: "formatPrice|toFixed",
+        status: "ok",
+        startedAt: auditStep(0),
+        endedAt: auditStep(2),
+      },
+      {
+        id: "a2",
+        kind: "text",
+        text: "正在核对移动端结算页与优惠明细的千分位和负号位置。",
+        startedAt: auditStep(5),
+      },
+    ],
+  });
+
   // infra：codex-2 上游出错中断，等你决定
   const restart = await linOps.say(
     "@codex-2 重启预发环境的订单队列 worker，确认积压清空后告诉我。",
@@ -1454,6 +1523,7 @@ async function playScenario(url, token, assets) {
     running: [
       { messageId: formatTask.id, startedAt: new Date(started) },
       { messageId: detailTask.id, startedAt: new Date(detailStarted) },
+      { messageId: auditTask.id, startedAt: new Date(auditStarted) },
     ],
   };
 }
@@ -1519,9 +1589,11 @@ function backdateMerged(databasePath) {
 }
 
 /** 「已合入可清理」的提示要等 Server 扫过一轮任务目录（上面 worktreeScan 设成 5 秒一轮）后才有，等到了再开始截图 */
-async function waitForCleanupNotice(url) {
+async function waitForCleanupNotice(url, localSecret) {
   // 本机接口要带本机房主凭证，网页也是先从 /api/local/session 取
-  const session = await (await fetch(`${url}/api/local/session`)).json();
+  const session = await (
+    await fetch(`${url}/api/local/session`, { headers: { "X-Hive-Owner": localSecret } })
+  ).json();
   const headers = { "X-Hive-Owner": session.ownerToken ?? "" };
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
@@ -1540,13 +1612,35 @@ const databasePath = path.join(dataDir, "hive.sqlite");
 fs.mkdirSync(dataDir, { recursive: true });
 const repo = createRepository();
 const cliDirs = createFakeClis();
-const seeded = seedDatabase(databasePath, repo);
+const { database: seeded, webSessions } = seedDatabase(databasePath, repo);
 const worktrees = await seedWorktrees(seeded, repo);
 seedWhiteboard(seeded, repo, worktrees);
 seedIncidents(seeded);
 // IM 的密钥文件：启动前写飞书连接、Server 起来后读它，两边用同一把
 const imKeyPath = path.join(dataDir, "im.key");
 const feishuTimes = seedFeishu(seeded, imKeyPath);
+// 接入示例只用演示库。第一位跟随公司网关，第二位选择已登录的官方订阅。
+const runtimeCredentials = new RuntimeCredentialStore({
+  home: HOME,
+  env: { HOME },
+  claudeManagedSettings: path.join(HOME, "managed-settings.json"),
+});
+const runtimeProfileOptions = {
+  platform: "darwin",
+  keychainHas: async (service) => service === "Claude Code-credentials",
+};
+const profiles = new RuntimeProfileStore({
+  db: seeded.connection(),
+  box: SecretBox.open(imKeyPath),
+  credentials: runtimeCredentials,
+  ...runtimeProfileOptions,
+});
+const gateway = profiles.create("claude", {
+  name: "公司网关",
+  baseUrl: "https://gateway.example.invalid",
+  apiKey: "demo-only",
+});
+profiles.setHiveDefault(gateway);
 seeded.close();
 
 const token = randomBytes(24).toString("hex");
@@ -1556,6 +1650,7 @@ const latest = Object.fromEntries(
 const app = await buildApp({
   databasePath,
   token,
+  ownerPassword: "demo-owner-password-only",
   staticDir: path.join(ROOT, "apps/web/dist"),
   keepAwake: false,
   imKeyPath,
@@ -1565,12 +1660,8 @@ const app = await buildApp({
   worktreeScan: { initialDelayMs: 1_000, intervalMs: 5_000 },
   // 故障单不去核对 SuperHive 自己仓库的提交：演示数据里不出现真实的代码版本
   incidentRepo: false,
-  // 向导里的 Bee 卡片要读它的配置：只看演示 HOME 里的（还没选服务商），不碰这台电脑的
-  runtimeCredentials: new RuntimeCredentialStore({
-    home: HOME,
-    env: { HOME },
-    claudeManagedSettings: path.join(HOME, "managed-settings.json"),
-  }),
+  runtimeCredentials,
+  runtimeProfileOptions,
   agentClis: new AgentCliManager({
     home: HOME,
     env: { PATH: [...cliDirs, "/usr/bin", "/bin"].join(":"), HOME },
@@ -1608,6 +1699,12 @@ const app = await buildApp({
       return { installed: Boolean(cli), version: cli?.version ?? null };
     },
     listMcp: async () => [],
+    // 展开模型菜单时直接返回示例选项，不启动 CLI 或访问网关。
+    listModels: async (provider) => ({
+      source: "runtime",
+      models: provider === "claude" ? [{ id: "sonnet", label: "Sonnet" }] : [],
+      efforts: [],
+    }),
   },
 });
 await app.listen({ host: "127.0.0.1", port: 0 });
@@ -1629,10 +1726,10 @@ const assets = {
   checkout: fs.readFileSync(path.join(HOME, "assets/checkout.png")),
   order: fs.readFileSync(path.join(HOME, "assets/order.png")),
 };
-const scenario = await playScenario(url, token, assets);
+const scenario = await playScenario(url, token, assets, webSessions);
 members = scenario.members;
 backdate(databasePath, { ...scenario, fixed: feishuTimes });
-await waitForCleanupNotice(url);
+await waitForCleanupNotice(url, app.localSecret);
 backdateMerged(databasePath);
 // 控制口：截图脚本截每张图前 POST 一份演示状态（只监听 127.0.0.1，和 Server 分开，不进 Hive 的接口）
 control = http.createServer((request, response) => {
@@ -1651,4 +1748,6 @@ control = http.createServer((request, response) => {
 });
 await new Promise((resolve) => control.listen(0, "127.0.0.1", resolve));
 const controlUrl = `http://127.0.0.1:${control.address().port}`;
-console.log(`DEMO_READY ${JSON.stringify({ url, owner: OWNER, home: HOME, control: controlUrl })}`);
+console.log(
+  `DEMO_READY ${JSON.stringify({ url, owner: OWNER, home: HOME, control: controlUrl, localSecret: app.localSecret })}`,
+);

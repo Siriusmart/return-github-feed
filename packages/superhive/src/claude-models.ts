@@ -1,8 +1,9 @@
 import { exec } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parse, type ParseError } from "jsonc-parser";
 
 /**
  * Claude Agent 实际在用的接口能列出哪些模型：按 Claude Code 自己的优先级算出接口地址和密钥，
@@ -66,19 +67,62 @@ function managedSettingsFile(): string {
   return "/etc/claude-code/managed-settings.json";
 }
 
-function readSettings(file: string): { env: Record<string, unknown>; helper?: string } | undefined {
+function readSettings(
+  file: string,
+): { env: Record<string, unknown>; helper?: string; forced: boolean } | undefined {
   let data: unknown;
   try {
-    data = JSON.parse(readFileSync(file, "utf8"));
+    const errors: ParseError[] = [];
+    data = parse(readFileSync(file, "utf8"), errors, { allowTrailingComma: true });
+    if (errors.length) return undefined;
   } catch {
     return undefined;
   }
-  if (!data || typeof data !== "object") return undefined;
-  const record = data as { env?: unknown; apiKeyHelper?: unknown };
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const record = data as { env?: unknown; apiKeyHelper?: unknown; forceLoginMethod?: unknown };
   const env =
     record.env && typeof record.env === "object" ? (record.env as Record<string, unknown>) : {};
   const helper = typeof record.apiKeyHelper === "string" ? record.apiKeyHelper.trim() : "";
-  return { env, ...(helper ? { helper } : {}) };
+  return { env, forced: Boolean(record.forceLoginMethod), ...(helper ? { helper } : {}) };
+}
+
+/** Server 检查之后，房间工作区、任务目录或管理策略仍可能变更。 */
+export function checkProfileSettings(
+  cwd: string,
+  managed = managedSettingsFile(),
+  configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+): void {
+  const fragments = path.join(path.dirname(managed), "managed-settings.d");
+  const files = [
+    managed,
+    ...(existsSync(fragments)
+      ? readdirSync(fragments)
+          .filter((f) => f.endsWith(".json"))
+          .map((f) => path.join(fragments, f))
+      : []),
+    // 只读 Agent 可能从主目录启动。用户全局配置已经被 --setting-sources 排除，不能当作项目冲突。
+    ...(path.resolve(cwd, ".claude") === path.resolve(configDir)
+      ? []
+      : [
+          path.join(cwd, ".claude", "settings.json"),
+          path.join(cwd, ".claude", "settings.local.json"),
+        ]),
+  ];
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    const settings = readSettings(file);
+    if (
+      !settings ||
+      settings.helper ||
+      settings.forced ||
+      Object.keys(settings.env).some((k) =>
+        /^(ANTHROPIC_|CLAUDE_CODE_(USE_|OAUTH|API_KEY|SUBAGENT_MODEL|CUSTOM_HEADERS|PROXY|BASE_URL)|CLAUDE_AI_|CLAUDE_CONFIG_DIR$|HIVE_CLAUDE_PROFILE$)/i.test(
+          k,
+        ),
+      )
+    )
+      throw new Error("Claude Code 项目或托管设置与独立配置冲突，请核对接入方式。");
+  }
 }
 
 function value(raw: unknown): string | undefined {
@@ -108,6 +152,19 @@ type ClaudeAuthEnv = {
 /** 按 Claude Code 的优先级合出认证相关的环境变量和 apiKeyHelper（不执行 helper） */
 function resolveClaudeAuthEnv(options: ClaudeApiOptions): ClaudeAuthEnv {
   const processEnv = options.env ?? process.env;
+  if (processEnv.HIVE_CLAUDE_PROFILE) {
+    // 固定的来源只认 Server 给这个子进程的值，绝不让工作目录重定向模型列表或取得密钥。
+    const env = {} as ClaudeAuthEnv["env"];
+    const official = processEnv.HIVE_CLAUDE_PROFILE === "official";
+    if (!official) {
+      env.ANTHROPIC_BASE_URL = value(processEnv.ANTHROPIC_BASE_URL);
+      env.ANTHROPIC_API_KEY = value(processEnv.ANTHROPIC_API_KEY);
+      env.ANTHROPIC_AUTH_TOKEN = value(processEnv.ANTHROPIC_AUTH_TOKEN);
+      if (!env.ANTHROPIC_BASE_URL || (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN))
+        throw new Error("Claude 接入配置不完整，请检查 Agent 设置。");
+    }
+    return { env };
+  }
   const home = options.home ?? os.homedir();
   const configDir = value(processEnv.CLAUDE_CONFIG_DIR) ?? path.join(home, ".claude");
   const files = [
@@ -275,6 +332,7 @@ export async function fetchClaudeModels(
     try {
       response = await fetchImpl(url, {
         method: "GET",
+        redirect: "error",
         headers: {
           ...api.headers,
           "anthropic-version": ANTHROPIC_VERSION,

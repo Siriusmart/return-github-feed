@@ -1,36 +1,64 @@
 import { useEffect, useRef, useState } from "react";
-import type { LocalAgent, LocalAgentModelsResponse, Participant } from "@superhive/protocol";
+import {
+  type LocalAgent,
+  type LocalAgentModelsResponse,
+  type Participant,
+} from "@superhive/protocol";
 
-/** 每种运行时能选的模型（服务端按运行时缓存）：用来把模型 id 换成名称、找出运行时自己的默认模型 */
+type ModelSource = Pick<LocalAgent, "provider" | "resolvedProfileId" | "profileRevision"> &
+  Partial<Pick<LocalAgent, "cwd">>;
+
+/** 和 Server 的 modelsKey 一致：固定来源按配置版本，Gemini 认证和 Claude / Codex CLI 还受项目影响。 */
+function modelSource({ provider, resolvedProfileId, profileRevision, cwd }: ModelSource) {
+  if (resolvedProfileId && resolvedProfileId !== "cli") {
+    const source = provider + ":" + (profileRevision ?? resolvedProfileId);
+    return provider === "gemini" && cwd ? source + ":" + cwd : source;
+  }
+  return cwd && (provider === "claude" || provider === "codex") ? provider + "\0" + cwd : provider;
+}
+
+/** 只用成员对应的模型表解释别名和默认模型。 */
 export type RuntimeModelLists = ReadonlyMap<string, LocalAgentModelsResponse>;
 
 /**
- * 本机 Agent 用到的每种运行时各拉一次模型列表（借该运行时任一 Agent 的接口，服务端按运行时缓存，
- * 不会每个 Agent 都跑一遍 CLI）。拉不到的就没有，显示时退回模型 id。
+ * 同一来源只选一个 Agent 拉模型列表。按 ID 选，避免名单顺序变化时反复请求。
+ * 来源或代表 Agent 变化时淘汰旧响应，其他成员不用跟着重新加载。
  */
 export function useRuntimeModels(
-  agents: ReadonlyArray<Pick<LocalAgent, "id" | "provider">>,
+  agents: ReadonlyArray<ModelSource & Pick<LocalAgent, "id">>,
   load: ((id: string) => Promise<LocalAgentModelsResponse>) | undefined,
 ): RuntimeModelLists {
-  const [lists, setLists] = useState<Map<string, LocalAgentModelsResponse>>(() => new Map());
-  // 每种运行时取第一个 Agent：provider 集合不变就不重拉
-  const firstByProvider = new Map<string, string>();
+  const [cache, setCache] = useState<Map<string, { id: string; list: LocalAgentModelsResponse }>>(
+    () => new Map(),
+  );
+  const bySource = new Map<string, string>();
   for (const agent of agents) {
-    if (!firstByProvider.has(agent.provider)) firstByProvider.set(agent.provider, agent.id);
+    const source = modelSource(agent);
+    const first = bySource.get(source);
+    if (!first || agent.id < first) bySource.set(source, agent.id);
   }
-  const key = [...firstByProvider.keys()].sort().join(",");
-  // 接口函数每次渲染可能是新的：只在运行时集合变了时重拉
+  const lists = new Map<string, LocalAgentModelsResponse>();
+  for (const [source, id] of bySource) {
+    const cached = cache.get(source);
+    if (cached?.id === id) lists.set(source, cached.list);
+  }
+  const key = JSON.stringify([...bySource].sort());
+  // 接口函数每次渲染可能是新的，只在请求目标变了时重拉。
   const loadRef = useRef(load);
   loadRef.current = load;
   useEffect(() => {
     const load = loadRef.current;
-    if (!load || !key) return;
+    if (lists.size !== cache.size) {
+      setCache(new Map([...cache].filter(([source]) => lists.has(source))));
+    }
+    if (!load) return;
     let cancelled = false;
-    for (const [provider, id] of firstByProvider) {
+    for (const [source, id] of bySource) {
+      if (lists.has(source)) continue;
       load(id).then(
         (list) => {
           if (cancelled || !list.models.length) return;
-          setLists((current) => new Map(current).set(provider, list));
+          setCache((current) => new Map(current).set(source, { id, list }));
         },
         () => undefined,
       );
@@ -38,7 +66,6 @@ export function useRuntimeModels(
     return () => {
       cancelled = true;
     };
-    // firstByProvider 由 key 决定
   }, [key]);
   return lists;
 }
@@ -61,22 +88,31 @@ export function modelDisplayName(id: string, list?: LocalAgentModelsResponse): s
   return entry?.label?.trim() || claudeName(id) || entry?.catalog?.name.trim() || id;
 }
 
+/** 成员行只省去重复的厂商前缀。保留版本、变体和网关起的名字，详情仍用完整名称。 */
+export function shortMemberModel({ id, name }: { id: string; name: string }): string {
+  if (name !== id) return name.replace(/^Claude (?=Opus\b|Sonnet\b|Haiku\b)/i, "");
+  const model = id.split("/").at(-1) || id;
+  return claudeName(model) ?? model.replace(/^gpt-(?=\d)/i, "GPT-");
+}
+
 /**
  * 成员在用的模型：这个房间上一轮实际用的（运行时报的，Hive 重启后也在）；没回复过就用本机 Agent 设置里选的；
  * 设置是「运行时默认」就用运行时列出的默认模型；都不知道返回 undefined
  */
 export function memberModel(
   participant: Pick<Participant, "username" | "provider" | "lastModel">,
-  localAgents: ReadonlyArray<Pick<LocalAgent, "name" | "model" | "provider">>,
+  localAgents: ReadonlyArray<
+    ModelSource & Pick<LocalAgent, "name" | "model" | "profilePendingRestart">
+  >,
   lists: RuntimeModelLists,
 ): { id: string; name: string } | undefined {
   const name = participant.username.toLocaleLowerCase();
-  const local = localAgents.find((agent) => agent.name.toLocaleLowerCase() === name);
-  const provider = local?.provider ?? participant.provider;
-  const list = provider ? lists.get(provider) : undefined;
+  const local = localAgents.find(
+    (agent) => agent.name.toLocaleLowerCase() === name && participant.provider === agent.provider,
+  );
+  // 远程、待重启或未上报运行时的成员没有可确认的配置，不能借用其他 CLI 的别名。
+  const list = local && !local.profilePendingRestart ? lists.get(modelSource(local)) : undefined;
   const id =
-    participant.lastModel?.id ||
-    local?.model ||
-    (local ? list?.models.find((model) => model.isDefault)?.id : undefined);
+    participant.lastModel?.id || local?.model || list?.models.find((model) => model.isDefault)?.id;
   return id ? { id, name: modelDisplayName(id, list) } : undefined;
 }

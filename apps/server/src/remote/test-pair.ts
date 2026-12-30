@@ -312,7 +312,14 @@ export async function startLocalHive(
   });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const port = (app.server.address() as AddressInfo).port;
-  const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+  const localSecret = (app as unknown as { localSecret: string }).localSecret;
+  const session = (
+    await app.inject({
+      method: "GET",
+      url: "/api/local/session",
+      headers: { "x-hive-owner": localSecret },
+    })
+  ).json() as {
     ownerToken?: string;
   };
   if (!session.ownerToken) throw new Error("本机没给房主令牌");

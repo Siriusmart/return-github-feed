@@ -220,7 +220,12 @@ describe("飞书私聊免切房间", () => {
     const port = (app.server.address() as AddressInfo).port;
     /** 本机房主才能调的接口（/api/local/*，比如彻底删除房间）；要 setup({ local: true }) */
     const local = async (method: string, url: string, body?: unknown) => {
-      const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json() as {
+      const { ownerToken } = (
+        await app.inject({
+          url: "/api/local/session",
+          headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+        })
+      ).json() as {
         ownerToken: string;
       };
       const response = await fetch(`http://127.0.0.1:${port}${url}`, {

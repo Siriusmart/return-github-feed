@@ -241,8 +241,9 @@
 
 .mail-reader-plain.quote {
   margin-top: 12px;
-  padding-left: 12px;
-  border-left: 3px solid var(--border);
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
   color: var(--text-secondary);
   font-size: var(--text-sm);
 }

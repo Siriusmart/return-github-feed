@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { AgentCliTool, Invocation } from "@superhive/protocol";
+import type { AgentCliTool, Invocation, LocalAgent } from "@superhive/protocol";
 import type { FeedbackTarget } from "./feedback";
 import type { LocalAgentsState } from "./local-agents";
 
@@ -16,6 +16,8 @@ export type DiagnosticsActions = {
   /** 本机 Agent 的设置，日志展开 */
   openAgentLogs?: (agentName: string) => void;
   retryWithModel?: (invocation: Invocation) => void;
+  /** 房主核对托管成员身份后可查看诊断；登录恢复另限本机。 */
+  managedAgentFor?: (invocation: Invocation) => LocalAgent | undefined;
   /** 本机房主：CLI 一键安装、升级 */
   local?: LocalAgentsState;
 };

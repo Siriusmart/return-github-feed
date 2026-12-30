@@ -32,9 +32,9 @@ try {
 export default defineConfig({
   define: { __HIVE_FEEDBACK_BUILD__: JSON.stringify({ version, commit }) },
   plugins: [
+    hiveDevStatus(),
     aiIns(),
     react(),
-    hiveDevStatus(),
     bundledTestingPlugin(),
     hiveFavicon(),
     pptxPreviewPatches(),

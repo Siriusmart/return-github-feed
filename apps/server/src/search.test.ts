@@ -39,16 +39,29 @@ describe("GET /api/search 与 /api/search/members", () => {
       participantType: "human" | "agent",
       roomId = "general",
       token = "test-token",
+      features?: string[],
     ) => {
       const peer = await Peer.connect(`ws://127.0.0.1:${port}/ws`);
       peers.push(peer);
-      peer.send({ type: "participant.join", username, participantType, roomId, token });
+      peer.send({
+        type: "participant.join",
+        username,
+        participantType,
+        roomId,
+        token,
+        ...(features ? { features } : {}),
+      });
       await peer.next((event) => event.type === "room.snapshot");
       return peer;
     };
-    const say = async (peer: Peer, content: string) => {
+    const say = async (peer: Peer, content: string, sessionId?: string) => {
       const clientMessageId = crypto.randomUUID();
-      peer.send({ type: "message.send", clientMessageId, content });
+      peer.send({
+        type: "message.send",
+        clientMessageId,
+        content,
+        ...(sessionId ? { sessionId } : {}),
+      });
       await peer.next(
         (event) =>
           event.type === "message.created" && event.message.clientMessageId === clientMessageId,
@@ -156,7 +169,7 @@ describe("GET /api/search 与 /api/search/members", () => {
     const { api, join, say, guest } = await start();
     await api("POST", "/api/rooms", { id: "secret", name: "secret" });
     const alice = await join("Alice", "human");
-    const helper = await join("helper", "agent");
+    const helper = await join("helper", "agent", "general", "test-token", ["room-sessions"]);
     const hidden = await join("hidden-agent", "agent", "secret");
     await join("lurker", "human");
     await say(alice, "早");
@@ -184,5 +197,48 @@ describe("GET /api/search 与 /api/search/members", () => {
     expect(
       (await api("GET", "/api/search/members", undefined, { Authorization: "Bearer nope" })).status,
     ).toBe(401);
+  });
+
+  it("支持按 roomId + sessionId 限定主对话或子会话查询，未指定 roomId 或非法 sessionId 返回 400", async () => {
+    const { api, join, say, guest } = await start();
+    const helper = await join("helper", "agent", "general", "test-token", ["room-sessions"]);
+    await say(helper, "主对话第一条");
+    const created = await api("POST", "/api/rooms/general/sessions", { title: "子话题" });
+    expect(created.status).toBe(200);
+    const subId = created.body.id as string;
+    await say(helper, "子话题里的回复", subId);
+    await say(helper, "主对话第二条");
+
+    const mainOnly = await api("GET", "/api/search?roomId=general&sender=helper&sessionId=main");
+    expect(mainOnly.status).toBe(200);
+    expect(contents(mainOnly.body)).toEqual(["general:主对话第二条", "general:主对话第一条"]);
+
+    const subOnly = await api("GET", `/api/search?roomId=general&sender=helper&sessionId=${subId}`);
+    expect(subOnly.status).toBe(200);
+    expect(contents(subOnly.body)).toEqual(["general:子话题里的回复"]);
+
+    const wholeRoom = await api("GET", "/api/search?roomId=general&sender=helper");
+    expect(wholeRoom.status).toBe(200);
+    expect(contents(wholeRoom.body)).toEqual([
+      "general:主对话第二条",
+      "general:子话题里的回复",
+      "general:主对话第一条",
+    ]);
+
+    expect((await api("GET", "/api/search?sender=helper&sessionId=main")).status).toBe(400);
+    expect((await api("GET", "/api/search?roomId=general&sessionId=not-a-uuid")).status).toBe(400);
+
+    await api("POST", "/api/rooms", { id: "secret", name: "secret" });
+    const headers = await guest("visitor");
+    expect(
+      (
+        await api(
+          "GET",
+          "/api/search?roomId=secret&sender=helper&sessionId=main",
+          undefined,
+          headers,
+        )
+      ).status,
+    ).toBe(403);
   });
 });

@@ -156,6 +156,24 @@ describe("desktopBridge", () => {
     expect(broken && ("whatsNew" in broken || "seenWhatsNew" in broken)).toBe(false);
   });
 
+  it("keeps the auto-update mode methods only when all three are functions", () => {
+    const base = { get: fn, open: fn, dismiss: fn, onChange: fn };
+    const full = { ...base, getSettings: fn, setMode: fn, onSettingsChange: fn };
+    expect(
+      desktopBridge({ version: 1, platform: "darwin", terminal, updates: full })?.updates,
+    ).toBe(full);
+    const partial = desktopBridge({
+      version: 1,
+      platform: "darwin",
+      terminal,
+      updates: { ...base, getSettings: fn, setMode: fn },
+    })?.updates;
+    expect(partial?.get).toBe(fn);
+    expect(partial && "getSettings" in partial).toBe(false);
+    expect(partial && "setMode" in partial).toBe(false);
+    expect(partial && "onSettingsChange" in partial).toBe(false);
+  });
+
   it("drops only a malformed LAN access API", () => {
     const lan = { get: fn, set: fn, firewall: fn, onChange: fn };
     expect(desktopBridge({ version: 1, platform: "win32", terminal, lan })?.lan).toBe(lan);
@@ -384,6 +402,44 @@ describe("sanitizeJoinView / sanitizeJoinResult", () => {
 });
 
 describe("sanitizeRemoteServers", () => {
+  it("旧版标识仅当页面打开、房间存在且未汇报会话时有效", () => {
+    const room = { id: "zbot", name: "Zbot", current: true, unread: false, mention: false };
+    const legacySession = { roomId: "zbot", sessionId: "main" };
+    const read = (change: Record<string, unknown> = {}) =>
+      sanitizeRemoteServers([
+        {
+          origin: "https://peer.test",
+          host: "peer.test",
+          url: "https://peer.test/#zbot",
+          lastOpenedAt: "2026-12-04T00:00:00Z",
+          rooms: [room],
+          open: true,
+          legacySession,
+          ...change,
+        },
+      ])[0];
+    expect(read()?.legacySession).toEqual(legacySession);
+    const id = "11111111-2222-4333-8444-555555555555";
+    const selection = { ...legacySession, sessionId: id };
+    const overflow = { id, title: "联调" };
+    expect(
+      read({ legacySession: { ...selection, overflow } })?.legacySession?.overflow,
+    ).toMatchObject(overflow);
+    expect(
+      read({ legacySession: { ...selection, overflow: { id: "main" } } })?.legacySession,
+    ).toEqual(selection);
+    expect(read({ legacySession: { ...legacySession, overflow } })?.legacySession).toEqual(
+      legacySession,
+    );
+    expect(read({ open: false })?.legacySession).toBeUndefined();
+    expect(read({ rooms: [{ ...room, id: "build" }] })?.legacySession).toBeUndefined();
+    expect(
+      read({ legacySession: { ...legacySession, sessionId: "?" } })?.legacySession,
+    ).toBeUndefined();
+    const cleared = read({ rooms: [{ ...room, sessions: [] }] });
+    expect(cleared?.legacySession).toBeUndefined();
+    expect(cleared?.rooms?.[0]?.sessions).toEqual([]);
+  });
   it("keeps well-formed servers and rooms, drops malformed rooms, servers and fields", () => {
     expect(
       sanitizeRemoteServers([

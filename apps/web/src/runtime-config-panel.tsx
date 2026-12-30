@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import type {
   LocalAgentModelsResponse,
   RuntimeConfig,
@@ -13,7 +22,7 @@ import { ConfirmPopover } from "./confirm-popover";
 import { useReturnFocusOnClose } from "./focus-return";
 import { McpHealthMark } from "./mcp-health";
 import { t } from "./i18n";
-import type { LocalAgentsState, RuntimeConfigResult } from "./local-agents";
+import { LocalApiError, type LocalAgentsState, type RuntimeConfigResult } from "./local-agents";
 import {
   CredentialRow,
   isBuiltinRuntime,
@@ -26,14 +35,21 @@ import { Input, TextArea } from "./input";
 import { Select } from "./select";
 import { SkillsSection, type RuntimeSkillsApi } from "./runtime-skills-panel";
 import { ProfilesSection, type RuntimeProfilesApi } from "./runtime-profiles";
-import { ModelListHint, ModelPicker } from "./model-picker";
+import {
+  effortChoices,
+  effortLabel,
+  ModelListHint,
+  ModelPicker,
+  preserveModelEfforts,
+} from "./model-picker";
 import { optionLabel } from "./bee-providers";
 import { BeeSetup } from "./bee-setup";
 import { Pressable } from "./pressable";
 import { Icon } from "./app-icons";
 import { Tooltip } from "./tooltip";
-import { SaveStatus, useAutoSave } from "./auto-save";
+import { SaveStatus, type AutoSaveState } from "./auto-save";
 import { ConfigSection, RuntimeLoading } from "./runtime-ui";
+import { runtimeWrites } from "./runtime-config-writes";
 
 /**
  * Agent CLI 的配置详情（设置 → Agent 运行时 → 某个 CLI 的「配置」，只给 Server 所在电脑上的本机房主）：
@@ -96,16 +112,28 @@ const FIELD_LABELS: Record<string, string> = {
 const errorMessage = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
 
-export function RuntimeConfigPanel({
-  api,
-  provider,
-  initialSection = "access",
-}: {
+type RuntimeConfigProps = {
   api: RuntimeConfigApi;
   provider: RuntimeCredentialProvider;
   /** 从总览跳过来时直接打开的那一组 */
   initialSection?: RuntimeConfigSection;
-}) {
+};
+
+type Writes = ReturnType<typeof runtimeWrites>;
+
+export function RuntimeConfigPanel(props: RuntimeConfigProps) {
+  return <RuntimeConfigEditor key={props.provider} {...props} />;
+}
+
+function RuntimeConfigEditor({ api, provider, initialSection = "access" }: RuntimeConfigProps) {
+  const writes = runtimeWrites(api, provider);
+  const busy = useSyncExternalStore(writes.subscribe, writes.busy);
+  // 旧实例可能还有排队的模型改动。在它们全部写完前，不能按中间快照让人选档位。
+  const [waiting, setWaiting] = useState(busy);
+  useLayoutEffect(() => {
+    if (!busy) setWaiting(false);
+  }, [busy]);
+  const [modelReset, setModelReset] = useState(0);
   const [result, setResult] = useState<RuntimeConfigResult>();
   const [section, setSection] = useState<Section>(initialSection);
   useEffect(() => setSection(initialSection), [initialSection]);
@@ -113,28 +141,62 @@ export function RuntimeConfigPanel({
   const [restartHidden, setRestartHidden] = useState(false);
   /** 最近一次自动保存失败了：底部只留「要重启」的提醒，不再挂着上一次的「已保存」 */
   const [saveFailed, setSaveFailed] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [error, setError] = useState<string>();
   const { runtimeConfig } = api;
   const tabRefs = useRef(new Map<Section, HTMLButtonElement | null>());
+  const readVersion = useRef(0);
 
   const reload = useCallback(() => {
+    const version = ++readVersion.current;
     setError(undefined);
-    runtimeConfig(provider).then(setResult, (reason: unknown) => setError(errorMessage(reason)));
+    runtimeConfig(provider).then(
+      (next) => {
+        if (readVersion.current === version) {
+          setResult(next);
+          setUnconfirmed(false);
+        }
+      },
+      (reason: unknown) => {
+        if (readVersion.current === version) setError(errorMessage(reason));
+      },
+    );
   }, [runtimeConfig, provider]);
-  useEffect(reload, [reload]);
+  useEffect(() => {
+    if (!waiting) reload();
+  }, [reload, waiting]);
 
-  /** 任何一项保存成功：换上最新配置，显示要不要重启 */
-  const onSaved = useCallback((next?: RuntimeConfigResult) => {
+  // 显式刷新时以实际落盘的模型为准。晚到的回读不能覆盖之后的保存或刷新。
+  const recheck = useCallback(async () => {
+    const version = ++readVersion.current;
+    const next = await runtimeConfig(provider).catch(() => undefined);
+    if (readVersion.current !== version) return;
+    setUnconfirmed(!next);
     if (next) setResult(next);
-    setSaved((count) => count + 1);
-    setRestartHidden(false);
-    setSaveFailed(false);
-  }, []);
-  const onSaveFailed = useCallback(() => setSaveFailed(true), []);
+    return next?.config;
+  }, [runtimeConfig, provider]);
 
+  useLayoutEffect(() => {
+    if (waiting) return;
+    return writes.onUpdate((next, change) => {
+      ++readVersion.current;
+      setUnconfirmed(!next && provider === "codex");
+      if (next) setResult(next);
+      if (change === "reread") return;
+      if (provider === "codex" && change === "reset") setModelReset((count) => count + 1);
+      setSaved((count) => count + 1);
+      setRestartHidden(false);
+      setSaveFailed(false);
+    });
+  }, [writes, waiting, provider]);
+  const fields = useRuntimeFields(api, provider, writes, () => setSaveFailed(true));
   const models = useRuntimeModels(
     api,
     provider,
+    modelReset,
+    recheck,
+    unconfirmed,
+    busy,
     // 只在「接入」里有能改的模型项时才拉：Codex 要起一次 app-server
     section === "access" &&
       Boolean(result?.config.fields.some((field) => field.kind === "model" && field.editable))
@@ -143,6 +205,7 @@ export function RuntimeConfigPanel({
   );
 
   const label = RUNTIME_LABELS[provider];
+  if (waiting) return <RuntimeLoading label={t("保存中…")} rows={5} />;
   if (!result) {
     return (
       <div className="runtime-config">
@@ -161,7 +224,7 @@ export function RuntimeConfigPanel({
     );
   }
   const { config, agents } = result;
-  const props = { api, provider, label, config, onSaved, onSaveFailed, models };
+  const props = { api, provider, label, config, writes, busy, fields, models };
 
   // 左右方向键在几组之间切换，和系统里的标签页一样
   const moveTab = (from: Section, step: number) => {
@@ -233,9 +296,9 @@ type SectionProps = {
   provider: RuntimeCredentialProvider;
   label: string;
   config: RuntimeConfigResult["config"];
-  onSaved: (next?: RuntimeConfigResult) => void;
-  /** 自动保存失败（已经回到原值并在本组标题旁说明了） */
-  onSaveFailed: () => void;
+  writes: Writes;
+  busy: boolean;
+  fields: ReturnType<typeof useRuntimeFields>;
   models: RuntimeModels;
 };
 
@@ -243,16 +306,26 @@ type RuntimeModels = {
   /** 还在读时 undefined */
   data: LocalAgentModelsResponse | undefined;
   refresh: () => void;
+  unconfirmed: boolean;
+};
+
+type LoadedModels = {
+  key: string;
+  data: LocalAgentModelsResponse;
+  /** 这份列表确认来自 CLI 默认。其他页签的保存只能更新配置，不能替列表确认来源。 */
+  defaultVerified: boolean;
 };
 
 /**
  * 决定模型列表从哪个网关拉的配置：地址、key、当前 provider（Codex 还有 model_provider）。这些变了就重新拉
  * （Server 那边这个运行时的缓存也已作废），切换供应商、改了 base URL 或 model_provider 后列表跟着新网关走；
- * 只改了模型、推理强度这类不影响列表的，不再起一次 CLI
+ * Codex 切换显式模型时可以复用已知的逐模型档位；缺少档位或清除模型后要重读。
  */
-function modelsRevision(config: RuntimeConfig): string {
+function modelsRevision(config: RuntimeConfig, modelReset: number): string {
   const { credentials } = config;
   return JSON.stringify([
+    config.provider,
+    modelReset,
     credentials.configured,
     credentials.providerId ?? null,
     credentials.baseUrl.masked,
@@ -265,58 +338,153 @@ function modelsRevision(config: RuntimeConfig): string {
 function useRuntimeModels(
   api: RuntimeConfigApi,
   provider: RuntimeCredentialProvider,
+  modelReset: number,
+  recheck: () => Promise<RuntimeConfig | undefined>,
+  unconfirmed: boolean,
+  busy: boolean,
   config: RuntimeConfig | undefined,
 ): RuntimeModels {
   const { runtimeModels } = api;
-  const [loaded, setLoaded] = useState<{ key: string; data: LocalAgentModelsResponse }>();
+  const [loaded, setLoaded] = useState<LoadedModels>();
   const latest = useRef(0);
-  const requested = useRef<string>(undefined);
-  const key = config ? `${provider}\u0000${modelsRevision(config)}` : undefined;
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const requested = useRef<{ key: string; model: FieldValue }>(undefined);
+  // 只有拉列表时没指定模型，Codex 的 isDefault 才能用来判断「CLI 默认」支持的强度。
+  const model = config?.fields.find((f) => f.id === "model")?.value ?? null;
+  const cliDefault = provider === "codex" && !model;
+  const key = config && modelsRevision(config, modelReset);
+  const current = loaded?.key === key ? loaded : undefined;
+  const needsLevels =
+    provider === "codex" &&
+    typeof model === "string" &&
+    config?.fields.some((field) => field.id === "model_reasoning_effort" && field.editable) &&
+    !effortChoices(current?.data, model).perModel;
   const load = useCallback(
-    (target: string, refresh: boolean) => {
+    (target: string, refresh: boolean, previous?: LoadedModels) => {
       const id = ++latest.current;
       // 只认最后一次：连着保存几次时，先发的慢请求回来不会盖掉新的
-      const done = (data: LocalAgentModelsResponse) => {
-        if (latest.current === id) setLoaded({ key: target, data });
+      const done = async (data: LocalAgentModelsResponse) => {
+        if (!mounted.current || latest.current !== id) return;
+        const listed = data.models.find((item) => item.isDefault)?.id;
+        const changed =
+          data.configuredModel !== undefined
+            ? data.configuredModel !== model
+            : listed && model && listed !== model && data.models.some((item) => item.id === model);
+        let checkedModel: RuntimeConfigField["value"] | undefined = model;
+        if (provider === "codex" && (refresh || data.configurationChanged || changed)) {
+          const actual = await recheck();
+          if (!mounted.current || latest.current !== id) return;
+          // 两次读配置都可能是 CLI 默认，但列表却读到了另一窗口短暂指定的模型。
+          checkedModel = actual?.fields.find((field) => field.id === "model")?.value;
+          // 配置在列举途中反复变化时只更新配置，等用户下一次刷新。即使换了网关也不循环探测。
+          if (
+            actual &&
+            (data.configurationChanged ||
+              (data.configuredModel !== undefined && data.configuredModel !== checkedModel) ||
+              (changed && modelsRevision(actual, modelReset) !== target))
+          ) {
+            target = modelsRevision(actual, modelReset);
+            data = { ...data, models: [], efforts: [], configurationChanged: true };
+          }
+          // 列表本身已读到变更后的显式模型。即使没返回档位也不连续重拉，避免跨窗口切换触发循环。
+          if (actual && (data.configurationChanged || (changed && checkedModel))) {
+            requested.current = { key: target, model: checkedModel ?? null };
+          }
+        }
+        // 刷新失败不能把明确不支持的档位重新放出来。仅沿用同一网关已知的显式模型列表。
+        const result = preserveModelEfforts(previous?.data, data);
+        // null 表示已确认清空；回读失败或被新保存取代时是 undefined。旧接口不带 configuredModel。
+        const defaultVerified =
+          cliDefault && checkedModel === null && (result.configuredModel ?? null) === null;
+        setLoaded({
+          key: target,
+          defaultVerified,
+          data: defaultVerified && !result.defaultModelUnknown ? result : withoutDefault(result),
+        });
       };
       runtimeModels(provider, refresh).then(done, (reason: unknown) =>
         done({ source: "preset", models: [], efforts: [], error: errorMessage(reason) }),
       );
     },
-    [runtimeModels, provider],
+    [runtimeModels, provider, cliDefault, recheck, modelReset, model],
   );
-  useEffect(() => {
-    if (!key || requested.current === key) return;
-    requested.current = key;
+  useLayoutEffect(() => {
+    // 首次打开仍可挑模型，已有列表时等队列写完，避免按中间结果再起一次 CLI。
+    if (!key || (busy && requested.current)) return;
+    const previous = requested.current;
+    requested.current = { key, model };
+    // 保存、冲突回读或切回接入时，按最终生效的模型决定是否重读。
+    // 同一模型即使始终缺少档位也只自动请求一次。
+    if (previous?.key === key && (previous.model === model || (!cliDefault && !needsLevels)))
+      return;
+    setLoaded(undefined);
     load(key, false);
-  }, [key, load]);
+  }, [key, model, cliDefault, needsLevels, load, busy]);
   const refresh = useCallback(() => {
     if (!key) return;
     setLoaded(undefined);
-    load(key, true);
-  }, [key, load]);
+    load(
+      key,
+      true,
+      provider === "codex" &&
+        loaded?.key === key &&
+        (!cliDefault || loaded.data.configurationChanged)
+        ? loaded
+        : undefined,
+    );
+  }, [key, load, provider, cliDefault, loaded]);
   // 配置变了、新列表还没到：按还在读显示，不拿上一个网关的列表给人选
-  return { data: loaded && loaded.key === key ? loaded.data : undefined, refresh };
+  return {
+    data: current?.data,
+    unconfirmed:
+      unconfirmed ||
+      !!(current && cliDefault && !current.defaultVerified && !current.data.configurationChanged),
+    refresh,
+  };
 }
 
 /**
  * 运行时报的 isDefault 就是配置里现在写的那个模型：「（CLI 默认）」是删掉这一项，后面不能再说「现在是」它
  */
-function withoutDefault(data: LocalAgentModelsResponse | undefined) {
-  return (
-    data && {
-      ...data,
-      models: data.models.map((model) => {
-        const copy = { ...model };
-        delete copy.isDefault;
-        return copy;
-      }),
-    }
-  );
+function withoutDefault(data: LocalAgentModelsResponse) {
+  return {
+    ...data,
+    ...(data.cliEffort && { cliEffort: { ...data.cliEffort, defaultModel: undefined } }),
+    models: data.models.map((model) => {
+      const copy = { ...model };
+      delete copy.isDefault;
+      return copy;
+    }),
+  };
 }
 
 function AccessSection(props: SectionProps) {
-  const { api, provider, label, config, onSaved } = props;
+  const { api, provider, label, config, writes } = props;
+  // 供应商和凭据也会改变模型来源。凭据保存后要先同步当前配置，再把回读放进同一条队列。
+  const accessApi: RuntimeConfigApi = {
+    ...api,
+    switchRuntimeProfile: (...args) =>
+      writes.run(async () => {
+        const next = await api.switchRuntimeProfile(...args);
+        if (next.config && next.agents)
+          writes.publish({ config: next.config, agents: next.agents }, true);
+        return next;
+      }),
+    updateRuntimeCredentials: (...args) => writes.run(() => api.updateRuntimeCredentials(...args)),
+    updateRuntimeFields: (...args) => writes.run(() => api.updateRuntimeFields(...args)),
+  };
+  const reloadAfterSave = () => {
+    void writes.run(async () => {
+      const next = await api.runtimeConfig(provider).catch(() => undefined);
+      writes.publish(next, true);
+    });
+  };
   const credentials = config.credentials;
   if (isBuiltinRuntime(provider)) {
     // 内置 Bee：和接入向导同一套「服务商 → key → 模型」，每一步选完就存；每个服务商的 key 各存一份，
@@ -324,20 +492,12 @@ function AccessSection(props: SectionProps) {
     return (
       <div className="runtime-sections">
         <ConfigSection title={t("服务商与模型")}>
-          <BeeSetup
-            api={api}
-            onSaved={() => {
-              void api.runtimeConfig(provider).then(onSaved, () => onSaved());
-            }}
-          />
+          <BeeSetup api={accessApi} onSaved={reloadAfterSave} />
         </ConfigSection>
         <FieldsSection {...props} group="access" title={t("其他")} />
       </div>
     );
   }
-  const reloadAfterSave = () => {
-    void api.runtimeConfig(provider).then(onSaved, () => onSaved());
-  };
   /** CLI 现在的地址和 key：放在正在用的那一套供应商下面 */
   const current = (activeProfileId: string | undefined) =>
     credentials.configured ? (
@@ -345,7 +505,7 @@ function AccessSection(props: SectionProps) {
         {(["baseUrl", "apiKey"] as const).map((field) => (
           <CredentialRow
             key={field}
-            api={api}
+            api={accessApi}
             provider={provider}
             field={field}
             info={credentials[field]}
@@ -363,10 +523,9 @@ function AccessSection(props: SectionProps) {
       <ProfilesSection
         // 下面直接改了地址或 key 之后重新读一遍，「使用中」标记跟着变
         revision={`${credentials.baseUrl.masked}|${credentials.apiKey.masked}`}
-        api={api}
+        api={accessApi}
         provider={provider}
         label={label}
-        onSaved={onSaved}
         current={current}
         fallback={
           credentials.configured ? (
@@ -387,18 +546,98 @@ function AccessSection(props: SectionProps) {
   );
 }
 
-type FieldValue = string | boolean | null;
+type FieldValue = RuntimeConfigField["value"];
+type FieldSaveState = AutoSaveState | { kind: "conflict" };
 
 /**
- * 一组字段（「接入」里的模型、「行为」）：改了就存。下拉、开关选完立刻存；文字和手填的模型名在回车或离开输入框时存。
- * 同一组的保存排队依次发，失败时回到原来的值并说明原因
+ * 切换页签会卸载字段，但「接入」「行为」保存后都会返回整份配置。
+ * 面板持有草稿，按运行时排队写入，只有同一字段还没发出的请求可以相互替换。
  */
+function useRuntimeFields(
+  api: RuntimeConfigApi,
+  provider: RuntimeCredentialProvider,
+  writes: Writes,
+  onSaveFailed: () => void,
+) {
+  const [draft, setDraft] = useState<Record<string, FieldValue>>({});
+  const [states, setStates] = useState<Record<string, FieldSaveState>>({});
+  const pending = useRef(new Map<string, { value: FieldValue }>());
+  const edit = (field: RuntimeConfigField, value: FieldValue) =>
+    setDraft((current) => ({ ...current, [field.id]: value }));
+  const finish = (id: string, value: FieldValue) =>
+    setDraft((current) => {
+      // 保存期间可能已经在手填另一个值，不能把新输入抹掉。
+      if (current[id] !== value) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  const commit = (field: RuntimeConfigField, value: FieldValue, expectedModel?: string | null) => {
+    const { id } = field;
+    if (field.value === value && !pending.current.has(id) && !writes.busy()) {
+      finish(id, value);
+      return;
+    }
+    if (pending.current.get(id)?.value === value) return;
+    edit(field, value);
+    setStates((all) => ({ ...all, [id]: { kind: "saving" } }));
+    const request = { value };
+    pending.current.set(id, request);
+    void writes.run(async () => {
+      if (pending.current.get(id) !== request) return;
+      let state: FieldSaveState = { kind: "saved" };
+      try {
+        const next =
+          expectedModel === undefined
+            ? await api.updateRuntimeFields(provider, { [id]: value })
+            : await api.updateRuntimeFields(provider, { [id]: value }, expectedModel);
+        writes.publish(next, id === "model" && value === null);
+      } catch (reason) {
+        state = { kind: "error", message: errorMessage(reason) };
+        // 模型 PUT 可能写入成功后断了连接。只在最后一次选择时回读，不能靠旧快照推断写入结果。
+        const rejected =
+          reason instanceof LocalApiError &&
+          reason.status >= 400 &&
+          reason.status < 500 &&
+          reason.status !== 408;
+        if (
+          provider === "codex" &&
+          field.group === "access" &&
+          pending.current.get(id) === request &&
+          (!rejected || reason.code === "RUNTIME_CONFIG_CHANGED")
+        ) {
+          const actual = await api.runtimeConfig(provider).catch(() => undefined);
+          if (
+            !rejected &&
+            actual &&
+            actual.config.fields.find((item) => item.id === id)?.value === value
+          ) {
+            writes.publish(actual, id === "model" && value === null);
+            state = { kind: "saved" };
+          } else {
+            writes.reconcile(actual);
+            if (!actual) state = { kind: "idle" };
+            else if (rejected && expectedModel !== undefined) state = { kind: "conflict" };
+          }
+        }
+        if (state.kind !== "saved") onSaveFailed();
+      }
+      if (pending.current.get(id) === request) {
+        pending.current.delete(id);
+        finish(id, value);
+        setStates((all) => ({ ...all, [id]: state }));
+      }
+    });
+  };
+  return { draft, states, edit, commit };
+}
+
+/** 下拉、开关选完立刻存；文字和手填的模型名在回车或离开输入框时存。 */
 function FieldsSection({
-  api,
   provider,
   config,
-  onSaved,
-  onSaveFailed,
+  busy,
+  fields: { draft, states, edit, commit },
   models,
   group,
   title,
@@ -406,24 +645,11 @@ function FieldsSection({
   const fields = config.fields.filter((field) => field.group === group);
   const builtin = isBuiltinRuntime(provider);
   const idBase = useId();
-  const modelData = useMemo(() => withoutDefault(models.data), [models.data]);
   const hasPicker = fields.some((field) => field.kind === "model" && field.editable);
-  /** 还没存进配置的改动：正在打字的文字、刚选了还在存的值 */
-  const [draft, setDraft] = useState<Record<string, FieldValue>>({});
-  const committed = useRef(new Set<string>());
-  const latest = useRef(config);
-  latest.current = config;
-  const { state, save } = useAutoSave((ok) => {
-    if (!ok) onSaveFailed();
-    // 存完（或失败）：已提交的那几项改回用配置里的值，正在打字的别的项不动
-    const done = committed.current;
-    committed.current = new Set();
-    setDraft((current) => {
-      const next = { ...current };
-      for (const id of done) delete next[id];
-      return next;
-    });
-  });
+  const saves = fields.map((field) => states[field.id]);
+  const state: FieldSaveState = saves.find((item) => item?.kind === "saving") ??
+    saves.find((item) => item?.kind === "error" || item?.kind === "conflict") ??
+    saves.find(Boolean) ?? { kind: "idle" };
 
   if (!fields.length) {
     return group === "behavior" ? (
@@ -435,29 +661,19 @@ function FieldsSection({
 
   const valueOf = (field: RuntimeConfigField): FieldValue =>
     field.id in draft ? draft[field.id]! : field.value;
-  const edit = (field: RuntimeConfigField, value: FieldValue) =>
-    setDraft((current) => ({ ...current, [field.id]: value }));
-  const commit = (field: RuntimeConfigField, value: FieldValue) => {
-    const now = latest.current.fields.find((item) => item.id === field.id)?.value ?? null;
-    if (now === value && !committed.current.has(field.id)) {
-      // 没改（比如点进输入框又离开）：不发请求，也不闪「保存中…」
-      setDraft((current) => {
-        const next = { ...current };
-        delete next[field.id];
-        return next;
-      });
-      return;
-    }
-    edit(field, value);
-    committed.current.add(field.id);
-    save(async () => {
-      const now = latest.current.fields.find((item) => item.id === field.id)?.value ?? null;
-      if (now === value) return false;
-      const next = await api.updateRuntimeFields(provider, { [field.id]: value });
-      latest.current = next.config;
-      onSaved(next);
-    });
-  };
+  const modelField = fields.find((field) => field.id === "model");
+  const model = modelField && valueOf(modelField);
+  const waitingForModel =
+    busy ||
+    models.unconfirmed ||
+    state.kind === "saving" ||
+    model !== modelField?.value ||
+    (hasPicker && !models.data);
+  const levels = effortChoices(models.data, typeof model === "string" ? model.trim() : "");
+  const verifiedLevels =
+    levels.perModel &&
+    !models.data?.configurationChanged &&
+    (!!model || !models.data?.defaultModelUnknown);
   const text = (value: string) => (value.trim() ? value : null);
 
   return (
@@ -473,7 +689,13 @@ function FieldsSection({
       }
       actions={
         <>
-          <SaveStatus state={state} hint="" className="runtime-save-status" />
+          {state.kind === "conflict" ? (
+            <small className="runtime-save-status error" role="status">
+              {t("模型已变更，已读取当前配置，请重新选择推理强度。")}
+            </small>
+          ) : (
+            <SaveStatus state={state} hint="" className="runtime-save-status" />
+          )}
           {hasPicker && (
             <Button size="sm" variant="ghost" disabled={!models.data} onClick={models.refresh}>
               <Icon name="refresh" size={16} />
@@ -484,14 +706,43 @@ function FieldsSection({
       }
     >
       {hasPicker && models.data && <ModelListHint data={models.data} />}
+      {hasPicker && models.unconfirmed && (
+        <p className="runtime-field-note warn" role="status">
+          {t("无法确认当前配置，请刷新模型列表后再选择推理强度。")}
+        </p>
+      )}
       <div className="runtime-fields">
         {fields.map((field) => {
           const value = valueOf(field);
+          const codexEffort = provider === "codex" && field.id === "model_reasoning_effort";
+          // 运行时的通用档位不能证明当前模型可用。读取失败的预设也可能带有有效的逐模型档位。
+          const choices = codexEffort
+            ? field.options?.filter((level) => verifiedLevels && levels.efforts.includes(level))
+            : field.options;
+          const unsupported =
+            codexEffort &&
+            verifiedLevels &&
+            typeof value === "string" &&
+            !levels.efforts.includes(value);
           const name = t(FIELD_LABELS[field.id] ?? field.id);
           const labelId = `${idBase}-${field.id}`;
           const notes = (
             <>
               {field.note && <small className="runtime-field-note">{field.note}</small>}
+              {codexEffort &&
+                hasPicker &&
+                !waitingForModel &&
+                !verifiedLevels &&
+                !models.data?.configurationChanged && (
+                  <small className="runtime-field-note warn" role="status">
+                    {t("暂时无法确认模型支持的档位，请刷新模型列表。")}
+                  </small>
+                )}
+              {unsupported && (
+                <small className="runtime-field-note warn" role="status">
+                  {t("当前模型不支持 {0}，可能跑不起来，请换一档。", { 0: value })}
+                </small>
+              )}
               {field.shadowedBy && (
                 <small className="runtime-field-note warn">
                   {t("被 {0} 覆盖，改这里不生效", { 0: field.shadowedBy })}
@@ -512,7 +763,7 @@ function FieldsSection({
             control = (
               <ModelPicker
                 aria-label={name}
-                data={modelData}
+                data={models.data}
                 value={typeof value === "string" ? value : ""}
                 allowDefault={!builtin}
                 defaultLabel={{
@@ -530,7 +781,7 @@ function FieldsSection({
               <Select
                 aria-labelledby={labelId}
                 value={typeof value === "string" ? value : ""}
-                disabled={!field.editable}
+                disabled={!field.editable || (codexEffort && waitingForModel)}
                 options={[
                   {
                     value: "",
@@ -541,16 +792,29 @@ function FieldsSection({
                       : t("（CLI 默认）"),
                   },
                   ...[
-                    ...(field.options ?? []),
-                    ...(typeof field.value === "string" && !field.options?.includes(field.value)
+                    ...(choices ?? []),
+                    ...(typeof field.value === "string" && !choices?.includes(field.value)
                       ? [field.value]
                       : []),
                   ].map((option) => ({
                     value: option,
-                    label: optionLabel(provider, field.id, option),
+                    label: codexEffort
+                      ? effortLabel(option)
+                      : optionLabel(provider, field.id, option),
+                    disabled: codexEffort && !choices?.includes(option),
                   })),
                 ]}
-                onChange={(next) => commit(field, next || null)}
+                onChange={(next) =>
+                  commit(
+                    field,
+                    next || null,
+                    codexEffort && next
+                      ? typeof modelField?.value === "string"
+                        ? modelField.value
+                        : null
+                      : undefined,
+                  )
+                }
               />
             );
           } else if (field.kind === "boolean") {
@@ -702,7 +966,7 @@ function McpStatusLine({ status }: { status: McpServerStatus }) {
   );
 }
 
-function McpSection({ api, provider, label, config, onSaved }: SectionProps) {
+function McpSection({ api, provider, label, config, writes }: SectionProps) {
   const mcp = config.mcp;
   const [editing, setEditing] = useState<McpDraft>();
   const [deleting, setDeleting] = useState<string>();
@@ -738,7 +1002,7 @@ function McpSection({ api, provider, label, config, onSaved }: SectionProps) {
     setBusy(key);
     setError(undefined);
     try {
-      onSaved(await action());
+      await writes.run(async () => writes.publish(await action()));
       // 配置变了：上次检查的结果不作数了
       setStatus(undefined);
       return true;
@@ -1051,7 +1315,7 @@ function FileEditor({
   api,
   provider,
   file,
-  onSaved,
+  writes,
   onClose,
   label,
   rows = 18,
@@ -1060,7 +1324,7 @@ function FileEditor({
   api: RuntimeConfigApi;
   provider: RuntimeCredentialProvider;
   file: RuntimeConfigFile;
-  onSaved: (next: RuntimeConfigResult) => void;
+  writes: Writes;
   onClose?: () => void;
   /** 读屏念的编辑框名字 */
   label: string;
@@ -1099,10 +1363,13 @@ function FileEditor({
     setBusy(true);
     setError(undefined);
     try {
-      const next = await api.writeRuntimeFile(provider, file.id, content, loaded.hash);
+      const next = await writes.run(async () => {
+        const result = await api.writeRuntimeFile(provider, file.id, content, loaded.hash);
+        writes.publish(result, file.id !== "prompt");
+        return result;
+      });
       setLoaded({ content, hash: next.hash });
       setSavedAt(true);
-      onSaved(next);
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
@@ -1174,7 +1441,7 @@ function FileEditor({
   );
 }
 
-function PromptSection({ api, provider, config, onSaved }: SectionProps) {
+function PromptSection({ api, provider, config, writes }: SectionProps) {
   const prompt = config.prompt;
   if (!prompt) {
     return (
@@ -1197,7 +1464,7 @@ function PromptSection({ api, provider, config, onSaved }: SectionProps) {
         api={api}
         provider={provider}
         file={prompt}
-        onSaved={onSaved}
+        writes={writes}
         rows={24}
         label={t("{0} 的内容", { 0: prompt.path })}
       />
@@ -1205,7 +1472,7 @@ function PromptSection({ api, provider, config, onSaved }: SectionProps) {
   );
 }
 
-function AdvancedSection({ api, provider, label, config, onSaved }: SectionProps) {
+function AdvancedSection({ api, provider, label, config, writes }: SectionProps) {
   const [open, setOpen] = useState<string>();
   const [confirming, setConfirming] = useState<string>();
   const refs = useRef(new Map<string, HTMLButtonElement | null>());
@@ -1228,7 +1495,7 @@ function AdvancedSection({ api, provider, label, config, onSaved }: SectionProps
                 api={api}
                 provider={provider}
                 file={file}
-                onSaved={onSaved}
+                writes={writes}
                 onClose={() => setOpen(undefined)}
                 label={t("{0} 的内容", { 0: file.path })}
                 autoFocus

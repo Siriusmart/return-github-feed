@@ -8,7 +8,9 @@ import {
   embedUrl,
   parseEmbedFrame,
   parseRemoteJump,
+  parseRemoteSessionTarget,
   remoteJumpScript,
+  remoteSessionScript,
   sameRemotePage,
   withoutEmbedParam,
   type EmbedFrame,
@@ -242,5 +244,50 @@ describe("parseRemoteJump", () => {
     expect(parseRemoteJump({ roomId: "design" })).toBeUndefined();
     expect(parseRemoteJump({ roomId: "design", messageId: undefined })).toBeUndefined();
     expect(parseRemoteJump({ roomId: 1, messageId: id })).toBeUndefined();
+  });
+});
+
+describe("parseRemoteSessionTarget 与 remoteSessionScript", () => {
+  const subId = "6B9567D7-89F0-4568-A5B2-112BB44B117E";
+
+  it("校验房间与会话切换/打开全部会话参数，并生成安全脚本派发 superhive:session", () => {
+    expect(parseRemoteSessionTarget({ roomId: "design", sessionId: subId })).toEqual({
+      roomId: "design",
+      sessionId: subId.toLowerCase(),
+    });
+    expect(parseRemoteSessionTarget({ roomId: "design", sessionId: "main" })).toEqual({
+      roomId: "design",
+      sessionId: "main",
+    });
+    expect(parseRemoteSessionTarget({ roomId: "design", sessionAction: "all" })).toEqual({
+      roomId: "design",
+      action: "all",
+    });
+    expect(parseRemoteSessionTarget({ roomId: "design", action: "create" })).toEqual({
+      roomId: "design",
+      action: "create",
+    });
+
+    const script = remoteSessionScript({ roomId: "design", sessionId: subId })!;
+    const events: string[] = [];
+    const page = {
+      dispatchEvent: (event: Event) => events.push(event.type),
+    } as unknown as Record<string, unknown>;
+    new Function("window", "CustomEvent", script)(page, Event);
+    expect(page.__superhiveSession).toEqual({
+      roomId: "design",
+      sessionId: subId.toLowerCase(),
+    });
+    expect(events).toEqual(["superhive:session"]);
+  });
+
+  it("非法房间、非法会话 ID 或无动作时返回 undefined", () => {
+    expect(parseRemoteSessionTarget({ roomId: "design" })).toBeUndefined();
+    expect(parseRemoteSessionTarget({ roomId: "../bad", sessionId: "main" })).toBeUndefined();
+    expect(parseRemoteSessionTarget({ roomId: "design", sessionId: "evil" })).toBeUndefined();
+    expect(parseRemoteSessionTarget({ roomId: "design", action: "delete" })).toBeUndefined();
+    expect(
+      remoteSessionScript({ roomId: "design", sessionId: `${subId}"); alert(1); ("` }),
+    ).toBeUndefined();
   });
 });

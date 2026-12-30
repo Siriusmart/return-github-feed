@@ -71,7 +71,11 @@ function mount() {
         new Promise<Response>((resolve) => {
           const payload = {
             invocations,
-            messages: invocations.map((item) => ({ id: item.messageId, roomId: item.roomId })),
+            messages: invocations.map((item) => ({
+              id: item.messageId,
+              roomId: item.roomId,
+              sessionId: item.sessionId,
+            })),
             onlineInvocationIds: invocations.map((item) => item.id),
           };
           release = (status) => resolve(Response.json(payload, { status }));
@@ -100,7 +104,74 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("迟到的提及不能覆盖新查询，也不能在删除后补查失败时恢复已删正文", async () => {
+  const { result } = mount();
+  const request = (...ids: string[]) => {
+    let release!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(
+      new Promise((done) => {
+        release = done;
+      }),
+    );
+    const pending = result.current.refreshMentions();
+    return (status = 200) =>
+      act(async () => {
+        release(
+          Response.json(
+            {
+              messages: ids.map((id) => ({
+                id,
+                roomId: "qbar",
+                sessionId: id,
+                seq: 2,
+                content: id,
+              })),
+            },
+            { status },
+          ),
+        );
+        if (status === 200) await pending;
+        else await expect(pending).rejects.toThrow(String(status));
+      });
+  };
+  const texts = () => result.current.mentionMessages.map((message) => message.content);
+  await request("A", "B")();
+  const older = request("A", "B");
+  await request("B")();
+  await older();
+  expect(texts()).toEqual(["B"]);
+  expect(result.current.unreadMentionCount).toBe(1);
+  await request("B", "C")();
+  const beforeDeletion = request("B", "C");
+  act(() => result.current.dropSessionActivity(new Set(["B"])));
+  expect(texts()).toEqual(["C"]);
+  await request()(503);
+  await beforeDeletion();
+  expect(texts()).toEqual(["C"]);
+  expect(result.current.unreadMentionCount).toBe(1);
+  const successful = request("C", "D");
+  await request()(503);
+  await successful();
+  expect(texts()).toEqual(["C", "D"]);
+});
+
 describe("跨房间任务重连", () => {
+  it("查询期间删除子话题，补查失败后仍保留同房间其它话题的任务和原文", async () => {
+    const { request, result } = mount();
+    const removed = { ...interrupted, sessionId: "A" };
+    const kept = { ...other, sessionId: "B" };
+    await request(removed)();
+    const pending = request(removed, kept);
+    act(() => result.current.dropSessionActivity(new Set(["A"])));
+    expect(result.current.activeInvocations.size).toBe(0);
+    expect(result.current.invocationMessages.size).toBe(0);
+    await request()(503);
+    await pending();
+    expect([...result.current.activeInvocations.keys()]).toEqual([other.id]);
+    expect([...result.current.invocationMessages.keys()]).toEqual([other.messageId]);
+    expect([...result.current.onlineInvocationIds]).toEqual([other.id]);
+  });
+
   it.each(["新中断", "已忽略"])("后发查询失败时仍应用重连成功的列表（%s）", async (kind) => {
     const { request, result, push } = mount();
     const added = kind === "新中断";

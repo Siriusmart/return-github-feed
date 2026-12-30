@@ -17,6 +17,8 @@ export type DevMarker = {
   port: number;
   /** 仓库目录 */
   repo?: string;
+  /** 开发 Server 实际使用的数据目录 */
+  dataDir?: string;
   /** supervisor 的状态：starting / building / restarting / ready / failed / reloading … */
   state?: string;
   generation?: number;

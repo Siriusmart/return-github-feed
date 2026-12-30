@@ -1,5 +1,38 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseRoomPersona, watchSupervisor } from "./run.js";
+import { parseRoomPersona, probeAgentVersion, watchSupervisor } from "./run.js";
+
+const versionProbe = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<typeof import("node:child_process")>()),
+  spawnSync: versionProbe,
+}));
+
+describe("agent startup probe", () => {
+  afterEach(() => {
+    versionProbe.mockReset();
+    vi.unstubAllEnvs();
+  });
+  it.each(["agy", "gemini"])("omits %s credentials and never forwards probe echoes", (provider) => {
+    const marker = "synthetic-version-test";
+    vi.stubEnv("GEMINI_API_KEY", marker);
+    vi.stubEnv("GOOGLE_GEMINI_BASE_URL", "https://api.example");
+    versionProbe.mockReturnValueOnce({ status: 1, stderr: "unavailable " + marker });
+    expect(() => probeAgentVersion("mock-cli", provider, true)).toThrow(
+      "请检查本机安装和所选认证配置",
+    );
+    const env = versionProbe.mock.calls[0]![2].env;
+    expect(env.GEMINI_API_KEY).toBeUndefined();
+    expect(env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+    versionProbe.mockReturnValueOnce({ status: 0, stdout: "1.2.3", stderr: marker });
+    expect(probeAgentVersion("mock-cli", provider, true)).toBe("1.2.3\n[redacted]");
+    expect(process.env.GEMINI_API_KEY).toBe(marker);
+  });
+  it("preserves the CLI diagnostic for inherited profiles", () => {
+    versionProbe.mockReturnValueOnce({ status: 1, stderr: "mock CLI failure" });
+    expect(() => probeAgentVersion("mock-cli", "agy", false)).toThrow("mock CLI failure");
+    expect(versionProbe.mock.calls[0]![2]).not.toHaveProperty("env");
+  });
+});
 
 describe("watchSupervisor", () => {
   afterEach(() => vi.useRealTimers());

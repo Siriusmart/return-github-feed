@@ -420,6 +420,7 @@ export class CodexAppServerResponder implements AgentResponder {
     let threadId: string;
     let session: Session;
     let effort: string | undefined;
+    let prompt = input.prompt;
     let confirmStart: (() => void) | undefined;
     try {
       this.cancelIdleRetire();
@@ -449,6 +450,11 @@ export class CodexAppServerResponder implements AgentResponder {
           this.throwIfAborted(input.signal);
           threadId = await this.openThread(session, input);
         }
+      }
+      if (input.instructionsChanged && input.threadId === threadId) {
+        this.throwIfAborted(input.signal);
+        prompt = await this.updateInstructions(session, threadId, input);
+        this.throwIfAborted(input.signal);
       }
       input.onSession?.(threadId);
       input.onRuntimeEvent?.({ kind: "capabilities", usage: true });
@@ -534,7 +540,7 @@ export class CodexAppServerResponder implements AgentResponder {
         reject(error);
       };
 
-      const params: Record<string, unknown> = { threadId, input: textInput(input.prompt) };
+      const params: Record<string, unknown> = { threadId, input: textInput(prompt) };
       // turn/start 能按轮指定模型：Agent 设置里改的、「换个模型重试」选的都在这里生效。
       // 指定后会一直沿用到这个会话的后续回合，所以没指定时显式传回会话原来的模型，「换个模型重试」才只管这一次
       const model = input.model ?? this.options.model ?? this.threadModels.get(threadId);
@@ -733,6 +739,42 @@ export class CodexAppServerResponder implements AgentResponder {
         ...(usage.requests > 0 ? { usage } : {}),
         ...(turn.compacted ? { compacted: true } : {}),
       });
+  }
+
+  /**
+   * thread/resume 传了 developerInstructions 仍会回放旧的开发者消息，已加载的线程更不会再 resume。
+   * 在 turn/start 前用同一角色更新一次。这里只能放 Bridge 的规则，绝不能把聊天正文提到开发者级。
+   */
+  private async updateInstructions(
+    session: Session,
+    threadId: string,
+    input: AgentReplyInput,
+  ): Promise<string> {
+    const text = `以下为最新的完整工作规则，替换旧规则。之前记录的主 Agent 身份和 review 人选已失效。\n${input.instructions}`;
+    try {
+      await this.request(
+        session,
+        "thread/inject_items",
+        {
+          threadId,
+          items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }],
+        },
+        true,
+      );
+      return input.prompt;
+    } catch (error) {
+      // 旧 CLI 明确不认识该方法时保留原会话和原有补发方式。超时或其他错误不能当成不支持。
+      const unsupported =
+        error instanceof AppServerRpcError &&
+        (error.code === -32601 ||
+          (error.code === -32600 &&
+            error.message.includes("unknown variant `thread/inject_items`")));
+      if (!unsupported) throw error;
+      this.log(
+        "[hive] 当前 Codex 不支持更新开发者指令，已在本轮提示中补发。旧身份若仍生效，请在成员菜单选择「换新会话」。",
+      );
+      return `<updated_rules>\n${text}\n</updated_rules>\n\n${input.prompt}`;
+    }
   }
 
   private async openThread(session: Session, input: AgentReplyInput): Promise<string> {

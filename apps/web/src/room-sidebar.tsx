@@ -1,6 +1,7 @@
 import { getLocale, t } from "./i18n";
 import { PanelResizer, type CollapsiblePanel, type ResizablePanel } from "./panel-resizer";
-import { DragDotsGlyph, HiveLogo, Icon, PinGlyph, ThemeSwitcher, type IconName } from "./app-icons";
+import { DragDotsGlyph, HiveLogo, Icon, PinGlyph, ThemeSwitcher } from "./app-icons";
+import { SidebarToolsBar, badgeCount } from "./sidebar-tools";
 import {
   AttentionFilterChip,
   AttentionRoomGroup,
@@ -20,6 +21,7 @@ import {
   useId,
   useMemo,
   useRef,
+  useState,
   type FocusEvent,
   type HTMLAttributes,
   type MouseEvent as ReactMouseEvent,
@@ -46,6 +48,7 @@ import { openJoinDialog } from "./join-remote";
 import {
   RemoteRoomRow,
   RemoteServerList,
+  useRemoteSessionPins,
   type RemoteServerListProps,
   type RemoteServersState,
 } from "./remote-servers-list";
@@ -63,7 +66,7 @@ import {
   type SidebarEntry,
 } from "./room-groups";
 import { Pressable } from "./pressable";
-import { UnseenDoneMark, isUnseenDoneClick, unseenDoneTitle } from "./unseen-done";
+import { RoomRunningMark, runningTasksLabel } from "./room-running";
 
 /** 浏览器里「下载客户端」指向的地方：GitHub Releases 最新版（有 Windows 安装包和 macOS dmg） */
 export const DESKTOP_DOWNLOAD_URL = "https://github.com/wangrongding/SuperHive/releases/latest";
@@ -107,7 +110,6 @@ export function RoomSidebar({
   roomNameOf,
   roomReorder,
   roomStatusOf,
-  openUnseenDone,
   roomsCloseRef,
   remote,
   openRemoteJoins,
@@ -184,8 +186,6 @@ export function RoomSidebar({
   roomReorder: ReturnType<typeof useRoomReorder>;
   /** 房间行右边的状态（和 renderRoomItem 同一个口径）：分组折叠后在组头上汇总 */
   roomStatusOf: (room: RoomSummary) => RoomRowStatus;
-  /** 点了折叠的分组标题上的 ✓：跳到这些房间里最早做完、你还没看的那条回复 */
-  openUnseenDone?: (roomIds: readonly string[]) => void;
   roomsCloseRef: RefObject<HTMLButtonElement | null>;
   /**
    * 别人的服务器上的房间：你进得去的已经并进 sidebarRooms，只有你的 Agent 在的留在最下面；
@@ -232,6 +232,8 @@ export function RoomSidebar({
 }) {
   const userMenuRef = useRef<HTMLDivElement>(null);
   const roomGroups = useCollapsedRoomGroups();
+  const [expandedRemoteSessions, setExpandedRemoteSessions] = useState<Record<string, boolean>>({});
+  const remoteSessionPins = useRemoteSessionPins();
   /** 鼠标停着、焦点在里面时冻结不置顶的房间顺序：其余房间的列表和整组置顶的组都挂这一套 */
   const freezeProps: FreezeProps = {
     onPointerEnter: freezeRoomList,
@@ -247,24 +249,41 @@ export function RoomSidebar({
   };
   /** 和别的房间撞名的别人的房间：↗ 图标后写短服务器名 */
   const remoteClashes = useMemo(() => remoteNameClashes(sidebarRooms), [sidebarRooms]);
-  const renderEntry = (entry: SidebarListEntry<RoomSummary>, index: number, pinned: boolean) =>
-    entry.kind === "remote" ? (
-      <RemoteRoomRow
-        key={entry.id}
-        entry={entry}
-        active={remote?.shown?.origin === entry.origin && remote.shown.roomId === entry.room.id}
-        // 浏览器里点了是开新标签页，不写「在单独的窗口里打开」
-        inWindow={Boolean(remote?.remote) && (!remote?.remote?.show || entry.window)}
-        onOpen={(target) => {
-          remote?.openRoom(target);
-          // 窄窗口里左侧栏是抽屉：放到右边以后收起来，露出那个房间
-          closeMobilePanel(false);
-        }}
-        showServer={remoteClashes.has(entry.id)}
-        canManage={remoteAgentsManageable}
-        onMenu={openRemoteRoomMenu}
-      />
-    ) : entry.kind === "room" ? (
+  const renderEntry = (entry: SidebarListEntry<RoomSummary>, index: number, pinned: boolean) => {
+    if (entry.kind === "remote") {
+      const isShowing =
+        remote?.shown?.origin === entry.origin && remote.shown.roomId === entry.room.id;
+      const expanded =
+        !!entry.room.sessions?.length && (expandedRemoteSessions[entry.id] ?? isShowing);
+      return (
+        <RemoteRoomRow
+          key={entry.id}
+          entry={entry}
+          active={isShowing}
+          activeSessionId={isShowing ? remote?.shown?.sessionId : undefined}
+          expanded={expanded}
+          onToggleExpand={() =>
+            setExpandedRemoteSessions((current) => ({ ...current, [entry.id]: !expanded }))
+          }
+          pinnedSessions={remoteSessionPins.pinsFor(entry.origin)}
+          onTogglePinSession={(sessionId) => remoteSessionPins.toggle(entry.origin, sessionId)}
+          // 浏览器里点了是开新标签页，不写「在单独的窗口里打开」
+          inWindow={Boolean(remote?.remote) && (!remote?.remote?.show || entry.window)}
+          onOpen={(target, options) => {
+            if (options?.sessionId && options.sessionId !== "main")
+              setExpandedRemoteSessions((current) => ({ ...current, [target.id]: true }));
+            if (options) remote?.openRoom(target, options);
+            else remote?.openRoom(target);
+            // 窄窗口里左侧栏是抽屉：放到右边以后收起来，露出那个房间
+            closeMobilePanel(false);
+          }}
+          showServer={remoteClashes.has(entry.id)}
+          canManage={remoteAgentsManageable}
+          onMenu={openRemoteRoomMenu}
+        />
+      );
+    }
+    return entry.kind === "room" ? (
       renderRoomItem(entry.room, index, pinned)
     ) : (
       <RoomGroupSection
@@ -277,11 +296,11 @@ export function RoomSidebar({
         currentRoomId={currentRoomId}
         renderRoomItem={renderRoomItem}
         roomStatusOf={roomStatusOf}
-        {...(openUnseenDone ? { openUnseenDone } : {})}
         openMenu={openRoomGroupMenu}
         {...(pinned ? { pinned: { index, reorder: roomReorder, freezeProps } } : {})}
       />
     );
+  };
   /** 「房间列表」右边的数：没归档的本机房间，加上并进来的别人的房间 */
   const listedCount =
     activeRoomCount + sidebarRooms.others.filter((entry) => entry.kind === "remote").length;
@@ -455,6 +474,13 @@ export function RoomSidebar({
             role="group"
             aria-label={t("已置顶")}
           >
+            <div className="room-pinned-heading" aria-hidden="true">
+              <span className="room-pinned-heading-icon">
+                <PinGlyph />
+              </span>
+              <span>{t("已置顶")}</span>
+              <span className="panel-meta">{sidebarRooms.pinned.length}</span>
+            </div>
             {sidebarRooms.pinned.map((entry, index) => renderEntry(entry, index, true))}
           </div>
         )}
@@ -481,33 +507,16 @@ export function RoomSidebar({
         {showArchivedRooms ? t("隐藏已归档房间") : t("显示已归档房间")}
       </Button>
       {isOwner && (
-        <nav className="sidebar-action-row sidebar-tools" aria-label={t("房间工具")}>
-          {incidentEntry && <IncidentsEntry entry={incidentEntry} />}
-          <ScheduleEntry compact counts={scheduleCounts} onOpen={openSchedules} />
-          <ProgressEntry counts={progressCounts} onOpen={openProgress} />
-          <SidebarTool
-            entry="im"
-            icon="message"
-            label={t("连接 IM")}
-            detail={t("扫码接入飞书或微信，在手机上给房间发消息")}
-            onClick={() => setImDialogOpen(true)}
-          />
-          <SidebarTool
-            entry="connectors"
-            icon="plug"
-            label={t("连接器")}
-            name={
-              connectorIssues > 0 ? t("连接器，{0} 个需要处理", { 0: connectorIssues }) : undefined
-            }
-            detail={
-              connectorIssues > 0
-                ? t("{0} 个邮箱的授权码失效了，点开更新", { 0: connectorIssues })
-                : t("把邮箱等外部服务接到房间，让 Agent 能用")
-            }
-            count={connectorIssues}
-            onClick={() => setConnectorsOpen(true)}
-          />
-        </nav>
+        <SidebarToolsBar
+          incidentEntry={incidentEntry}
+          scheduleCounts={scheduleCounts}
+          openSchedules={openSchedules}
+          progressCounts={progressCounts}
+          openProgress={openProgress}
+          setImDialogOpen={setImDialogOpen}
+          setConnectorsOpen={setConnectorsOpen}
+          connectorIssues={connectorIssues}
+        />
       )}
       <DesktopUpdateEntry />
       <div className="sidebar-user" ref={userMenuRef}>
@@ -706,7 +715,6 @@ function RoomGroupSection({
   currentRoomId,
   renderRoomItem,
   roomStatusOf,
-  openUnseenDone,
   openMenu,
   pinned,
 }: {
@@ -718,7 +726,6 @@ function RoomGroupSection({
   currentRoomId: string;
   renderRoomItem: (room: RoomSummary, index: number, pinned: boolean) => ReactNode;
   roomStatusOf: (room: RoomSummary) => RoomRowStatus;
-  openUnseenDone?: (roomIds: readonly string[]) => void;
   openMenu: (
     event: ReactMouseEvent<HTMLElement>,
     group: RoomGroupMenuTarget,
@@ -736,27 +743,23 @@ function RoomGroupSection({
   const label = roomGroupLabel(group);
   const shown = visibleGroupRooms(rooms, collapsed, currentRoomId);
   const hidden = collapsed ? rooms.filter((room) => room.id !== currentRoomId) : [];
-  const hiddenStatuses = hidden.map((room) => ({ room, status: roomStatusOf(room) }));
-  const summary = summarizeRoomGroup(hiddenStatuses.map(({ status }) => status));
+  const summary = summarizeRoomGroup(hidden.map(roomStatusOf));
   const badge = (count: number) => (count > 99 ? "99+" : count);
   const placement = pinned?.reorder.itemStyle(id, pinned.index);
   const reorderProps = pinned?.reorder.itemProps(id);
   const menu = (event: ReactMouseEvent<HTMLElement>, anchor?: HTMLElement) =>
     openMenu(event, { id, label, rooms, collapsed, toggle: onToggle }, anchor);
-  // 和房间行同一个规则：有要处理的就不再标做完没看的 ✓
   const text = {
-    running: summary.running ? t("{0} 个任务进行中", { 0: summary.running }) : undefined,
+    running: summary.running
+      ? summary.runningAgents.length === summary.running
+        ? runningTasksLabel(summary.running, summary.runningAgents)
+        : t("{0} 个任务进行中", { 0: summary.running })
+      : undefined,
     attention: summary.attention ? t("{0} 个任务需要处理", { 0: summary.attention }) : undefined,
-    done:
-      !summary.attention && summary.unseenDone
-        ? summary.unseenAgents.length === summary.unseenDone
-          ? unseenDoneTitle(summary.unseenAgents)
-          : t("{0} 个任务做完了，你还没看结果", { 0: summary.unseenDone })
-        : undefined,
     unread: summary.unread ? t("{0} 个房间有未读消息", { 0: summary.unread }) : undefined,
   };
-  const parts = [text.running, text.attention, text.done, text.unread].filter(
-    (part): part is string => Boolean(part),
+  const parts = [text.running, text.attention, text.unread].filter((part): part is string =>
+    Boolean(part),
   );
   return (
     <div
@@ -783,18 +786,7 @@ function RoomGroupSection({
               t("，"),
             )}
             {...(pinned ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" } : {})}
-            onClick={(event) => {
-              // 点的是 ✓：跳到藏起来的房间里最早那条没看的回复，分组不动
-              if (text.done && openUnseenDone && isUnseenDoneClick(event)) {
-                openUnseenDone(
-                  hiddenStatuses
-                    .filter(({ status }) => status.unseenDone > 0)
-                    .map(({ room }) => room.id),
-                );
-                return;
-              }
-              onToggle();
-            }}
+            onClick={onToggle}
           >
             <span className="room-group-chevron" aria-hidden="true">
               <Chevron />
@@ -804,33 +796,19 @@ function RoomGroupSection({
               <span className="room-group-name">{label}</span>
               <span className="panel-meta">{rooms.length}</span>
             </span>
-            {pinned && <PinGlyph />}
             {parts.length > 0 && (
               // 名字里已经念过这些数，标记本身不再给读屏；鼠标停上去看说明，和房间行一样
               <span className="room-group-status" aria-hidden="true">
                 {text.running && (
-                  <Tooltip content={text.running}>
-                    <span className="room-task running">
-                      <span className="room-task-spinner" />
-                      {summary.running > 1 && badge(summary.running)}
-                    </span>
-                  </Tooltip>
+                  <RoomRunningMark
+                    count={summary.running}
+                    agents={summary.runningAgents.length > 0 ? summary.runningAgents : undefined}
+                    tooltip={text.running}
+                  />
                 )}
                 {text.attention && (
                   <Tooltip content={text.attention}>
                     <span className="room-task attention">{badge(summary.attention)}</span>
-                  </Tooltip>
-                )}
-                {text.done && (
-                  <Tooltip
-                    title={text.done}
-                    content={
-                      openUnseenDone
-                        ? t("点 ✓ 从最早那条看起，再点跳下一条；右键分组「全部标为已看」一次清掉")
-                        : t("右键分组「全部标为已看」一次清掉")
-                    }
-                  >
-                    <UnseenDoneMark count={summary.unseenDone} />
                   </Tooltip>
                 )}
                 {text.unread && (
@@ -908,148 +886,22 @@ function TaskEntry({
   );
 }
 
-/** 角标上的数字：三位数写 99+ */
-function badgeCount(count: number): string | number {
-  return count > 99 ? "99+" : count;
-}
-
 /**
- * 房间列表下方的工具栏：名字放进悬停提示的第一行，第二行是说明或计数；
- * 要人处理的个数挂在图标右上角，一个图标最多一个（rd #782：原来定时任务挂两个，并成一条读着像「51」）。
- * 不用人管的数（待执行、进行中）只写在悬停提示和读屏名字里。图标下面常驻短名字
- */
-function SidebarTool({
-  entry,
-  icon,
-  label,
-  caption = label,
-  name = label,
-  detail,
-  count = 0,
-  onClick,
-}: {
-  /** data-entry：截图脚本、测试按它找入口 */
-  entry: string;
-  icon: IconName;
-  /** 入口的名字：悬停提示的第一行 */
-  label: string;
-  /** 图标下面的短名字，默认同 label */
-  caption?: string;
-  /** 读屏念的名字，带上计数；默认同 label */
-  name?: string | undefined;
-  /** 悬停提示第二行：做什么用，或者现在有几个要处理 */
-  detail: string;
-  /** 要人处理的个数（故障待处理、没正常完成、阻塞、授权失效）：挂在图标右上角，0 不挂；读屏念 name，这里不念 */
-  count?: number;
-  onClick: (trigger: HTMLButtonElement) => void;
-}) {
-  return (
-    <Tooltip title={label} content={detail}>
-      <Pressable
-        className="sidebar-action sidebar-tool"
-        data-entry={entry}
-        aria-label={name}
-        aria-haspopup="dialog"
-        onClick={(event) => onClick(event.currentTarget)}
-      >
-        <span className="sidebar-icon-wrap">
-          <Icon name={icon} size={16} />
-          {count > 0 && (
-            <span className="sidebar-icon-badge" aria-hidden="true">
-              {badgeCount(count)}
-            </span>
-          )}
-        </span>
-        <span className="sidebar-tool-label">{caption}</span>
-      </Pressable>
-    </Tooltip>
-  );
-}
-
-/**
- * 「故障」：故障单、待批准的规则提议、经验库和慢操作，点开是故障弹窗（incidents-dialog.tsx）。
- * 排在最后一行的第一个；还没人管的故障单和规则提议挂在图标右上角（黄色），没有要处理的不挂
- */
-function IncidentsEntry({
-  entry,
-}: {
-  entry: { count: number; open: (trigger?: HTMLElement, focusId?: string) => void };
-}) {
-  const count = entry.count;
-  return (
-    <SidebarTool
-      entry="incidents"
-      icon="alert"
-      label={t("故障")}
-      name={count > 0 ? t("故障，{0} 条待处理", { 0: count }) : t("故障")}
-      detail={count > 0 ? t("{0} 条待处理", { 0: count }) : t("故障单和慢操作")}
-      count={count}
-      onClick={entry.open}
-    />
-  );
-}
-
-/**
- * 「进展」：所有房间白板上的阻塞、进行中、已就绪、里程碑，点开是铺满的看板大面板（progress-overview.tsx）。
- * 有阻塞时图标右上角挂黄色的阻塞数（所有没归档房间加起来）；进行中只写在悬停提示里
- */
-function ProgressEntry({
-  counts,
-  onOpen,
-}: {
-  counts: { blocked: number; inProgress: number };
-  onOpen: (trigger: HTMLElement) => void;
-}) {
-  const parts = [
-    counts.blocked ? t("{0} 个阻塞", { 0: counts.blocked }) : undefined,
-    counts.inProgress ? t("{0} 个进行中的工作", { 0: counts.inProgress }) : undefined,
-  ].filter((part): part is string => Boolean(part));
-  return (
-    <SidebarTool
-      entry="progress"
-      icon="board"
-      label={t("所有房间的进展")}
-      caption={t("进展")}
-      name={[t("所有房间的进展"), ...parts].join(t("，"))}
-      detail={parts.length ? parts.join(" · ") : t("各房间白板上的阻塞、进行中和里程碑")}
-      count={counts.blocked}
-      onClick={onOpen}
-    />
-  );
-}
-
-/**
- * 「定时任务」：上次打开面板后才失败、错过的（没正常完成）是要人看的，用黄色标；待执行是正常状态。
- * 房主的在底部工具栏（compact）：图标上只挂黄色那个数，待执行数写在悬停提示和读屏名字里（rd #782）。
- * 访客那一行没有别的入口，照旧整行带字，地方够：待执行（灰）、没正常完成（黄）两个数并排在名字后面
+ * 访客的「定时任务」整行入口（房主的在底部工具栏 sidebar-tools.tsx 里）：
+ * 地方够，待执行（灰）、没正常完成（黄）两个数并排在名字后面
  */
 function ScheduleEntry({
   counts,
   onOpen,
-  compact = false,
 }: {
   counts: { pending: number; attention: number };
   onOpen: (trigger: HTMLElement) => void;
-  compact?: boolean;
 }) {
   const parts = [
     counts.pending ? t("{0} 个待执行", { 0: counts.pending }) : undefined,
     counts.attention ? t("{0} 个没有正常完成", { 0: counts.attention }) : undefined,
   ].filter((part): part is string => Boolean(part));
   const name = [t("定时任务"), ...parts].join(t("，"));
-  if (compact) {
-    return (
-      <SidebarTool
-        entry="schedules"
-        icon="clock"
-        label={t("定时任务")}
-        name={name}
-        detail={parts.length ? parts.join(" · ") : t("所有房间的定时任务")}
-        count={counts.attention}
-        onClick={onOpen}
-      />
-    );
-  }
   return (
     <Tooltip content={t("所有房间的定时任务")}>
       <Pressable

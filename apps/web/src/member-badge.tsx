@@ -104,7 +104,7 @@ export type MemberNameRowMetrics = {
   /** 行内各项之间的间距 */
   gap: number;
   name: number;
-  /** 一直要露着的：「主」、正在处理的点、设置、@ 这类按钮 */
+  /** 一直要露着的：「主」、正在处理的点、待答等提醒 */
   fixed: number[];
   /** 正在执行时的计时；没在执行时没有 */
   elapsed?: number | undefined;
@@ -145,7 +145,7 @@ export function fitMemberNameRow(metrics: MemberNameRowMetrics): MemberNameRowFi
 }
 
 /** 元素里内容的完整宽度：被省略号截掉、被外面裁掉的也算上 */
-function contentWidth(element: HTMLElement): number {
+export function contentWidth(element: Element): number {
   const range = document.createRange();
   if (typeof range.getBoundingClientRect !== "function") return element.scrollWidth;
   range.selectNodeContents(element);
@@ -171,8 +171,16 @@ export function measureMemberNameRow(row: HTMLElement): MemberNameRowMetrics | u
   try {
     const width = row.getBoundingClientRect().width;
     if (!name || !width) return undefined;
+    // 模型和计时前的状态只用剩余空间。把它们算成固定宽度会把计时或标签错误地挤掉。
     const fixed = [...row.children]
-      .filter((child) => child !== name && child !== elapsed && child !== badges && inFlow(child))
+      .filter(
+        (child) =>
+          child !== name &&
+          child !== elapsed &&
+          child !== badges &&
+          !child.matches(".member-brief.optional") &&
+          inFlow(child),
+      )
       .map((child) => child.getBoundingClientRect().width);
     let badgeWidths: MemberNameRowMetrics["badges"];
     if (badges && badges.childElementCount > 0) {
@@ -185,7 +193,7 @@ export function measureMemberNameRow(row: HTMLElement): MemberNameRowMetrics | u
       gap: parseFloat(getComputedStyle(row).columnGap) || 0,
       name: contentWidth(name),
       fixed,
-      elapsed: elapsed ? elapsed.getBoundingClientRect().width : undefined,
+      elapsed: elapsed && inFlow(elapsed) ? elapsed.getBoundingClientRect().width : undefined,
       badges: badgeWidths,
     };
   } finally {
@@ -220,7 +228,7 @@ function memberNameRowContentKey(row: HTMLElement): string {
 }
 
 /**
- * 成员名这一行：名字、「主」、计时、标签、操作按钮横排。放不下时按 fitMemberNameRow 的顺序让位，
+ * 成员名这一行：名字、「主」、计时、标签、状态横排。放不下时按 fitMemberNameRow 的顺序让位，
  * 排法写在 data-badges / data-elapsed 上由 member-badge.css 生效。行变宽变窄、名字 / 标签 / 计时位数变了都重新量；
  * 直接改 DOM 属性、不走 state，量完当帧就排好，不会先闪一下半截字
  */

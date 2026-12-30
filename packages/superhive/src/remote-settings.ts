@@ -1,4 +1,5 @@
 import { RUNTIME_EFFORTS, type ModelList, type ModelProvider } from "./models-command.js";
+import { agyProbeFailure } from "./agy-diagnostics.js";
 
 /**
  * 用 hive join 接进来的 Agent（不归 Server 的本机 Agent 管）在网页上改的设置：模型、思考强度。
@@ -69,7 +70,9 @@ export class RemoteAgentControl {
     this.pushed = { model: next.model, effort: next.effort };
     if (announce)
       this.options.log?.(
-        `[hive] 网页上的设置：模型 ${next.model ?? "（按启动参数）"}，思考强度 ${next.effort ?? "（按 CLI 配置）"}，下一轮起生效`,
+        this.options.provider === "agy"
+          ? "[hive] agy 的网页设置已更新，下一轮起生效"
+          : `[hive] 网页上的设置：模型 ${next.model ?? "（按启动参数）"}，思考强度 ${next.effort ?? "（按 CLI 配置）"}，下一轮起生效`,
       );
     return changed;
   }
@@ -95,7 +98,10 @@ export class RemoteAgentControl {
         source: "preset",
         models: [],
         efforts: [...(RUNTIME_EFFORTS[provider] ?? [])],
-        error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        error:
+          provider === "agy"
+            ? agyProbeFailure("models", error)
+            : (error instanceof Error ? error.message : String(error)).slice(0, 300),
       }));
     const entry = { at: now, result };
     this.modelsCache = entry;

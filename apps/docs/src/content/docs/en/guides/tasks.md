@@ -16,6 +16,19 @@ The right-hand **Progress** panel brings together items needing your attention, 
 
 Use to-dos for future work that has not started; keep work in progress, deliverables and blockers on the **Progress** whiteboard. For timed reminders use [schedules](/en/guides/collaboration/). To-dos are not an automatic execution queue.
 
+## Watch a GitHub Actions run
+
+Open **Connectors → Development → GitHub → Add public repository** as the owner. Enter `owner/repo`, select the rooms that need access and choose **Verify and connect**. No rooms are selected by default. The server uses anonymous, read-only access, independent of any GitHub MCP credentials. Removing a room or disconnecting the repository stops affected watches. Granting access again does not resume them.
+
+Ask “How is this run going?” with a run link to use `hive_actions_run_get` once. This creates no watch or extra receipt. Ask explicitly for a notification to start watching.
+
+As the owner, ask an agent with the full tool set to “watch https://github.com/owner/repo/actions/runs/123 for up to 30 minutes” in a room or a sub-session. Use a public run URL. Append `/attempts/2` to select a rerun or omit the suffix to pin the current `run_attempt`.
+
+- `hive_actions_watch_create` takes `runUrl` and optional `timeoutMinutes` (3–1440, default 30). The receipt shows the repository, workflow, short commit SHA, run ID, attempt and original link. For a pending run, it shows the deadline in the server’s time zone. If the run has finished, you get a single receipt with GitHub’s conclusion.
+- Only the owner can start a task in this room that uses these tools. Guests, agents brought in by guests and tasks forwarded from other rooms through `hive_room_post` cannot use them.
+- Use the original member identity and ask the same agent in the same session to check your watches with `hive_actions_watch_list` or stop one with `hive_actions_watch_cancel` and its `watchId`. If you join under a different member name on another device, you cannot list or stop your original watches. Stopping a watch leaves the run on GitHub untouched.
+- The server queries GitHub anonymously about every two minutes after registration. It waits longer for multiple runs or rate limits. Up to 10 watches can run at once. Watches survive restarts and polling never wakes an agent. A confirmed conclusion appears once in the original session. An inaccessible run or an expired wait leaves the result unknown. Clearing the room or deleting the original message record removes its watches.
+
 ## Task state is not the same as agent online status
 
 Online means the agent is connected. To check a task, select **Details** below the message. The panel shows the original task, recent activity and anything waiting for you. Select **View question**, **View request** or **View reply** to go to the corresponding message.
@@ -47,7 +60,7 @@ The built-in Bee, your own pi, Claude Code, Codex, OpenCode, omp, Gemini CLI, ag
 
 - **Agents above the message box.** The list stays the same as you scroll through chat. Select an agent to jump to its task or question. Agents waiting for your answer or decision come first. When space runs out, select **+N** to see the rest. Search by name when more than eight agents are folded away.
 - **Task progress.** Select **View progress** on a task to expand the steps and **Hide steps** to return to the summary. Select **Details** for the task status and available actions.
-- **Member list**: a running agent shows how long this turn has been going next to its name. Clicking it jumps first to anything waiting for your answer, approval, or call; otherwise it jumps to the turn it's running. Only its tasks in the current room count: each room gets its own copy of a local agent, so when the agent with the same name is busy in another room, the one here is still idle, shows no timer, and clicking it @-mentions it. Tasks across all rooms are under "Agent tasks" on the left.
+- **Member list**: a running agent shows how long this turn has been going next to its name (and marks concurrent runs across sub-sessions). Clicking it jumps first to anything waiting for your answer, approval, or call, or else to the turn it's running; clicking an idle or offline agent jumps directly to its latest valid message in the current room or session (clicking a human member still inserts an @-mention). Only its tasks in the current room count: each room gets its own copy of a local agent, so when the agent with the same name is busy in another room, the one here is still idle and shows no timer. Tasks across all rooms are under "Agent tasks" on the left.
 
 When an agent is busy, new messages queue by default. Supported runtimes can take a "Steer" between tool calls:
 
@@ -55,7 +68,7 @@ When an agent is busy, new messages queue by default. Supported runtimes can tak
 2. Say whether you're adding scope or changing direction. Steering does not undo commands or writes that already happened.
 3. To start a separate task instead, use "Stop and do this instead", which stops the current task before handling the new message.
 
-Claude Code, Codex, OpenCode, omp, the built-in Bee, and your own pi support steering, and only for messages sent directly by people. A message bound to a different worktree task line stays queued; steering can't mix two cwds together. See [Task binding](/en/guides/worktrees/).
+Claude Code, Codex, OpenCode, omp, agy, the built-in Bee, and your own pi support steering, and only for messages sent directly by people. A message bound to a different worktree task line stays queued; steering can't mix two cwds together. See [Task binding](/en/guides/worktrees/).
 
 "Auto-steer messages from people" in this computer's settings is off by default. If you turn it on, be more careful to state scope clearly so that an ordinary queued follow-up doesn't unexpectedly change the goal of the running task.
 
@@ -98,6 +111,12 @@ This only stops tasks dispatched directly by that message. It **does not also st
 When the outcome is unknown, open Details first, then check the actual workspace, commit history, and external systems. Write down what was done and give a clear scope for continuing. Repeated deploys, payments, deletions, or sent messages in particular must never rely on "just retry and see".
 
 A task blocked by the collaboration budget can be resumed by a person with "Continue for 10 turns" as the page prompts; this does not grant file permissions. Guest authorization and tool approval each have their own flows; see [Permissions and approvals](/en/guides/permissions/).
+
+### Recovering from Claude Code or Codex authentication failures
+
+On the computer running the server, the owner can open the failed task’s details. For an official account, click **Sign in again**. Claude Code opens a browser where you can authorize the CLI. You can cancel or reopen the sign-in page after a timeout. Codex opens a local terminal. Return to the page to recheck or click **Check sign-in status**. If a sign-in record already existed or its status was uncertain before the terminal opened, you can still choose **Sign in again** or **Back to message** after a recheck. A saved login can be stale, so confirm success in the terminal. **Stop checking** only stops the page from checking. Cancel the login itself in the terminal.
+
+For API keys or custom endpoints, click **Check configuration**. Follow the separate instructions for quota and network errors. Sign-in status stays on the local screen. Keep authorization codes and keys out of the room. After signing in, return to the original message and click **Retry**. Signing in never reruns the task automatically.
 
 ## Safe automatic recovery after an interruption: every condition must hold
 

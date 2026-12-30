@@ -77,6 +77,7 @@ import {
 } from "@superhive/protocol";
 import { HiveError } from "./database.js";
 import { VIRTUAL_INTERFACE } from "./lan-address.js";
+import { PROXY_HEADERS } from "./local-access.js";
 
 type Interfaces = ReturnType<typeof networkInterfaces>;
 
@@ -241,15 +242,6 @@ const SERVICE_NAME = `_${NEARBY_SERVICE_TYPE}._tcp.local`;
 const peerOrder = new Intl.Collator("en");
 const INVITE_TOKEN = /^hvi_[A-Za-z0-9_-]{20,100}$/;
 const ROOM_ID = /^[A-Za-z0-9_-]{1,64}$/;
-/** 代理加的头：经代理转来的请求看不出真正的来源，一律不收 */
-const PROXY_HEADERS = [
-  "forwarded",
-  "via",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "x-real-ip",
-];
 
 /* ---------- 地址 ---------- */
 

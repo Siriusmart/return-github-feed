@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  checkProfileSettings,
   claudeCredentialFingerprint,
   fetchClaudeModels,
   resolveClaudeApi,
@@ -52,6 +53,45 @@ describe("resolveClaudeApi", () => {
       headers: { "x-api-key": KEY },
       secret: KEY,
     });
+  });
+
+  it("does not use the terminal, project, helpers or cloud fallback for a fixed profile", async () => {
+    const { home, cwd, managedSettings } = fixture();
+    writeJson(path.join(home, ".claude", "settings.json"), {
+      apiKeyHelper: "from-user",
+      env: { ANTHROPIC_AUTH_TOKEN: "terminal-token" },
+    });
+    writeJson(path.join(cwd, ".claude", "settings.json"), {
+      env: { ANTHROPIC_BASE_URL: "https://project.example" },
+    });
+    const runHelper = vi.fn();
+    const env = {
+      HIVE_CLAUDE_PROFILE: "p1",
+      ANTHROPIC_BASE_URL: "https://company.example",
+      ANTHROPIC_API_KEY: KEY,
+      CLAUDE_CODE_USE_VERTEX: "1",
+    };
+    const options = { home, cwd, managedSettings, runHelper };
+    await expect(resolveClaudeApi({ ...options, env })).resolves.toMatchObject({
+      kind: "key",
+      baseUrl: "https://company.example",
+      headers: { "x-api-key": KEY },
+    });
+    await expect(
+      resolveClaudeApi({ ...options, env: { ...env, HIVE_CLAUDE_PROFILE: "official" } }),
+    ).resolves.toEqual({ kind: "oauth" });
+    await expect(
+      resolveClaudeApi({ ...options, env: { HIVE_CLAUDE_PROFILE: "p1" } }),
+    ).rejects.toThrow(/配置不完整/);
+    expect(runHelper).not.toHaveBeenCalled();
+    expect(() =>
+      checkProfileSettings(home, managedSettings, path.join(home, ".claude")),
+    ).not.toThrow();
+    expect(() => checkProfileSettings(cwd, managedSettings)).toThrow(/冲突/);
+    writeFileSync(path.join(cwd, ".claude", "settings.json"), '{// defaults\n "permissions": {},}');
+    expect(() => checkProfileSettings(cwd, managedSettings)).not.toThrow();
+    writeJson(managedSettings, { forceLoginMethod: "console" });
+    expect(() => checkProfileSettings(cwd, managedSettings)).toThrow(/冲突/);
   });
 
   it("layers env like Claude Code: process < user settings < project < local < managed", async () => {

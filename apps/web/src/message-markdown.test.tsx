@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageMarkdown } from "./message-markdown";
+import { MentionMembers } from "./message-mention";
 
 afterEach(() => {
   cleanup();
@@ -49,6 +52,63 @@ describe("MessageMarkdown", () => {
     );
     const marks = [...container.querySelectorAll("mark")].map((mark) => mark.textContent);
     expect(marks).toEqual(["@Alice"]);
+    expect(container.querySelector(".message-mention")).toBeNull();
+  });
+
+  it("正文只装饰原有提及，跳过代码、链接、邮箱、引号和引用，执行过程不装饰", () => {
+    const content =
+      "**@Alice** `@Alice` [@Alice](https://example.com) hi@Alice.com 「@Alice」\n\n> @Alice\n\n```\n@Alice\n```";
+    const markdown = (inert: boolean) => (
+      <MentionMembers.Provider value={new Map()}>
+        <MessageMarkdown content={content} inert={inert} />
+      </MentionMembers.Provider>
+    );
+    const { container, rerender } = render(markdown(false));
+    expect(container.querySelectorAll(".message-mention")).toHaveLength(1);
+    expect(container.querySelector("strong .message-mention")?.textContent).toBe("@Alice");
+    rerender(markdown(true));
+    expect(container.querySelector(".message-mention")).toBeNull();
+  });
+
+  it("成员加入或改名时，历史提及保持等宽，避免重新换行推走阅读位置", () => {
+    const css = readFileSync(path.join(import.meta.dirname, "styles/messages.css"), "utf8");
+    const member = {
+      id: "echo",
+      roomId: "general",
+      type: "agent" as const,
+      status: "online" as const,
+      joinedAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+    };
+    const history = (username?: string) => (
+      <div className="message-body">
+        <style>{css}</style>
+        <MentionMembers.Provider
+          value={new Map(username ? [[username.toLowerCase(), { ...member, username }]] : [])}
+        >
+          <MessageMarkdown content="@Echo 后续的记录麻烦再补发一份" />
+        </MentionMembers.Provider>
+      </div>
+    );
+    const { container, rerender } = render(history());
+    // jsdom 不排版。文字不变、头像脱离文档流时，两侧内边距之和决定额外占宽。
+    const padding = () => {
+      const mark = container.querySelector(".message-mention")!;
+      expect(mark.textContent).toBe("@Echo");
+      const style = getComputedStyle(mark);
+      return (
+        parseFloat(style.paddingInlineStart || style.paddingLeft) +
+        parseFloat(style.paddingInlineEnd || style.paddingRight)
+      );
+    };
+    expect(container.querySelector(".mention-avatar")).toBeNull();
+    const initial = padding();
+    rerender(history("Echo"));
+    expect(getComputedStyle(container.querySelector(".mention-avatar")!).position).toBe("absolute");
+    expect(padding()).toBe(initial);
+    rerender(history("Orion"));
+    expect(container.querySelector(".mention-avatar")).toBeNull();
+    expect(padding()).toBe(initial);
   });
 
   it("引号里举例的、引用块里转述的 @ 不高亮，和服务端是否唤醒一致", () => {

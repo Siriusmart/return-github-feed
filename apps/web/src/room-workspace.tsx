@@ -1,3 +1,9 @@
+import { sessionReadKey } from "@superhive/protocol";
+import "./styles/agent-room-shell.css";
+import { prepareActors, type PreparedActors } from "./agent-room-scenery";
+import type { StudioDesks } from "./agent-room-members";
+import { RoomCache, type RoomScrollPosition } from "./room-cache";
+import { SessionSummary, SessionTitle } from "./room-sessions";
 import {
   useCallback,
   useEffect,
@@ -28,11 +34,12 @@ import type { GuestAccess } from "./access-gate";
 import { agentAvatarKey } from "./avatar";
 import { previewGone, useRoomSide } from "./room-side-state";
 import { usePendingMessages, type PendingMessages } from "./pending-messages";
-import { ShareBar, useShareSelection } from "./share-bar";
+import type { ContextMenuItem } from "./context-menu";
+import { ShareBar, StudioShareDialog, useShareSelection } from "./share-bar";
 import { WorkspacePanel, workspaceApi, type WorkspaceFocus } from "./workspace-panel";
 import { RefResolver, type RefTarget } from "./workspace-refs";
 import { reportTelemetryFeature } from "./telemetry";
-import { useMessageJump, useMessageWindow } from "./use-message-timeline";
+import { type JumpDialog, useMessageJump, useMessageWindow } from "./use-message-timeline";
 import { buildProgress, type ProgressPage } from "./progress";
 import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
@@ -58,12 +65,20 @@ import { todoApi, todoFromMessage } from "./todo-api";
 import { useMessageActions } from "./use-message-actions";
 import { splitMentions } from "./machine-message";
 import { plainPreview } from "./activity";
-import { agentTaskAttention, agentTasks, isRunningTask, nextAgentTaskIndex } from "./agent-tasks";
+import {
+  agentsActiveInOtherSessions,
+  agentTaskAttention,
+  agentTasks,
+  isRunningTask,
+  nextAgentTaskIndex,
+} from "./agent-tasks";
+import { indexLatestAgentMessages } from "./agent-latest-message";
 import { answerAwaits, attentionLabels, awaitingAnswerLabel } from "./attention";
 import { ArtifactsPanel, useArtifactCount } from "./artifacts";
 import type { RoomData } from "./use-room-data";
 import type { LocalAgentsState } from "./local-agents";
 import { ChatHeader, ChatNotices } from "./chat-header";
+import { canHandleApproval } from "./attention";
 import { MessageList } from "./message-list";
 import { Composer } from "./composer";
 import { RunningChips } from "./running-chips";
@@ -74,6 +89,9 @@ import type { useAttention } from "./attention-alerts";
 
 /** 本机房间的来源编号 */
 export const LOCAL_SOURCE_ID = "local";
+
+// 收回访客权限后，对话流和 3D 消息详情都不能继续显示已缓存的执行步骤。
+const EMPTY_TRACES: RoomData["traces"] = new Map();
 
 /**
  * 右边那一块（对话流、输入框、右侧成员和白板、任务卡片，以及盖在上面的代码、产物、任务目录面板）
@@ -105,6 +123,14 @@ export type RoomSource = {
 };
 
 export type RoomWorkspaceOptions = {
+  /** 远端与本机共用页面，切走时卸载场景，保留对话窗口。 */
+  active?: boolean;
+  sessionNav?: {
+    id: string | undefined;
+    select: (id: string | undefined) => void;
+    browse: (trigger: HTMLElement, archived?: boolean) => void;
+    create: (message: ChatMessage) => void;
+  };
   source: RoomSource;
   /** 这个来源的房间数据（useRoomData）：App 的房间列表要用它的 latestSeqRef 记已读，所以由外面建好传进来 */
   room: RoomData;
@@ -136,6 +162,8 @@ export type RoomWorkspaceOptions = {
  * App 里全局的东西（⌘K、右下角提示、各个对话框）也从这里取当前房间的
  */
 export function useRoomWorkspace({
+  active = true,
+  sessionNav,
   source,
   room,
   currentRoomId,
@@ -165,14 +193,58 @@ export function useRoomWorkspace({
   const currentRoomWorkspace = currentRoom?.workspace;
   const {
     participants,
-    messages,
     setMessages,
-    invocations,
     whiteboard,
     whiteboardEpochRef,
     loadWhiteboardHistory,
     changeWhiteboardArchive,
   } = room;
+  const sessionId = sessionNav?.id;
+  const [roomView, setRoomView] = useState<{
+    sourceId: string;
+    initialActors: PreparedActors;
+    chatHeight: number;
+    chatWidth: number;
+  }>();
+  // 同一来源中只有顶部按钮切换视图。换房或话题只重置场景和详情。
+  const roomViewOpen = active && roomView?.sourceId === source.id;
+  if (roomView !== undefined && !roomViewOpen) setRoomView(undefined);
+  const showConversation = useCallback(() => setRoomView(undefined), []);
+  // 按需下载，首次进入不等 Suspense 的占位界面停留时间。切走后迟到的结果不能打开房间。
+  const [AgentRoom, setAgentRoom] = useState<typeof import("./agent-room").default>();
+  const roomLoadError = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!roomViewOpen || AgentRoom) return;
+    let cancelled = false;
+    import("./agent-room").then(
+      (module) => {
+        if (cancelled) return;
+        const previous = roomLoadError.current;
+        if (previous) setError((error) => (error === previous ? undefined : error));
+        roomLoadError.current = undefined;
+        setAgentRoom(() => module.default);
+      },
+      () => {
+        if (cancelled) return;
+        showConversation();
+        roomLoadError.current = t("3D 房间加载失败，请重试");
+        setError(roomLoadError.current);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [roomViewOpen, AgentRoom, setError, showConversation]);
+  const session = currentRoom?.sessions?.find((item) => item.id === (sessionId ?? "main"));
+  // 连接、缓存、成员和提醒仍属房间。时间线、输入和任务卡只接收当前会话。
+  const messages = useMemo(
+    () => room.messages.filter((item) => item.sessionId === sessionId),
+    [room.messages, sessionId],
+  );
+  const invocations = useMemo(
+    () => new Map([...room.invocations].filter(([, item]) => item.sessionId === sessionId)),
+    [room.invocations, sessionId],
+  );
   // 消息本身不带头像：按发送者名到成员表里查（服务端算好的头像，没有用 provider），离开房间的 Agent 回退为 "AI"
   const agentAvatarByName = useMemo(
     () =>
@@ -188,14 +260,38 @@ export function useRoomWorkspace({
   );
   /* 右侧栏按房间记住：当前标签页、停靠的文件预览，切回来照旧（见 room-side-state） */
   const roomSide = useRoomSide(username, sourceRoomKey);
-  const [progressPage, setProgressPage] = useState<ProgressPage>("summary");
+  const [pluginTarget, setPluginTarget] = useState<{
+    pluginId: string;
+    roomId: string;
+    createdAt: string;
+  }>();
+  // 工作室用临时抽屉，不覆盖普通聊天记住的标签、文件预览和折叠偏好。
+  const [studioTab, setStudioTab] = useState<SidePanelTab>("members");
+  const studioProgress = useState<ProgressPage>("summary");
+  const chatProgress = useState<ProgressPage>("summary");
+  const [progressPage, setProgressPage] = roomViewOpen ? studioProgress : chatProgress;
+  const studioOpen = useRef(roomViewOpen);
+  studioOpen.current = roomViewOpen;
+  const activeSideTab = roomViewOpen ? studioTab : roomSide.tab;
+  const [, setStudioProgress] = studioProgress;
+  const [, setChatProgress] = chatProgress;
+  useEffect(() => {
+    if (!roomViewOpen) return;
+    return () => closeMobilePanel(false);
+  }, [roomViewOpen, closeMobilePanel]);
   const setTab = roomSide.setTab;
   const setSidePanelTab = useCallback(
     (tab: SetStateAction<SidePanelTab>) => {
-      setProgressPage("summary");
-      setTab(tab);
+      setPluginTarget(undefined);
+      if (studioOpen.current) {
+        setStudioProgress("summary");
+        setStudioTab(tab);
+      } else {
+        setChatProgress("summary");
+        setTab(tab);
+      }
     },
-    [setTab],
+    [setTab, setStudioProgress, setChatProgress],
   );
   const setDockedPreview = roomSide.setPreview;
   /** 有新附件或撤回时加一，产物面板和入口角标据此刷新 */
@@ -220,8 +316,9 @@ export function useRoomWorkspace({
   const [openMachineIds, setOpenMachineIds] = useState<ReadonlySet<string>>(new Set());
   // 飞书群闲聊默认折成一行；展开的那几段记下段里的消息 id（换房间回来还展开着，刷新后收起）
   const [expandedChatterIds, setExpandedChatterIds] = useState<ReadonlySet<string>>(new Set());
+  // 同轮 Agent 过程与紧邻紧凑回执默认收拢；点开或跳转展开的记下其中消息 id
+  const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
   const pendingRef = useRef<PendingMessages | undefined>(undefined);
-  const share = useShareSelection({ messages, currentRoomId, currentRoomName });
   /** 访客在这个房间自己那一行（成员列表里的）：期限、能不能看工作区文件以它为准，房主改了马上跟着变 */
   const guestSelfAccess = currentGuest
     ? participants.find(
@@ -367,7 +464,7 @@ export function useRoomWorkspace({
     currentRoom?.leadAgent?.toLocaleLowerCase() === participant.username.toLocaleLowerCase();
   // 主 Agent 被删掉后服务端不再派给它：输入框不再这么提示
   const currentLeadAgent = participants.find(isLeadAgent)?.username;
-  const messageWindow = useMessageWindow({ messages });
+  const messageWindow = useMessageWindow({ messages, invocations, participants });
   const { visibleLimit, setVisibleLimit, setExpandedTopicId, currentTopic, timeline } =
     messageWindow;
   // 「在做」超过 1 天没更新要标灰：房间整天没动静时也得重算，每 10 分钟走一次
@@ -381,23 +478,39 @@ export function useRoomWorkspace({
       buildProgress({
         roomId: currentRoomId,
         entries: whiteboard.values(),
-        invocations: invocations.values(),
-        messages,
+        invocations: room.invocations.values(),
+        messages: room.messages,
         viewer: { username, isOwner },
         now: progressNow,
       }),
-    [currentRoomId, whiteboard, invocations, messages, username, isOwner, progressNow],
+    [currentRoomId, whiteboard, room.invocations, room.messages, username, isOwner, progressNow],
   );
-  const scroll = useMessageScroll({ messages, username, timeline });
+  const scroll = useMessageScroll({
+    messages,
+    username,
+    timeline,
+    releaseWindow: messageWindow.releaseWindow,
+    loadNewer: messageWindow.loadNewer,
+  });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
+  const closeStudioMessageRef = useRef<(() => void) | undefined>(undefined);
+  const share = useShareSelection({
+    messages,
+    currentRoomId,
+    currentRoomName,
+    captureShareScroll: scroll.captureShareScroll,
+    studioScope: roomViewOpen ? sessionReadKey(sourceRoomKey, sessionId) : undefined,
+    onStudioEnter: () => closeStudioMessageRef.current?.(),
+  });
   const earlierMessages = useEarlierMessages({
+    sessionId: session?.id ?? sessionId,
     roomId: currentRoomId,
     base,
     authToken,
     messages,
     messagesLoaded: room.messagesLoaded,
     setMessages,
-    firstSeq: room.firstSeq,
+    firstSeq: session?.firstSeq ?? room.firstSeq,
     setFirstSeq: room.setFirstSeq,
     roomEpochRef: room.roomEpochRef,
     hiddenCount: messageWindow.hiddenCount,
@@ -409,7 +522,7 @@ export function useRoomWorkspace({
   // 插件：当前房间能用的面板和 / 命令；批准、撤销后 Server 推 plugins.changed，重新取并卸掉失效的面板
   const [pluginsVersion, setPluginsVersion] = useState(0);
   const onPluginsChanged = useCallback(() => setPluginsVersion((value) => value + 1), []);
-  const plugins = useRoomPlugins({
+  const { plugins, ready: pluginsReady } = useRoomPlugins({
     base,
     // 别人的房间不取插件（本机转接不放行这个接口）
     authToken: remote ? undefined : authToken,
@@ -419,25 +532,74 @@ export function useRoomWorkspace({
   const pluginsRef = useRef(plugins);
   pluginsRef.current = plugins;
   const { pinned, rest } = pluginLayout(plugins);
-  const [activePluginPanel, setActivePluginPanel] = useState<PluginPanelKey>();
+  const chatPlugin = useState<PluginPanelKey>();
+  const studioPlugin = useState<PluginPanelKey>();
+  const [activePluginPanel, setActivePluginPanel] = roomViewOpen ? studioPlugin : chatPlugin;
+  const [, setStudioPlugin] = studioPlugin;
+  const [, setChatPlugin] = chatPlugin;
   const [pluginCommand, setPluginCommand] = useState<PluginCommandDispatch>();
   const pluginCommandNonce = useRef(0);
-  // 插件被撤销（或这个房间还没加载出插件）：「插件」标签页跟着消失，先显示成员，记下的选择不动
-  const sidePanelTab: SidePanelTab =
-    roomSide.tab === "pinned" && !pinned
+  // 切房间后才能改目标房间的侧栏。刷新期间不挂载之前选中的面板，也不回退到列表第一项。
+  const openRoomPlugin = (pluginId: string, room: RoomSummary) => {
+    setPluginCommand(undefined);
+    setPluginTarget({ pluginId, roomId: room.id, createdAt: room.createdAt });
+    onPluginsChanged();
+    if (!studioOpen.current) setMembersCollapsed(false);
+    if (studioOpen.current || window.matchMedia?.("(max-width: 1100px)").matches)
+      setMobilePanel("members");
+  };
+  useEffect(() => {
+    if (!pluginTarget) return;
+    if (remote || !isOwner || !authToken || currentRoomId !== pluginTarget.roomId) {
+      setPluginTarget(undefined);
+      return;
+    }
+    if (!pluginsReady) return;
+    const plugin = plugins.find((item) => item.id === pluginTarget.pluginId);
+    const pin = pinned?.plugin.id === pluginTarget.pluginId;
+    const first = plugin?.panels[0];
+    if (!first || currentRoom?.archivedAt || currentRoom?.createdAt !== pluginTarget.createdAt) {
+      setSidePanelTab("members");
+      setGotoNotice(t("这个房间暂时无法打开该插件，请在「设置 → 插件」检查授权。"));
+      return;
+    }
+    setDockedPreview(undefined);
+    const nextPanel = pin ? pinned.key : pluginPanelKey(pluginTarget.pluginId, first.id);
+    if (studioOpen.current) setStudioPlugin(nextPanel);
+    else setChatPlugin(nextPanel);
+    setSidePanelTab(pin ? "pinned" : "plugins");
+  }, [
+    pluginTarget,
+    remote,
+    isOwner,
+    authToken,
+    currentRoomId,
+    currentRoom,
+    pluginsReady,
+    plugins,
+    pinned,
+    setDockedPreview,
+    setStudioPlugin,
+    setChatPlugin,
+    setSidePanelTab,
+    setGotoNotice,
+  ]);
+
+  // 唯一的面板被固定时，「插件」页签仍给出转到固定页签的入口。
+  const sidePanelTab: SidePanelTab = pluginTarget
+    ? "plugins"
+    : (activeSideTab === "pinned" && !pinned) ||
+        (activeSideTab === "plugins" && !rest.length && !pinned)
       ? "members"
-      : roomSide.tab === "plugins" && !rest.length
-        ? pinned
-          ? "pinned"
-          : "members"
-        : roomSide.tab;
+      : activeSideTab;
   /** 输入框里的 /命令：认出是插件声明的就交给它的面板，不当消息发出去 */
   const interceptPluginCommand = useCallback((content: string) => {
     const match = matchPluginCommand(content, pluginsRef.current);
     if (!match) return false;
     const key = pluginPanelKey(match.plugin.id, match.panel);
     const nonce = ++pluginCommandNonce.current;
-    setActivePluginPanel(key);
+    if (studioOpen.current) setStudioPlugin(key);
+    else setChatPlugin(key);
     setPluginCommand({
       key,
       name: match.name,
@@ -448,20 +610,35 @@ export function useRoomWorkspace({
         setPluginCommand((current) => (current?.nonce === nonce ? undefined : current)),
     });
     setSidePanelTab(pluginLayout(pluginsRef.current).pinned?.key === key ? "pinned" : "plugins");
-    setMembersCollapsed(false);
-    if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
+    if (!studioOpen.current) setMembersCollapsed(false);
+    if (studioOpen.current || window.matchMedia?.("(max-width: 1100px)").matches)
+      setMobilePanel("members");
     return true;
   }, []);
   // 自己发的消息先显示在列表末尾，等 Server 确认后换成正式消息
   const pendingMessages = usePendingMessages({
     socketRef: room.socketRef,
-    messages,
+    messages: room.messages,
     username,
     roomId: currentRoomId,
   });
   pendingRef.current = pendingMessages;
+  const actionableApprovals = useMemo(() => {
+    if (isOwner || !room.pendingApprovals.size) return room.pendingApprovals;
+    return new Set(
+      messages
+        .filter(
+          (m) =>
+            room.pendingApprovals.has(m.id) &&
+            canHandleApproval(m, participants, username, isOwner),
+        )
+        .map((m) => m.id),
+    );
+  }, [room.pendingApprovals, isOwner, messages, participants, username]);
   const composer = useComposer({
-    currentRoomName,
+    actionableApprovals,
+    sessionId,
+    currentRoomName: session?.title ? currentRoomName + " / " + session.title : currentRoomName,
     username,
     currentRoomId,
     participants,
@@ -488,8 +665,42 @@ export function useRoomWorkspace({
     },
     [setComposerDraft, composerTextareaRef],
   );
+  const positions = useRef(new RoomCache<RoomScrollPosition>(32));
+  const rememberScroll = () =>
+    positions.current.set(sessionReadKey(sourceRoomKey, sessionId), {
+      scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
+      nearBottom: nearBottomRef.current,
+      visibleLimit,
+    });
+  function switchSession(id?: string, nextRoom = currentRoomId) {
+    beginNavigation(nextRoom);
+    selectSession(id, nextRoom);
+  }
+  function selectSession(id?: string, nextRoom = currentRoomId) {
+    if (!sessionNav || (id === sessionId && nextRoom === currentRoomId)) return;
+    if (nextRoom === currentRoomId) rememberScroll();
+    const saved = positions.current.get(sessionReadKey(nextRoom, id));
+    scroll.restoreRoomScroll(saved);
+    setVisibleLimit(saved?.visibleLimit ?? 25);
+    setExpandedTopicId(undefined);
+    sessionNav.select(id);
+    setMentionContext(undefined);
+    setHighlightedMessageId(undefined);
+    setGotoNotice(undefined);
+  }
   const jump = useMessageJump({
-    messages,
+    studio: roomViewOpen,
+    onOpenStudioMessage: () => {
+      if (share.shareMode) share.exitShareMode();
+    },
+    sessionId,
+    ...(sessionNav &&
+    (currentRoom?.sessions?.length ||
+      sessionId ||
+      room.messages.some((message) => !!message.sessionId))
+      ? { switchSession: selectSession }
+      : {}),
+    messages: room.messages,
     messagesLoaded: room.messagesLoaded,
     setMessages,
     meta,
@@ -503,6 +714,7 @@ export function useRoomWorkspace({
     setExpandedTopicId,
     setOpenMachineIds,
     setExpandedChatterIds,
+    setExpandedTurnIds,
     closeMobilePanel,
     setError,
     setGotoNotice,
@@ -512,16 +724,25 @@ export function useRoomWorkspace({
   });
   const {
     setHighlightedMessageId,
-    setPendingJumpId,
+    beginNavigation,
+    enteringRoom,
     jumpToMessage,
     locateAttention,
     locateMessage,
+    locateLatestBySender,
   } = jump;
+  closeStudioMessageRef.current = jump.closeStudioMessage;
   const locateMessageRef = useRef(locateMessage);
   locateMessageRef.current = locateMessage;
   const locateMessageFromMarkdown = useCallback(
     (target: { messageId: string; messageSeq: number }) => {
       void locateMessageRef.current(target);
+    },
+    [],
+  );
+  const locateMessageFromOutput = useCallback(
+    (target: { messageId: string; messageSeq: number }, dialog: JumpDialog) => {
+      void locateMessageRef.current(target, { focus: true, dialog });
     },
     [],
   );
@@ -533,7 +754,7 @@ export function useRoomWorkspace({
     [],
   );
   const closeDockedPreview = useCallback(() => setDockedPreview(undefined), []);
-  const previewDocked = Boolean(dockedPreview && !dockedPreview.popped);
+  const previewDocked = !roomViewOpen && Boolean(dockedPreview && !dockedPreview.popped);
   // 停靠的文件出了新版本：同一个人在本房间后来又发了同名文件，取最新那份
   const dockedNewerVersion = useMemo(() => {
     if (!dockedPreview) return undefined;
@@ -603,9 +824,13 @@ export function useRoomWorkspace({
       if (currentRoomIdRef.current === message.roomId) {
         setSidePanelTab("whiteboard");
         setRecordTodoEpoch((epoch) => epoch + 1);
-        setProgressPage("todos");
-        setMembersCollapsed(false);
-        setMobilePanel("members");
+        if (studioOpen.current) setStudioProgress("todos");
+        else {
+          setChatProgress("todos");
+          setMembersCollapsed(false);
+        }
+        if (studioOpen.current || window.matchMedia?.("(max-width: 1100px)").matches)
+          setMobilePanel("members");
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -614,6 +839,7 @@ export function useRoomWorkspace({
     }
   }
   const actions = useMessageActions({
+    sessionId,
     socketRef: room.socketRef,
     setError,
     authToken,
@@ -621,27 +847,44 @@ export function useRoomWorkspace({
     username,
   });
   // 成员列表里点 Agent：有等你回答、等你放行、等你决定的先跳过去，否则跳到它在做的事；短时间内再点同一个，循环到下一条。
-  // 名字旁的计时、点它跳到哪都只看当前房间这个成员的：别的房间同名 Agent 是另一个进程，它在干活不代表这里的忙
-  const agentTasksByName = useMemo(() => {
+  // 名字旁的计时、忙碌状态和点击跳转都严格按当前房间当前会话隔离：别的房间或别的子会话在干活，不代表当前会话忙
+  const { agentTasksByName, otherSessionActiveAgents } = useMemo(() => {
     // 在办调用里当前房间的 + 当前房间实时的（后者更新，同一条以它为准）
-    const all = [...activeInvocations.values(), ...invocations.values()].filter(
+    const all = [...activeInvocations.values(), ...room.invocations.values()].filter(
       (invocation) => invocation.roomId === currentRoomId,
     );
     const byName = new Map<string, Invocation[]>();
     for (const name of new Set(all.map((invocation) => invocation.agentName.toLocaleLowerCase()))) {
-      const tasks = agentTasks(all, name, currentRoomId, { username, isOwner });
+      const tasks = agentTasks(all, name, currentRoomId, { username, isOwner, sessionId });
       if (tasks.length) byName.set(name, tasks);
     }
-    return byName;
-  }, [activeInvocations, invocations, currentRoomId, username, isOwner]);
+    return {
+      agentTasksByName: byName,
+      otherSessionActiveAgents: agentsActiveInOtherSessions(all, currentRoomId, sessionId),
+    };
+  }, [activeInvocations, room.invocations, currentRoomId, username, isOwner, sessionId]);
   const lastAgentTaskRef = useRef<{ agent: string; id: string; at: number } | undefined>(undefined);
+  /**
+   * 房间级 participant.status === "busy" 的兜底判断：仅在主对话且其它子会话没有活跃任务时
+   * 才视为当前会话忙（兼容无 invocation 记录的旧版 Bridge），避免别的子会话在忙时把当前会话里的成员标蓝点或置顶。
+   */
+  function isAgentBusy(participant: Participant) {
+    return (
+      participant.type === "agent" &&
+      participant.status === "busy" &&
+      sessionId === undefined &&
+      !otherSessionActiveAgents.has(participant.username.toLocaleLowerCase())
+    );
+  }
   function agentTaskSummary(name: string) {
     const tasks = agentTasksByName.get(name.toLocaleLowerCase());
     if (!tasks) return undefined;
     const first = tasks[0]!;
     const attention = agentTaskAttention(first, { username, isOwner });
+    const awaits =
+      attention === "question" ? answerAwaits(first, { username, isOwner }) : undefined;
     const trigger =
-      messages.find((message) => message.id === first.messageId) ??
+      room.messages.find((message) => message.id === first.messageId) ??
       invocationMessages.get(first.messageId);
     // 一条消息分派给多个人时，优先展示这个名字之后的文字。
     const parts =
@@ -669,10 +912,14 @@ export function useRoomWorkspace({
       // 停下在等人：悬停提示写明是等你回答、等你放行还是等你决定（访客看别人的提问写「等 Bob 回答」）
       ...(attention
         ? {
-            attention:
-              attention === "question"
-                ? awaitingAnswerLabel(answerAwaits(first, { username, isOwner }))
-                : attentionLabels[attention],
+            attention: awaits ? awaitingAnswerLabel(awaits) : attentionLabels[attention],
+            shortAttention: awaits
+              ? awaits.me
+                ? t("待回答")
+                : t("等待回复")
+              : attention === "approval"
+                ? t("待放行")
+                : t("等你决定"),
           }
         : {}),
       // 名字旁的计时：正在执行的那一轮从开始算起
@@ -684,7 +931,7 @@ export function useRoomWorkspace({
   }
   function taskMessageSeq(invocation: Invocation) {
     return (
-      messages.find((message) => message.id === invocation.messageId)?.seq ??
+      room.messages.find((message) => message.id === invocation.messageId)?.seq ??
       invocationMessages.get(invocation.messageId)?.seq
     );
   }
@@ -708,17 +955,38 @@ export function useRoomWorkspace({
       locateAttention(task, messageSeq);
       return;
     }
-    // 正在执行：跳到对话流里触发消息下面那张执行过程卡片；卡片还没挂上（触发消息在渲染窗口外）时先跳到触发消息，
-    // 卡片就在它下面，跟着一起闪
+    // 正在执行：直接跳到当前会话里的过程卡；卡片还没挂上时跳到触发消息，卡片跟着闪
     if (isRunningTask(task)) {
-      if (jump.jumpToProcess(task.id)) return;
+      if (task.sessionId === sessionId && jump.jumpToProcess(task.id)) return;
       jump.flashOrigin({ invocationIds: [task.id] });
     }
-    if (messageSeq !== undefined && !messages.some((message) => message.id === task.messageId)) {
+    if (
+      messageSeq !== undefined &&
+      !room.messages.some((message) => message.id === task.messageId)
+    ) {
       void locateMessage({ messageId: task.messageId, messageSeq });
     } else {
       jumpToMessage(task.messageId);
     }
+  }
+  const hasSessions = Boolean(
+    currentRoom?.sessions?.length || sessionId || room.messages.some((item) => !!item.sessionId),
+  );
+  const latestAgentMessages = useMemo(
+    () => indexLatestAgentMessages(room.messages, currentRoomId, sessionId),
+    [room.messages, currentRoomId, sessionId],
+  );
+  function latestAgentMessageSeq(name: string): number | undefined {
+    return latestAgentMessages.get(name.toLocaleLowerCase())?.seq;
+  }
+  function openAgentLatestMessage(name: string) {
+    void locateLatestBySender(name, {
+      remote: Boolean(remote),
+      hasSessions,
+      sessionFirstSeq: session?.firstSeq,
+      roomFirstSeq: room.firstSeq,
+      roomLatestSeq: room.latestSeqRef.current,
+    });
   }
   const { count: artifactCount, setCounts: setArtifactCounts } = useArtifactCount({
     base,
@@ -737,6 +1005,10 @@ export function useRoomWorkspace({
    */
   const enterRoom = useCallback(
     (roomId: string, nextSourceId?: string) => {
+      if (sessionNav) {
+        rememberScroll();
+        sessionNav.select(undefined);
+      }
       const cachedScroll = room.activateRoom(
         roomId,
         {
@@ -746,20 +1018,57 @@ export function useRoomWorkspace({
         },
         nextSourceId,
       );
-      scroll.restoreRoomScroll(cachedScroll);
+      const mainScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
+      scroll.restoreRoomScroll(mainScroll);
       setProgressPage("summary");
       setHighlightedMessageId(undefined);
-      setPendingJumpId(undefined);
+      enteringRoom(roomId);
       setPendingNewMessages(0);
       setMentionContext(undefined);
-      setVisibleLimit(cachedScroll?.visibleLimit ?? 25);
+      setVisibleLimit(mainScroll?.visibleLimit ?? 25);
       setShowJumpToBottom(false);
     },
-    [room.activateRoom, scroll.restoreRoomScroll, visibleLimit],
+    [
+      room.activateRoom,
+      enteringRoom,
+      scroll.restoreRoomScroll,
+      visibleLimit,
+      sourceRoomKey,
+      sessionId,
+      sessionNav?.select,
+    ],
   );
 
   return {
     source,
+    sourceRoomKey,
+    AgentRoom,
+    initialActors: roomView?.initialActors,
+    roomViewOpen,
+    // 工作室会收起两侧栏和忙碌名单。保持原阅读宽高，避免重新换行或吸到底部。
+    coveredWidth: roomViewOpen ? roomView.chatWidth : undefined,
+    coveredHeight: roomViewOpen ? roomView.chatHeight : undefined,
+    setRoomViewOpen: (open: boolean) => {
+      beginNavigation(currentRoomId);
+      if (open) closeMobilePanel(false);
+      // 阅读历史时也固定首条消息，避免在房间里收信后上方的消息被滑动窗口裁掉。
+      if (open && !nearBottomRef.current) messageWindow.holdWindow();
+      const rect = open ? scroll.messageListRef.current?.getBoundingClientRect() : undefined;
+      setRoomView(
+        open
+          ? {
+              sourceId: source.id,
+              initialActors: prepareActors(),
+              chatHeight: rect?.height ?? 0,
+              chatWidth: rect?.width ?? 0,
+            }
+          : undefined,
+      );
+    },
+    actionableApprovals,
+    canShowRoomTrace: currentGuest?.showTrace !== false && guestSelfAccess?.showTrace !== false,
+    agentTasksByName,
+    otherSessionActiveAgents,
     remote,
     readOnly: Boolean(source.readOnly),
     room,
@@ -771,6 +1080,9 @@ export function useRoomWorkspace({
     currentGuest,
     currentRoomId,
     currentRoom,
+    sessionNav,
+    session,
+    switchSession,
     currentRoomName,
     currentRoomWorkspace,
     participants,
@@ -802,6 +1114,8 @@ export function useRoomWorkspace({
     setOpenMachineIds,
     expandedChatterIds,
     setExpandedChatterIds,
+    expandedTurnIds,
+    setExpandedTurnIds,
     pendingRef,
     pendingMessages,
     share,
@@ -838,18 +1152,25 @@ export function useRoomWorkspace({
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
+    pluginsVersion,
     onPluginsChanged,
+    openingPlugin: Boolean(pluginTarget),
+    openRoomPlugin,
     insertPluginText,
     composer,
     jump,
     locateMessage,
     locateMessageFromMarkdown,
+    locateMessageFromOutput,
     todosApi,
     recordTodoEpoch,
     recordMessageTodo,
     actions,
+    isAgentBusy,
     agentTaskSummary,
     openAgentTask,
+    latestAgentMessageSeq,
+    openAgentLatestMessage,
     taskMessageSeq,
     enterRoom,
   };
@@ -942,6 +1263,7 @@ export type RoomWorkspaceProps = {
   ) => void;
   // 菜单和提醒
   openSenderMenu: MessageListProps["openSenderMenu"];
+  studioActions?: (participant: Participant) => ContextMenuItem[];
   openMemberMenu: (
     event: ReactMouseEvent<HTMLElement>,
     participant: Participant,
@@ -1004,6 +1326,7 @@ export function RoomWorkspace({
   openRoomDialog,
   openSenderMenu,
   openMemberMenu,
+  studioActions,
   setContextMenu,
   attention,
 }: RoomWorkspaceProps) {
@@ -1016,6 +1339,9 @@ export function RoomWorkspace({
     currentGuest,
     currentRoomId,
     currentRoom,
+    sessionNav,
+    session,
+    switchSession,
     currentRoomName,
     currentRoomWorkspace,
     participants,
@@ -1045,6 +1371,8 @@ export function RoomWorkspace({
     setOpenMachineIds,
     expandedChatterIds,
     setExpandedChatterIds,
+    expandedTurnIds,
+    setExpandedTurnIds,
     pendingMessages,
     share,
     workspaceOpen,
@@ -1076,6 +1404,7 @@ export function RoomWorkspace({
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
+    openingPlugin,
     insertPluginText,
     composer,
     jump,
@@ -1085,12 +1414,20 @@ export function RoomWorkspace({
     recordTodoEpoch,
     recordMessageTodo,
     actions,
+    isAgentBusy,
     agentTaskSummary,
     openAgentTask,
+    latestAgentMessageSeq,
+    openAgentLatestMessage,
     remote,
     readOnly,
   } = workspace;
   const { appendMention } = composer;
+  const { roomViewOpen, setRoomViewOpen, AgentRoom } = workspace;
+  const SharePanel = roomViewOpen ? StudioShareDialog : ShareBar;
+  const studioRosterOpen = roomViewOpen && mobilePanel === "members" && sidePanelTab === "members";
+  const [studioDesks, setStudioDesks] = useState<StudioDesks>();
+  const openDeskRef = useRef<((id: string) => boolean) | null>(null);
   const { extendAgentBudget, removeWhiteboardEntry, startNewTopic } = actions;
   const { locateProgress } = jump;
   const online = participants.filter((participant) => participant.status !== "offline");
@@ -1163,16 +1500,30 @@ export function RoomWorkspace({
     <>
       <section
         className="chat-panel panel"
+        data-studio={roomViewOpen ? "" : undefined}
         // 别人的房间叠在本机房间上面：跳到正文的链接、焦点还认本机那一块
         {...(remote ? { "data-source": "remote" } : { id: "main-content" })}
         tabIndex={-1}
       >
         <ChatHeader
+          roomView={{ open: roomViewOpen, setOpen: setRoomViewOpen }}
+          sessionTitle={
+            sessionNav ? (
+              <SessionTitle
+                roomName={currentRoomName}
+                session={session}
+                onOpen={sessionNav.browse}
+              />
+            ) : undefined
+          }
           roomsCollapsed={roomsCollapsed}
           setRoomsCollapsed={setRoomsCollapsed}
           hostRooms={hostRooms}
           mobilePanel={mobilePanel}
-          openMobilePanel={openMobilePanel}
+          openMobilePanel={(panel, trigger) => {
+            if (roomViewOpen && panel === "members") setSidePanelTab("members");
+            openMobilePanel(panel, trigger);
+          }}
           currentRoomName={currentRoomName}
           online={online}
           messages={messages}
@@ -1244,75 +1595,160 @@ export function RoomWorkspace({
               ensureNotificationPermission={ensureNotificationPermission}
             />
             {remoteView?.banner}
-            <MessageList
-              scroll={scroll}
-              win={messageWindow}
-              earlier={earlierMessages}
-              jump={jump}
+            {sessionNav && currentRoom?.sessions?.length ? (
+              <SessionSummary
+                sessions={currentRoom.sessions}
+                current={session}
+                select={switchSession}
+                onOpen={sessionNav.browse}
+                jump={locateMessageFromMarkdown}
+              />
+            ) : null}
+            <div className={roomViewOpen ? "chat-views in-room" : "chat-views"}>
+              <MessageList
+                coveredHeight={workspace.coveredHeight}
+                coveredWidth={workspace.coveredWidth}
+                scroll={scroll}
+                win={messageWindow}
+                earlier={earlierMessages}
+                jump={jump}
+                share={roomViewOpen && share.shareMode ? { ...share, shareMode: false } : share}
+                composer={composer}
+                actions={actions}
+                messages={messages}
+                pendingMessages={pendingMessages.visible.filter(
+                  (item) => item.payload.sessionId === sessionNav?.id,
+                )}
+                onRetryPending={pendingMessages.retry}
+                messagesLoaded={room.messagesLoaded}
+                initialLoading={!room.hasLoadedRoomRef.current}
+                loadingStatus={loadingStatus}
+                readOnly={readOnly}
+                currentRoomName={currentRoomName}
+                currentRoomId={currentRoomId}
+                currentRoomWorkspace={currentRoomWorkspace}
+                username={username}
+                guest={currentGuest}
+                isOwner={isOwner}
+                base={base}
+                authToken={authToken}
+                connectionState={connectionState}
+                participants={participants}
+                invocations={invocations}
+                canShowRoomTrace={workspace.canShowRoomTrace}
+                traces={workspace.canShowRoomTrace ? room.traces : EMPTY_TRACES}
+                pendingApprovals={room.pendingApprovals}
+                agentAvatarByName={agentAvatarByName}
+                timeFormat={timeFormat}
+                openMachineIds={openMachineIds}
+                setOpenMachineIds={setOpenMachineIds}
+                expandedChatterIds={expandedChatterIds}
+                setExpandedChatterIds={setExpandedChatterIds}
+                expandedTurnIds={expandedTurnIds}
+                setExpandedTurnIds={setExpandedTurnIds}
+                openSenderMenu={openSenderMenu}
+                openContextMenu={setContextMenu}
+                locateMessageFromMarkdown={locateMessageFromMarkdown}
+                onContinueSession={sessionNav?.create}
+                onQuoteInMain={
+                  sessionNav?.id
+                    ? (source) => {
+                        composer.quoteInMain(source);
+                        switchSession();
+                      }
+                    : undefined
+                }
+                onRecordTodo={
+                  isOwner && !readOnly && connectionState === "online"
+                    ? recordMessageTodo
+                    : undefined
+                }
+                dockPreview={dockPreview}
+                setRetryModelFor={setRetryModelFor}
+                localAgentFor={localAgentFor}
+                openAgentTerminal={openAgentTerminal}
+                {...(local.enabled && !remote ? { openProxySettings } : {})}
+                canViewWorkspace={canViewWorkspace}
+                openWorkspaceFor={openWorkspaceFor}
+                seenTargets={attention.seenTargets}
+                onSeenOnScreen={attention.markSeenOnScreen}
+              />
+              {roomViewOpen &&
+                (AgentRoom ? (
+                  <AgentRoom
+                    key={sessionReadKey(workspace.sourceRoomKey, sessionNav?.id)}
+                    messageOpen={Boolean(jump.studioMessage || share.shareMode)}
+                    initialActors={workspace.initialActors}
+                    roomId={currentRoomId}
+                    activityScope={workspace.sourceRoomKey}
+                    activityHistory={{
+                      base,
+                      authToken,
+                      ready: room.messagesLoaded,
+                      epoch: artifactsEpoch,
+                    }}
+                    memberActions={studioActions}
+                    onDesks={studioRosterOpen ? setStudioDesks : undefined}
+                    openDeskRef={openDeskRef}
+                    onBoard={(page, trigger) => {
+                      setSidePanelTab("whiteboard");
+                      setProgressPage(page);
+                      openMobilePanel("members", trigger);
+                    }}
+                    sessionId={sessionNav?.id}
+                    participants={participants}
+                    messages={messages}
+                    invocations={invocations}
+                    tasks={workspace.agentTasksByName}
+                    busyElsewhere={workspace.otherSessionActiveAgents}
+                    pendingApprovals={workspace.actionableApprovals}
+                    traces={workspace.canShowRoomTrace ? room.traces : undefined}
+                    onLocateMessage={workspace.locateMessageFromOutput}
+                    username={username}
+                    isOwner={isOwner}
+                    onMessage={(message) => jump.jumpToMessage(message.id, { focus: true })}
+                    onTask={(task, dialog) =>
+                      jump.locateAttention(task, workspace.taskMessageSeq(task), {
+                        focus: true,
+                        dialog,
+                      })
+                    }
+                  />
+                ) : (
+                  <div className="chat-room-loading" role="status">
+                    {t("正在加载 3D 房间")}
+                  </div>
+                ))}
+            </div>
+            <SharePanel
               share={share}
-              composer={composer}
-              actions={actions}
-              messages={messages}
-              pendingMessages={pendingMessages.visible}
-              onRetryPending={pendingMessages.retry}
-              messagesLoaded={room.messagesLoaded}
-              initialLoading={!room.hasLoadedRoomRef.current}
-              loadingStatus={loadingStatus}
-              readOnly={readOnly}
-              currentRoomName={currentRoomName}
-              currentRoomId={currentRoomId}
-              currentRoomWorkspace={currentRoomWorkspace}
-              username={username}
-              guest={currentGuest}
-              isOwner={isOwner}
-              base={base}
-              authToken={authToken}
-              connectionState={connectionState}
-              participants={participants}
-              invocations={invocations}
-              traces={room.traces}
-              pendingApprovals={room.pendingApprovals}
-              agentAvatarByName={agentAvatarByName}
-              timeFormat={timeFormat}
-              openMachineIds={openMachineIds}
-              setOpenMachineIds={setOpenMachineIds}
-              expandedChatterIds={expandedChatterIds}
-              setExpandedChatterIds={setExpandedChatterIds}
-              openSenderMenu={openSenderMenu}
-              openContextMenu={setContextMenu}
-              locateMessageFromMarkdown={locateMessageFromMarkdown}
-              onRecordTodo={
-                isOwner && !readOnly && connectionState === "online" ? recordMessageTodo : undefined
-              }
-              dockPreview={dockPreview}
-              setRetryModelFor={setRetryModelFor}
-              localAgentFor={localAgentFor}
-              openAgentTerminal={openAgentTerminal}
-              {...(local.enabled && !remote ? { openProxySettings } : {})}
-              canViewWorkspace={canViewWorkspace}
-              openWorkspaceFor={openWorkspaceFor}
-              seenTargets={attention.seenTargets}
-              onSeenOnScreen={attention.markSeenOnScreen}
-            />
-            <ShareBar
-              share={share}
               messages={messages}
               currentRoomName={currentRoomName}
               agentAvatarByName={agentAvatarByName}
             />
-            {readOnly ? (
+            {session?.archived && !composer.answering && !composer.answerNotice && sessionNav ? (
+              <div className="session-archived">
+                <Button onClick={(event) => sessionNav.browse(event.currentTarget, true)}>
+                  {t("会话已归档，打开列表恢复")}
+                </Button>
+              </div>
+            ) : readOnly ? (
               <ReadOnlyComposer
                 gone={Boolean(remoteView?.gone)}
                 openOnPeer={remoteView?.openOnPeer}
-                showJumpToBottom={scroll.showJumpToBottom}
-                pendingNewMessages={scroll.pendingNewMessages}
+                showJumpToBottom={!roomViewOpen && scroll.showJumpToBottom}
+                pendingNewMessages={roomViewOpen ? 0 : scroll.pendingNewMessages}
                 jumpToLatest={scroll.jumpToLatest}
               />
             ) : (
               <Composer
                 composer={composer}
-                showJumpToBottom={scroll.showJumpToBottom}
-                pendingNewMessages={scroll.pendingNewMessages}
+                studio={roomViewOpen}
+                {...(isOwner && !currentGuest && local.ownerAccess && !remote
+                  ? { storageOwner: local, roomCreatedAt: currentRoom?.createdAt }
+                  : {})}
+                showJumpToBottom={!roomViewOpen && scroll.showJumpToBottom}
+                pendingNewMessages={roomViewOpen ? 0 : scroll.pendingNewMessages}
                 jumpToLatest={scroll.jumpToLatest}
                 connectionState={connectionState}
                 sendShortcut={composerSendShortcut}
@@ -1321,16 +1757,20 @@ export function RoomWorkspace({
                 currentRoomId={currentRoomId}
                 onOpenSendSettings={openSendSettings}
                 status={
-                  <RunningChips
-                    messageList={scroll.shadowHost}
-                    participants={participants}
-                    invocations={invocations}
-                    messages={messages}
-                    roomId={currentRoomId}
-                    username={username}
-                    isOwner={isOwner}
-                    jump={jump}
-                  />
+                  !roomViewOpen && (
+                    <RunningChips
+                      messageList={scroll.shadowHost}
+                      participants={participants}
+                      invocations={invocations}
+                      roomInvocations={room.invocations}
+                      messages={messages}
+                      roomId={currentRoomId}
+                      sessionId={sessionNav?.id}
+                      username={username}
+                      isOwner={isOwner}
+                      jump={jump}
+                    />
+                  )
                 }
               />
             )}
@@ -1376,11 +1816,13 @@ export function RoomWorkspace({
             setArtifactsOpen(false);
             void locateMessage(item);
           }}
-          onDock={(item) => {
-            // 关掉铺满的产物面板，露出对话，文件停在右侧栏
-            setArtifactsOpen(false);
-            dockPreview(item, { senderId: item.senderId, seq: item.messageSeq });
-          }}
+          {...(!roomViewOpen && {
+            onDock: (item) => {
+              // 关掉铺满的产物面板，露出对话，文件停在右侧栏
+              setArtifactsOpen(false);
+              dockPreview(item, { senderId: item.senderId, seq: item.messageSeq });
+            },
+          })}
           onClose={() => {
             setArtifactsOpen(false);
             window.requestAnimationFrame(() => artifactsButtonRef.current?.focus());
@@ -1390,10 +1832,11 @@ export function RoomWorkspace({
 
       {progressOverview}
 
-      {worktreesOpen && canManageWorktrees && (
+      {worktreesOpen && canManageWorktrees && currentRoom && (
         <WorktreePanel
-          key={currentRoomId}
+          key={JSON.stringify([currentRoomId, currentRoom.createdAt])}
           roomId={currentRoomId}
+          roomCreatedAt={currentRoom.createdAt}
           roomName={currentRoomName}
           api={local}
           onClose={() => {
@@ -1404,7 +1847,11 @@ export function RoomWorkspace({
       )}
 
       <SidePanel
+        studio={studioRosterOpen}
+        desks={studioRosterOpen ? studioDesks : undefined}
+        openDesk={(id) => openDeskRef.current?.(id) ?? false}
         readOnly={readOnly}
+        viewerId={todoProps.viewerId}
         openProgressOverview={openProgressOverview}
         todoCount={todoProps.todos.filter((todo) => !todo.completed).length}
         todoPanel={
@@ -1420,6 +1867,7 @@ export function RoomWorkspace({
         agentDialogOpen={agentDialogOpen}
         agentSettingsButton={agentSettingsButton}
         agentTaskSummary={agentTaskSummary}
+        isAgentBusy={isAgentBusy}
         appendMention={appendMention}
         authToken={authToken}
         base={base}
@@ -1445,6 +1893,8 @@ export function RoomWorkspace({
         online={online}
         openAgentDialog={openAgentDialog}
         openAgentTask={openAgentTask}
+        latestAgentMessageSeq={latestAgentMessageSeq}
+        openAgentLatestMessage={openAgentLatestMessage}
         openMemberMenu={openMemberMenu}
         panelWidths={panelWidths}
         previewDocked={previewDocked}
@@ -1464,7 +1914,22 @@ export function RoomWorkspace({
         pinnedPlugin={
           pinned ? { title: pinned.title, panel: renderPlugin([pinned.plugin]) } : undefined
         }
-        pluginPanel={rest.length ? renderPlugin(rest) : undefined}
+        pluginPanel={
+          openingPlugin ? (
+            <p className="plugin-side-empty" role="status">
+              {t("正在打开插件面板…")}
+            </p>
+          ) : rest.length ? (
+            renderPlugin(rest)
+          ) : pinned ? (
+            <div className="plugin-side-empty">
+              <p>{t("「{0}」已固定在侧栏。", { 0: pinned.title })}</p>
+              <Button size="sm" onClick={() => setSidePanelTab("pinned")}>
+                {t("打开「{0}」", { 0: pinned.title })}
+              </Button>
+            </div>
+          ) : undefined
+        }
       />
     </>
   );

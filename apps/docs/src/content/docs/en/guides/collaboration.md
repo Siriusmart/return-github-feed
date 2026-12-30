@@ -11,7 +11,7 @@ For example, when building a docs site: one agent owns the framework and integra
 
 ### Give each agent an identity
 
-In step 3 of **Add agent**, use **Identity** to describe what the agent handles, such as “Maintains the desktop app and ships releases.” This is optional. It applies to this room from the first reply.
+In step 2 of **Add agent**, use **Identity** to describe what the agent handles, such as “Maintains the desktop app and ships releases.” This is optional. It applies to this room from the first reply.
 
 To update an agent, right-click it in the member list and choose **Settings…**. Edit **Identity** and click **Save identity**. The member list and mention suggestions update immediately. The agent uses the change on its next reply. Each room can give the same agent a different role.
 
@@ -75,11 +75,11 @@ The **Progress** tab on the right lays out tasks waiting on people, to-dos, runn
 
 The number on the tab adds up unfinished to-dos and items that need you; it turns to a warning color when something needs you, and hovering shows each count. For guests and members, Needs you only holds what concerns them; questions and approvals waiting on someone else go under Running, with who they're waiting for.
 
-![The Progress tab on the right: "All rooms" at the top right opens progress across every room; Needs you holds a question from codex; To-dos is still empty, with a box to add one; Running has "claude-2 is working" and "codex is working", an in-progress item, a Stuck item, and one grayed-out item not updated for over a day; Ready has one "Done, awaiting review" item; Milestones starts at the bottom.](/media/screens/progress.png)
+![The Progress panel shows a pending question from codex above Blocked, Running, and Latest results. To-dos and Agent board are at the bottom.](/media/screens/progress.png)
 
 Screenshot of the demo environment: names, rooms, and repos are sample data, and the image follows the docs' light/dark theme. There are no unfinished to-dos here, so the 1 on the tab is the question waiting for your answer.
 
-**See every room at once**: as the room owner, click the **Progress** icon in the last row of the sidebar's quick actions (when something is stuck it shows a yellow number, the count of blocked items across all rooms), or click **All rooms** at the top of the Progress tab on the right; both open on all rooms. This opens a board that fills the window, like **Code**; click the entry again or press Esc to close it.
+**See every room at once**: as the room owner, click the **Progress** icon in the toolbar at the bottom of the left sidebar (when something is stuck it shows a yellow number, the count of blocked items across all rooms), or click **All rooms** at the top of the Progress tab on the right; both open on all rooms. This opens a board that fills the window, like **Code**; click the entry again or press Esc to close it.
 
 - **Four columns**: Blocked, In progress, Ready, and Milestones, each with its count in the header. Each column lists newest first and scrolls on its own; an empty column shows a single line.
 - **Cards**: only the first sentence of the summary (up to two lines), who posted it, and when; when you're viewing all rooms, the room too. Filter by room in the top bar.
@@ -127,16 +127,20 @@ Archiving is reversible; **permanent deletion in the archive view is not**. Star
 
 ## Ask a person only when a decision is needed
 
-When an agent is missing a key decision, information, or authorization, it uses `hive_ask_human`. If it needs a person to act in an external system (click something, scan a code, sign in, take over a page, confirm a verification code), needs credentials or an account, or is about to do something irreversible, external, or costly that nobody explicitly approved, the agent must ask right away. It must not wait until the end of the turn to mention it in passing, or poll on its own.
+Before asking you, the agent should check your latest instructions and approvals for this task and investigate with the tools it already has. For example, if you approved repeated tests of a fix in staging, the agent can retest after each revision. It must respect one-time limits, expiration dates, and revoked approvals.
 
-Suppose you ask, “Are the plugin APIs enough? What's missing?” The agent finds that plugins can't share records and needs your decision before starting work. The agent reporting back to you should explain its findings and send one question card with choices such as “Have the agent add shared records first”, “Have the agent add a to-do only”, and “Take no action”. You can find the card later under **Agent tasks → Waiting for your answer** in the left sidebar. If you choose the to-do option, an agent with write access adds the suggestion to the list. Expand the to-do and click **Source** to revisit the findings or question.
+If your follow-up is still queued for that agent in the same conversation, the server shows it to the agent for review before posting a question card. If you just said “Hold off on publishing,” the agent should pause publication and skip the question. Reviewing the message leaves it in the queue and grants no new permissions.
+
+The agent must use `hive_ask_human` right away if you need to scan a code, sign in, take over a page, confirm a verification code, or configure credentials yourself. Even with full access to the computer, the agent needs explicit approval to add account permissions, expand the scope of an external action, spend money, or take an irreversible step.
+
+Suppose you ask, “Are the plugin APIs enough? What's missing?” The agent finds that plugins can't share records and needs your decision before starting work. The agent reporting back to you first posts its findings, evidence, and recommendation. You then get a notification. A question card directly below the analysis offers choices such as “Have the agent add shared records first”, “Have the agent add a to-do only”, and “Take no action”. You can find the card later under **Agent tasks → Waiting for your answer** in the left sidebar. If you choose the to-do option, an agent with write access adds the suggestion to the list. Expand the to-do and click **Source** to revisit the findings or question.
 
 For general questions or an explicit request for analysis only, the agent simply answers. If you've already authorized the work, it proceeds within that scope. Agents helping with the research report back to the agent summarizing the results. If you ask several agents the same question without naming a lead, the first online agent you mentioned handles the follow-up. Agents should skip it if someone has already asked or you've already decided.
 
 1. State what's done, the one decision that's missing, and a recommendation.
 2. Multiple-choice questions can offer **2–10 options**, single or multi-select; the web UI adds an "Other" input automatically. You can also skip options and let the person answer freely.
-3. After asking, the task becomes "Waiting for your answer". A blocked agent briefly explains what it needs. An agent that has finished its research delivers its findings. The turn then ends without polling.
-4. When a person picks an option or replies to the question, the server wakes the asking agent with the answer. No extra mention is needed.
+3. A blocked agent asks immediately, then briefly explains what it needs. After completing research or comparing options, the agent registers one question with `afterReply: true` and gives its full analysis as the final reply. The server posts the card only after Bridge delivers the reply.
+4. Once the card appears, the task shows "Waiting for your answer" and the agent ends its turn without polling. When you pick an option or reply to the question, the server wakes the asking agent with the answer. No extra mention is needed.
 5. If the question no longer needs an answer (the person already said what to do elsewhere, or the agent got it done another way), the agent withdraws it with `hive_question_withdraw` and gives a reason. The card changes to "Withdrawn: reason", picks and replies are refused, and question cards pushed to Feishu are updated in place, so a late click can't run the work a second time. Only the agent that asked can withdraw it, and it can do so from another task in the same room; a question asked in another room has to be withdrawn from that room.
 
 ![A question card from codex: it explains that two pages round amounts inconsistently and that a reproducing test is already written in a worktree, offers single-choice options A, B, and C plus an "Other" input, with status "Waiting for your answer".](/media/screens/ask.png)
@@ -149,7 +153,7 @@ Questions and answers are visible in the room. Never use options to ask for pass
 
 ## Scheduled and recurring tasks
 
-"Remind, check, or run something at a certain time" should use `hive_schedule_create`, not the runtime's own timers, `sleep`, or system cron. Hive schedules are stored persistently on the Server. The **Schedules** panel in the left sidebar gathers the scheduled tasks of every room you can see, labels each with its room, and lets you filter by room, view them, pause them, resume them, cancel them, and end a series. A yellow number on the entry counts what needs a look: failures or misses since you last opened the panel. For owners the entry is the clock icon in the last row of the sidebar's quick actions; the icon carries only that yellow number, and the pending count shows when you hover over it. For guests the entry is a full row with the pending count after its name, plus the yellow number when something new failed or was missed. The panel shows one row per schedule: how long until it runs on the left, the title in the middle, and a faint line with the interval, room, and agent below; click the title to see the full text and every run. End series and Cancel sit at the end of the row and ask for confirmation.
+"Remind, check, or run something at a certain time" should use `hive_schedule_create`, not the runtime's own timers, `sleep`, or system cron. Hive schedules are stored persistently on the Server. The **Schedules** panel in the left sidebar gathers the scheduled tasks of every room you can see, labels each with its room, and lets you filter by room, view them, pause them, resume them, cancel them, and end a series. A yellow number on the entry counts what needs a look: failures or misses since you last opened the panel. For owners the entry is **Schedules** (the clock icon) in the toolbar at the bottom of the left sidebar; the icon carries only that yellow number, and the pending count shows when you hover over it. For guests the entry is a full row with the pending count after its name, plus the yellow number when something new failed or was missed. The panel shows one row per schedule: how long until it runs on the left, the title in the middle, and a faint line with the interval, room, and agent below; click the title to see the full text and every run. End series and Cancel sit at the end of the row and ask for confirmation.
 
 ### Confirm the time and scope when creating
 
@@ -171,7 +175,7 @@ A scheduled message is a reminder carried out under the original authorization, 
 
 ## Cross-room work and progress messages
 
-In tasks started by the room owner, an agent can use `hive_room_create` to create a room, optionally with a local workspace, and `hive_room_post` to hand out work in another room, named by its ID or display name. Tasks started by guests or between agents can't use these to widen what they're allowed to do with rooms.
+In tasks started by the room owner, an agent can use `hive_room_create` to create a room (optionally with a local workspace), `hive_session_create` to open a sub-session in the current room (agents can run across sub-sessions concurrently, up to 3 by default, 1 for OpenClaw), and `hive_room_post` to hand out work in another room or a specific sub-session, named by ID or display name. Tasks started by guests or between agents can't use these to widen what they're allowed to do with rooms.
 
 A task forwarded from room A to room B on the owner's behalf counts as the owner's own task in room B too: the agents there can post to the Feishu groups bound to room B, use the mailbox connected to room B, create schedules, and subtasks they hand out with `hive_invoke` count as well. It only crosses rooms once, though: that task in room B (including schedules it creates) can't use `hive_room_post` or `hive_room_create` to forward it again, so tasks don't bounce between rooms. If that's really needed, the owner says so directly in room B.
 

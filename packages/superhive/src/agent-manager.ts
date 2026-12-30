@@ -46,12 +46,21 @@ export class AgentManager {
     const rooms = (await this.options.listRooms()).filter((room) => !room.archivedAt);
     await Promise.all(rooms.map((room) => this.spawn(room)));
     const joined = [...this.stacks.keys()];
-    if (joined.length === 0) throw new Error("未能加入任何房间。");
-    if (this.reconcileIntervalMs > 0) {
-      this.timer = setInterval(() => void this.reconcile(), this.reconcileIntervalMs);
-      this.timer.unref();
-    }
+    if (rooms.length && joined.length === 0) throw new Error("未能加入任何房间。");
+    this.scheduleReconcile();
     return joined;
+  }
+
+  private scheduleReconcile() {
+    if (this.timer) clearInterval(this.timer);
+    if (this.stopping || this.reconcileIntervalMs <= 0) return;
+    // 没有任何房间时收不到 rooms.changed，保留进程，短轮询等待房主重新加入。
+    const waiting = this.stacks.size === 0;
+    this.timer = setInterval(
+      () => void this.reconcile(),
+      waiting ? Math.min(3000, this.reconcileIntervalMs) : this.reconcileIntervalMs,
+    );
+    if (!waiting) this.timer.unref();
   }
 
   async stop(): Promise<void> {
@@ -72,7 +81,7 @@ export class AgentManager {
     if (this.stopping || this.stacks.has(roomId)) return Promise.resolve();
     const stack = this.options.createStack(room, {
       onRoomsChanged: (room) => this.handleRoomsChanged(room),
-      onArchived: () => void this.remove(roomId, "已归档或删除"),
+      onArchived: () => void this.remove(roomId, "已归档、删除或移出"),
     });
     const starting = stack.start().then(
       () => {
@@ -109,6 +118,7 @@ export class AgentManager {
     const entry = this.stacks.get(roomId);
     if (!entry) return;
     this.stacks.delete(roomId);
+    if (!this.stacks.size) this.scheduleReconcile();
     await entry.starting;
     await entry.stack.stop().catch((error: unknown) => {
       this.log(
@@ -150,6 +160,7 @@ export class AgentManager {
       );
     } finally {
       this.reconciling = false;
+      this.scheduleReconcile();
     }
   }
 }

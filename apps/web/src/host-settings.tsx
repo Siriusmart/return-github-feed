@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MobileDevicesPanel } from "./mobile-devices";
 import { confirmAction } from "./confirm-dialog";
 import {
   normalizePublicUrl,
@@ -310,7 +311,7 @@ export function PublicUrlSettings({
   local: LocalAgentsState;
   lan: DesktopLan | undefined;
 }) {
-  if (!local.enabled) return null;
+  if (!(local.ownerAccess ?? local.enabled)) return null;
   // 桌面客户端自己管的地址只在 Server 所在电脑上的客户端里改；别的设备走 Server 接口
   if (local.mode === "local" && lan?.setPublicUrl) {
     return (
@@ -457,7 +458,7 @@ export function OwnerDevicesPanel({
   const [pair, setPair] = useState<{ url: string; expiresAt: string; qrDataUrl: string }>();
   const [error, setError] = useState<string>();
   const [copied, setCopied] = useState<string>();
-  const enabled = local.enabled;
+  const ownerAccess = local.ownerAccess ?? Boolean(local.enabled);
   const { ownerDevices } = local;
   // 换了监听地址，之前的二维码可能连不上了
   const lanEnabled = lan?.state.enabled;
@@ -498,8 +499,8 @@ export function OwnerDevicesPanel({
     ownerDevices().then(setDevices, () => setDevices(undefined));
   }, [ownerDevices]);
   useEffect(() => {
-    if (enabled) refresh();
-  }, [enabled, refresh]);
+    if (ownerAccess) refresh();
+  }, [ownerAccess, refresh]);
   // 二维码用过（多了一台设备）或到期就收起
   useEffect(() => {
     if (!pair) return;
@@ -509,7 +510,7 @@ export function OwnerDevicesPanel({
     }, 3_000);
     return () => window.clearInterval(timer);
   }, [pair, refresh]);
-  if (!enabled) return null;
+  if (!ownerAccess) return null;
   const fail = (reason: unknown) =>
     setError(reason instanceof Error ? reason.message : String(reason));
   const copy = (text: string, label: string) => {
@@ -522,6 +523,7 @@ export function OwnerDevicesPanel({
     <div className="settings-group owner-devices-panel">
       {local.mode === "local" && lan && <LanAccessGroup lan={lan} />}
       {showPublicUrl && <PublicUrlSettings local={local} lan={lan} />}
+      {showPublicUrl && local.mode === "local" && <MobileDevicesPanel local={local} />}
       {local.mode !== "device" && !lanOff && <ShareAddressRow />}
       {lanOff ? (
         <LanShareNote
@@ -580,57 +582,50 @@ export function OwnerDevicesPanel({
                   })}
                 </small>
               </span>
-              {local.canManage && (
-                <Button
-                  size="sm"
-                  tone="danger"
-                  onClick={() => local.revokeOwnerDevice(device.id).then(refresh, fail)}
-                >
-                  {t("退出登录")}
-                </Button>
-              )}
+              <Button
+                size="sm"
+                tone="danger"
+                onClick={() => local.revokeOwnerDevice(device.id).then(refresh, fail)}
+              >
+                {t("退出登录")}
+              </Button>
             </li>
           ))}
         </ul>
       ) : (
         <p className="settings-note">{t("还没有其他设备登录。")}</p>
       )}
-      {local.canManage &&
-        (devices?.filter((device) => device.id !== local.deviceId).length ?? 0) > 0 && (
-          <Button
-            size="sm"
-            tone="danger"
-            className="settings-button"
-            onClick={async () => {
-              const confirmed = await confirmAction({
-                title: t("退出其他所有已登录的设备？"),
-                message: t("那些设备要重新登录才能用。手机丢了或怀疑被盗用时用。"),
-                confirmLabel: t("全部退出"),
-                danger: true,
-              });
-              if (!confirmed) return;
-              local.revokeAllOwnerDevices().then(refresh, fail);
-            }}
-          >
-            {local.mode === "device" ? t("退出其他所有设备") : t("全部退出")}
-          </Button>
-        )}
-      {local.canManage && (
-        <Disclosure className="owner-token-details" summary={t("房主接入令牌（高级）")}>
-          <p className="settings-note">
-            {t(
-              "这是房主的总钥匙，有完整权限，只在接入远程 Agent 或扫码不方便时使用，不要发给别人。",
-            )}
-          </p>
-          <Button
-            size="sm"
-            className="settings-button"
-            onClick={() => local.ownerToken().then((token) => copy(token, "token"), fail)}
-          >
-            {copied === "token" ? t("已复制") : t("复制令牌")}
-          </Button>
-        </Disclosure>
+      {(devices?.filter((device) => device.id !== local.deviceId).length ?? 0) > 0 && (
+        <Button
+          size="sm"
+          tone="danger"
+          className="settings-button"
+          onClick={async () => {
+            const confirmed = await confirmAction({
+              title: t("退出其他所有已登录的设备？"),
+              message: t("那些设备要重新登录才能用。手机丢了或怀疑被盗用时用。"),
+              confirmLabel: t("全部退出"),
+              danger: true,
+            });
+            if (!confirmed) return;
+            local.revokeAllOwnerDevices().then(refresh, fail);
+          }}
+        >
+          {local.mode === "device" ? t("退出其他所有设备") : t("全部退出")}
+        </Button>
       )}
+      <Disclosure className="owner-token-details" summary={t("房主接入令牌（高级）")}>
+        <p className="settings-note">
+          {t("这是房主的总钥匙，有完整权限，只在接入远程 Agent 或扫码不方便时使用，不要发给别人。")}
+        </p>
+        <Button
+          size="sm"
+          className="settings-button"
+          onClick={() => local.ownerToken().then((token) => copy(token, "token"), fail)}
+        >
+          {copied === "token" ? t("已复制") : t("复制令牌")}
+        </Button>
+      </Disclosure>
       {error && <p className="settings-note error">{error}</p>}
     </div>
   );

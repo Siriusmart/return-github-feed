@@ -249,6 +249,7 @@ export function useAttention({
   username,
   isOwner,
   currentRoomId,
+  currentSessionId,
   activeInvocations,
   messages = [],
   preferences,
@@ -262,11 +263,12 @@ export function useAttention({
   username: string;
   isOwner: boolean;
   currentRoomId: string;
+  currentSessionId?: string | undefined;
   /** 进行中和需要处理的调用（跨房间） */
   activeInvocations: ReadonlyMap<string, Invocation>;
   messages?: readonly ChatMessage[];
   preferences: AttentionPreferences;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (item: AttentionTarget) => void;
   /** 看过的完成类提醒（alertKey）：已读状态里的，含别的设备上看过的 */
   seen?: ReadonlySet<string>;
@@ -289,6 +291,7 @@ export function useAttention({
     username,
     isOwner,
     currentRoomId,
+    currentSessionId,
     preferences,
     roomName,
     onOpen,
@@ -303,6 +306,7 @@ export function useAttention({
     username,
     isOwner,
     currentRoomId,
+    currentSessionId,
     preferences,
     roomName,
     onOpen,
@@ -378,10 +382,7 @@ export function useAttention({
     }
   }, [includes, closeNotification]);
 
-  /**
-   * 这些完成类提醒（完成、失败、结果未知）看过了：提示、「完成未看」和系统通知里同一条一起收起，
-   * 侧栏房间行上的绿色 ✓ 跟着「完成未看」走，两边不会一处消失、一处还挂着。停下来等人的不在这里收
-   */
+  /** 看过结果时一起收起页面提示、「完成未看」记录和系统通知。等人处理的提醒继续保留。 */
   const forgetSeen = useCallback(
     (keys: ReadonlySet<string>) => {
       if (keys.size === 0) return;
@@ -420,23 +421,31 @@ export function useAttention({
     if (seen) forgetSeen(seen);
   }, [seen, forgetSeen]);
 
-  /** 房间被删了：那里的「完成未看」和对应的提示一起收起（停下来等人的留给快照核对） */
-  const markRoomsSeen = useCallback((roomIds: readonly string[]) => {
-    if (roomIds.length === 0) return;
-    const rooms = new Set(roomIds);
-    setUnseen((current) =>
-      [...current.values()].some((item) => rooms.has(item.roomId))
-        ? new Map([...current].filter(([, item]) => !rooms.has(item.roomId)))
-        : current,
-    );
-    setToasts((current) =>
-      current.some((toast) => rooms.has(toast.invocation.roomId) && !waitsForHuman(toast.kind))
-        ? current.filter(
-            (toast) => !rooms.has(toast.invocation.roomId) || waitsForHuman(toast.kind),
-          )
-        : current,
-    );
-  }, []);
+  /** 房间或子话题被删了：只收起对应的「完成未看」和提示（等人的留给快照核对） */
+  const markRoomsSeen = useCallback(
+    (roomIds: readonly string[], sessionIds?: ReadonlySet<string>) => {
+      if (!roomIds.length && !sessionIds?.size) return;
+      const rooms = new Set(roomIds);
+      const removed = (item: Invocation) =>
+        rooms.has(item.roomId) || !!(item.sessionId && sessionIds?.has(item.sessionId));
+      setUnseen((current) =>
+        [...current.values()].some(removed)
+          ? new Map([...current].filter(([, item]) => !removed(item)))
+          : current,
+      );
+      const hide = (toast: AttentionToast) =>
+        removed(toast.invocation) && !waitsForHuman(toast.kind);
+      setToasts((current) =>
+        current.some(hide) ? current.filter((toast) => !hide(toast)) : current,
+      );
+      for (const [id, invocation] of knownRef.current) {
+        if (!removed(invocation)) continue;
+        closeNotification(id);
+        knownRef.current.delete(id);
+      }
+    },
+    [closeNotification],
+  );
 
   const toastsRef = useRef(toasts);
   toastsRef.current = toasts;
@@ -571,11 +580,14 @@ export function useAttention({
       const looking = pageLooking();
       // 正看着这个房间：完成、失败在状态行上就能看到，不再另外打扰；
       // 停下来等人的照样提醒（提问卡片可能在上面，人没看到），但不响，提示音照旧只在别的房间时响
-      const here = looking && invocation.roomId === currentRoomId;
+      const here =
+        looking &&
+        invocation.roomId === currentRoomId &&
+        invocation.sessionId === latest.current.currentSessionId;
       if (here && !waiting) return;
       if (preferences.sound && !here) playAttentionTone(kind);
       const title = attentionTitle(kind, invocation);
-      const body = attentionBody(invocation, roomName(invocation.roomId));
+      const body = attentionBody(invocation, roomName(invocation.roomId, invocation.sessionId));
       // 开在客户端「别人的服务器」里：页面自己弹不了（局域网 http），请客户端替它弹，标题前客户端加服务器名；
       // 人正看着那个房间时客户端不弹。点了通知客户端自己打开这个房间
       if (!looking && preferences.delivery === "system" && desktopToastAvailable()) {
@@ -709,7 +721,12 @@ export function useAttention({
       if (!waitsForHuman(kind) && latest.current.seen?.has(alertKey(kind, invocation))) return;
       if (kind === "unseen" && clearedBefore(invocation, latest.current.clearedAt)) return;
       if (kind === "unseen") {
-        if (pageLooking() && invocation.roomId === currentRoomId) return;
+        if (
+          pageLooking() &&
+          invocation.roomId === currentRoomId &&
+          invocation.sessionId === latest.current.currentSessionId
+        )
+          return;
         setUnseen((current) => {
           const next = new Map(current);
           next.set(invocation.id, invocation);
@@ -738,23 +755,14 @@ export function useAttention({
     () => attentionByRoom(items.filter((item) => item.kind !== "unseen")),
     [items],
   );
-  /** 各房间做完了你还没看的，最早做完的在前：侧栏 ✓ 的悬停说明写是谁做完的，点 ✓ 从最早那条跳起 */
-  const unseenItemsByRoom = useMemo(() => {
-    const rooms = new Map<string, Invocation[]>();
-    for (const item of items) {
-      if (item.kind !== "unseen") continue;
-      const list = rooms.get(item.roomId);
-      if (list) list.push(item.invocation);
-      else rooms.set(item.roomId, [item.invocation]);
+  /** 「标为已看」菜单和标签页图标使用筛选后的完成未看数量。 */
+  const unseenByRoom = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { kind, roomId } of items) {
+      if (kind === "unseen") counts.set(roomId, (counts.get(roomId) ?? 0) + 1);
     }
-    for (const list of rooms.values())
-      list.sort((a, b) => finishedTime(a).localeCompare(finishedTime(b)));
-    return rooms;
+    return counts;
   }, [items]);
-  const unseenByRoom = useMemo(
-    () => new Map([...unseenItemsByRoom].map(([roomId, list]) => [roomId, list.length])),
-    [unseenItemsByRoom],
-  );
   const visibleToasts = useMemo(
     () => toasts.filter((toast) => includes(toast.invocation, toast.kind)),
     [toasts, includes],
@@ -766,7 +774,12 @@ export function useAttention({
   const seenTargets = useMemo(() => {
     const targets = new Map<string, SeenTarget>();
     const add = (kind: AttentionKind, invocation: Invocation) => {
-      if (invocation.roomId !== currentRoomId || waitsForHuman(kind)) return;
+      if (
+        invocation.roomId !== currentRoomId ||
+        invocation.sessionId !== currentSessionId ||
+        waitsForHuman(kind)
+      )
+        return;
       const key = alertKey(kind, invocation);
       targets.set(key, {
         key,
@@ -777,7 +790,7 @@ export function useAttention({
     for (const toast of toasts) add(toast.kind, toast.invocation);
     for (const invocation of unseen.values()) add("unseen", invocation);
     return [...targets.values()];
-  }, [toasts, unseen, currentRoomId]);
+  }, [toasts, unseen, currentRoomId, currentSessionId]);
 
   return {
     items,
@@ -785,7 +798,6 @@ export function useAttention({
     filteredOut: scoped.length - items.length,
     byRoom,
     unseenByRoom,
-    unseenItemsByRoom,
     clearRooms,
     markRoomsSeen,
     observe,
@@ -810,7 +822,7 @@ const toastIcons: Record<AttentionKind, string> = {
 };
 
 /**
- * 页面内提示：右下角，点整条提示跳到对应任务。不会自己消失——不点就一直留着。
+ * 页面内悬浮提示，点整条提示跳到对应任务。不会自己消失——不点就一直留着。
  * 完成、失败这类点开这一条、点 ×、点「全部关闭」，或在对话流里真看到了它的结果（停够时间）时收起，
  * 只是切到那个房间不算；停下来等人的（等你回答、放行、决定）
  * 只有答完（状态变了）或人点 ×、「全部关闭」才收起。同时摆三条：停下来等人的排最前、不会被顶掉，
@@ -818,15 +830,13 @@ const toastIcons: Record<AttentionKind, string> = {
  */
 export function AttentionToasts({
   toasts,
-  dockQuestions = false,
   roomName,
   onOpen,
   onDismiss,
   onDismissAll,
 }: {
   toasts: readonly AttentionToast[];
-  dockQuestions?: boolean;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (invocation: Invocation) => void;
   onDismiss: (id: string) => void;
   onDismissAll: () => void;
@@ -839,17 +849,8 @@ export function AttentionToasts({
   const room = visibleToasts - shownWaiting.length;
   const shown = [...shownWaiting, ...(room > 0 ? rest.slice(-room) : [])];
   const hidden = toasts.length - shown.length;
-  // 窄屏没有常显的右栏，待答提醒也要在工作区里排版，避免盖住抽屉和输入框。
-  const docked = shown.some(
-    ({ kind }) => kind === "decide" || (dockQuestions && kind === "question"),
-  );
   return (
-    <div
-      className={docked ? "attention-toasts docked" : "attention-toasts"}
-      role="region"
-      aria-label={t("任务提醒")}
-      aria-live="polite"
-    >
+    <div className="attention-toasts" role="region" aria-label={t("任务提醒")} aria-live="polite">
       {toasts.length > 1 && (
         <div className="attention-toasts-bar">
           <span>{hidden > 0 ? t("还有 {0} 条", { 0: hidden }) : ""}</span>
@@ -880,29 +881,43 @@ function AttentionToastItem({
   onDismiss,
 }: {
   toast: AttentionToast;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (invocation: Invocation) => void;
   onDismiss: (id: string) => void;
 }) {
+  const { kind, invocation } = toast;
+  const title = attentionTitle(kind, invocation);
+  const body = attentionBody(invocation, roomName(invocation.roomId, invocation.sessionId));
+  const shortLabel =
+    kind === "question" ? t("等回答") : kind === "approval" ? t("等放行") : undefined;
   return (
-    <div className={`attention-toast ${toast.kind}`} role="status">
+    <div className={`attention-toast ${kind}`} role="status">
       {/* 整条提示都能点：跳到对应任务；只有右边的 × 是关闭 */}
       <Tooltip content={t("跳到这条任务")}>
-        <Pressable className="attention-toast-open" onClick={() => onOpen(toast.invocation)}>
+        <Pressable
+          className="attention-toast-open"
+          aria-label={shortLabel ? `${title} ${body}` : undefined}
+          onClick={() => onOpen(invocation)}
+        >
           <span className="attention-toast-icon" aria-hidden="true">
-            {toastIcons[toast.kind]}
+            {toastIcons[kind]}
           </span>
           <span className="attention-toast-text">
             <strong>
-              {toast.kind === "decide" ? (
+              {kind === "decide" ? (
                 <>
-                  <bdi>{toast.invocation.agentName}</bdi> {attentionLabels.decide}
+                  <bdi>{invocation.agentName}</bdi> {attentionLabels.decide}
                 </>
               ) : (
-                attentionTitle(toast.kind, toast.invocation)
+                title
               )}
             </strong>
-            <span>{attentionBody(toast.invocation, roomName(toast.invocation.roomId))}</span>
+            {shortLabel && (
+              <strong className="attention-toast-short" aria-hidden="true">
+                <bdi>{invocation.agentName}</bdi> {shortLabel}
+              </strong>
+            )}
+            <span>{body}</span>
           </span>
         </Pressable>
       </Tooltip>
@@ -945,7 +960,7 @@ export function AttentionRoomGroup({
   items: readonly AttentionItem[];
   incidents?: readonly IncidentAttentionItem[];
   filter?: AttentionGroupFilter | undefined;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (invocation: Invocation) => void;
   onOpenIncident?: (item: IncidentAttentionItem) => void;
 }) {
@@ -970,7 +985,7 @@ export function AttentionRoomGroup({
               >
                 <span className="attention-kind">{attentionLabels[item.kind]}</span>
                 <span className="attention-row-text">
-                  {item.invocation.agentName} · # {roomName(item.roomId)}
+                  {item.invocation.agentName} · # {roomName(item.roomId, item.invocation.sessionId)}
                 </span>
               </Pressable>
             </Tooltip>

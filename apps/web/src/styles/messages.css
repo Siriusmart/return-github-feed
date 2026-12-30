@@ -1,4 +1,4 @@
-/* 对话流：头像、作者与正文沿同一列排列，待答问题才使用醒目的底色。 */
+/* 对话流：自己的消息靠右，其他成员靠左。人类发言用蓝底，待答问题用金底。 */
 .message-list {
   position: relative;
   min-height: 0;
@@ -412,6 +412,78 @@
   margin-top: 3px;
 }
 
+/* 气泡按消息行的实际宽度留白，连发时不把旁边的操作栏算进气泡宽度。 */
+.message.with-bubble {
+  container-type: inline-size;
+}
+
+.message.with-bubble .message-body {
+  width: fit-content;
+  max-width: min(100%, 78cqi);
+  padding: 8px 13px;
+  border-radius: var(--radius-xl);
+  background: var(--chat-human);
+}
+
+.message.with-bubble.grouped .message-body {
+  margin-top: 0;
+}
+
+/* 只发附件时也能辨认发言人，底色贴着附件，不改变文件卡片和图片网格的宽度。 */
+.message.with-bubble .message-file:not(:hover) {
+  background: var(--chat-human);
+}
+
+.message.with-bubble .message-image {
+  border: 5px solid var(--chat-human);
+}
+
+/* 分享勾选框和连发菜单会压窄图片栏，三张并排时按各自的格子缩小。 */
+.message.with-bubble .message-images.count-3 .message-image {
+  min-height: min(80px, 20cqi);
+}
+
+/* 只移动整条消息，保留正文、引用和代码的阅读方向。 */
+.message.own {
+  grid-template-columns: minmax(0, 1fr) var(--avatar-column);
+}
+
+.message.own > :is(.avatar, .hover-time) {
+  order: 1;
+}
+
+.message.own .message-content > header,
+.message.own .message-stamp {
+  flex-direction: row-reverse;
+}
+
+.message.own :is(.message-body, .message-attachments) {
+  margin-left: auto;
+}
+
+.message.own :is(.message-file, .message-images.count-1 .message-image) {
+  justify-self: end;
+}
+
+.message.own :is(.message-recalled, .message-attachments-cleared, .message-pending-tag) {
+  display: block;
+  text-align: right;
+}
+
+.message.own :is(.message-actions, .invocation-row, .message-pending-status) {
+  justify-content: flex-end;
+}
+
+/* 本人的连发消息把操作栏放在气泡左边，头像一栏仍然显示时间。 */
+.message.own.grouped:has(> .message-actions) {
+  grid-template-columns: minmax(32px, 1fr) minmax(0, max-content) var(--avatar-column);
+}
+
+.message.own.grouped > .message-actions,
+.message.own .message-actions .message-seq {
+  order: -1;
+}
+
 /* 按这条消息实际剩余的宽度收起快捷方式，窄分栏和长名字同样适用。 */
 @container message-actions (width >= 156px) {
   .message-actions::before {
@@ -420,6 +492,11 @@
     height: 14px;
     margin-right: 5px;
     background: var(--chat-line);
+  }
+
+  .message.own .message-actions::before {
+    order: 1;
+    margin: 0 0 0 5px;
   }
 }
 
@@ -570,8 +647,9 @@
 }
 
 .message-body blockquote {
-  padding-left: 14px;
-  border-left: 3px solid var(--border-heavy);
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
   color: var(--text-secondary);
 }
 
@@ -600,6 +678,48 @@
   background: transparent;
   color: var(--accent);
   font-weight: var(--weight-medium);
+}
+
+/* 提及随正文基线排版。短名字整体换行，超过一行的长名字在标签内折行。 */
+.message-body .message-mention {
+  display: inline-block;
+  max-width: 100%;
+  /* 有无头像都留出 28px，成员加入或改名时历史消息不会重新换行。 */
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-weight: var(--weight-semibold);
+  line-height: 1.32;
+}
+
+.message-mention:has(> .mention-avatar) {
+  position: relative;
+  padding-inline-start: 22px;
+  padding-inline-end: 6px;
+}
+
+.message-mention .mention-avatar {
+  position: absolute;
+  inset-inline-start: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  border: 0;
+  font-size: 9px;
+}
+
+.message-mention .mention-avatar.agent {
+  font-size: 8px;
+}
+
+.message-mention .provider-logo {
+  width: 75%;
+  height: 75%;
+}
+
+.message-mention [data-avatar-label]::before {
+  content: attr(data-avatar-label);
 }
 
 .message-body .code-block {
@@ -908,7 +1028,7 @@
 }
 
 /* 触屏的「更多」菜单包含引用、复制、提及和撤回等操作。给正文留足宽度。 */
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .message-actions {
     height: 24px;
     opacity: 1;
@@ -970,12 +1090,14 @@
 .message.awaiting > .message-content {
   padding: 12px 16px 14px;
   background: var(--chat-question);
-  box-shadow: inset 0 0 0 1px var(--chat-question-line);
-  border-left: 3px solid var(--chat-marker);
+  border: 1px solid var(--chat-question-line);
   border-radius: var(--radius-lg);
 }
 
 .question-state {
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: var(--chat-selected);
   color: var(--chat-amber);
   font-size: var(--text-xs);
   font-weight: var(--weight-semibold);
@@ -987,18 +1109,12 @@
   font-size: max(var(--text-base), var(--text-message) - 1px);
 }
 
-.message.question:not(.awaiting) .message-body {
-  padding-left: 10px;
-  border-left: 2px solid var(--border-heavy);
-}
-
 @media (max-width: 720px) {
   .message.awaiting {
     margin-inline: 0;
     padding: 12px;
     background: var(--chat-question);
-    box-shadow: inset 0 0 0 1px var(--chat-question-line);
-    border-left: 3px solid var(--chat-marker);
+    border: 1px solid var(--chat-question-line);
   }
 
   .message.awaiting > .message-content {
@@ -1006,7 +1122,6 @@
     padding: 0;
     background: transparent;
     border: 0;
-    box-shadow: none;
   }
 
   .message.awaiting > .avatar {
@@ -1091,7 +1206,7 @@
   }
 }
 
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .question-options .question-option {
     min-height: 44px;
   }
@@ -1499,7 +1614,7 @@ label.question-option:hover {
 }
 
 /* ---------- 引用卡片 ---------- */
-/* 消息开头引用的原消息：点了跳回去；左边一道竖线和正文的 > 引用同一个意思 */
+/* 消息开头引用的原消息：点了跳回去 */
 .message-quote {
   display: flex;
   flex-direction: column;
@@ -1509,8 +1624,7 @@ label.question-option:hover {
   margin: 2px 0 6px;
   padding: 4px 10px 5px;
   border: 0;
-  border-left: 3px solid var(--border-heavy);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-md);
   background: var(--bg-hover);
   color: var(--text-secondary);
   font: inherit;
@@ -1520,7 +1634,7 @@ label.question-option:hover {
 }
 
 button.message-quote:hover {
-  border-left-color: var(--accent);
+  background: var(--bg-active);
   color: var(--text);
 }
 
@@ -1649,11 +1763,10 @@ button.message-quote:hover {
   color: var(--accent);
 }
 
-/* 展开后：段里的消息左边一道细线，看得出这一段从哪到哪 */
+/* 展开后缩进一层，保留段落层次 */
 .chatter-fold-body {
   margin: 0 0 4px 14px;
   padding-left: 12px;
-  border-left: 2px solid var(--border-light);
 }
 
 .chatter-fold-body > .message:first-child {
@@ -1664,5 +1777,252 @@ button.message-quote:hover {
   .chatter-fold-body {
     margin-left: 12px;
     padding-left: 10px;
+  }
+}
+
+/* ---------- 同轮 Agent 过程折叠与紧邻回执并入（turn-fold-row.tsx） ---------- */
+.turn-fold {
+  margin: 16px 0 -16px 46px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.turn-fold.open {
+  margin-bottom: -10px;
+}
+
+:root[data-density="compact"] .turn-fold {
+  margin-top: 8px;
+  margin-bottom: -4px;
+}
+
+:root[data-density="compact"] .turn-fold.open {
+  margin-bottom: 0;
+}
+
+.turn-fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  gap: 4px;
+  padding: 2px 6px 2px 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.turn-fold-toggle:hover {
+  color: var(--text-secondary);
+}
+
+.turn-fold-caret {
+  display: inline-block;
+  flex: none;
+  transition: transform var(--duration-fast);
+}
+
+.turn-fold.open .turn-fold-caret {
+  transform: rotate(90deg);
+}
+
+.turn-fold-title {
+  flex: 0 0 auto;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.turn-fold-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-fold-body {
+  margin-top: 6px;
+  padding: 8px 14px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.turn-fold-body > .message {
+  margin-top: 12px;
+  margin-inline: -6px;
+  padding-inline: 6px;
+}
+
+.turn-fold-body > .message:first-child {
+  margin-top: 0;
+}
+
+.turn-fold-body > .message.grouped {
+  margin-top: 2px;
+}
+
+.turn-fold-trace {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-light);
+}
+
+/* 紧邻结果的紧凑子任务回执：并入原回复下方一行状态标 */
+.message-receipt-fold {
+  margin: 4px 0 0 46px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+/* 末条收起时给按钮下方留出新消息提示的位置，让复点和键盘焦点都留在列表里。
+   状态条也算在最小高度内，已有足够内容时不再加空白。 */
+.message-receipt-fold[data-tail] {
+  min-block-size: calc(1.5em + var(--jump-row-height));
+}
+
+.message-receipt-toggle {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  gap: 5px;
+  padding: 2px 9px 2px 7px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.message-receipt-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.message-receipt-caret {
+  display: inline-block;
+  flex: none;
+  color: var(--text-tertiary);
+  transition: transform var(--duration-fast);
+}
+
+.message-receipt-fold.open .message-receipt-caret {
+  transform: rotate(90deg);
+}
+
+.message-receipt-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-receipt-seq {
+  flex: none;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.message-receipt-body {
+  margin-top: 6px;
+  padding: 8px 14px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.message-receipt-body > .message {
+  margin-top: 0;
+  margin-inline: -6px;
+  padding-inline: 6px;
+}
+
+.message-receipt-body > .message + .message {
+  margin-top: 10px;
+}
+
+/* 折叠内容和收起后仍需处理的任务共用同一套状态条。按可用宽度换行，
+   让右侧操作和任务状态在窄屏、开着侧栏时也能读全。 */
+.turn-fold-body > .message,
+.turn-fold + .message,
+.message-receipt-fold {
+  container: folded-row / inline-size;
+}
+
+@container folded-row (max-width: 720px) {
+  .invocation-chip:has(.btn) {
+    flex-wrap: wrap;
+    padding: 2px 6px 6px;
+    border-radius: var(--radius-md);
+  }
+
+  .invocation-chip:has(.btn) .invocation-summary {
+    flex: 1 0 100%;
+    min-height: 30px;
+  }
+
+  .invocation-chip .invocation-agent {
+    flex-shrink: 0;
+    max-width: 32%;
+  }
+
+  .invocation-chip .invocation-details-affordance {
+    margin-left: auto;
+  }
+
+  .invocation-row .invocation-chip .btn.btn {
+    --btn-height: 32px;
+  }
+}
+
+@container folded-row (max-width: 400px) {
+  .invocation-chip .invocation-summary {
+    gap: 4px;
+  }
+
+  /* 委派来源和报错原因可从详情查看，优先显示接手者和状态。 */
+  .invocation-chip.failed .invocation-progress,
+  .invocation-chip .invocation-delegation {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .turn-fold {
+    margin-top: 14px;
+    margin-bottom: -12px;
+    margin-left: 38px;
+  }
+
+  .turn-fold.open {
+    margin-bottom: -6px;
+  }
+
+  .turn-fold-body {
+    margin-left: -38px;
+    padding: 6px 10px 8px;
+  }
+
+  .message-receipt-fold {
+    margin-left: 38px;
+  }
+
+  .message-receipt-body {
+    margin-left: -38px;
+    padding: 6px 10px 8px;
   }
 }

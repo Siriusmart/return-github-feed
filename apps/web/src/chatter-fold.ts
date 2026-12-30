@@ -1,5 +1,13 @@
 import { isGroupChatter, type ChatMessage } from "@superhive/protocol";
 import type { TimelineEntry } from "./timeline";
+import {
+  canMergeReceiptInto,
+  compactReceiptMeta,
+  isSameAgentTurn,
+  isTurnProcessMessage,
+  isTurnReplyHost,
+  type InvocationsByMessage,
+} from "./turn-fold";
 
 /**
  * 飞书群闲聊折叠（docs/research/feishu-group-room.md）：连续的群闲聊（protocol 的 isGroupChatter）在消息流里
@@ -68,21 +76,67 @@ export function foldSummary(entries: readonly TimelineEntry[]): {
   };
 }
 
-/**
- * 渲染窗口从哪条开始：从最新往前数，一条消息算一行、一段连续的闲聊（折起来只占一行）也算一行，
- * 数够 rows 行为止；停在一段闲聊中间时把这段往前补齐，折叠行上的条数才是对的。
- * 群里刷屏时窗口按条数切，最近 25 条全是闲聊，就只看得到一行折叠
- */
-export function windowStart(messages: readonly ChatMessage[], rows: number): number {
-  let counted = 0;
-  let index = messages.length;
-  while (index > 0 && counted < rows) {
-    index -= 1;
-    const message = messages[index]!;
-    const later = messages[index + 1];
-    // 一段闲聊在它最后一条（最新的那条）那里算一行
-    if (!foldable(message) || !later || !foldable(later)) counted += 1;
+/** 一条可见行从后往前依次可能带有紧凑回执、结果、同轮过程。只走到窗口边界，
+ * 不在每条进度上反复向后扫描。同日连续的群聊也只算一行。 */
+export function windowStart(
+  messages: readonly ChatMessage[],
+  rows: number,
+  isHuman?: (name: string) => boolean,
+  byMessage?: InvocationsByMessage,
+  end = messages.length,
+): number {
+  let index = end;
+  while (index > 0 && rows > 0) {
+    const last = messages[index - 1]!;
+    if (foldable(last)) {
+      const day = new Date(last.createdAt).toDateString();
+      do {
+        index -= 1;
+      } while (
+        index > 0 &&
+        foldable(messages[index - 1]!) &&
+        new Date(messages[index - 1]!.createdAt).toDateString() === day
+      );
+      rows -= 1;
+      continue;
+    }
+
+    // 多条紧凑回执连续指向同一个结果时，第一条不能合并的回执也会隔开后面的回执。
+    const meta = compactReceiptMeta(last);
+    if (meta) {
+      let first = index - 1;
+      while (
+        first > 0 &&
+        compactReceiptMeta(messages[first - 1]!)?.resultMessageId === meta.resultMessageId
+      )
+        first -= 1;
+      const result = messages[first - 1];
+      let mergedEnd = first;
+      if (result?.id === meta.resultMessageId) {
+        const day = new Date(result.createdAt).toDateString();
+        while (
+          mergedEnd < index &&
+          new Date(messages[mergedEnd]!.createdAt).toDateString() === day &&
+          canMergeReceiptInto(result, messages[mergedEnd]!, isHuman)
+        )
+          mergedEnd += 1;
+      }
+      const separate = index - mergedEnd;
+      if (separate >= rows) return index - rows;
+      rows -= separate;
+      index = first;
+      if (mergedEnd === first) continue;
+    }
+
+    const host = messages[--index]!;
+    rows -= 1;
+    if (!isTurnReplyHost(host, byMessage)) continue;
+    while (
+      index > 0 &&
+      isTurnProcessMessage(messages[index - 1]!) &&
+      isSameAgentTurn(messages[index - 1]!, host)
+    )
+      index -= 1;
   }
-  while (index > 0 && foldable(messages[index]!) && foldable(messages[index - 1]!)) index -= 1;
   return index;
 }

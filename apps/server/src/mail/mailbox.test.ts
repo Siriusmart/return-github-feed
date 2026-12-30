@@ -925,7 +925,16 @@ describe("邮箱连接器接进房间", () => {
       expect(created.status).toBe(201);
       return created.body;
     };
-    return { server, api, join, mcp, base, running, connect };
+    return {
+      server,
+      api,
+      join,
+      mcp,
+      base,
+      running,
+      connect,
+      localSecret: (app as unknown as { localSecret: string }).localSecret,
+    };
   }
 
   const structured = (result: unknown) =>
@@ -2028,7 +2037,9 @@ describe("邮箱连接器接进房间", () => {
   });
 
   it("清空房间时挂着的代发申请作废：到期、发信途中清空都不会让 Server 崩", async () => {
-    const { server, api, join, mcp, base, running, connect } = await start({ approvalMs: 300 });
+    const { server, api, join, mcp, base, running, connect, localSecret } = await start({
+      approvalMs: 300,
+    });
     const rd = await join("rd", "human");
     const helper = await join("helper", "agent");
     await connect();
@@ -2052,7 +2063,11 @@ describe("邮箱连接器接进房间", () => {
     expect(second.isError).toBeFalsy();
     await client.close();
 
-    const { ownerToken } = (await (await fetch(`${base}/api/local/session`)).json()) as {
+    const { ownerToken } = (await (
+      await fetch(`${base}/api/local/session`, {
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json()) as {
       ownerToken: string;
     };
     const cleared = await fetch(`${base}/api/local/rooms/general/clear`, {

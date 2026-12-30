@@ -3,7 +3,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render } from "@testing-library/react";
 import { createElement } from "react";
-import { LOADING_COPY_MIN_MS, LOADING_SLOW_MS, mountLoadingStatus } from "./loading-status";
+import {
+  LOADING_COPY_MIN_MS,
+  LOADING_SLOW_MS,
+  failBootLoadingStatus,
+  mountLoadingStatus,
+  startBootLoadingStatus,
+  stopBootLoadingStatus,
+  updateBootLoadingStatus,
+} from "./loading-status";
 import { RoomLoading } from "./room-loading";
 import { setLocalePreference } from "./i18n";
 
@@ -29,6 +37,7 @@ describe("loading status", () => {
     vi.spyOn(Math, "random").mockReturnValue(0);
   });
   afterEach(() => {
+    stopBootLoadingStatus();
     cleanup();
     document.body.innerHTML = "";
     vi.clearAllTimers();
@@ -138,5 +147,45 @@ describe("loading status", () => {
     expect(root.getAttribute("aria-hidden")).toBe("true");
     expect(root.hasAttribute("inert")).toBe(true);
     view.unmount();
+  });
+
+  it("marks bootFallback when starting phase stalls, and clears once app mounts", () => {
+    const splash = document.createElement("div");
+    splash.id = "boot-splash";
+    splash.innerHTML =
+      '<div role="status" aria-live="polite"><p data-loading-title></p><p data-loading-hint></p><p data-loading-fallback></p></div><p data-loading-help><a href="">Reload</a></p>';
+    document.body.append(splash);
+
+    startBootLoadingStatus(document);
+    expect(splash.dataset.managed).toBe("true");
+    expect(splash.dataset.bootFallback).toBeUndefined();
+
+    // 入口模块加载超过 4 秒仍停在 starting：在桌面端露出兜底与重新加载入口
+    vi.advanceTimersByTime(LOADING_SLOW_MS);
+    expect(splash.dataset.bootFallback).toBe("true");
+    expect(splash.querySelector<HTMLElement>("[data-loading-help]")?.hidden).toBe(false);
+
+    // React 挂载切入 connecting 后立即清掉 bootFallback，即使后续房间连接出错也不再叠加 #boot-splash
+    updateBootLoadingStatus({ phase: "connecting" });
+    expect(splash.dataset.bootFallback).toBeUndefined();
+    updateBootLoadingStatus({ phase: "joining", error: "Server unavailable", retrying: true });
+    expect(splash.dataset.bootFallback).toBeUndefined();
+    expect(splash.dataset.failed).toBe("true");
+  });
+
+  it("marks bootFallback immediately when entry module fails to load", () => {
+    const splash = document.createElement("div");
+    splash.id = "boot-splash";
+    splash.innerHTML =
+      '<div role="status" aria-live="polite"><p data-loading-title></p><p data-loading-hint></p></div><p data-loading-help><a href="">Reload</a></p>';
+    document.body.append(splash);
+
+    startBootLoadingStatus(document);
+    expect(splash.dataset.bootFallback).toBeUndefined();
+    failBootLoadingStatus(document);
+    expect(splash.dataset.failed).toBe("true");
+    expect(splash.dataset.bootFallback).toBe("true");
+    expect(splash.querySelector<HTMLElement>("[data-loading-help]")?.hidden).toBe(false);
+    expect(splash.querySelector("[data-loading-title]")?.textContent).toBe("暂时无法载入 Hive");
   });
 });

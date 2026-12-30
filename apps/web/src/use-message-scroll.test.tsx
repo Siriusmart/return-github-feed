@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useShareSelection } from "./share-bar";
 import { useMessageScroll } from "./use-message-scroll";
 
 let resize: ResizeObserverCallback;
@@ -48,6 +49,294 @@ function setup() {
   act(() => result.current.setScrollContentElement(content));
   return { result, list, box, scrollTo, content };
 }
+
+describe("进出分享模式", () => {
+  function setupShare() {
+    const scroll = setup();
+    const { result: share } = renderHook(() =>
+      useShareSelection({
+        messages: [],
+        currentRoomId: "general",
+        currentRoomName: "general",
+        captureShareScroll: scroll.result.current.captureShareScroll,
+      }),
+    );
+    return { ...scroll, share };
+  }
+
+  it("贴底时消息换行和操作条同时改变高度，先收到 scroll 也不丢末条", () => {
+    const { result, box, share } = setupShare();
+    box.scrollTop -= 0.25;
+    act(() => {
+      share.current.setShareMode(true);
+      box.clientHeight -= 129;
+      box.scrollHeight += 82;
+      box.scrollTop += 48;
+      result.current.handleMessageListScroll();
+    });
+    expect(box.scrollTop).toBe(811);
+    act(() => {
+      share.current.exitShareMode();
+      box.clientHeight = 400;
+      box.scrollHeight = 1000;
+      box.scrollTop = 551;
+    });
+    expect(box.scrollTop).toBe(600);
+    expect(result.current.nearBottomRef.current).toBe(true);
+  });
+
+  it("上翻不到 120px 也保留首条可见消息，退出时以分享期间的新位置为准", () => {
+    const { result, list, content, box, share } = setupShare();
+    const row = document.createElement("article");
+    content.append(row);
+    list.attachShadow({ mode: "open" }).append(content);
+    document.body.append(list);
+    result.current.messageScrollContentRef.current = content;
+    let rowTop = 520;
+    row.getBoundingClientRect = () => new DOMRect(0, rowTop - box.scrollTop, 320, 100);
+    try {
+      box.scrollTop = 545;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.setShareMode(true);
+        box.clientHeight -= 129;
+        rowTop += 50;
+        box.scrollHeight += 50;
+      });
+      act(() => resize([], {} as ResizeObserver));
+      expect(row.getBoundingClientRect().top).toBe(-25);
+      box.scrollTop -= 40;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.exitShareMode();
+        box.clientHeight += 129;
+        rowTop -= 50;
+        box.scrollHeight -= 50;
+      });
+      act(() => resize([], {} as ResizeObserver));
+      expect(row.getBoundingClientRect().top).toBe(15);
+    } finally {
+      list.remove();
+    }
+  });
+
+  it.each([
+    { name: "分享栏让原本可见的末尾移出视口", height: 1930, extra: 1234, wrapBelow: 50 },
+    { name: "进出分享时屏幕中央是不同段落", height: 619, extra: 370, otherParagraph: true },
+    { name: "浏览器无法定位文字时按原末尾定位", height: 1930, extra: 1234, noCaret: true },
+    { name: "分享时在同一条消息内主动上翻", height: 1930, extra: 1234, move: 48 },
+  ])("$name，退出时保留阅读位置", (sample) => {
+    const { height, extra, move = 0, wrapBelow = 0, otherParagraph, noCaret } = sample;
+    const { result, list, content, box, share } = setupShare();
+    const row = document.createElement("article");
+    row.dataset.messageId = "m8";
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.textContent = "正在读的这句话";
+    row.append(body);
+    content.append(row);
+    list.attachShadow({ mode: "open" }).append(content);
+    document.body.append(list);
+    result.current.messageScrollContentRef.current = content;
+    // 末尾在 401px，正在读的行在 194px。换行可发生在这行的前后两侧。
+    Object.assign(box, { scrollTop: 800 + height - 401, scrollHeight: 4000, clientHeight: 407 });
+    let shared = false;
+    row.getBoundingClientRect = () =>
+      new DOMRect(0, 800 - box.scrollTop, 320, shared ? height + extra : height);
+    const line = (fromBottom = 207 + (shared ? wrapBelow : 0)) =>
+      new DOMRect(0, row.getBoundingClientRect().bottom - fromBottom, 1, 22);
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => {
+        if (noCaret) return null;
+        // 23 行会议记录的分享视口中央落在另一段，退出时那段到末尾少了一行。
+        const shifted = shared && otherParagraph;
+        return {
+          offsetNode: body.firstChild,
+          getClientRect: () => (shifted ? line(shared ? 272 : 247) : line()),
+        };
+      },
+    });
+    try {
+      act(() => result.current.handleMessageListScroll());
+      const initial = line().top;
+      act(() => {
+        share.current.setShareMode(true);
+        shared = true;
+        box.scrollHeight += extra;
+        box.clientHeight = 278;
+      });
+      expect(line().top).toBe(initial);
+      box.scrollTop -= move;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.exitShareMode();
+        box.scrollHeight -= extra;
+        shared = false;
+        box.clientHeight = 407;
+      });
+      expect(line().top).toBe(initial + move);
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+      list.remove();
+    }
+  });
+
+  it.each(["缺失", "返回空", "命中正文外", "量不到行高", "抛错"])(
+    "分享中主动上翻后，原生文字定位%s也能保住跨屏段落中正在读的那一行",
+    (mode) => {
+      const { result, list, content, box, share } = setupShare();
+      const row = document.createElement("article");
+      row.dataset.messageId = "m8";
+      const body = document.createElement("div");
+      body.className = "message-body";
+      const paragraph = document.createTextNode("文".repeat(1024));
+      const bold = document.createElement("strong");
+      bold.textContent = "重点";
+      body.append("上文", paragraph, bold, "下文");
+      row.append(body);
+      content.append(row);
+      list.attachShadow({ mode: "open" }).append(content);
+      document.body.append(list);
+      result.current.messageScrollContentRef.current = content;
+      let shared = false;
+      Object.assign(box, { scrollTop: 800 + 1930 - 395, scrollHeight: 4000, clientHeight: 407 });
+      list.getBoundingClientRect = () => new DOMRect(0, 0, 320, box.clientHeight);
+      row.getBoundingClientRect = () =>
+        new DOMRect(0, 800 - box.scrollTop, 320, shared ? 3164 : 1930);
+      // 重排多出的行都在上文。主动上翻 48px 后，读到的行离列表顶部 138px。
+      const line = () => row.getBoundingClientRect().bottom - 305;
+      const measure = vi.fn(function (this: Range) {
+        // 同一行的行首在重排后挪到上一行，要跟住居中的加粗文字。
+        if (this.startContainer === bold.firstChild) return new DOMRect(145, line(), 30, 22);
+        if (this.startContainer !== paragraph) return new DOMRect();
+        const y = (i: number) => line() + (Math.floor(i / 16) - (shared ? 63 : 64)) * 25;
+        const top = y(this.startOffset);
+        return new DOMRect(0, top, 15, y(this.endOffset - 1) + 22 - top);
+      });
+      const measureDescriptor = Object.getOwnPropertyDescriptor(
+        Range.prototype,
+        "getBoundingClientRect",
+      );
+      const caretDescriptor = Object.getOwnPropertyDescriptor(document, "caretPositionFromPoint");
+      const locate = () => {
+        if (mode === "返回空") return null;
+        if (mode === "抛错") throw new TypeError("caretPositionFromPoint");
+        return {
+          offsetNode: mode === "命中正文外" ? document.createTextNode("正文外") : paragraph,
+          getClientRect: () => (mode === "量不到行高" ? new DOMRect() : new DOMRect(0, 138, 1, 22)),
+        };
+      };
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: mode === "缺失" ? undefined : locate,
+      });
+      Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+        configurable: true,
+        value: measure,
+      });
+      try {
+        act(() => {
+          share.current.setShareMode(true);
+          shared = true;
+          box.clientHeight = 278;
+          box.scrollHeight += 1234;
+        });
+        box.scrollTop -= 48;
+        act(() => result.current.handleMessageListScroll());
+        expect(line()).toBe(138);
+        measure.mockClear();
+        act(() => {
+          share.current.exitShareMode();
+          shared = false;
+          box.clientHeight = 407;
+          box.scrollHeight -= 1234;
+        });
+        expect(line()).toBe(138);
+        expect(measure.mock.calls.length).toBeLessThan(24);
+        expect(result.current.nearBottomRef.current).toBe(false);
+      } finally {
+        if (measureDescriptor)
+          Object.defineProperty(Range.prototype, "getBoundingClientRect", measureDescriptor);
+        else Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+        if (caretDescriptor)
+          Object.defineProperty(document, "caretPositionFromPoint", caretDescriptor);
+        else Reflect.deleteProperty(document, "caretPositionFromPoint");
+        list.remove();
+      }
+    },
+  );
+
+  it.each([
+    { name: "保留正在读的末行", top: -446, height: 541, next: 297, bottom: 95 },
+    { name: "保留可见的末段", top: -380, height: 541, next: 297, bottom: 161 },
+    { name: "避免只剩消息头", top: -281, height: 541, next: 297, bottom: 260 },
+    { name: "缩短后整条能放下时最多移到顶部", top: -60, height: 280, next: 180, bottom: 180 },
+    { name: "量不到中间的文字时仍读到三分之一处", top: -300, height: 900, next: 600, bottom: 400 },
+    {
+      name: "前半段换行更多时保留屏内文字",
+      top: -300,
+      height: 900,
+      next: 600,
+      bottom: 450,
+      anchor: true,
+    },
+    { name: "消息顶部可见时沿用顶部", top: 15, height: 240, next: 130, bottom: 145 },
+    { name: "变动不到一行时沿用顶部", top: -60, height: 96, next: 75, bottom: 15 },
+    { name: "只少一行也不能移出视口", top: -80, height: 96, next: 75, bottom: 16 },
+  ])("退出分享后，$name", ({ top, height, next, bottom, anchor }) => {
+    const { result, list, content, box, share } = setupShare();
+    const row = document.createElement("article");
+    row.style.lineHeight = "25px";
+    content.append(row);
+    list.attachShadow({ mode: "open" }).append(content);
+    document.body.append(list);
+    result.current.messageScrollContentRef.current = content;
+    let rowHeight = height;
+    row.getBoundingClientRect = () => new DOMRect(0, 800 - box.scrollTop, 320, rowHeight);
+    if (anchor) {
+      const body = document.createElement("div");
+      body.className = "message-body";
+      body.textContent = "正在读的这句话";
+      row.append(body);
+      // 原来屏内 140px 处的文字，重排后相对消息顶部从 440px 变为 290px。
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({
+          offsetNode: body.firstChild,
+          getClientRect: () =>
+            new DOMRect(
+              0,
+              row.getBoundingClientRect().top + (rowHeight === height ? 440 : 290),
+              1,
+              25,
+            ),
+        }),
+      });
+    }
+    try {
+      act(() => {
+        share.current.setShareMode(true);
+        box.scrollHeight = 2500;
+        box.clientHeight = 278;
+      });
+      box.scrollTop = 800 - top;
+      act(() => result.current.handleMessageListScroll());
+      act(() => {
+        share.current.exitShareMode();
+        rowHeight = next;
+        box.scrollHeight += next - height;
+        box.clientHeight = 407;
+      });
+      act(() => resize([], {} as ResizeObserver));
+      expect(row.getBoundingClientRect().bottom).toBe(bottom);
+      expect(result.current.nearBottomRef.current).toBe(false);
+    } finally {
+      if (anchor) Reflect.deleteProperty(document, "caretPositionFromPoint");
+      list.remove();
+    }
+  });
+});
 
 describe("展开和收起过程", () => {
   it("收起时 scrollTop 不变也能恢复贴底，继续跟随新回复", () => {
@@ -108,6 +397,8 @@ describe("列表自己变矮（输入框上方的胶囊冒出来、输入框变�
 it("「回到底部」与新消息提示在输入框上方等高占位，不浮在消息操作上", () => {
   const style = document.createElement("style");
   style.textContent = readFileSync(path.join(import.meta.dirname, "styles/composer.css"), "utf8");
+  const main = document.createElement("div");
+  main.className = "chat-main";
   const composer = document.createElement("div");
   composer.className = "composer";
   const jump = document.createElement("button");
@@ -115,18 +406,22 @@ it("「回到底部」与新消息提示在输入框上方等高占位，不浮�
   const pill = document.createElement("button");
   pill.className = "jump-pill";
   document.head.append(style);
-  document.body.append(composer);
+  main.append(composer);
+  document.body.append(main);
   try {
     composer.append(jump);
     const arrow = getComputedStyle(jump);
     expect(arrow.position).not.toMatch(/absolute|fixed/);
-    expect(parseFloat(arrow.height)).toBeGreaterThan(0);
+    // jsdom 保留 var(...)，从消息列表和输入区共同的父级读取实际尺寸。
+    const size = getComputedStyle(main).getPropertyValue("--jump-button-size");
+    expect(parseFloat(size)).toBeGreaterThan(0);
+    expect(arrow.height.replace("var(--jump-button-size)", size)).toBe(size);
     composer.append(pill);
     expect(getComputedStyle(jump).display).toBe("none");
     expect(getComputedStyle(pill).position).not.toMatch(/absolute|fixed/);
     expect(getComputedStyle(pill).height).toBe(arrow.height);
   } finally {
-    composer.remove();
+    main.remove();
     style.remove();
   }
 });

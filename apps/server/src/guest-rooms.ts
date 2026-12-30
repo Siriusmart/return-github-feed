@@ -13,12 +13,14 @@
  */
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type {
-  GuestRoomEntry,
-  GuestRoomsSyncRequest,
-  GuestRoomsSyncResponse,
-  GuestServer,
-  GuestServerStatus,
+import {
+  sessionReadKey,
+  type GuestRoomEntry,
+  type GuestRoomSession,
+  type GuestRoomsSyncRequest,
+  type GuestRoomsSyncResponse,
+  type GuestServer,
+  type GuestServerStatus,
 } from "@superhive/protocol";
 import {
   GUEST_TOKEN_KEY,
@@ -47,6 +49,8 @@ import { remoteKeyOf } from "./remote/remote-key.js";
 const MAX_SERVERS = 30;
 /** 一台服务器最多列多少个房间（和桌面端一样） */
 const MAX_ROOMS = 60;
+/** 一个房间最多留多少个子会话摘要 */
+const MAX_ROOM_SESSIONS = 30;
 /** 忘掉的记录最多留多少条 */
 const MAX_FORGOTTEN = 100;
 /** 每台对方服务器两次刷新之间至少隔多久 */
@@ -57,6 +61,9 @@ const FETCH_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 
 const ROOM_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SESSION_ID = /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const READ_KEY =
+  /^[A-Za-z0-9_-]{1,64}(?:\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
 const NAME = /^[\p{L}\p{N}_.-]{1,32}$/u;
 const TOKEN = /^[A-Za-z0-9_-]{8,256}$/;
 const HANDOFF_CODE = /^[A-Za-z0-9_-]{16,128}$/;
@@ -99,16 +106,48 @@ export function guestOrigin(value: unknown): string | undefined {
   return target && target.origin === value.replace(/\/+$/, "") ? target.origin : undefined;
 }
 
+function nonNegativeSeq(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function parseStoredSession(value: unknown): GuestRoomSession | undefined {
+  const session = record(value);
+  if (!session || typeof session.id !== "string" || !SESSION_ID.test(session.id)) return undefined;
+  const id = session.id === "main" ? "main" : session.id.toLowerCase();
+  const title =
+    id === "main" ? "" : typeof session.title === "string" ? cleanRoomName(session.title) : "";
+  return {
+    id,
+    title: id === "main" ? "" : title || id.slice(-6),
+    archived: session.archived === true,
+    firstSeq: nonNegativeSeq(session.firstSeq),
+    latestSeq: nonNegativeSeq(session.latestSeq),
+    unread: session.unread === true,
+  };
+}
+
 function parseRoom(value: unknown): GuestRoomEntry | undefined {
   const room = record(value);
   if (!room || typeof room.id !== "string" || !ROOM_ID.test(room.id)) return undefined;
   const name = typeof room.name === "string" ? cleanRoomName(room.name) : "";
   const lastActivityAt = timestamp(room.lastActivityAt);
+  const sessions: GuestRoomSession[] = [];
+  if (Array.isArray(room.sessions)) {
+    const seen = new Set<string>();
+    for (const item of room.sessions) {
+      const parsed = parseStoredSession(item);
+      if (!parsed || seen.has(parsed.id)) continue;
+      seen.add(parsed.id);
+      sessions.push(parsed);
+      if (sessions.length >= MAX_ROOM_SESSIONS) break;
+    }
+  }
   return {
     id: room.id,
     name: name || `# ${room.id}`,
     unread: room.unread === true,
     ...(lastActivityAt ? { lastActivityAt } : {}),
+    ...(sessions.length ? { sessions } : {}),
   };
 }
 
@@ -330,6 +369,16 @@ export function guestServerView(entry: GuestRecord): GuestServer {
   };
 }
 
+/** 对方 /api/rooms 里的一个子会话 */
+type RemoteRoomSession = {
+  id: string;
+  title: string;
+  archived: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unreadSeq: number;
+};
+
 /** 对方 /api/rooms 里的一个房间：只要还开着的、能显示的几项 */
 type RemoteRoom = {
   id: string;
@@ -338,7 +387,44 @@ type RemoteRoom = {
   unreadSeq?: number;
   lastActivityAt?: string;
   createdAt?: string;
+  sessions?: RemoteRoomSession[];
 };
+
+function parseRemoteSessions(value: unknown): RemoteRoomSession[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const sessions: RemoteRoomSession[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const session = record(item);
+    if (!session || typeof session.id !== "string" || !SESSION_ID.test(session.id)) continue;
+    const id = session.id === "main" ? "main" : session.id.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const latestSeq = nonNegativeSeq(session.latestSeq);
+    const unreadSeq =
+      typeof session.unreadSeq === "number" &&
+      Number.isSafeInteger(session.unreadSeq) &&
+      session.unreadSeq >= 0
+        ? session.unreadSeq
+        : latestSeq;
+    sessions.push({
+      id,
+      title: typeof session.title === "string" ? session.title : "",
+      archived: session.archived === true,
+      firstSeq: nonNegativeSeq(session.firstSeq),
+      latestSeq,
+      unreadSeq,
+    });
+  }
+  if (sessions.length === 0) return undefined;
+  sessions.sort(
+    (a, b) =>
+      Number(b.id === "main") - Number(a.id === "main") ||
+      Number(a.archived) - Number(b.archived) ||
+      b.latestSeq - a.latestSeq,
+  );
+  return sessions.slice(0, MAX_ROOM_SESSIONS);
+}
 
 function remoteRooms(body: Record<string, unknown> | undefined): RemoteRoom[] | undefined {
   if (!body || !Array.isArray(body.rooms)) return undefined;
@@ -357,6 +443,7 @@ function remoteRooms(body: Record<string, unknown> | undefined): RemoteRoom[] | 
         : undefined;
     const lastActivityAt = timestamp(room.lastActivityAt);
     const createdAt = timestamp(room.createdAt);
+    const sessions = parseRemoteSessions(room.sessions);
     rooms.push({
       id: room.id,
       name: typeof room.name === "string" ? room.name : "",
@@ -364,6 +451,7 @@ function remoteRooms(body: Record<string, unknown> | undefined): RemoteRoom[] | 
       ...(unreadSeq !== undefined ? { unreadSeq } : {}),
       ...(lastActivityAt ? { lastActivityAt } : {}),
       ...(createdAt ? { createdAt } : {}),
+      ...(sessions ? { sessions } : {}),
     });
     if (rooms.length >= MAX_ROOMS) break;
   }
@@ -373,9 +461,12 @@ function remoteRooms(body: Record<string, unknown> | undefined): RemoteRoom[] | 
 function readSeqs(body: Record<string, unknown> | undefined): Record<string, number> {
   const rooms = record(body?.rooms);
   const out: Record<string, number> = {};
-  for (const [roomId, seq] of Object.entries(rooms ?? {})) {
-    if (ROOM_ID.test(roomId) && typeof seq === "number" && Number.isSafeInteger(seq))
-      out[roomId] = seq;
+  for (const [roomKey, seq] of Object.entries(rooms ?? {})) {
+    if (!READ_KEY.test(roomKey) || typeof seq !== "number" || !Number.isSafeInteger(seq)) continue;
+    const slash = roomKey.indexOf("/");
+    const normalized =
+      slash > 0 ? `${roomKey.slice(0, slash)}/${roomKey.slice(slash + 1).toLowerCase()}` : roomKey;
+    out[normalized] = seq;
   }
   return out;
 }
@@ -559,11 +650,25 @@ export class GuestRooms {
         .map((room) => {
           const display = cleanRoomName(room.name);
           const activity = room.lastActivityAt ?? room.createdAt;
+          const sessions: GuestRoomSession[] | undefined = room.sessions?.map((session) => {
+            const title = session.id === "main" ? "" : cleanRoomName(session.title);
+            return {
+              id: session.id,
+              title: session.id === "main" ? "" : title || session.id.slice(-6),
+              archived: session.archived,
+              firstSeq: session.firstSeq,
+              latestSeq: session.latestSeq,
+              unread: session.unreadSeq > (seqs[sessionReadKey(room.id, session.id)] ?? 0),
+            };
+          });
           return {
             id: room.id,
             name: display || `# ${room.id}`,
-            unread: (room.unreadSeq ?? room.latestSeq) > (seqs[room.id] ?? 0),
+            unread: sessions?.length
+              ? sessions.some((session) => session.unread)
+              : (room.unreadSeq ?? room.latestSeq) > (seqs[room.id] ?? 0),
             ...(activity ? { lastActivityAt: activity } : {}),
+            ...(sessions?.length ? { sessions } : {}),
           };
         }),
     });
@@ -724,12 +829,30 @@ export class GuestRooms {
   }
 
   /**
-   * 点开一个房间要打开的地址：有访客身份就向对方要一个交接码；对方是老版本、身份没了、连不上时照原来的地址打开
+   * 点开一个房间要打开的地址：有访客身份就向对方要一个交接码；对方是老版本、身份没了、连不上时照原来的地址打开。
+   * 带 sessionId / sessionAction 时附在 hash 参数里，方便对方页面打开后直接切到指定子会话或弹出全部/新建会话
    */
-  async open(origin: string, roomId: string): Promise<{ url: string; handoff: boolean }> {
-    const plain = `${origin}/#${roomId}`;
+  async open(
+    origin: string,
+    roomId: string,
+    target?: { sessionId?: string | undefined; sessionAction?: "all" | "create" | undefined },
+  ): Promise<{ url: string; handoff: boolean }> {
+    const buildUrl = (code?: string) => {
+      const params = new URLSearchParams();
+      if (code) params.set("handoff", code);
+      if (target?.sessionAction === "all") params.set("sessions", "all");
+      else if (target?.sessionAction === "create") params.set("sessions", "new");
+      else if (
+        target?.sessionId &&
+        target.sessionId !== "main" &&
+        SESSION_ID.test(target.sessionId)
+      )
+        params.set("session", target.sessionId.toLowerCase());
+      const query = params.toString();
+      return `${origin}/#${roomId}${query ? `?${query}` : ""}`;
+    };
     const token = this.store.get(origin)?.token;
-    if (!token) return { url: plain, handoff: false };
+    if (!token) return { url: buildUrl(), handoff: false };
     const result = await call(this.fetcher, `${origin}/api/guest-handoff`, {
       method: "POST",
       headers: { ...bearer(token), "Content-Type": "application/json" },
@@ -737,10 +860,10 @@ export class GuestRooms {
     });
     const code = result?.status === 200 ? result.body?.code : undefined;
     if (typeof code === "string" && HANDOFF_CODE.test(code))
-      return { url: `${plain}?handoff=${code}`, handoff: true };
+      return { url: buildUrl(code), handoff: true };
     // 对方说这个令牌不能用了：下次拉列表时按身份已失效显示
     if (result && (result.status === 401 || result.status === 403)) void this.refresh(origin);
-    return { url: plain, handoff: false };
+    return { url: buildUrl(), handoff: false };
   }
 
   /** remote-join-core 要的那几样：「对方页面的存储」是这份记录，只存访客身份，不存房主设备 */

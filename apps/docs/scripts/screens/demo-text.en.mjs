@@ -37,6 +37,7 @@ export const EXACT = {
 };
 
 export const TEXT = {
+  公司网关: "Company gateway",
   // 人和 Agent 简介
   荣顶: "Rong",
   周屿: "Zhou",
@@ -147,6 +148,11 @@ export const TEXT = {
   "前端不舍入，直接显示后端金额": "No rounding on the frontend; show backend amounts as is",
   // 左侧「需要你处理」把提问和选项拼成一行、按字数截断，第一个选项只剩开头一个字
   "A. 统": "A. Round",
+  // 「进展」摘要去掉了句号，和消息里的完整句子分开匹配。
+  "等荣顶定舍入口径的时候，先帮我看下移动端结算页的金额格式：千分位和货币符号跟 PC 端对齐":
+    "match mobile checkout prices to desktop",
+  "订单详情页的优惠改成「-¥20.00」的写法，和结算页用同一个 formatPrice":
+    "show discounts as “-¥20.00” in order details",
   "等荣顶定舍入口径的时候，先帮我看下移动端结算页的金额格式：千分位和货币符号跟 PC 端对齐。":
     "while Rong decides on rounding, look at the mobile checkout price format: match desktop's thousands separators and currency symbol.",
   先找两端格式化金额的地方: "Find where both sides format prices",
@@ -178,6 +184,20 @@ export const TEXT = {
     "write order-details discounts as “-¥20.00”, using the same formatPrice as checkout.",
   "优惠行手拼了「- ¥」和整数，改成 formatPrice(-discount)。":
     "The discount row hand-builds “- ¥” plus a whole number; switching to formatPrice(-discount).",
+
+  // #web 子会话（侧栏折叠树与子会话摘要）
+  移动端金额走查: "Mobile price audit",
+  优惠券边界核对: "Coupon edge cases",
+  "优惠券叠加满减时，如果单品均摊有 1 分尾差，最后一件会不会变成负数？":
+    "when stacking coupons, could the 1-cent remainder on the last item push its price negative?",
+  "查过 applyCoupon 了：尾差先记到最后一件，再过一层 Math.max(0, ...) 兜底，单品和合计都不会变负；已顺手补了 2 条边界用例。":
+    "Checked applyCoupon: the remainder goes on the last item before Math.max(0, ...) clamps it, so neither item nor total goes negative. Added 2 edge-case tests.",
+  "对照金额显示规范，再巡检一遍移动端结算页和优惠明细组件。":
+    "audit mobile checkout and discount breakdown components against the price display guidelines.",
+  "对照金额显示规范，再巡检一遍移动端结算页和优惠明细组件":
+    "audit mobile checkout and discount breakdown components",
+  "正在核对移动端结算页与优惠明细的千分位和负号位置。":
+    "Checking thousands separators and minus-sign placement on mobile checkout and discounts.",
 
   // 绑了飞书群的房间（群名、群里的人、群里的机器人和消息）
   结算改版项目群: "Checkout revamp",

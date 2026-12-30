@@ -263,3 +263,45 @@ export function remoteJumpScript(jump: RemoteJump): string | undefined {
   };
   return `(() => { window.__superhiveJump = ${JSON.stringify(safe)}; window.dispatchEvent(new CustomEvent("superhive:jump")); })();`;
 }
+
+/** 让对方页面切换到指定会话，或打开「全部会话 / 新建子会话」弹窗 */
+export type RemoteSessionTarget = {
+  roomId: string;
+  sessionId?: string;
+  action?: "all" | "create";
+};
+
+const SESSION_TARGET_ID =
+  /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/** 校验本机页面交过来的会话切换目标：房间要对，且至少带 sessionId 或 action 之一 */
+export function parseRemoteSessionTarget(value: unknown): RemoteSessionTarget | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { roomId, sessionId, action, sessionAction } = value as Record<string, unknown>;
+  if (typeof roomId !== "string" || !JUMP_ROOM_ID.test(roomId)) return undefined;
+  const resolvedAction = action ?? sessionAction;
+  const validAction =
+    resolvedAction === "all" || resolvedAction === "create" ? resolvedAction : undefined;
+  const validSession =
+    typeof sessionId === "string" && SESSION_TARGET_ID.test(sessionId)
+      ? sessionId === "main"
+        ? "main"
+        : sessionId.toLowerCase()
+      : undefined;
+  if (!validSession && !validAction) return undefined;
+  return {
+    roomId,
+    ...(validSession ? { sessionId: validSession } : {}),
+    ...(validAction ? { action: validAction } : {}),
+  };
+}
+
+/**
+ * 让对方页面切到指定子会话或打开全部/新建会话弹窗（apps/web/src/desktop-jump.ts 的 useDesktopSession 接）。
+ * 同页切会话不触发整页重载；老版本页面不认，就停在那个房间里。只拼校验过的 ID 和固定词
+ */
+export function remoteSessionScript(target: RemoteSessionTarget): string | undefined {
+  const safe = parseRemoteSessionTarget(target);
+  if (!safe) return undefined;
+  return `(() => { window.__superhiveSession = ${JSON.stringify(safe)}; window.dispatchEvent(new CustomEvent("superhive:session")); })();`;
+}

@@ -20,7 +20,6 @@ export function resizeComposer(textarea: HTMLTextAreaElement, expanded = false):
   textarea.style.height = "0px";
   const nextHeight = Math.min(max, Math.max(composerMinHeight(expanded), textarea.scrollHeight));
   textarea.style.height = `${nextHeight}px`;
-  textarea.style.overflowY = textarea.scrollHeight > max ? "auto" : "hidden";
 }
 
 /** 纯文本输入框背后的高亮层与输入框排版一致：在它里面找到第 offset 个字符，量出它在屏幕上的横坐标 */

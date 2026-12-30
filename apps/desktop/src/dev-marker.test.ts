@@ -7,6 +7,7 @@ import {
   devMarkerActive,
   devMarkerDir,
   devMarkerFor,
+  devRenderer,
   waitForDevHive,
   type DevMarker,
 } from "./dev-marker.js";
@@ -22,6 +23,38 @@ const marker = (overrides: Partial<DevMarker> = {}): DevMarker => ({
   port: 8787,
   updatedAt: new Date().toISOString(),
   ...overrides,
+});
+
+describe("desktop Vite origin", () => {
+  const expected = {
+    launcher: "4242",
+    repo: "/repo",
+    server: "http://127.0.0.1:8787",
+    alive: (pid: number) => pid === 4242 || pid === 1234,
+  };
+  const renderer = (overrides: Partial<DevMarker>) =>
+    devRenderer(
+      marker({ supervisorPid: 1234, repo: "/repo", webPort: 5192, viteId: "abc", ...overrides }),
+      expected,
+    );
+
+  it("only derives a loopback origin from this checkout's live launcher", () => {
+    expect(renderer({})).toEqual({ origin: "http://127.0.0.1:5192", viteId: "abc" });
+    for (const invalid of [
+      { pid: 1234 },
+      { supervisorPid: 4321 },
+      { repo: "/other" },
+      { port: 8788 },
+      { updatedAt: new Date(0).toISOString() },
+      { viteId: "" },
+      { webPort: 8787 },
+      { webPort: 65536 },
+      { webPort: -1 },
+      { webPort: 5188.5 },
+    ])
+      expect(renderer(invalid)).toBeUndefined();
+    expect(devRenderer(marker(), expected)).toBeUndefined();
+  });
 });
 
 describe("dev marker files", () => {

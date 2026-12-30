@@ -141,7 +141,8 @@ describe("别的 Hive 来连：能力清单和后台连接", () => {
     const members = async (roomId: string) =>
       (await api("GET", `/api/rooms/${roomId}/participants`)).body.participants as Participant[];
 
-    return { api, redeem, connect, join, say, members };
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    return { api, redeem, connect, join, say, members, localSecret };
   }
 
   /**
@@ -166,7 +167,7 @@ describe("别的 Hive 来连：能力清单和后台连接", () => {
 
   describe("/api/meta", () => {
     it("版本号和能力清单谁来问都给；Hive ID 和附近的 SuperHive 是同一个，只给带着有效凭证的", async () => {
-      const { api, redeem } = await start({ nearby: true });
+      const { api, redeem, localSecret } = await start({ nearby: true });
       const health = await api("GET", "/health", undefined, FORWARDED);
       expect(health.body.version).toMatch(/^\d+\.\d+\.\d+/);
       const hiveId = (await api("GET", "/api/nearby")).body.state.id as string;
@@ -199,8 +200,11 @@ describe("别的 Hive 来连：能力清单和后台连接", () => {
       expect(
         (await api("GET", "/api/meta", undefined, { ...OWNER, ...FORWARDED })).body,
       ).toMatchObject({ hiveId, version: health.body.version });
-      // 同一台电脑上的房主（没带凭证也是房主）
-      expect((await api("GET", "/api/meta", undefined, {})).body.hiveId).toBe(hiveId);
+      // 无凭证回环访问不给 hiveId；带本机凭证的本机房主给 hiveId
+      expect((await api("GET", "/api/meta", undefined, {})).body).not.toHaveProperty("hiveId");
+      expect(
+        (await api("GET", "/api/meta", undefined, { "x-hive-owner": localSecret })).body.hiveId,
+      ).toBe(hiveId);
     });
 
     it("没开附近的 SuperHive：没有 Hive ID，版本号和能力清单照样报", async () => {

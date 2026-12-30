@@ -18,7 +18,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { desktopDir, enterRoom, serverAlive } from "./flows.js";
+import { desktopDir, enterRoom, serverAlive, smokeEnv } from "./flows.js";
 
 const executable = process.env.SUPERHIVE_DESKTOP_APP;
 test.skip(
@@ -60,12 +60,14 @@ async function launch(): Promise<Running> {
     [`--remote-debugging-port=${debugPort}`],
     {
       cwd: launchCwd,
-      env: {
-        ...inherited,
-        SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
-        SUPERHIVE_DESKTOP_PORT: String(port),
-        HIVE_NO_OPEN: "1",
-      },
+      env: smokeEnv(
+        {
+          SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
+          SUPERHIVE_DESKTOP_PORT: String(port),
+          HIVE_NO_OPEN: "1",
+        },
+        inherited,
+      ),
       stdio: "ignore",
     },
   );

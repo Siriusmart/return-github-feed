@@ -33,6 +33,7 @@ import {
 } from "./app-storage";
 import { desktopBridge, ipcMessage, type DesktopServerInfo } from "./desktop-bridge";
 import { checkDesktopUpdatesNow, DesktopUpdateEntry } from "./desktop-update";
+import { desktopUpdateModeOptions, useDesktopUpdateSettings } from "./desktop-update-settings";
 import { NpmUpdateEntry } from "./npm-update";
 import { useUpdateCenter } from "./update-center";
 import { KeyCombo } from "./key-combo";
@@ -723,7 +724,9 @@ export function StatusBar(props: StatusBarProps) {
 
   // 房主密码：本机和房主设备能设。没设时状态栏给个入口（手机、iPad 从别的地址打开只能扫码或贴令牌）；
   // 设置弹窗关上时重新查，刚设好就收起
-  const ownerPasswordEnabled = Boolean(local.enabled && local.ownerPasswordStatus);
+  const ownerPasswordEnabled = Boolean(
+    (local.ownerAccess ?? local.enabled) && local.ownerPasswordStatus,
+  );
   const { ownerPasswordStatus } = local;
   const [ownerPassword, setOwnerPassword] = useState<OwnerPasswordStatus>();
   useEffect(() => {
@@ -742,6 +745,7 @@ export function StatusBar(props: StatusBarProps) {
 
   // 「检查更新」：桌面端问客户端，网页版（npm）由 NpmUpdateEntry 注册；都没有（访客、老客户端）就不显示
   const desktopUpdates = desktop?.updates;
+  const desktopUpdateSettings = useDesktopUpdateSettings(desktopUpdates);
   const { npmCheck } = useUpdateCenter();
   const checkUpdates = desktopUpdates?.checkNow
     ? () => void checkDesktopUpdatesNow(desktopUpdates)
@@ -896,6 +900,29 @@ export function StatusBar(props: StatusBarProps) {
                   </p>
                 )}
               </PopoverSection>
+              {desktopUpdateSettings.state?.supported && (
+                <PopoverSection title={t("自动更新")}>
+                  <ChoiceGroup
+                    label={t("自动更新")}
+                    value={desktopUpdateSettings.state.mode}
+                    disabled={desktopUpdateSettings.busy}
+                    options={desktopUpdateModeOptions(desktop?.platform ?? "", true)}
+                    onChange={(mode) => void desktopUpdateSettings.setMode(mode)}
+                  />
+                  {desktopUpdateSettings.state.mode === "auto" &&
+                    !desktopUpdateSettings.state.canAutoDownload &&
+                    desktopUpdateSettings.state.autoDownloadReason && (
+                      <p className="status-popover-note">
+                        {t("当前安装位置暂不能自动下载，只会提示有新版本。")}
+                      </p>
+                    )}
+                  {desktopUpdateSettings.error && (
+                    <p className="status-popover-note error" role="alert">
+                      {desktopUpdateSettings.error}
+                    </p>
+                  )}
+                </PopoverSection>
+              )}
               {checkUpdates && (
                 <PopoverLink
                   icon="refresh"

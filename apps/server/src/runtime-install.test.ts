@@ -216,7 +216,13 @@ async function start(credentials: RuntimeCredentialStore) {
       probe: async () => ({ installed: true, version: "1.0.0" }),
     },
   });
-  const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+  const session = (
+    await app.inject({
+      method: "GET",
+      url: "/api/local/session",
+      headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+    })
+  ).json() as {
     ownerToken: string;
   };
   const owner = { "x-hive-owner": session.ownerToken };
@@ -466,7 +472,13 @@ describe("verifying an installed MCP", () => {
       },
       ...(extra.openTerminal ? { openTerminal: extra.openTerminal } : {}),
     });
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };

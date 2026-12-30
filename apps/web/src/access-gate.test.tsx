@@ -336,6 +336,43 @@ describe("AccessGate", () => {
       expect(screen.queryByLabelText("你的用户名")).toBeNull();
     });
 
+    it("交接码带 session / sessions 参数：去掉交接码但保留会话定位，交给 App 消费后清理 hash", async () => {
+      const subId = "11111111-2222-4333-8444-55555555555a";
+      for (const suffix of [`session=${subId}`, "sessions=all", "sessions=new"]) {
+        cleanup();
+        localStorage.clear();
+        window.history.replaceState(null, "", `/#kx001?handoff=abcdefghijklmnopqrst&${suffix}`);
+        const replaceSpy = vi.spyOn(window.history, "replaceState");
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (url: string) => {
+            if (String(url).endsWith("/api/access"))
+              return json({ role: "none", reason: "no_invite" });
+            if (String(url).endsWith("/api/guest-handoff/redeem")) {
+              return json({
+                role: "guest",
+                kind: "human",
+                ...room("general"),
+                username: "alice",
+                token: "hvs_alice",
+                rooms: [room("general"), room("kx001")],
+              });
+            }
+            return json({}, 503);
+          }),
+        );
+        render(<AccessGate />);
+        await vi.waitFor(() =>
+          expect(localStorage.getItem("superhive.guest-token")).toBe("hvs_alice"),
+        );
+        // AccessGate 剥掉 handoff 时保留 ?session / ?sessions，随后挂载的 App 消费并收尾为 #kx001
+        const urls = replaceSpy.mock.calls.map(([, , url]) => String(url));
+        expect(urls[0]).toBe(`#kx001?${suffix}`);
+        expect(window.location.hash).toBe("#kx001");
+        replaceSpy.mockRestore();
+      }
+    });
+
     it("交接码过期、用过了：照实说明怎么办，不静默停在空白页", async () => {
       localStorage.clear();
       window.history.replaceState(null, "", "/#kx001?handoff=abcdefghijklmnopqrst");
@@ -475,5 +512,78 @@ describe("AccessGate", () => {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
       ),
     ).toBe("Windows · Chrome");
+  });
+
+  describe("#local=<密钥> 本机兑换与无凭证降级", () => {
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    it("URL 带 #local=<密钥> 时 POST /api/local/exchange 兑换 cookie、清掉地址栏 fragment 并清掉旧房主与访客令牌", async () => {
+      localStorage.clear();
+      localStorage.setItem("superhive.owner-token", "hod_stale");
+      localStorage.setItem("superhive.guest-token", "guest_stale");
+      window.history.replaceState(null, "", "/#local=secret-hex-value");
+      let exchanged = false;
+      const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/api/local/exchange")) {
+          expect(init?.method).toBe("POST");
+          expect(init?.credentials).toBe("include");
+          expect(JSON.parse(String(init?.body))).toEqual({ secret: "secret-hex-value" });
+          exchanged = true;
+          return json({ ok: true });
+        }
+        if (String(url).endsWith("/api/access")) {
+          expect(init?.credentials).toBe("include");
+          expect((init?.headers as Record<string, string>)?.Authorization).toBeUndefined();
+          if (exchanged) expect(window.location.hash).toBe("");
+          return json(
+            exchanged ? { role: "owner", joinToken: "jt" } : { role: "none", reason: "no_invite" },
+          );
+        }
+        if (String(url).endsWith("/api/meta")) {
+          return json({
+            name: "SuperHive",
+            roomId: "general",
+            httpUrl: "http://127.0.0.1:8787",
+            wsUrl: "ws://127.0.0.1:8787/ws",
+            mcpUrl: "http://127.0.0.1:8787/mcp",
+          });
+        }
+        return json({}, 404);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      render(<AccessGate />);
+      await vi.waitFor(() => {
+        expect(localStorage.getItem("superhive.owner-token")).toBeNull();
+        expect(localStorage.getItem("superhive.guest-token")).toBeNull();
+      });
+      expect(exchanged).toBe(true);
+      expect(window.location.hash).not.toContain("local=");
+    });
+
+    it("兑换失败或无凭证手动打开 localhost 时不白屏、不卡住，显示「房主登录」", async () => {
+      localStorage.clear();
+      window.history.replaceState(null, "", "/#local=expired-secret");
+      const fetchMock = vi.fn(async (url: string) => {
+        if (String(url).endsWith("/api/local/exchange")) return json({ error: "invalid" }, 401);
+        if (String(url).endsWith("/api/access"))
+          return json({ role: "none", reason: "no_invite", ownerPassword: true });
+        return json({}, 404);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      render(<AccessGate />);
+      expect(await screen.findByText("需要邀请")).toBeTruthy();
+      expect(window.location.hash).toBe("");
+      const ownerBtn = screen.getByRole("button", { name: "房主登录" });
+      expect(ownerBtn).toBeTruthy();
+      fireEvent.click(ownerBtn);
+      expect(await screen.findByLabelText("房主密码")).toBeTruthy();
+      const hint = await screen.findByText(/文件 → 在浏览器中打开/);
+      expect(hint.textContent).toContain("hive open");
+      expect(hint.textContent).not.toContain("`");
+    });
   });
 });

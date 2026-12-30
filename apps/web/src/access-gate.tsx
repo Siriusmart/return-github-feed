@@ -9,6 +9,7 @@ import {
   fetchAccess,
   formatDeadline,
   insecurePasswordTransport,
+  isLocalBrowserHost,
   isOwnerDeviceToken,
   ownerPasswordLogin,
   ownerPasswordSetup,
@@ -16,6 +17,8 @@ import {
   ownerTokenLogin,
   parseHandoffHash,
   parseInviteHash,
+  parseLocalHash,
+  exchangeLocalSecret,
   previewInvite,
   redeemHandoff,
   redeemInvite,
@@ -75,9 +78,19 @@ const reasonText: Record<Extract<GateState, { kind: "none" }>["reason"], string>
   }),
 );
 
-/** 把邀请参数从地址栏去掉，只留房间，避免刷新或分享时再次用到已用过的链接 */
+/** 把邀请 / 交接码参数从地址栏去掉，只留房间（保留一次性会话定位参数），避免刷新或分享时再次用到已用过的链接 */
 function stripInviteFromHash(roomId: string) {
-  window.history.replaceState(window.history.state, "", `#${roomId}`);
+  const [, query = ""] = window.location.hash.replace(/^#/, "").split("?", 2);
+  const next = new URLSearchParams();
+  if (query) {
+    const params = new URLSearchParams(query);
+    const session = params.get("session");
+    const sessions = params.get("sessions");
+    if (session) next.set("session", session);
+    if (sessions) next.set("sessions", sessions);
+  }
+  const rest = next.toString();
+  window.history.replaceState(window.history.state, "", `#${roomId}${rest ? `?${rest}` : ""}`);
 }
 
 /** 登录参数用过就从地址栏去掉：刷新、截图、分享时不再带着它 */
@@ -161,11 +174,30 @@ export function AccessGate() {
       const timeout = window.setTimeout(() => controller.abort(), 8_000);
       const invite = parseInviteHash(window.location.hash);
       const handoff = parseHandoffHash(window.location.hash);
+      const localHash = parseLocalHash(window.location.hash);
       const login = new URLSearchParams(window.location.search).get("login") ?? undefined;
       const setup = new URLSearchParams(window.location.search).get("setup") ?? undefined;
-      const guestToken = localStorage.getItem(GUEST_TOKEN_KEY) ?? undefined;
+      let guestToken = localStorage.getItem(GUEST_TOKEN_KEY) ?? undefined;
       let ownerToken = localStorage.getItem(OWNER_TOKEN_KEY) ?? undefined;
       try {
+        // 本机启动链接带来的 #local=<密钥>：立刻从地址栏清掉，再 POST 换成 HttpOnly cookie
+        if (localHash.secret) {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            localHash.nextHash || `${window.location.pathname}${window.location.search}`,
+          );
+          const exchanged = await exchangeLocalSecret(base, localHash.secret, controller.signal)
+            .then(() => true)
+            .catch(() => false);
+          if (reevaluate.current) return;
+          if (exchanged) {
+            localStorage.removeItem(GUEST_TOKEN_KEY);
+            localStorage.removeItem(OWNER_TOKEN_KEY);
+            guestToken = undefined;
+            ownerToken = undefined;
+          }
+        }
         // 旧版网页在别的电脑上存的是接入令牌原文：先换成房主设备会话，网页不再留着原文。
         // 换不成（Server 是旧版、令牌换过、一时连不上）就照旧用它，下次打开再换
         if (ownerToken && !isOwnerDeviceToken(ownerToken) && !guestToken && !login) {
@@ -223,7 +255,8 @@ export function AccessGate() {
         let handoffProblem: string | undefined;
         if (handoff.code) {
           const room = handoff.roomId ?? "";
-          window.history.replaceState(window.history.state, "", room ? `#${room}` : "#");
+          if (room) stripInviteFromHash(room);
+          else window.history.replaceState(window.history.state, "", "#");
           if (access.role !== "owner") {
             const handed = await redeemHandoff(base, handoff.code).then(
               (session) => ({ session }),
@@ -249,7 +282,8 @@ export function AccessGate() {
               }
               localStorage.setItem(GUEST_TOKEN_KEY, session.token);
               localStorage.setItem("superhive.username", session.username);
-              if (target !== handoff.roomId) stripInviteFromHash(target);
+              if (target !== handoff.roomId)
+                window.history.replaceState(window.history.state, "", `#${target}`);
               setState({ kind: "guest", guest: { ...session, roomId: target } });
               return;
             }
@@ -910,6 +944,13 @@ function NoAccess({
   // 连不上时登不进去，「房主登录」入口先不给
   const reachable = reason !== "unreachable";
   const ownerPanel = reachable && showOwner === "password";
+  const localHint = isLocalBrowserHost(window.location.hostname) ? (
+    <p className="fine-print access-owner-hint">
+      {t(
+        "在桌面端「文件 → 在浏览器中打开」或命令行运行 hive open，可直接以房主身份打开；也可以用启动日志里的一次性链接设置房主密码",
+      )}
+    </p>
+  ) : null;
   return (
     <>
       <div className="login-form-heading">
@@ -951,6 +992,7 @@ function NoAccess({
               </Button>
             </>
           )}
+          {localHint}
           <Button
             variant="link"
             className="access-owner-link"
@@ -967,7 +1009,10 @@ function NoAccess({
           </Button>
         </>
       ) : showOwner === "token" && reachable ? (
-        <OwnerTokenForm onJoinToken={onJoinToken} onBack={() => setShowOwner("password")} />
+        <>
+          <OwnerTokenForm onJoinToken={onJoinToken} onBack={() => setShowOwner("password")} />
+          {localHint}
+        </>
       ) : reachable ? (
         <Button
           variant="secondary"

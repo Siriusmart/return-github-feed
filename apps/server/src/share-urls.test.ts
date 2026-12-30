@@ -300,7 +300,14 @@ describe("GET /api/share-urls", () => {
 
   it("本机房主拿到候选列表，默认地址排第一", async () => {
     const app = await setup();
-    const response = await app.inject({ url: "/api/share-urls", remoteAddress: "127.0.0.1" });
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const unauth = await app.inject({ url: "/api/share-urls", remoteAddress: "127.0.0.1" });
+    expect(unauth.statusCode).toBe(403);
+    const response = await app.inject({
+      url: "/api/share-urls",
+      remoteAddress: "127.0.0.1",
+      headers: { "x-hive-owner": localSecret },
+    });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
       urls: [
@@ -421,7 +428,12 @@ describe("GET /api/share-urls", () => {
 
   it("没有别的候选时只回当前地址（界面上不显示选择）", async () => {
     const app = await setup({ shareUrls: () => [] });
-    const response = await app.inject({ url: "/api/share-urls", remoteAddress: "127.0.0.1" });
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const response = await app.inject({
+      url: "/api/share-urls",
+      remoteAddress: "127.0.0.1",
+      headers: { "x-hive-owner": localSecret },
+    });
     expect(response.json()).toEqual({
       urls: [{ kind: "current", url: "http://192.168.1.110:8787" }],
     });

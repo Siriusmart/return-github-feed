@@ -24,11 +24,11 @@ Personal WeChat has no public open platform for third parties. This channel may 
 
 ## Step 1: Connect from the web app
 
-![The actual quick-actions UI in the sidebar: New room, Search, Join someone else's room, Mentions, and Agent tasks, followed by a row of five icons (Incidents, Schedules, Progress, Connect IM, Connectors); the fourth one, a speech bubble, is Connect IM. Screenshot of an isolated demo UI, cropped to remove the room list.](/media/interface/quick-actions.png)
+![The quick-actions toolbar at the bottom of the left sidebar: Incidents, Schedules, Progress, Connect IM (the speech-bubble icon), and Connectors above the user row. Screenshot of an isolated demo UI, cropped to the bottom of the sidebar.](/media/interface/quick-actions.png)
 
 Screenshot of an isolated demo UI (cropped). It only shows the entry point; it is not a test of IM QR authorization or delivery.
 
-1. Open the web app as the room owner and click "Connect IM" in the last row of the sidebar's quick actions (the speech-bubble icon; hover over it to see its name). It's not among the invite buttons at the bottom of the Members panel.
+1. Open the web app as the room owner and click "Connect IM" in the toolbar at the bottom of the left sidebar (the fourth icon, a speech bubble). It's not among the invite buttons at the bottom of the Members panel.
 2. Choose Feishu, scan the QR code with Feishu, create or select an app as the page prompts, and confirm permissions.
 3. If you choose personal WeChat, read the risk notice and check the box to acknowledge it, then scan and confirm login on your phone. If an administrator has disabled this channel, the UI won't offer the option.
 4. Wait for the web app to show the connection result, then send `/help` in the corresponding direct message. With WeChat you must send a message first before you can receive pushes.
@@ -51,7 +51,11 @@ The person who scans with Feishu sends messages as the room owner. Owner login a
 | `/web`                          | Get a link to the web app in a direct message           |
 | `pending`                       | Repost cards still waiting for you at the bottom        |
 
-In Feishu, these actions are also available as cards or menus. Once you've picked a target with `/to` for the current room, ordinary messages without `@` go to it; replying directly to an agent's card also determines the recipient. A uniquely matching `@` abbreviation is completed for you, but the first time it's still worth checking the full name.
+In a Feishu direct chat with the bot, tap the menu button to the left of the input box, then **Switch room** or **Pick agent**. Tap a name to switch. A ✓ marks your choice without adding a confirmation message to the chat. The current room and recently selected rooms appear first. Switching rooms updates the agent list and restores your choice for that room. Tap **No preference** to clear it.
+
+For longer lists, tap **View all rooms** or **View all agents** to open a selection card. With card buttons disabled, you get a numbered list. If an option has expired just after switching rooms, wait a moment and reopen the menu. For an older connection missing bot menu access, choose **Update permissions** in **Connect IM**.
+
+You can also use `/to` to pick an agent for the current room. Ordinary messages without `@` go to that agent. Replying directly to an agent's card also determines the recipient. A uniquely matching `@` abbreviation is completed for you, but the first time it's still worth checking the full name.
 
 With no default target or explicit recipient, the room's lead agent rules may take over. Don't casually mention a similar name in an ordinary sentence to probe the routing; use `/to` or an explicit `@` first.
 
@@ -124,9 +128,9 @@ The Feishu chat on the left is an illustration; the two panels on the right are 
 
 One Feishu group maps to one room: messages in the group are synced into that room, and the progress, questions, and results of tasks started by @-ing the bot in the group come back to the group. A room can have several groups; a group is bound to one room at a time. Your direct-message use of the bot doesn't change.
 
-1. **The owner adds the bot to a group**: a room named after the group is created and bound automatically, the group gets a welcome card, and the room appears under "Feishu" in the sidebar.
+1. **The owner adds the bot to a group**: a room named after the group is created and bound silently with no automatic message posted in the group, and the room appears under "Feishu" in the sidebar.
 2. **Someone else adds the bot**: no room is created yet. The owner gets a card in direct messages with "New room", "Bind to an existing room", and "Ignore"; until the owner decides, nothing from the group goes into any room.
-3. **Bind or unbind from the group**: the owner @s the bot with `/bind room` (a room ID or name; `/bind new` creates a room named after the group; with nothing after it, a room picker card appears) or `/unbind`. You can also unbind in "Manage room → Feishu groups" in the web app. After unbinding, the group gets a one-line "Disconnected" notice and the room and its history are kept. When the room is deleted, the group gets a one-line notice too and is unbound automatically.
+3. **Bind or unbind from the group**: the owner @s the bot with `/bind room` (a room ID or name; `/bind new` creates a room named after the group; with nothing after it, a room picker card appears) or `/unbind` (those commands reply directly to confirm). You can also unbind in "Manage room → Feishu groups" in the web app. Unbinding from the web app or deleting the room disconnects the group silently without posting a notice in the group, and unbinding keeps the room and its history.
 4. **The group is renamed**: the room name follows. Once the owner renames the room in the web app, it stops following.
 5. **The bot is removed or the group is disbanded**: the group is unbound automatically; the room and its messages stay, and the room gets a notice.
 
@@ -145,7 +149,7 @@ In a bound group, chat that doesn't @ the bot is recorded in the room too: text,
 
 Screenshot of the demo environment: the group, names and messages are sample data, and the image follows the docs' light/dark theme. Click "Expand" on a folded line to see the chatter in place.
 
-This is on by default. Each group has a "Sync all group messages" switch in "Manage room → Feishu groups". Turn it off to receive only messages that @ the bot; the group is told when you turn it on or off. The welcome card sent on binding also says the group's messages are synced into the room.
+This is on by default. Each group has a "Sync all group messages" switch in "Manage room → Feishu groups". Turn it off to receive only messages that @ the bot; binding and toggling this switch are silent and do not post automatic notices in the group.
 
 **History**: when a group is bound, or as soon as the permission is approved, up to 200 messages from the last 7 days are added to the room. They're de-duplicated by Feishu message ID, so nothing already in the room is added twice. Added history doesn't start tasks either; the room gets a notice saying how many messages were added and from when. Once a group's history has been added, scanning again or updating permissions doesn't add it again, so what was said while syncing was off never reaches the room because of a scan.
 
@@ -186,7 +190,7 @@ Notifications @ the person who started the task (except other bots in the group;
 
 When a new feature needs new Feishu permissions or events, a Feishu app admin has to approve them once for a bot that's already connected. That step can't be skipped. SuperHive works out what's missing on its own, so you don't need to track which release added what:
 
-- In "Connect IM", the bot's card shows "Permissions update" and lists what's missing and what to do in the meantime. Click "Update permissions" on the card, scan once with Feishu and approve the new permissions and events on the confirmation page. It stays the same bot, with the same default room, push level, scope and language. The scan itself sends nothing to your groups, and groups already told that their messages are synced aren't told again. Only a group that couldn't receive all messages before is told once, when the permission is approved and syncing actually starts.
+- In "Connect IM", the bot's card shows "Permissions update" and lists what's missing and what to do in the meantime. Click "Update permissions" on the card, scan once with Feishu and approve the new permissions and events on the confirmation page. It stays the same bot, with the same default room, push level, scope and language. Neither the scan, updating permissions, nor starting sync after admin approval sends any automatic message to your groups.
 - "Manage room → Feishu groups" has the same "Update permissions" button. It opens "Connect IM" and jumps to the bot that needs updating.
 - The IM item in the bottom status bar shows "Permissions update" too, with a small dot on the Feishu icon. If only one bot needs updating, clicking it goes straight to that bot's scan page; if several do, it opens "Connect IM" at the first one.
 - Until you update, groups still work: @ the bot in the group once and you'll get a card in your private chat to connect it. The first time this happens, the card explains why the group wasn't connected automatically and how to fix that.

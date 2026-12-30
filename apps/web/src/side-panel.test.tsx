@@ -1,6 +1,6 @@
 import type { Participant } from "@superhive/protocol";
 import { describe, expect, it } from "vitest";
-import { customPersona, offlineReconnectHint } from "./side-panel";
+import { customPersona, memberLatestMessageHint, offlineReconnectHint } from "./side-panel";
 
 describe("member list subtitle", () => {
   it("hides the default persona that every agent shares", () => {
@@ -55,5 +55,12 @@ describe("offlineReconnectHint", () => {
     expect(
       offlineReconnectHint({ ...agent, type: "human" } as Participant, context),
     ).toBeUndefined();
+  });
+});
+
+describe("memberLatestMessageHint", () => {
+  it("includes the latest seq when loaded and falls back to generic jump copy", () => {
+    expect(memberLatestMessageHint(25879)).toBe("最近消息 #25879 · 点击跳过去");
+    expect(memberLatestMessageHint(undefined)).toBe("点击跳到最近一条消息");
   });
 });

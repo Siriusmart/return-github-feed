@@ -21,7 +21,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { desktopDir, enterRoom } from "./flows.js";
+import { desktopDir, enterRoom, smokeEnv } from "./flows.js";
 
 let app: ElectronApplication;
 let page: Page;
@@ -152,8 +152,7 @@ test.beforeAll(async () => {
   remoteDir = mkdtempSync(path.join(os.tmpdir(), "superhive-remote-notify-"));
   const superhive = path.join(desktopDir, ".stage/app/superhive");
   remote = spawn(process.execPath, [path.join(superhive, "dist/server/index.js")], {
-    env: {
-      ...process.env,
+    env: smokeEnv({
       HIVE_HOST: "127.0.0.1",
       HIVE_PORT: String(remotePort),
       HIVE_DATABASE: path.join(remoteDir, "hive.sqlite"),
@@ -161,7 +160,7 @@ test.beforeAll(async () => {
       HIVE_LOCAL_AGENTS: "0",
       // 不在真实局域网上广播、扫描
       HIVE_NEARBY: "0",
-    },
+    }),
     stdio: "ignore",
   });
   await waitFor(async () => (await fetch(`${remoteOrigin}/health`)).ok);
@@ -172,15 +171,14 @@ test.beforeAll(async () => {
   joinsDir = mkdtempSync(path.join(os.tmpdir(), "superhive-notify-joins-"));
   app = await electron.launch({
     args: [`--host-resolver-rules=MAP ${LAN_HOST} 127.0.0.1`, path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       SUPERHIVE_TELEMETRY: "0",
       HIVE_NO_OPEN: "1",
       HIVE_NEARBY: "0",
       HIVE_REMOTE_JOINS_DIR: joinsDir,
-    } as Record<string, string>,
+    }),
   });
   // 记下主进程每次弹的系统通知，照常弹出去
   await app.evaluate(({ Notification }) => {

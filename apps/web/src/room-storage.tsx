@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   RETENTION_KEEP_RECENT,
   ROOM_PRUNE_MAX_DAYS,
@@ -6,7 +6,6 @@ import {
   type RoomPrunePreview,
   type RoomRetention,
   type RoomRetentionScope,
-  type RoomStorage,
 } from "@superhive/protocol";
 import { localized, t } from "./i18n";
 import { Button } from "./button";
@@ -14,6 +13,7 @@ import { Select } from "./select";
 import { Input } from "./input";
 import { Tooltip } from "./tooltip";
 import { confirmAction } from "./confirm-dialog";
+import { AttachmentStorageButton, useRoomStorage } from "./attachment-storage";
 import { formatBytes } from "./attachments";
 import { dayLabel } from "./message-time";
 import type { LocalAgentsState } from "./local-agents";
@@ -62,31 +62,29 @@ function previewText(preview: RoomPrunePreview): string {
 export function RoomStorageSection({
   local,
   roomId,
+  roomCreatedAt,
+  onRoomChanged,
   username,
 }: {
   local: LocalAgentsState;
   roomId: string;
+  /** 打开设置时的房间创建时间：同 ID 的房间重建过，就由 onRoomChanged 停用整个弹窗 */
+  roomCreatedAt: string;
+  onRoomChanged?: (() => void) | undefined;
   /** 手动删除时写进房间提示的名字（要是这个房间里的人） */
   username: string;
 }) {
-  const [storage, setStorage] = useState<RoomStorage>();
-  const [error, setError] = useState<string>();
+  const { storage, setStorage, error, setError, fail, refresh } = useRoomStorage({
+    local,
+    roomId,
+    roomCreatedAt,
+    onRoomChanged,
+  });
   const [busy, setBusy] = useState(false);
   const [pruneOpen, setPruneOpen] = useState(false);
   const [done, setDone] = useState<string>();
   const pruneTriggerRef = useRef<HTMLButtonElement>(null);
-  const { roomStorage, setRoomRetention, roomPrunePreview } = local;
-
-  const refresh = useCallback(() => {
-    roomStorage(roomId).then(
-      (result) => {
-        setStorage(result);
-        setError(undefined);
-      },
-      (reason: unknown) => setError(errorText(reason)),
-    );
-  }, [roomStorage, roomId]);
-  useEffect(() => refresh(), [refresh]);
+  const { setRoomRetention, roomPrunePreview } = local;
 
   if (!storage && !error) return null;
   const disabled = busy || !local.ownerAccess;
@@ -97,7 +95,11 @@ export function RoomStorageSection({
     setDone(undefined);
     try {
       if (next.days !== null) {
-        const preview = await roomPrunePreview(roomId, { days: next.days, scope: next.scope });
+        const preview = await roomPrunePreview(roomId, {
+          days: next.days,
+          scope: next.scope,
+          expectedCreatedAt: roomCreatedAt,
+        });
         if (
           preview.messages &&
           !(await confirmAction({
@@ -112,10 +114,10 @@ export function RoomStorageSection({
         )
           return;
       }
-      setStorage(await setRoomRetention(roomId, next));
+      setStorage(await setRoomRetention(roomId, next, roomCreatedAt));
       setError(undefined);
     } catch (reason) {
-      setError(errorText(reason));
+      fail(reason);
     } finally {
       setBusy(false);
     }
@@ -188,11 +190,22 @@ export function RoomStorageSection({
               ? t("，最早一条 {0}", { 0: dayLabel(storage.oldestAt, { now: new Date() }) })
               : ""}
           </small>
-          {nearlyFull && (
-            <small className="room-field-warning">
-              {t("附件快满了：满了以后新图片存不下（文字照样进来），删掉旧消息能腾出空间。")}
-            </small>
-          )}
+          <div className="room-storage-attachments">
+            {nearlyFull && (
+              <small className="room-field-warning">
+                {storage.attachmentBytes >= storage.attachmentQuotaBytes
+                  ? t("房间附件空间不足")
+                  : t("附件快满了")}
+              </small>
+            )}
+            <AttachmentStorageButton
+              key={roomId}
+              local={local}
+              roomId={roomId}
+              roomCreatedAt={roomCreatedAt}
+              onRoomChanged={onRoomChanged}
+            />
+          </div>
           <small>
             {t(
               "存在这台电脑上。每天删一次超过期限的；等回答的提问、没做完的任务和最近 {0} 条不删。",
@@ -227,6 +240,8 @@ export function RoomStorageSection({
             <RoomPrunePanel
               local={local}
               roomId={roomId}
+              roomCreatedAt={roomCreatedAt}
+              fail={fail}
               username={username}
               groupSync={storage.groupSync}
               defaultScope={retention.scope}
@@ -260,6 +275,8 @@ export function RoomStorageSection({
 function RoomPrunePanel({
   local,
   roomId,
+  roomCreatedAt,
+  fail,
   username,
   groupSync,
   defaultScope,
@@ -267,6 +284,9 @@ function RoomPrunePanel({
 }: {
   local: LocalAgentsState;
   roomId: string;
+  roomCreatedAt: string;
+  /** 写在这块里的失败原因；原房间没了交给外面停用弹窗 */
+  fail: (reason: unknown, show: (message: string) => void) => void;
   username: string;
   groupSync: boolean;
   defaultScope: RoomRetentionScope;
@@ -288,26 +308,32 @@ function RoomPrunePanel({
     if (!valid) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      roomPrunePreview(roomId, { days, scope }).then(
+      roomPrunePreview(roomId, { days, scope, expectedCreatedAt: roomCreatedAt }).then(
         (result) => {
           if (cancelled) return;
           setPreview(result);
           setError(undefined);
         },
-        (reason: unknown) => !cancelled && setError(errorText(reason)),
+        (reason: unknown) => !cancelled && fail(reason, setError),
       );
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [roomPrunePreview, roomId, days, scope, valid]);
+  }, [roomPrunePreview, roomId, roomCreatedAt, days, scope, valid, fail]);
 
   async function prune() {
     if (!preview) return;
     setBusy(true);
     try {
-      const result = await pruneRoom(roomId, { username, days, scope, before: preview.before });
+      const result = await pruneRoom(roomId, {
+        username,
+        days,
+        scope,
+        before: preview.before,
+        expectedCreatedAt: roomCreatedAt,
+      });
       onClose(
         t("删掉了 {0} 条消息，腾出 {1}。", {
           0: result.messages.toLocaleString(),
@@ -315,7 +341,7 @@ function RoomPrunePanel({
         }),
       );
     } catch (reason) {
-      setError(errorText(reason));
+      fail(reason, setError);
       setBusy(false);
     }
   }

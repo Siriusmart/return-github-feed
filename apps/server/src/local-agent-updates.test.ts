@@ -357,7 +357,14 @@ describe("local agent auto-update over the app", () => {
     const peers: Array<Awaited<ReturnType<typeof Peer.connect>>> = [];
     try {
       const port = (app.server.address() as { port: number }).port;
-      const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+      const localSecret = (app as unknown as { localSecret: string }).localSecret;
+      const session = (
+        await app.inject({
+          method: "GET",
+          url: "/api/local/session",
+          headers: { "x-hive-owner": localSecret },
+        })
+      ).json() as {
         ownerToken: string;
       };
       const owner = { "x-hive-owner": session.ownerToken };

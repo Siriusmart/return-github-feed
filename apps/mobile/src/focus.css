@@ -1,0 +1,19 @@
+/* Expo 网页预览沿用桌面端 base.css 的键盘提示，原生端由系统处理焦点。 */
+:focus-visible,
+:is([role="button"], input, textarea):focus {
+  outline: none;
+}
+
+[role="button"]:focus-visible {
+  background-image: linear-gradient(#858585 0 0);
+  background-position: center bottom;
+  background-size: min(50%, 32px) 2px;
+  background-repeat: no-repeat;
+}
+
+@media (forced-colors: active) {
+  :is([role="button"], input, textarea):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

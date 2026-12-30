@@ -27,7 +27,7 @@ import {
   type SettingsTab,
 } from "./app-storage";
 import { animateLayout } from "./ui-utils";
-import { Icon } from "./app-icons";
+import { HiveLogo, Icon } from "./app-icons";
 import { keepAwakeSummary } from "./host-settings";
 import type { ShareSelection } from "./share-bar";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./context-menu";
@@ -37,6 +37,8 @@ import { Pressable } from "./pressable";
 
 /** 对话区顶栏：房间名、在线人数、工作区与分支（房主可点开任务目录下拉），以及新话题、产物、代码、分享等入口 */
 export function ChatHeader({
+  roomView,
+  sessionTitle,
   roomsCollapsed,
   setRoomsCollapsed,
   hostRooms,
@@ -73,6 +75,7 @@ export function ChatHeader({
   terminal,
   remote,
 }: {
+  roomView?: { open: boolean; setOpen: (open: boolean) => void };
   roomsCollapsed: boolean;
   setRoomsCollapsed: Dispatch<SetStateAction<boolean>>;
   /**
@@ -83,6 +86,7 @@ export function ChatHeader({
   mobilePanel: MobilePanel | undefined;
   openMobilePanel: (panel: MobilePanel, trigger: HTMLButtonElement) => void;
   currentRoomName: string;
+  sessionTitle?: React.ReactNode;
   online: Participant[];
   messages: ChatMessage[];
   currentRoomWorkspace: string | undefined;
@@ -125,7 +129,12 @@ export function ChatHeader({
   // 菜单开着时按「更多」：菜单先因为点了外面自己关掉，这次点击不能再把它打开
   const moreWasOpen = useRef(false);
   const sidebarCollapsed = hostRooms ? hostRooms.collapsed : roomsCollapsed;
-  const roomsLabel = sidebarCollapsed ? t("显示房间列表") : t("隐藏房间列表");
+  const studioRooms = roomView?.open && !hostRooms;
+  const roomsLabel = studioRooms
+    ? t("打开房间列表")
+    : sidebarCollapsed
+      ? t("显示房间列表")
+      : t("隐藏房间列表");
   const rightPanelLabel = previewDocked
     ? t("收起右侧栏")
     : membersCollapsed
@@ -133,7 +142,11 @@ export function ChatHeader({
       : t("隐藏成员与白板");
   const newTopicDisabled = messages.length === 0 || messages.at(-1)?.kind === "topic";
   const shareLabel = shareMode ? t("退出分享模式") : t("分享对话");
-  const toggleShare = () => (shareMode ? exitShareMode() : setShareMode(true));
+  const toggleShare = () => {
+    if (shareMode) exitShareMode();
+    else setShareMode(true);
+  };
+  const viewLabel = roomView?.open ? t("切换到对话流") : t("切换到 3D 房间");
   const toggleWorkspace = () => {
     setArtifactsOpen(false);
     setWorkspaceOpen((current) => !current);
@@ -159,19 +172,22 @@ export function ChatHeader({
         <Pressable
           className={`header-button rooms-toggle ${hostRooms ? "host-rooms" : ""}`}
           aria-label={roomsLabel}
-          aria-pressed={!sidebarCollapsed}
-          onClick={() =>
-            hostRooms
-              ? hostRooms.toggle()
-              : animateLayout(() =>
-                  setRoomsCollapsed((current) => {
-                    localStorage.setItem(storedRoomsCollapsedKey, String(!current));
-                    return !current;
-                  }),
-                )
+          aria-pressed={studioRooms ? undefined : !sidebarCollapsed}
+          aria-expanded={studioRooms ? mobilePanel === "rooms" : undefined}
+          onClick={(event) =>
+            studioRooms
+              ? openMobilePanel("rooms", event.currentTarget)
+              : hostRooms
+                ? hostRooms.toggle()
+                : animateLayout(() =>
+                    setRoomsCollapsed((current) => {
+                      localStorage.setItem(storedRoomsCollapsedKey, String(!current));
+                      return !current;
+                    }),
+                  )
           }
         >
-          <Icon name="panel-left" size={17} />
+          {studioRooms ? <HiveLogo compact /> : <Icon name="panel-left" size={17} />}
         </Pressable>
       </Tooltip>
       {!hostRooms && (
@@ -181,11 +197,11 @@ export function ChatHeader({
           aria-expanded={mobilePanel === "rooms"}
           onClick={(event) => openMobilePanel("rooms", event.currentTarget)}
         >
-          <Icon name="hash" size={17} />
+          {studioRooms ? <HiveLogo compact /> : <Icon name="hash" size={17} />}
         </Pressable>
       )}
       <div className="chat-title">
-        <h1>{currentRoomName}</h1>
+        {sessionTitle ?? <h1>{currentRoomName}</h1>}
         {remote && (
           <Tooltip content={remote.details}>
             <span className="chat-title-remote" tabIndex={0}>
@@ -243,9 +259,45 @@ export function ChatHeader({
         </span>
       </div>
       <div className="chat-header-actions">
+        {roomView && !shareMode && (
+          <Tooltip content={viewLabel}>
+            <Pressable
+              className="header-button room-view-toggle"
+              aria-label={viewLabel}
+              onClick={() => roomView.setOpen(!roomView.open)}
+            >
+              {roomView.open ? (
+                <Icon name="message" size={17} />
+              ) : (
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 2 22 7v10l-10 5-10-5V7zM2 7l10 5 10-5M12 12v10" />
+                </svg>
+              )}
+              <span className="room-view-label">{roomView.open ? t("对话流") : t("3D 房间")}</span>
+              {!roomView.open && (
+                <span className="room-view-short" aria-hidden="true">
+                  3D
+                </span>
+              )}
+            </Pressable>
+          </Tooltip>
+        )}
         {!remote && (
           <Tooltip
-            content={t("开启新话题：房间里的 Agent 会丢弃之前的会话，从新会话开始；历史消息保留")}
+            content={
+              sessionTitle
+                ? t("在当前对话开启新话题，Agent 从头开始，历史消息保留")
+                : t("开启新话题：房间里的 Agent 会丢弃之前的会话，从新会话开始；历史消息保留")
+            }
           >
             <Pressable
               className="header-button new-topic"
@@ -392,6 +444,7 @@ export function ChatHeader({
             onClick={(event) => openMobilePanel("members", event.currentTarget)}
           >
             <Icon name="users" size={17} />
+            {roomView?.open && <span className="studio-roster-label">{t("成员")}</span>}
           </Pressable>
         </Tooltip>
         <Tooltip content={rightPanelLabel}>

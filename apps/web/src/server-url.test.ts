@@ -19,6 +19,29 @@ describe("resolveServerBase", () => {
     ).toBe("http://localhost:8787");
   });
 
+  it("keeps the page hostname when a custom development serverPort is configured", () => {
+    expect(
+      resolveServerBase({
+        configured: undefined,
+        serverPort: "8799",
+        development: true,
+        protocol: "http:",
+        hostname: "localhost",
+        origin: "http://localhost:5199",
+      }),
+    ).toBe("http://localhost:8799");
+    expect(
+      resolveServerBase({
+        configured: undefined,
+        serverPort: "8799",
+        development: true,
+        protocol: "http:",
+        hostname: "127.0.0.1",
+        origin: "http://127.0.0.1:5199",
+      }),
+    ).toBe("http://127.0.0.1:8799");
+  });
+
   it("uses the same origin in production", () => {
     expect(
       resolveServerBase({

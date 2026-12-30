@@ -65,6 +65,14 @@ describe("rollback startup configuration", () => {
     expect(args).not.toContain("8787");
     expect(args).toContain("--local-agents");
   });
+  it("preserves --trust-loopback when enabled", () => {
+    const withTrust: ServiceState = {
+      ...state,
+      startOptions: { ...state.startOptions!, trustLoopback: true },
+    };
+    expect(webRestartArgs(withTrust, "/isolated")).toContain("--trust-loopback");
+    expect(webRestartArgs(state, "/isolated")).not.toContain("--trust-loopback");
+  });
 });
 
 describe("staged package replacement", () => {

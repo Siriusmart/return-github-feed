@@ -217,7 +217,14 @@ describe("/api/local/public-url", () => {
       },
     });
     closeApp = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
@@ -423,7 +430,10 @@ describe("/api/local/public-url", () => {
       },
     });
     closeApp = () => app.close();
-    const session = (await app.inject({ url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({ url: "/api/local/session", headers: { "x-hive-owner": localSecret } })
+    ).json() as {
       ownerToken: string;
     };
     const response = await app.inject({

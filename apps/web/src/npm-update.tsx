@@ -119,6 +119,7 @@ export function NpmUpdateEntry({ base, token }: { base: string; token: string })
 
   const ownerHeaders = async (): Promise<Record<string, string> | undefined> => {
     const response = await fetch(`${base}/api/local/update/session`, {
+      credentials: "include",
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(5_000),
     });
@@ -176,6 +177,7 @@ export function NpmUpdateEntry({ base, token }: { base: string; token: string })
         const headers = await ownerHeaders();
         if (!headers) return;
         const response = await fetch(`${base}/api/local/update/current`, {
+          credentials: "include",
           headers,
           signal: AbortSignal.timeout(5_000),
         });
@@ -260,6 +262,7 @@ export function NpmUpdateEntry({ base, token }: { base: string; token: string })
       setLocalOwner(Boolean(headers));
       if (!headers) return;
       const response = await fetch(`${base}/api/local/update`, {
+        credentials: "include",
         headers,
         signal: AbortSignal.timeout(20_000),
       });
@@ -288,6 +291,7 @@ export function NpmUpdateEntry({ base, token }: { base: string; token: string })
       if (!headers) throw new Error(t("只有本机房主能更新，请在运行 Hive 的电脑上打开网页。"));
       const response = await fetch(`${base}/api/local/update`, {
         method: "POST",
+        credentials: "include",
         headers,
         body: JSON.stringify({
           target: info.latest,

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { AcpResponder, type AcpResponderDependencies, type AcpToolCall } from "./acp-responder.js";
+import { googleProfile } from "./google-profile.js";
 import type { HiveMcpConnection } from "./hive-mcp-config.js";
 import type { AgentAccessMode } from "./responder.js";
 
@@ -85,6 +86,7 @@ export const GEMINI_AUTH_HINT =
 export function createGeminiResponder(
   options: {
     command: string;
+    googleProfile?: string;
     cwd: string;
     hive: HiveMcpConnection;
     access?: AgentAccessMode;
@@ -97,7 +99,8 @@ export function createGeminiResponder(
   dependencies?: AcpResponderDependencies,
 ): AcpResponder {
   const access = options.access ?? "read-only";
-  const env = geminiHomeEnv();
+  const profile = googleProfile("gemini", options.googleProfile, options.cwd);
+  const env = profile.env ?? geminiHomeEnv();
   return new AcpResponder(
     {
       label: "Gemini CLI",
@@ -114,10 +117,14 @@ export function createGeminiResponder(
       ],
       ...(Object.keys(env).length ? { env } : {}),
       cwd: options.cwd,
-      hive: options.hive,
+      hive: {
+        ...options.hive,
+        ...(profile.compact ? { compactTools: true } : {}),
+        toolSchema: "gemini",
+      },
       access,
       isHiveTool: isGeminiHiveTool,
-      auth: { hint: GEMINI_AUTH_HINT },
+      ...(profile.auth ? { fixedAuth: profile.auth } : { auth: { hint: GEMINI_AUTH_HINT } }),
       ...(options.log ? { log: options.log } : {}),
     },
     dependencies,

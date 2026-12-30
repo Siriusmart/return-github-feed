@@ -7,6 +7,7 @@ export const PENDING_UNSENT_MS = 8_000;
 
 /** 发给 Server 的 message.send，原样留着：重试、重连后重发都用同一个 clientMessageId，Server 按它去重 */
 export type PendingPayload = {
+  sessionId?: string;
   type: "message.send";
   clientMessageId: string;
   content: string;

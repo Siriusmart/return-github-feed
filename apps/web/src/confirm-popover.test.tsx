@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfirmPopover } from "./confirm-popover";
@@ -99,7 +100,43 @@ describe("ConfirmPopover", () => {
     expect(document.activeElement).toBe(elsewhere);
   });
 
-  it("lands on cancel when confirm is busy", () => {
+  it("requires a fresh Enter press to confirm after opening from the keyboard", async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<Harness onConfirm={onConfirm} />);
+    screen.getByRole("button", { name: "危险操作" }).focus();
+    await user.keyboard("{Enter}");
+    const confirm = screen.getByRole("button", { name: "确认" });
+    expect(document.activeElement).toBe(confirm);
+    expect(fireEvent.keyDown(confirm, { key: "Enter", repeat: true })).toBe(false);
+    expect(onConfirm).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "returns to the popover on Tab after clicking the anchor again (shift: %s)",
+    async (shift) => {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn();
+      render(<Harness onConfirm={onConfirm} />);
+      const anchor = screen.getByRole("button", { name: "危险操作" });
+      await user.click(anchor);
+      await user.click(anchor);
+      expect(document.activeElement).toBe(anchor);
+      await user.tab({ shift });
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: shift ? "确认" : "取消" }),
+      );
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(anchor);
+      expect(onConfirm).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps focus on cancel in both tab directions when confirm is busy", async () => {
+    const user = userEvent.setup();
     function Busy() {
       const anchorRef = useRef<HTMLButtonElement>(null);
       return (
@@ -121,6 +158,11 @@ describe("ConfirmPopover", () => {
       );
     }
     render(<Busy />);
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "取消" }));
+    const cancel = screen.getByRole("button", { name: "取消" });
+    expect(document.activeElement).toBe(cancel);
+    await user.tab();
+    expect(document.activeElement).toBe(cancel);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(cancel);
   });
 });

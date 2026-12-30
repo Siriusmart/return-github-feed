@@ -15,11 +15,11 @@ A room's workspace tells local agents which directory to work in, but the room i
 2. Open "Manage room" and check the name. If the room needs file operations, click "Choose folder…" under "Workspace (optional)" and pick a folder that exists; click "None" to clear it.
 3. Check the "Lead agent": it defaults to "Automatic", so the first agent to join the room becomes the lead. You can also pick an agent in the room yourself, or choose "None". The member list on the right marks it "Lead", and the input explains who receives messages without a mention.
 4. Rename, archive, or delete rooms as needed.
-5. Pin the rooms you use most: as the owner, right-click a room (long-press or tap "⋯" on touch screens) and choose "Pin". Pinned rooms sit at the top with a pin icon; drag them or use `Alt + ↑/↓` to reorder. Pins and their order are stored on the Server, so every device shows the same list.
+5. Pin the rooms you use most: as the owner, right-click a room (or use the hover actions on desktop; long-press or tap "⋯" on touch screens) and choose "Pin". Pinned rooms sit at the top under a dedicated "Pinned" header; drag them or use `Alt + ↑/↓` to reorder. Pins and their order are stored on the Server, so every device shows the same list.
 
 Rooms that aren't pinned are sorted by their latest message, most recent first. While the pointer or focus is in the list, the order holds still so you don't click the wrong room. Rooms bound to a Feishu group are gathered into a "Feishu" group that moves with the other rooms by activity; click its header to collapse it. Right-click the group header to mark all as read; the owner can also pin the whole group.
 
-![The sidebar starts with Search, Mentions, and Agent tasks. New and Join sit beside Rooms. Pinned rooms appear first, Feishu rooms are grouped, and Incidents, Schedules, and Progress are at the bottom.](/media/screens/sidebar.png)
+![The sidebar starts with Search, Mentions, and Agent tasks. New and Join sit beside Rooms. Pinned rooms are grouped under Pinned at the top with #web expanded to show Main chat and two sub-sessions, Feishu rooms are grouped below, and Incidents, Schedules, and Progress sit at the bottom.](/media/screens/sidebar.png)
 
 Screenshot of the demo environment: names, rooms, and repos are sample data, and the image follows the docs' light/dark theme. By default the sidebar doesn't list "Needs you" separately; what's waiting for your answer or decision is in "Agent tasks". To list it, turn on "Show “Needs you” in the sidebar" under Settings → Notifications.
 
@@ -153,6 +153,16 @@ A signed-in owner device works like the local page: starting or stopping local a
 
 Screenshot of the demo environment (phone, portrait); it follows the docs' light/dark theme. On a phone, long-press rooms, members, and messages for half a second to open their menus; room and member rows also have a "⋯" button on the right. Return adds a new line and only the send button sends; long-press a message and choose "Select text" to select its text.
 
+## Split parallel work into sub-sessions
+
+When several unrelated threads are active in the same room, open a top-level **sub-session** instead of mixing them in the main chat or creating a whole new room.
+
+- **Create and switch**: open a new session from a room row in the sidebar, or choose "Continue in a new session" from a message's menu. The main chat and each sub-session keep their own drafts when you switch between them, and a sub-session started from a message can jump back to the original message.
+- **Pin, rename, archive, and delete**: right-click a sub-session or open its "⋯" menu to pin it; the room owner can also rename, archive, or delete sub-sessions (including active or archived ones). Deletion asks for confirmation ("Delete this session?") and permanently removes only that sub-session's messages, task history, and attachments; the room and other sessions stay intact.
+- **Autonomous sub-sessions and concurrent runs**: in owner-initiated tasks, an agent can create a sub-session in the current room with `hive_session_create` and work across multiple sessions in parallel (up to **3** concurrent sessions per agent by default, 1 for OpenClaw). The member list on the right is scoped to the current session, showing only tasks and busy state for the conversation you are viewing without leaking activity from other sub-sessions; check active runs in other sessions from their sidebar rows or **Agent tasks**.
+
+Clicking an idle or offline agent in the member list on the right jumps directly to its latest valid message in the current room or sub-session, loading earlier history first when needed.
+
 ## New topic, archive, clear, and delete are different things
 
 | Action       | When to use it                                                        | What to watch                                                                                                               |
@@ -171,6 +181,7 @@ Deleting a room is also owner-only (on the local page or an owner device): right
 Messages and attachments are stored on the computer running Hive Server. **Settings → This computer → Storage** shows how much each part takes.
 
 - **Rooms keep 30 days by default.** The owner can switch to Keep forever or another limit in **Message retention** in room settings, or use **Delete old messages…** to preview and delete by hand.
+- **Per-room attachment storage**: each room has its own attachment quota. The owner can click **Manage storage** in room settings or on a quota notice to raise or reset the room's MB limit, or clear attachments older than 7, 30, or 90 days while keeping all message text (the removed files also leave Artifacts).
 - **Rooms that existed before the upgrade get a notice first**: a line in the room says when cleanup starts (7 days after the notice).
 - The latest 100 messages, unfinished tasks and to-dos, and questions waiting for an answer are kept. Attachments are deleted with their messages and disappear from Artifacts.
 

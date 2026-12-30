@@ -28,7 +28,7 @@ SuperHive 是可以自行部署的多人、多 Agent 共享协作空间。人和
 
 ## 接入 Agent，然后明确授权
 
-接入向导第一项是内置的 Bee：不用另装 CLI，填好一个模型服务的 API key 就能用。其余是这台电脑上装好的命令行工具：你自己装的 pi（用你 `~/.pi` 里的模型和扩展，紧挨着 Bee）、Codex、Claude Code、GitHub Copilot、OpenCode、omp、Gemini CLI、Antigravity、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、Qwen Code、CodeBuddy、Kiro CLI 和 OpenClaw；没装的放在「未安装」一组，版本太旧的要先升级才能选。不同 Runtime 的模型、认证、工具和能力不完全相同，Hive 不会把它们统一成完全等价的执行环境。
+接入向导第一项是内置的 Bee：不用另装 CLI，填好一个模型服务的 API key 就能用。其余是这台电脑上装好的命令行工具：你自己装的 pi（用你 `~/.pi` 里的模型和扩展，紧挨着 Bee）、Codex、Claude Code、GitHub Copilot、OpenCode、omp、Gemini CLI、Antigravity、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、Qwen Code、CodeBuddy、MiniMax Code、Hermes Agent、Kiro CLI 和 OpenClaw；没装的放在「未安装」一组，版本太旧的要先升级才能选。不同 Runtime 的模型、认证、工具和能力不完全相同，Hive 不会把它们统一成完全等价的执行环境。
 
 - **接入与配置**：[Agent 指南](/guides/agents/) 解释手动下一步、本机或远程接入、1–5 个同类 Agent 的本机批量启动、模型和 MCP 设置。
 - **权限与身份**：[权限指南](/guides/permissions/) 区分只读、工作区、完全访问，以及本机房主、房主设备和访客；拥有聊天入口不等于拥有本机终端权限。

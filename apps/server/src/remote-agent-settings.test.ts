@@ -37,7 +37,13 @@ describe("hive join 接进来的 Agent 的设置", () => {
     await app.listen({ host: "127.0.0.1", port: 0 });
     closers.push(() => app.close());
     const port = (app.server.address() as AddressInfo).port;
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
@@ -255,5 +261,47 @@ describe("hive join 接进来的 Agent 的设置", () => {
     const { app } = await setup();
     const response = await app.inject({ method: "GET", url: `${base}/rd-remote` });
     expect(response.statusCode).toBe(401);
+  });
+
+  it("persists and pushes Codex ultra and persistent verbatim, still rejecting unknown levels", async () => {
+    const { join, api } = await setup();
+    const { peer } = await join("remote-codex", { provider: "codex", features: ["settings"] });
+    await peer.next((event) => event.type === "agent.settings");
+    const url = `${base}/remote-codex`;
+    for (const effort of ["ultra", "persistent"]) {
+      const saved = await api("PUT", `${url}/settings`, { effort });
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json().settings.effort).toBe(effort);
+      expect(await peer.next((event) => event.type === "agent.settings")).toMatchObject({ effort });
+    }
+    expect((await api("PUT", `${url}/settings`, { effort: "turbo" })).statusCode).toBe(400);
+    expect((await api("GET", url)).json().settings.effort).toBe("persistent");
+  });
+
+  it("远程 agy Agent 支持保存并推送思考强度，拒绝不支持的档位", async () => {
+    const { join, api } = await setup();
+    const { peer } = await join("rd-remote-agy", {
+      provider: "agy",
+      features: ["settings", "models"],
+    });
+    expect((await peer.next((event) => event.type === "agent.settings")) as unknown).toMatchObject({
+      model: null,
+      effort: null,
+    });
+
+    const ok = await api("PUT", `${base}/rd-remote-agy/settings`, {
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().settings).toEqual({ model: "gemini-4-neon", effort: "xhigh" });
+    expect((await peer.next((event) => event.type === "agent.settings")) as unknown).toMatchObject({
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+
+    const bad = await api("PUT", `${base}/rd-remote-agy/settings`, { effort: "turbo" });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().code).toBe("LOCAL_AGENT_EFFORT_UNSUPPORTED");
   });
 });

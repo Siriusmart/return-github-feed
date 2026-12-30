@@ -33,7 +33,14 @@ describe("消息保留的接口", () => {
     await app.listen({ host: "127.0.0.1", port: 0 });
     cleanups.push(() => app.close());
     const port = (app.server.address() as AddressInfo).port;
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };
@@ -77,7 +84,14 @@ describe("消息保留的接口", () => {
       roomRetention: false,
     });
     cleanups.push(() => app.close());
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       enabled: boolean;
       owner?: { mode: string; ownerToken?: string };
     };

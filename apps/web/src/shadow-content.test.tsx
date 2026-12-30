@@ -110,4 +110,46 @@ describe("ShadowContent", () => {
     );
     host.remove();
   });
+
+  it("ignores non-stylesheet head mutations like document.title while still syncing style additions", async () => {
+    let reads = 0;
+    const sheet = {
+      get cssRules() {
+        reads += 1;
+        return [{ cssText: ".from-link { color: blue; }" }];
+      },
+    };
+    addLinkedSheet("/assets/app.css", sheet);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    render(
+      <ShadowContent host={host}>
+        <p className="inside">内容</p>
+      </ShadowContent>,
+    );
+    const afterMount = reads;
+    expect(afterMount).toBe(1);
+
+    const title = document.createElement("title");
+    title.setAttribute("data-test-style", "");
+    title.textContent = "# build · SuperHive";
+    document.head.appendChild(title);
+    title.textContent = "(1) # build · SuperHive";
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(reads).toBe(afterMount);
+
+    const style = document.createElement("style");
+    style.setAttribute("data-test-style", "");
+    style.textContent = ".added { color: purple; }";
+    document.head.appendChild(style);
+    await waitFor(() =>
+      expect(
+        host.shadowRoot!.querySelector("style[data-hive-shadow-styles]")?.textContent,
+      ).toContain(".added { color: purple; }"),
+    );
+    expect(reads).toBeGreaterThan(afterMount);
+    host.remove();
+  });
 });

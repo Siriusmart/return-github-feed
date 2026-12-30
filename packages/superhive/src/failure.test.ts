@@ -980,9 +980,17 @@ describe("failure taxonomy: wording rules", () => {
       "thread not found",
       "failed to load rollout: unexpected end of file",
       "corrupted session file",
+      "Failed to rebuild agent: session history corrupted",
+      "⚠ agent executor error: Failed to rebuild agent: missing session state",
     ]) {
       expect(classifyText(text), text).toBe("session_invalid");
     }
+    expect(
+      classifyAcp({
+        code: -32603,
+        message: "Internal error: Failed to rebuild agent: conversation not found",
+      }),
+    ).toBe("session_invalid");
   });
 
   it("recognizes a model that is missing or retired, but not quota or auth problems", () => {
@@ -1031,6 +1039,20 @@ describe("failure taxonomy: wording rules", () => {
       ["Please sign in to continue", "auth"],
       ["Not authenticated. Run agy login first", "auth"],
       ["No credentials found for provider zhipu", "auth"],
+      ["⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.", "auth"],
+      ["API key not valid. Please pass a valid API key.", "auth"],
+      [
+        "Agent execution error: failed to create Gemini client: oauth2: token expired and refresh token is not set",
+        "auth",
+      ],
+      ["Agent execution error: failed to create Gemini client: oauth2: token revoked", "auth"],
+      ["Agent execution error: failed to create Gemini client: refresh token revoked", "auth"],
+      [
+        'Agent execution error: failed to create Gemini client: oauth2: cannot fetch token: 400 Bad Request\nResponse: {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}',
+        "auth",
+      ],
+      ["Agent execution error: failed to create Gemini client: invalid oauth2 token", "auth"],
+      ["⚠ agent executor error: request failed (code 401): bad key", "auth"],
     ] as const) {
       expect(classifyText(text), text).toBe(expected);
     }
@@ -1043,6 +1065,8 @@ describe("failure taxonomy: wording rules", () => {
       ["TypeError: fetch failed", "network"],
       ["API Error: 529 overloaded", "overloaded"],
       ["https response error StatusCode: 503", "overloaded"],
+      ["⚠ agent executor error: UNAVAILABLE (code 503): try later", "overloaded"],
+      ["⚠ agent executor error: INVALID_ARGUMENT (code 400): schema rejected", "invalid_request"],
       ["stream disconnected before completion", "provider_error"],
       ["API Error: 502", "provider_error"],
     ] as const) {

@@ -61,7 +61,10 @@ function state() {
 }
 
 async function api(route, payload, method = payload ? "POST" : "GET") {
-  const session = await fetch(`${base}/api/local/session`).then((response) => response.json());
+  const localSecret = fs.readFileSync(path.join(dataDir, "local-secret"), "utf8").trim();
+  const session = await fetch(`${base}/api/local/session`, {
+    headers: { "x-hive-owner": localSecret },
+  }).then((response) => response.json());
   const response = await fetch(`${base}${route}`, {
     method,
     headers: {
@@ -249,6 +252,7 @@ try {
     "HIVE_PUBLIC_URL",
     "HIVE_WEB_URL",
     "HIVE_DEV_WEB_PORT",
+    "HIVE_TRUST_LOOPBACK",
   ])
     delete environment[name];
   copyPackage(packageRoot);
@@ -392,7 +396,16 @@ try {
   await chrome.cdp.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `if(location.origin === ${JSON.stringify(base)}) { for (const [key,value] of Object.entries(${JSON.stringify(storage)})) { if(!localStorage.getItem(key)) localStorage.setItem(key,value); } }`,
   });
-  await chrome.cdp.send("Page.navigate", { url: base });
+  const localSecret = fs.readFileSync(path.join(dataDir, "local-secret"), "utf8").trim();
+  await chrome.cdp.send("Page.navigate", {
+    url: `${base}/#local=${encodeURIComponent(localSecret)}`,
+  });
+  // 等 #local=<密钥> 兑换完 HttpOnly cookie 并进入主界面，再做后续 reload 截图，避免打断首次兑换
+  await until(
+    () => chrome.cdp.evaluate("Boolean(document.querySelector('header.chat-header'))"),
+    30_000,
+    "initial local owner entry",
+  );
   await screenshot("01-update-light.png");
   await screenshot("02-update-dark.png", 1500, "dark");
   await screenshot("03-update-en-mobile.png", 390, "light", "en");
@@ -523,12 +536,19 @@ try {
       30_000,
       "foreground Server",
     );
-    const session = await fetch(`${foregroundBase}/api/local/update/session`).then((response) =>
-      response.json(),
-    );
+    const foregroundSecret = fs
+      .readFileSync(path.join(root, "foreground-data", "local-secret"), "utf8")
+      .trim();
+    const sessionResponse = await fetch(`${foregroundBase}/api/local/update/session`, {
+      headers: { "x-hive-owner": foregroundSecret },
+    });
+    assert.ok(sessionResponse.ok, `foreground update session failed: ${sessionResponse.status}`);
+    const session = await sessionResponse.json();
+    assert.ok(session.ownerToken, `foreground ownerToken missing: ${JSON.stringify(session)}`);
     const response = await fetch(`${foregroundBase}/api/local/update`, {
       headers: { "x-hive-owner": session.ownerToken },
     });
+    assert.ok(response.ok, `foreground update info failed: ${response.status}`);
     const info = (await response.json()).info;
     assert.equal(info.canUpdate, false);
     assert.equal(info.blocker, "external");

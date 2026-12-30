@@ -42,10 +42,10 @@ description: 了解 SuperHive monorepo 的协议、网页、服务端、Agent Br
 
 ```bash
 pnpm install
-pnpm dev
+pnpm run dev
 ```
 
-开发时 Server 默认端口 8787，Vite 网页默认端口 5188；端口被占用时以实际输出为准。修改网页走热更新；Server 由开发 supervisor 换代，Bridge 的改动通常需要重启对应 Agent。
+`pnpm run dev` 自动打开桌面窗口，`pnpm run dev-web` 只启动网页和后端。两者都不会打开浏览器，可手动访问 [http://localhost:5188](http://localhost:5188)。桌面和网页共用 Vite 热更新。主进程或 preload 改动后需重启桌面端。Hive 默认端口为 8787，Server 改动通过检查后自动换代。
 
 多 Agent 并行修改仓库时，使用[独立任务工作区](/guides/worktrees/)。尤其不要在承载生产或正在运行的开发服务目录里随手修改 Server / Bridge，触发不必要的重启。
 

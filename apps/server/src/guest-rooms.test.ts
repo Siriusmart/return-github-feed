@@ -95,7 +95,14 @@ describe("我以访客身份加入的别人的房间", () => {
       },
     });
     closers.push(() => app.close());
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
@@ -191,6 +198,106 @@ describe("我以访客身份加入的别人的房间", () => {
     expect(after.body.servers).toEqual([
       expect.objectContaining({ origin: remote.origin, username: "rd" }),
     ]);
+  });
+
+  it("对方房间开启了子会话：透传精简 sessions、按房间/子会话粒度算未读，点开支持带 session / sessions 参数", async () => {
+    let now = Date.now();
+    const remote = await startRemote();
+    const { local } = await startLocal({ now: () => now });
+    await local("POST", "/api/local/guest-rooms/join", {
+      url: await remote.inviteLink(),
+      username: "rd",
+    });
+    const created = await remote.api("POST", "/api/rooms/general/sessions", {
+      title: "并行排查",
+    });
+    expect(created.status).toBe(200);
+    const subId = created.body.id as string;
+
+    // 在子会话里发一条消息（主对话保持无新消息）
+    const owner = await Peer.connect(`ws://127.0.0.1:${remote.port}/ws`);
+    peers.push(owner);
+    owner.send({
+      type: "participant.join",
+      username: "boss",
+      participantType: "human",
+      roomId: "general",
+      token: "b-token",
+    });
+    await owner.next((event) => event.type === "room.snapshot");
+    owner.send({
+      type: "message.send",
+      clientMessageId: "sub-msg-1",
+      content: "子会话新进展",
+      sessionId: subId,
+    });
+    await owner.next((event) => event.type === "message.created");
+
+    now += 61_000;
+    await local("GET", "/api/local/guest-rooms");
+    await vi.waitFor(async () => {
+      const listed = await local("GET", "/api/local/guest-rooms");
+      const room = listed.body.servers[0]?.rooms[0];
+      expect(room?.sessions).toEqual([
+        expect.objectContaining({ id: "main", title: "", unread: false }),
+        expect.objectContaining({ id: subId, title: "并行排查", unread: true, archived: false }),
+      ]);
+      expect(room?.unread).toBe(true);
+      expect(guestServerSchema.safeParse(listed.body.servers[0]).success).toBe(true);
+    });
+
+    // 对方房主重命名该子会话后，本机拉取到的远程侧栏摘要随之更新
+    expect(
+      (await remote.api("PATCH", `/api/rooms/general/sessions/${subId}`, { title: "并发排查" }))
+        .status,
+    ).toBe(200);
+    now += 61_000;
+    await local("GET", "/api/local/guest-rooms");
+    await vi.waitFor(async () => {
+      const listed = await local("GET", "/api/local/guest-rooms");
+      expect(listed.body.servers[0]?.rooms[0]?.sessions).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: subId, title: "并发排查" })]),
+      );
+    });
+
+    // 重启后从 guest-rooms.json 还原 sessions
+    const restarted = await startLocal({ now: () => now });
+    const reloaded = await restarted.local("GET", "/api/local/guest-rooms");
+    expect(reloaded.body.servers[0]?.rooms[0]?.sessions).toHaveLength(2);
+
+    // 打开指定子会话 / 全部会话 / 新建会话 / 主对话
+    const openSub = await local("POST", "/api/local/guest-rooms/open", {
+      origin: remote.origin,
+      roomId: "general",
+      sessionId: subId,
+    });
+    expect(openSub.body.url).toMatch(
+      new RegExp(`^${remote.origin}/#general\\?handoff=[A-Za-z0-9_-]+&session=${subId}$`),
+    );
+    const openAll = await local("POST", "/api/local/guest-rooms/open", {
+      origin: remote.origin,
+      roomId: "general",
+      sessionAction: "all",
+    });
+    expect(openAll.body.url).toMatch(
+      new RegExp(`^${remote.origin}/#general\\?handoff=[A-Za-z0-9_-]+&sessions=all$`),
+    );
+    const openCreate = await local("POST", "/api/local/guest-rooms/open", {
+      origin: remote.origin,
+      roomId: "general",
+      sessionAction: "create",
+    });
+    expect(openCreate.body.url).toMatch(
+      new RegExp(`^${remote.origin}/#general\\?handoff=[A-Za-z0-9_-]+&sessions=new$`),
+    );
+    const openMain = await local("POST", "/api/local/guest-rooms/open", {
+      origin: remote.origin,
+      roomId: "general",
+      sessionId: "main",
+    });
+    expect(openMain.body.url).toMatch(
+      new RegExp(`^${remote.origin}/#general\\?handoff=[A-Za-z0-9_-]+$`),
+    );
   });
 
   it("同名再加入别的房间：加到原来的身份上，令牌不变，侧栏多一个房间", async () => {

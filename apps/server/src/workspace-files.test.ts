@@ -1023,7 +1023,12 @@ describe("工作区文件接口", () => {
       headers: OWNER,
       payload: { workspace: root },
     });
-    const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json();
+    const { ownerToken } = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const reveal = (
       path: string,
       headers: Record<string, string> = { "x-hive-owner": ownerToken },
@@ -1060,7 +1065,12 @@ describe("工作区文件接口", () => {
       },
     });
     cleanup.push(() => app.close());
-    const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json();
+    const { ownerToken } = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const query = (
       room: string,
       headers: Record<string, string> = { "x-hive-owner": ownerToken },

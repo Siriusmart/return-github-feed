@@ -17,6 +17,7 @@
     "promo": "node scripts/promo/make.mjs",
     "promo:stills": "node scripts/promo/stills.mjs",
     "promo:feishu": "node scripts/feishu-promo.mjs",
+    "readme:preview": "node scripts/readme-preview.mjs",
     "home:media": "node scripts/home-media.mjs",
     "social:image": "node scripts/social-image.mjs",
     "test": "node --test scripts/*.test.mjs",

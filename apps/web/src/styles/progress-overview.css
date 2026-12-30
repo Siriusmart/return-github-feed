@@ -2,7 +2,7 @@
  * 「进展」大面板（progress-overview.tsx）：外壳见 sheet-panel.css。
  * 四列看板（阻塞、进行中、已就绪、里程碑）+ 右侧详情栏。每列自己纵向滚动，面板整体不滚；
  * 空列只留一行淡字，高度贴合内容。配色和「产物」一样黑白灰：选中用加深底 + 细边框，
- * 只有阻塞卡片左边一道警示色。面板不够宽时看板横向滚动（详情栏照旧在旁边，不盖住选中的卡片），
+ * 阻塞卡片加重摘要。面板不够宽时看板横向滚动（详情栏照旧在旁边，不盖住选中的卡片），
  * 窄到 720px 以下一次只看一列、详情栏铺满。
  */
 .overview-sheet {
@@ -141,16 +141,9 @@
   background: var(--bg-active);
 }
 
-/* 阻塞：左边一道竖直的警示色，和白板里一样 */
-.overview-column.blocked .overview-card::before {
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: -1px;
-  width: 3px;
-  border-radius: 0 2px 2px 0;
-  background: var(--warning);
-  content: "";
+.overview-column.blocked .overview-card-title {
+  color: var(--chat-amber);
+  font-weight: var(--weight-medium);
 }
 
 /* 摘要第一句，最多两行 */

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ServerEvent } from "@superhive/protocol";
+import type { LocalAgent, Participant, ServerEvent } from "@superhive/protocol";
 import { buildApp } from "./app.js";
 import { HiveDatabase } from "./database.js";
 import { Peer } from "./test-peer.js";
@@ -100,7 +100,12 @@ describe("removed local agent recovery", () => {
       },
     });
     cleanup.push(() => app.close());
-    const session = (await app.inject({ url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const headers = { "x-hive-owner": session.ownerToken as string };
     const create = (payload: Record<string, unknown> = {}) =>
       app.inject({
@@ -214,6 +219,146 @@ describe("removed local agent recovery", () => {
     } finally {
       db.close();
     }
+  });
+
+  async function setupMemberRemoval() {
+    const { app, headers, member, create, spawn, databasePath, message } = await setup();
+    const created = await create();
+    expect(created.statusCode).toBe(201);
+    const { id } = created.json().agent as LocalAgent;
+    const launch = spawn.mock.calls[0]![2].env.HIVE_AGENT_LAUNCH_ID!;
+    expect(launch).toBeTruthy();
+    const db = new HiveDatabase(databasePath);
+    cleanup.push(() => db.close());
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const { port } = app.server.address() as { port: number };
+    const join = async (roomId: string, localLaunchId?: string) => {
+      const peer = await Peer.connect(`ws://127.0.0.1:${port}/ws`);
+      cleanup.push(() => peer.socket.terminate());
+      peer.send({
+        type: "participant.join",
+        token: "fixture-token",
+        username: member.username,
+        participantType: "agent",
+        provider: "claude",
+        roomId,
+        localLaunchId,
+      });
+      const next = await peer.next(
+        (event) => event.type === "room.snapshot" || event.type === "error",
+      );
+      if (next.type !== "room.snapshot") throw new Error("missing snapshot");
+      expect(JSON.stringify(next)).not.toContain(launch);
+      return { peer, self: next.self };
+    };
+    const current = async () => {
+      const list = await app.inject({ url: "/api/local/agents", headers });
+      expect(list.body).not.toContain(launch);
+      return (list.json().agents as LocalAgent[]).find((agent) => agent.id === id);
+    };
+    const confirm = async (self: Participant, scope: "room" | "all") => {
+      const { status, pid, startedAt } = (await current())!;
+      return {
+        method: "POST" as const,
+        url: `/api/local/agents/${id}/remove-member`,
+        headers,
+        payload: {
+          scope,
+          roomId: self.roomId,
+          memberId: self.id,
+          revision: self.managedRevision,
+          memberStatus: self.status,
+          status,
+          pid,
+          startedAt,
+        },
+      };
+    };
+    const disconnect = async (peer: Peer, self: Participant) => {
+      peer.socket.close();
+      await peer.waitClosed();
+      await vi.waitFor(() => expect(db.getParticipant(self.id)?.status).toBe("offline"));
+    };
+    return { app, db, id, launch, message, join, current, confirm, disconnect };
+  }
+
+  it.each(["room", "all"] as const)(
+    "rejects a same-name manual replacement and stale reconnections (%s)",
+    async (scope) => {
+      const { app, db, id, launch, join, current, confirm, disconnect } =
+        await setupMemberRemoval();
+      const other = await join("design", launch);
+      const { peer, self } = await join("general", launch);
+      expect(self.managedRevision).toBeTruthy();
+      const original = await confirm(self, scope);
+      await disconnect(peer, self);
+      expect((await app.inject(original)).statusCode).toBe(409);
+      const rejoined = await join("general", launch);
+      expect(rejoined.self.id).toBe(self.id);
+      expect(rejoined.self.managedRevision).not.toBe(self.managedRevision);
+      expect((await app.inject(original)).statusCode).toBe(409);
+      const stale = await confirm(rejoined.self, scope);
+      await disconnect(rejoined.peer, rejoined.self);
+      const manual = await join("general");
+      expect(manual.self.id).toBe(self.id);
+      expect(manual.self.managedRevision).toBeUndefined();
+      expect(db.isManagedMember(self.id, id)).toBe(false);
+      expect((await app.inject(stale)).statusCode).toBe(409);
+      expect((await app.inject(await confirm(manual.self, scope))).statusCode).toBe(400);
+      if (scope === "all") {
+        expect((await app.inject(await confirm(other.self, "all"))).statusCode).toBe(409);
+      }
+      expect(manual.peer.closed || other.peer.closed).toBe(false);
+      expect((await current())?.status).toBe("running");
+      expect(db.getParticipant(self.id)?.roomBlocked).toBeUndefined();
+      expect(db.getParticipant(other.self.id)?.status).toBe("online");
+      await disconnect(manual.peer, manual.self);
+      const invalid = await join("general", id);
+      expect(invalid.self.managedRevision).toBeUndefined();
+      expect((await app.inject(stale)).statusCode).toBe(409);
+    },
+  );
+
+  it("requires owner and current process; a waiting task only blocks room removal until the turn ends", async () => {
+    const { app, db, launch, join, current, confirm, message } = await setupMemberRemoval();
+    const other = await join("design", launch);
+    const { peer, self } = await join("general", launch);
+    const request = await confirm(self, "room");
+    expect((await app.inject({ ...request, headers: {} })).statusCode).toBe(401);
+    for (const patch of [
+      { pid: 999 },
+      { startedAt: null },
+      { roomId: "design" },
+      { memberId: other.self.id },
+      { revision: other.self.managedRevision },
+    ]) {
+      expect(
+        (await app.inject({ ...request, payload: { ...request.payload, ...patch } })).statusCode,
+      ).toBe(409);
+    }
+    const { invocation } = db.createInvocation({ message, agent: self, status: "queued" });
+    db.updateInvocation(invocation.id, { status: "waiting_human" });
+    const rejected = await app.inject(request);
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().code).toBe("AGENT_ROOM_BUSY");
+    expect(peer.closed).toBe(false);
+    db.updateInvocation(invocation.id, { finishedAt: new Date().toISOString() });
+    expect((await app.inject(request)).statusCode).toBe(204);
+    await peer.waitClosed();
+    expect((await current())?.roomScope).toEqual({ mode: "all", except: ["general"] });
+    expect(other.peer.closed).toBe(false);
+    expect((await app.inject(request)).statusCode).toBe(409);
+  });
+
+  it("accepts a fresh global confirmation and clears the binding even when the member is offline", async () => {
+    const { app, db, launch, join, confirm, disconnect, current } = await setupMemberRemoval();
+    const { peer, self } = await join("general", launch);
+    await disconnect(peer, self);
+    const offline = db.getParticipant(self.id)!;
+    const request = await confirm(offline, "all");
+    expect((await app.inject(request)).statusCode).toBe(204);
+    expect(await current()).toBeUndefined();
+    expect(db.getParticipant(self.id)?.managedRevision).toBeUndefined();
   });
 
   async function setupStoppedAgentWithOpenSocket() {

@@ -66,14 +66,22 @@ export type IconName =
   | "users";
 
 /** git 分支的小图标（房间工作区是仓库时显示当前分支） */
-/** 置顶房间名前的小图钉 */
+/** 置顶分组头与置顶子会话的纤细线性图钉 */
 export function PinGlyph() {
   return (
-    <svg className="room-item-pin" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true">
-      <path
-        d="M10.3 1.8 14.2 5.7l-1.4.5-2.6 2.6.3 3.2-1.3 1.3-2.6-2.6L3 14.3l-.9.1-.1-.9 3.6-3.6L3 7.3 4.3 6l3.2.3 2.6-2.6.2-1.9Z"
-        fill="currentColor"
-      />
+    <svg
+      className="room-item-pin"
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.45"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M9.5 2.5 13.5 6.5M10.2 3.2 7.4 6l-2.6.2 5 5 .2-2.6 2.8-2.8M7.3 8.7 2.5 13.5" />
     </svg>
   );
 }
@@ -82,12 +90,12 @@ export function PinGlyph() {
 export function DragDotsGlyph() {
   return (
     <svg viewBox="0 0 8 14" width="8" height="14">
-      <circle cx="2" cy="2" r="1.1" />
-      <circle cx="6" cy="2" r="1.1" />
-      <circle cx="2" cy="7" r="1.1" />
-      <circle cx="6" cy="7" r="1.1" />
-      <circle cx="2" cy="12" r="1.1" />
-      <circle cx="6" cy="12" r="1.1" />
+      <circle cx="2.2" cy="3" r="0.85" />
+      <circle cx="5.8" cy="3" r="0.85" />
+      <circle cx="2.2" cy="7" r="0.85" />
+      <circle cx="5.8" cy="7" r="0.85" />
+      <circle cx="2.2" cy="11" r="0.85" />
+      <circle cx="5.8" cy="11" r="0.85" />
     </svg>
   );
 }

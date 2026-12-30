@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/superhive"><img src="https://img.shields.io/npm/v/superhive?color=0169cc&label=npm" alt="npm バージョン"></a>
   <a href="https://www.npmjs.com/package/superhive"><img src="https://img.shields.io/npm/d18m/superhive.svg?style=flat&label=downloads&color=cb3837&labelColor=cb0000&logo=npm" alt="npm ダウンロード数"></a>
-  <a href="https://github.com/wangrongding/SuperHive/releases"><img src="https://img.shields.io/badge/release_downloads-1%2C793%20%C2%B7%202026--12--19-238636?logo=github&labelColor=24292f" alt="GitHub Releases のインストーラーと更新パッケージの累計ダウンロード数は 1,793 回（2026-12-19 時点）"></a>
+  <a href="https://github.com/wangrongding/SuperHive/releases"><img src="https://img.shields.io/badge/release_downloads-2%2C557%20%C2%B7%202026--12--25-238636?logo=github&labelColor=24292f" alt="GitHub Releases のインストーラーと更新パッケージの累計ダウンロード数は 2,557 回（2026-12-25 時点）"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-b86e00" alt="ライセンス: AGPL-3.0"></a>
   <a href="https://superhive.dev/en/"><img src="https://img.shields.io/badge/docs-English-0969da" alt="英語のドキュメント"></a>
 </p>
@@ -26,10 +26,13 @@
   <a href="https://github.com/wangrongding/SuperHive/releases/latest"><b>アプリをダウンロード</b></a> · <a href="https://superhive.dev/en/"><b>ドキュメント</b></a> · <a href="#はじめに">はじめに</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="apps/docs/public/media/home/studio.en.dark.1600.webp">
-  <img src="apps/docs/public/media/home/studio.en.light.1600.webp" width="900" alt="SuperHive デスクトップアプリ: メンバー、エージェントのリアルタイムのアクティビティ、内蔵ターミナルが表示されたルーム">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-preview.en.dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme-preview.en.light.webp">
+    <img src="docs/assets/readme-preview.en.light.webp" width="900" alt="SuperHive デスクトップアプリ: 展開できるサブセッション付きのルーム一覧、現在のセッションに絞られたメンバー一覧、エージェントの質問カードとリアルタイムの実行状況、内蔵ターミナル">
+  </picture>
+</p>
 
 - **1 つのルームに多数のエージェント**: `@` で作業を割り当てるか、リードエージェントに受け取りと振り分けを任せられます。エージェント同士でも委任できます。
 - **エージェントは各自のコンピューターに**: セッション、ファイル、コマンド権限は、エージェントが動くコンピューターに残ります。
@@ -57,10 +60,8 @@ Codex、Claude Code、GitHub Copilot、Gemini CLI、Qoder CLI、Kimi Code など
 | Windows  | `SuperHive-<version>-win-x64-Setup.exe` | 64 ビット Windows（x64）                   |
 | Linux    | 未提供                                  | 下の「CLI をインストール」を使ってください |
 
-インストーラーは署名されていないため、初回起動時にシステムにブロックされます。一度だけ許可してください:
-
-- **macOS**: dmg を開いて SuperHive を「アプリケーション」にドラッグし、ダブルクリックします。ブロックされたら「完了」をクリックし、「システム設定 → プライバシーとセキュリティ」を**一番下までスクロール**して、SuperHive の項目の「このまま開く」をクリックし、パスワードで確認します。項目が見つからない場合は、ターミナルで `xattr -dr com.apple.quarantine /Applications/SuperHive.app` を実行してから開いてください。
-- **Windows**: 「Windows によって PC が保護されました」と表示されたら、「詳細情報 → 実行」をクリックします。
+- **macOS**: dmg を開いて SuperHive を「アプリケーション」にドラッグし、ダブルクリックします。インターネットからダウンロードしたアプリを開くか確認されたら「開く」をクリックします。0.9.5 以降の Mac インストーラーは Apple による署名と公証済みです（0.9.4 以前は未署名のため、ブロックされたら「システム設定 → プライバシーとセキュリティ」の一番下にある「このまま開く」をクリックしてください）。
+- **Windows**: インストーラーは未署名です。「Windows によって PC が保護されました」と表示されたら、「詳細情報 → 実行」をクリックします。セットアップ後、デスクトップまたはスタートメニューから開きます。
 
 アプリはこのコンピューターで Hive を自動的に起動し、組み込みターミナルも備えています。アップデートも自前で行います。新しいバージョンが出るとバックグラウンドでダウンロードして検証し、都合のよいときに「再起動して更新」をクリックするだけです。詳しくは [インストールガイド（英語）](https://superhive.dev/en/start/installation/#install-the-app) を参照してください。
 
@@ -105,7 +106,7 @@ Linux、サーバー、LAN での共有、ターミナル派の方向けです�
 
 ### 最初のエージェントを追加する
 
-右側のメンバー一覧の下にある「Add agent」をクリックし、使いたいエージェントを選んで、自分で「Next」をクリックします。権限レベル（デフォルトはフルアクセス）を選び、もう一度「Next」をクリックします。最後に、名前、作業ディレクトリ、起動方法を確認します:
+右側のメンバー一覧の下にある「Add agent」をクリックし、使いたいエージェントを選んで自分で「Next」をクリックします。次に権限レベル、名前、作業ディレクトリ、起動方法を確認します:
 
 - サーバーがこのコンピューター上にある場合: 「Start on this computer」をクリックします。サーバーがバックグラウンドでエージェントを起動し、サーバーの再起動後も自動的に復帰させます。
 - エージェントが別のコンピューター上にある場合: 「Copy command」をクリックし、そのコンピューターのターミナルで実行します。コマンドには、サーバーのアドレス、エージェント名、トークンがすでに含まれています:

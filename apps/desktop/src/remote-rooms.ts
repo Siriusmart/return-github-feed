@@ -27,9 +27,11 @@ import {
 
 export const ROOMS_PREFIX = "[superhive-rooms]";
 /** 一条汇报最多多长（字符）：页面刷出一大段也不去解析 */
-export const ROOMS_MAX_CHARS = 16_384;
+export const ROOMS_MAX_CHARS = 65_536;
 /** 一个服务器最多列多少个房间；再多的丢掉 */
 export const ROOMS_MAX = 60;
+/** 一个房间最多列多少个子会话；再多的丢掉 */
+export const ROOMS_SESSIONS_MAX = 20;
 /** 两次汇报之间的最小间隔：页面连着推几份时，后面几份合成一份最后再记 */
 export const ROOMS_REPORT_MIN_GAP_MS = 300;
 /** 「打开这个房间」的请求每个服务器两次受理之间至少隔多久（不管抢没抢焦点） */
@@ -40,9 +42,39 @@ export const ROOMS_FOCUS_MIN_GAP_MS = 30_000;
 export const ROOMS_ACTIVATE_WINDOW_MS = 3_000;
 
 const ROOM_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SESSION_ID = /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 /** 房间里的名字：和对方服务器的规则一致（字母、数字、_ . -，最多 32 个字） */
 const USERNAME = /^[\p{L}\p{N}_.-]{1,32}$/u;
 const COUNT_MAX = 999;
+
+/** 子会话允许上报的状态枚举（只认固定词，不透传对方任意文本） */
+export const REMOTE_SESSION_STATUSES = [
+  "question",
+  "approval",
+  "decide",
+  "running",
+  "cancelling",
+  "queued",
+  "busy",
+  "failed",
+  "unknown",
+] as const;
+export type RemoteSessionStatus = (typeof REMOTE_SESSION_STATUSES)[number];
+const SESSION_STATUS_SET: ReadonlySet<string> = new Set(REMOTE_SESSION_STATUSES);
+
+/** 侧栏折叠树里一个远程房间的子会话摘要 */
+export type RemoteSessionView = {
+  id: string;
+  /** 子会话标题（已去控制字符）；主对话是空串 */
+  title: string;
+  archived: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unread: boolean;
+  /** 对方窗口里这个房间当前选中的会话 */
+  current: boolean;
+  status?: RemoteSessionStatus;
+};
 
 /** 侧栏里一个别人的房间：只有显示要用的几项，名字是纯文本 */
 export type RemoteRoomView = {
@@ -64,13 +96,19 @@ export type RemoteRoomView = {
    * 旧版本的对方网页不报这一项，就没有
    */
   lastActivityAt?: string;
+  /** 房间开启了子会话时才有（主对话 + 子会话摘要）；旧版本或没有子会话时没有 */
+  sessions?: RemoteSessionView[];
 };
 
 /** 一份汇报：对方 Hive 的名字（可选）和房间 */
 export type RemoteRoomsReport = { name?: string; rooms: RemoteRoomView[] };
 
+export type LegacySession = { roomId: string; sessionId: string; overflow?: RemoteSessionView };
+
 export type RemoteRoomsMessage =
   | { kind: "rooms"; report: RemoteRoomsReport }
+  /** 旧页面没有会话汇报，兼容脚本只回传当前选择。 */
+  | ({ kind: "legacy-session" } & LegacySession)
   /** 点了系统通知：打开这个房间（要不要把窗口提到前面由 RemoteOpenGate 决定） */
   | { kind: "open"; roomId: string }
   /** 页面弹了这个房间的系统通知：之后点通知打开这个房间时可以抢一次焦点 */
@@ -124,6 +162,64 @@ function timestamp(value: unknown): string | undefined {
   return Number.isFinite(at) ? new Date(at).toISOString() : undefined;
 }
 
+function seq(value: unknown): number | undefined {
+  if (value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return undefined;
+  return value;
+}
+
+function parseSession(value: unknown): RemoteSessionView | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const session = value as Record<string, unknown>;
+  if (typeof session.id !== "string" || !SESSION_ID.test(session.id)) return undefined;
+  if (session.title !== undefined && typeof session.title !== "string") return undefined;
+  const archived = flag(session.archived);
+  const unread = flag(session.unread);
+  const current = flag(session.current);
+  const firstSeq = seq(session.firstSeq);
+  const latestSeq = seq(session.latestSeq);
+  if (
+    archived === undefined ||
+    unread === undefined ||
+    current === undefined ||
+    firstSeq === undefined ||
+    latestSeq === undefined
+  )
+    return undefined;
+  const id = session.id === "main" ? "main" : session.id.toLowerCase();
+  const title =
+    id === "main" ? "" : cleanRoomName(typeof session.title === "string" ? session.title : "");
+  const status =
+    typeof session.status === "string" && SESSION_STATUS_SET.has(session.status)
+      ? (session.status as RemoteSessionStatus)
+      : undefined;
+  return {
+    id,
+    title: id === "main" ? "" : title || id.slice(-6),
+    archived,
+    firstSeq,
+    latestSeq,
+    unread,
+    current,
+    ...(status ? { status } : {}),
+  };
+}
+
+function parseSessions(value: unknown): RemoteSessionView[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  if (!value.length) return []; // 显式清空不能当成旧版缺字段
+  const sessions: RemoteSessionView[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const parsed = parseSession(item);
+    if (!parsed || seen.has(parsed.id)) continue;
+    seen.add(parsed.id);
+    sessions.push(parsed);
+    if (sessions.length >= ROOMS_SESSIONS_MAX) break;
+  }
+  return sessions.length ? sessions : undefined;
+}
+
 function parseRoom(value: unknown): RemoteRoomView | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const room = value as Record<string, unknown>;
@@ -144,6 +240,7 @@ function parseRoom(value: unknown): RemoteRoomView | undefined {
     return undefined;
   const name = cleanRoomName(typeof room.name === "string" ? room.name : "");
   const lastActivityAt = timestamp(room.lastActivityAt);
+  const sessions = parseSessions(room.sessions);
   return {
     id: room.id,
     name: name || `# ${room.id}`,
@@ -153,6 +250,7 @@ function parseRoom(value: unknown): RemoteRoomView | undefined {
     running,
     current,
     ...(lastActivityAt ? { lastActivityAt } : {}),
+    ...(sessions ? { sessions } : {}),
   };
 }
 
@@ -203,6 +301,19 @@ export function parseRoomsMessage(input: RoomsConsoleInput): RemoteRoomsMessage 
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const parsed = value as Record<string, unknown>;
+  if (parsed.kind === "legacy-session") {
+    const roomId = roomIdOf(parsed.roomId);
+    const id = parsed.sessionId;
+    if (!roomId || typeof id !== "string" || !SESSION_ID.test(id)) return undefined;
+    const sessionId = id.toLowerCase();
+    const overflow = parseSession(parsed.overflow);
+    return {
+      kind: parsed.kind,
+      roomId,
+      sessionId,
+      ...(sessionId !== "main" && overflow?.id === sessionId ? { overflow } : {}),
+    };
+  }
   if (parsed.kind === "open" || parsed.kind === "notify") {
     const roomId = roomIdOf(parsed.roomId);
     return roomId ? { kind: parsed.kind, roomId } : undefined;

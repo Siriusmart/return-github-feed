@@ -40,7 +40,14 @@ describe("open an agent's session in a terminal", () => {
     });
     await app.listen({ host: "127.0.0.1", port: 0 });
     cleanup.push(() => app.close());
-    const { ownerToken } = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const { ownerToken } = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json();
     const owner = { "x-hive-owner": ownerToken as string };
     const created = await app.inject({
       method: "POST",

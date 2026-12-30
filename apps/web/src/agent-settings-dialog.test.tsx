@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import type {
@@ -10,6 +10,7 @@ import type {
 } from "@superhive/protocol";
 import { AgentSettingsDialog, McpChecklist, formatTokens } from "./agent-settings-dialog";
 import { setLocalePreference, t, type Locale } from "./i18n";
+import { LocalApiError } from "./local-agents";
 
 const agent = {
   id: "00000000-0000-4000-8000-0000000000e1",
@@ -67,6 +68,429 @@ describe("AgentSettingsDialog", () => {
   afterEach(() => {
     cleanup();
     setLocalePreference("zh-CN");
+  });
+
+  it.each(["agy", "gemini"] as const)(
+    "changes %s tool mode and reloads models after credential rotation",
+    async (provider) => {
+      const updateSettings = vi.fn(async () => agent);
+      const models = vi.fn(async () => modelList);
+      const local = {
+        canManage: true,
+        mcpServers: async () => ({ ...listed, supported: false, servers: [] }),
+        updateSettings,
+        models,
+        runtimeProfiles: async () => ({
+          profiles: {
+            provider,
+            hiveDefault: "cli",
+            profiles: [{ id: "gateway", name: "Only this agent" }],
+          },
+        }),
+      } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+      const view = (revision: string) => (
+        <AgentSettingsDialog
+          agent={{
+            ...agent,
+            provider,
+            profileId: "gateway",
+            resolvedProfileId: "gateway",
+            profileRevision: revision,
+            hiveTools: "full",
+          }}
+          local={local}
+          onClose={vi.fn()}
+        />
+      );
+      const rendered = render(view("gateway"));
+      const picker = await screen.findByRole("combobox", { name: "认证方式" });
+      expect(picker.textContent).toContain("Only this agent");
+      const tools = screen.getByRole("combobox", { name: "Hive 工具" });
+      fireEvent.click(tools);
+      fireEvent.click(await screen.findByRole("option", { name: /精简加载/ }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenCalledWith(agent.id, { hiveTools: "compact" }),
+      );
+      expect(models).toHaveBeenCalledTimes(1);
+      rendered.rerender(view("gateway.v2"));
+      await waitFor(() => expect(models).toHaveBeenCalledTimes(2));
+      fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+      fireEvent.click(await screen.findByRole("option", { name: /^gpt-b/ }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+          model: "gpt-b",
+          profileRevision: "gateway.v2",
+        }),
+      );
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole("option", { name: /当前 Google 登录/ }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "切换配置" }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { profileId: "official" }),
+      );
+    },
+  );
+
+  it("starts browser login for a signed-out subscription, auto-continues switching after login, and drops the previous model", async () => {
+    let signedIn = false;
+    const startRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+    }));
+    const runtimeLoginStatus = vi.fn(async () =>
+      signedIn
+        ? {
+            session: { provider: "claude" as const, state: "succeeded" as const, id: "s1" },
+            profiles: {
+              provider: "claude" as const,
+              hiveDefault: "official",
+              official: {
+                active: false,
+                login: "yes" as const,
+                loginCommand: "claude auth login",
+                leftover: [],
+              },
+              profiles: [],
+              unsaved: false,
+              ccSwitch: null,
+            },
+          }
+        : { session: { provider: "claude" as const, state: "pending" as const, id: "s1" } },
+    );
+    const cancelRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "cancelled" as const, id: "s1" },
+    }));
+    const openRuntimeLogin = vi.fn(async () => undefined);
+    const local = {
+      mcpServers: async () => listed,
+      updateSettings: vi.fn(async () => agent),
+      act: async () => undefined,
+      canManage: true,
+      mode: "local" as const,
+      logs: async () => [],
+      remove: async () => undefined,
+      rename: async (_id: string, name: string) => ({ ...agent, name }),
+      models: async () => modelList,
+      runtimeProfiles: async () => ({
+        profiles: {
+          provider: "claude",
+          hiveDefault: "official",
+          official: {
+            active: false,
+            login: signedIn ? "yes" : "no",
+            loginCommand: "claude auth login",
+            leftover: [],
+          },
+          profiles: [],
+          unsaved: false,
+          ccSwitch: null,
+        },
+      }),
+      startRuntimeLogin,
+      runtimeLoginStatus,
+      cancelRuntimeLogin,
+      openRuntimeLogin,
+    } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+    const renderAgent = (props: Partial<LocalAgent>) => (
+      <AgentSettingsDialog agent={{ ...agent, ...props }} local={local} onClose={vi.fn()} />
+    );
+    const view = render(
+      renderAgent({ profileId: "cli", resolvedProfileId: "cli", model: "company-only" }),
+    );
+    const select = await screen.findByRole("combobox", { name: "使用配置" });
+    await screen.findByDisplayValue("company-only");
+    fireEvent.click(select);
+    const options = await screen.findAllByRole("option", { name: /官方订阅/ });
+    expect(options).toHaveLength(2);
+    for (const option of options) {
+      expect(option.getAttribute("aria-disabled")).toBeNull();
+      expect(option.textContent).toContain("未登录，选中后登录");
+    }
+
+    // 选中官方订阅：触发后台浏览器登录，原处显示等待与重新打开/取消/在终端登录
+    fireEvent.click(options[1]!);
+    expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+    expect(startRuntimeLogin).toHaveBeenCalledWith("claude", undefined);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(local.updateSettings).not.toHaveBeenCalled();
+
+    // 重新打开与取消
+    fireEvent.click(screen.getByRole("button", { name: "重新打开" }));
+    await waitFor(() => expect(startRuntimeLogin).toHaveBeenCalledWith("claude", { reopen: true }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(cancelRuntimeLogin).toHaveBeenCalledWith("claude");
+    expect(screen.queryByText("等你在浏览器里登录…")).toBeNull();
+
+    // 再次选中并模拟登录完成（首次 POST 立即识别为已登录）：自动弹出原切换确认
+    signedIn = true;
+    startRuntimeLogin.mockResolvedValueOnce({
+      session: { provider: "claude", state: "succeeded", id: "s2" },
+      profiles: {
+        provider: "claude",
+        hiveDefault: "official",
+        official: {
+          active: false,
+          login: "yes",
+          loginCommand: "claude auth login",
+          leftover: [],
+        },
+        profiles: [],
+        unsaved: false,
+        ccSwitch: null,
+      },
+    } as never);
+    fireEvent.click(select);
+    const freshOptions = await screen.findAllByRole("option", { name: /官方订阅/ });
+    fireEvent.click(freshOptions[1]!);
+    await screen.findByRole("alertdialog", { name: /切换到「官方订阅」/ });
+    fireEvent.click(screen.getByRole("button", { name: "切换配置" }));
+    await waitFor(() =>
+      expect(local.updateSettings).toHaveBeenCalledWith(agent.id, { profileId: "official" }),
+    );
+
+    // 切到未登录的默认官方订阅时，丢弃旧模型并给出登录入口
+    signedIn = false;
+    view.rerender(
+      renderAgent({ profileId: "default", resolvedProfileId: "official", model: null }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "模型" }).textContent).toContain("运行时默认"),
+    );
+    expect(screen.queryByDisplayValue("company-only")).toBeNull();
+  });
+
+  it("falls back to terminal login on timeout and guides remote devices to sign in on the host computer", async () => {
+    const startRuntimeLogin = vi.fn(async () => ({
+      session: {
+        provider: "claude" as const,
+        state: "timed_out" as const,
+        error: "等待浏览器登录超时，请重新打开登录页，或改用「在终端登录」。",
+      },
+    }));
+    const openRuntimeLogin = vi.fn(async () => undefined);
+    const local = {
+      mcpServers: async () => listed,
+      updateSettings: vi.fn(async () => agent),
+      act: async () => undefined,
+      canManage: true,
+      mode: "local" as const,
+      logs: async () => [],
+      remove: async () => undefined,
+      rename: async (_id: string, name: string) => ({ ...agent, name }),
+      models: async () => modelList,
+      runtimeProfiles: async () => ({
+        profiles: {
+          provider: "claude",
+          hiveDefault: "cli",
+          official: {
+            active: false,
+            login: "no",
+            loginCommand: "claude auth login",
+            leftover: [],
+          },
+          profiles: [],
+          unsaved: false,
+          ccSwitch: null,
+        },
+      }),
+      startRuntimeLogin,
+      runtimeLoginStatus: vi.fn(),
+      cancelRuntimeLogin: vi.fn(async () => ({
+        session: { provider: "claude", state: "cancelled" },
+      })),
+      openRuntimeLogin,
+    } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+    const view = render(
+      <AgentSettingsDialog
+        agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+        local={local}
+        onClose={vi.fn()}
+      />,
+    );
+    const select = await screen.findByRole("combobox", { name: "使用配置" });
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("超时");
+    fireEvent.click(screen.getByRole("button", { name: "在终端登录" }));
+    await waitFor(() => expect(openRuntimeLogin).toHaveBeenCalledWith("claude"));
+    expect(await screen.findByText(/已打开终端/)).toBeTruthy();
+
+    // 远端设备：不调用本机登录，提示去运行 Hive 的电脑登录
+    view.unmount();
+    startRuntimeLogin.mockClear();
+    render(
+      <AgentSettingsDialog
+        agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+        local={{ ...local, mode: "device", hostLabel: "Mac mini" }}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("combobox", { name: "使用配置" }));
+    fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+    expect(startRuntimeLogin).not.toHaveBeenCalled();
+    expect(await screen.findByText(/请在 Mac mini 上登录官方订阅/)).toBeTruthy();
+  });
+
+  it("polls pending browser login until succeeded and automatically continues switching", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let pollCount = 0;
+      const startRuntimeLogin = vi.fn(async () => ({
+        session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+      }));
+      const runtimeLoginStatus = vi.fn(async () => {
+        pollCount += 1;
+        if (pollCount < 2) {
+          return { session: { provider: "claude" as const, state: "pending" as const, id: "s1" } };
+        }
+        return {
+          session: { provider: "claude" as const, state: "succeeded" as const, id: "s1" },
+          profiles: {
+            provider: "claude" as const,
+            hiveDefault: "cli",
+            official: {
+              active: false,
+              login: "yes" as const,
+              loginCommand: "claude auth login",
+              leftover: [],
+            },
+            profiles: [],
+            unsaved: false,
+            ccSwitch: null,
+          },
+        };
+      });
+      const local = {
+        mcpServers: async () => listed,
+        updateSettings: vi.fn(async () => agent),
+        act: async () => undefined,
+        canManage: true,
+        mode: "local" as const,
+        logs: async () => [],
+        remove: async () => undefined,
+        rename: async (_id: string, name: string) => ({ ...agent, name }),
+        models: async () => modelList,
+        runtimeProfiles: async () => ({
+          profiles: {
+            provider: "claude",
+            hiveDefault: "cli",
+            official: {
+              active: false,
+              login: "no",
+              loginCommand: "claude auth login",
+              leftover: [],
+            },
+            profiles: [],
+            unsaved: false,
+            ccSwitch: null,
+          },
+        }),
+        startRuntimeLogin,
+        runtimeLoginStatus,
+        cancelRuntimeLogin: vi.fn(),
+        openRuntimeLogin: vi.fn(),
+      } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+      render(
+        <AgentSettingsDialog
+          agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+          local={local}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("combobox", { name: "使用配置" }));
+      fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+      expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_600);
+      });
+      await screen.findByRole("alertdialog", { name: /切换到「官方订阅」/ });
+      fireEvent.click(screen.getByRole("button", { name: "切换配置" }));
+      await waitFor(() =>
+        expect(local.updateSettings).toHaveBeenCalledWith(agent.id, { profileId: "official" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps terminal login polling after 3 minutes and avoids duplicate confirmation dialogs", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let signedIn = false;
+      const runtimeProfiles = vi.fn(async () => ({
+        profiles: {
+          provider: "claude" as const,
+          hiveDefault: "cli",
+          official: {
+            active: false,
+            login: (signedIn ? "yes" : "no") as "yes" | "no",
+            loginCommand: "claude auth login",
+            leftover: [],
+          },
+          profiles: [],
+          unsaved: false,
+          ccSwitch: null,
+        },
+      }));
+      const openRuntimeLogin = vi.fn(async () => undefined);
+      const local = {
+        mcpServers: async () => listed,
+        updateSettings: vi.fn(async () => agent),
+        act: async () => undefined,
+        canManage: true,
+        mode: "local" as const,
+        logs: async () => [],
+        remove: async () => undefined,
+        rename: async (_id: string, name: string) => ({ ...agent, name }),
+        models: async () => modelList,
+        runtimeProfiles,
+        startRuntimeLogin: vi.fn(async () => ({
+          session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+        })),
+        runtimeLoginStatus: vi.fn(async () => ({
+          session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+        })),
+        cancelRuntimeLogin: vi.fn(async () => ({
+          session: { provider: "claude" as const, state: "cancelled" as const, id: "s1" },
+        })),
+        openRuntimeLogin,
+      } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+      render(
+        <AgentSettingsDialog
+          agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+          local={local}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("combobox", { name: "使用配置" }));
+      fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+      expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "在终端登录" }));
+      expect(await screen.findByText(/已打开终端/)).toBeTruthy();
+
+      // 超过 3 分钟后自动停止轮询，提示手动点「检查登录状态」
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(182_000);
+      });
+      expect(await screen.findByText(/自动检测已暂停/)).toBeTruthy();
+      const countAfterStop = runtimeProfiles.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(runtimeProfiles.mock.calls.length).toBe(countAfterStop);
+
+      // 连续点两次「检查登录状态」且都识别成功：只弹一次确认框、只调用一次 updateSettings
+      signedIn = true;
+      const checkBtn = screen.getByRole("button", { name: "检查登录状态" });
+      fireEvent.click(checkBtn);
+      fireEvent.click(checkBtn);
+      const dialogs = await screen.findAllByRole("alertdialog", { name: /切换到「官方订阅」/ });
+      expect(dialogs).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "切换配置" }));
+      await waitFor(() => expect(local.updateSettings).toHaveBeenCalledTimes(1));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("picks an avatar from the popover next to the name, shows what auto would use, and rolls back a failed save", async () => {
@@ -242,7 +666,11 @@ describe("AgentSettingsDialog", () => {
       effort.focus();
       await user.keyboard("{Enter}{End}{Enter}");
       await waitFor(() =>
-        expect(updateSettings).toHaveBeenCalledWith(agent.id, { effort: "high" }),
+        expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+          effort: "high",
+          expectedModel: null,
+          expectedEffort: null,
+        }),
       );
       const steer = screen.getByRole("checkbox", { name: new RegExp(t("人发的消息自动引导")) });
       steer.focus();
@@ -521,7 +949,12 @@ describe("AgentSettingsDialog", () => {
     fireEvent.click(screen.getByRole("option", { name: /^低 · low/ }));
     // 只发改了的那一项：审计只记「思考强度」这一笔
     await waitFor(() =>
-      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { effort: "low" }),
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "low",
+        expectedModel: null,
+        expectedEffort: null,
+        expectedDefaultModel: null,
+      }),
     );
 
     // 换到 gpt-b：low 它不支持，跟着换成它支持的档，和模型一起存，不留跑不起来的组合
@@ -531,10 +964,1187 @@ describe("AgentSettingsDialog", () => {
       expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
         model: "gpt-b",
         effort: "xhigh",
+        expectedModel: null,
+        expectedEffort: "low",
       }),
     );
     expect(screen.queryByText(/当前模型不支持/)).toBeNull();
     expect(screen.getByRole("combobox", { name: "思考强度" }).textContent).toContain("xhigh");
+  });
+
+  const codexMember: LocalAgent = { ...agent, provider: "codex", model: "astra", effort: "ultra" };
+  const codexList: LocalAgentModelsResponse = {
+    source: "runtime",
+    models: [
+      { id: "astra", isDefault: true, efforts: ["high", "ultra", "persistent"] },
+      { id: "gpt-5.5", efforts: ["high", "xhigh"] },
+    ],
+    efforts: ["high", "xhigh", "ultra", "persistent"],
+  };
+
+  async function openCodexSettings(
+    member = codexMember,
+    list = codexList,
+    refreshAgent?: () => Promise<LocalAgent | undefined>,
+  ) {
+    let current = member;
+    const models = vi.fn<() => Promise<LocalAgentModelsResponse>>().mockResolvedValue(list);
+    const updateSettings = vi.fn(async (_id: string, settings: Partial<LocalAgent>) => {
+      current = { ...current, ...settings };
+      return current;
+    });
+    const delaySave = () => {
+      let finish!: (agent: LocalAgent) => void;
+      let reject!: (error: Error) => void;
+      updateSettings.mockReturnValueOnce(
+        new Promise((resolve, fail) => {
+          finish = resolve;
+          reject = fail;
+        }),
+      );
+      return { finish, reject };
+    };
+    const view = () => (
+      <AgentSettingsDialog
+        agent={current}
+        local={{
+          mcpServers: async () => listed,
+          ...(refreshAgent && { refreshAgent }),
+          updateSettings,
+          rename: vi.fn(),
+          act: vi.fn(),
+          canManage: true,
+          logs: vi.fn(),
+          remove: vi.fn(),
+          models,
+        }}
+        onClose={vi.fn()}
+      />
+    );
+    const { rerender } = render(view());
+    const field = (name: string) => screen.getByRole("combobox", { name });
+    const select = (name: string, option: RegExp) => {
+      fireEvent.click(field(name));
+      fireEvent.click(screen.getByRole("option", { name: option }));
+    };
+    const snapshot = (model: string, effort: string, profileRevision?: string) => {
+      current = { ...current, model, effort, profileRevision };
+      rerender(view());
+    };
+    const refresh = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await waitFor(() => expect(field("模型")).toHaveProperty("disabled", false));
+    };
+    await waitFor(() => expect(field("模型")).toHaveProperty("disabled", false));
+    return { field, select, models, updateSettings, snapshot, refresh, delaySave };
+  }
+
+  it.each(["astra", null])(
+    "guards the configured CLI default when the member has no model (%s)",
+    async (defaultModel) => {
+      const { models, updateSettings, refresh, select, field } = await openCodexSettings(
+        { ...codexMember, model: null, effort: null },
+        {
+          ...codexList,
+          cliEffort: { layers: [], fallback: "model", defaultModel: defaultModel ?? undefined },
+        },
+      );
+      const conflict = new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {});
+      updateSettings.mockRejectedValueOnce(conflict).mockRejectedValueOnce(conflict);
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        select("思考强度", /persistent/);
+        await screen.findByText(/成员的模型或思考强度已变更/);
+        expect(updateSettings).toHaveBeenNthCalledWith(attempt, agent.id, {
+          effort: "persistent",
+          expectedModel: null,
+          expectedEffort: null,
+          expectedDefaultModel: defaultModel,
+        });
+        expect(field("思考强度").textContent).not.toContain("persistent");
+      }
+      models.mockResolvedValueOnce({
+        ...codexList,
+        cliEffort: { layers: [], fallback: "model", defaultModel: "gpt-5.5" },
+      });
+      await refresh();
+      fireEvent.click(field("思考强度"));
+      expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /xhigh/ }));
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "xhigh",
+        expectedModel: null,
+        expectedEffort: null,
+        expectedDefaultModel: "gpt-5.5",
+      });
+    },
+  );
+
+  it("keeps an unset CLI model distinct from isDefault through an offline refresh and recovery", async () => {
+    const { refresh, select, models, updateSettings } = await openCodexSettings(
+      { ...codexMember, model: null, effort: null },
+      { ...codexList, cliEffort: { layers: [], fallback: "model" } },
+    );
+    models.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({
+      ...codexList,
+      cliEffort: { layers: [], fallback: "model", defaultModel: "gpt-5.5" },
+    });
+    await refresh();
+    select("思考强度", /persistent/);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      effort: "persistent",
+      expectedModel: null,
+      expectedEffort: null,
+      expectedDefaultModel: null,
+    });
+    await screen.findByText(/^已保存。从下一次回复开始生效/);
+    await refresh();
+    select("思考强度", /xhigh/);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      effort: "xhigh",
+      expectedModel: null,
+      expectedEffort: "persistent",
+      expectedDefaultModel: "gpt-5.5",
+    });
+  });
+
+  it("guards the previous effort when a local model switch automatically lowers it", async () => {
+    const { select, updateSettings, field } = await openCodexSettings();
+    updateSettings.mockRejectedValueOnce(
+      new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+    );
+    select("模型", /^gpt-5.5/);
+    await screen.findByText(/成员的模型或思考强度已变更/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: "xhigh",
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+    });
+    expect(field("模型").textContent).toContain("astra");
+    expect(field("思考强度").textContent).toContain("Ultra");
+  });
+
+  it.each(["revert", "effort", "clear"])(
+    "discards model writes queued before a conflict and allows a new edit (%s)",
+    async (queued) => {
+      const refreshAgent = vi.fn(async () => ({ ...codexMember, effort: "high" }));
+      const { select, delaySave, field, updateSettings } = await openCodexSettings(
+        codexMember,
+        {
+          ...codexList,
+          models: [
+            { id: "astra", isDefault: true, efforts: codexList.efforts },
+            { id: "gpt-5.5", efforts: ["high", "xhigh"] },
+          ],
+        },
+        refreshAgent,
+      );
+      const { reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("模型", /^astra/);
+      expect(field("思考强度").textContent).toContain("xhigh");
+      if (queued === "effort") select("思考强度", /persistent/);
+      if (queued === "clear") select("思考强度", /跟随 CLI/);
+      await act(async () =>
+        reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+      );
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(refreshAgent).toHaveBeenCalledTimes(1);
+      expect(field("模型").textContent).toContain("astra");
+      expect(field("思考强度").textContent).toContain(" · high");
+      expect(screen.getByText(/成员的模型或思考强度已变更/)).toBeTruthy();
+      select("模型", /^gpt-5.5/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "gpt-5.5",
+        expectedEffort: "high",
+        expectedModel: "astra",
+      });
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+    },
+  );
+
+  it.each(["astra", "gpt-5.5"])(
+    "does not clear another window’s effort for %s after a conflict and failed reread",
+    async (model) => {
+      const refreshAgent = vi.fn(async () => ({ ...codexMember, model, effort: "high" }));
+      refreshAgent.mockRejectedValueOnce(new Error("offline"));
+      const { select, field, updateSettings, refresh, delaySave } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("模型", /^astra/);
+      await act(async () =>
+        reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+      );
+      if (!field("思考强度").hasAttribute("disabled")) select("思考强度", /跟随 CLI/);
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(field("思考强度")).toHaveProperty("disabled", true);
+      expect(field("模型")).toHaveProperty("disabled", true);
+      expect(screen.getByText(/暂时无法确认成员当前的模型/)).toBeTruthy();
+      await refresh();
+      expect(refreshAgent).toHaveBeenCalledTimes(2);
+      expect(field("模型").textContent).toContain(model);
+      expect(field("思考强度").textContent).toContain(" · high");
+      expect(screen.queryByText(/暂时无法确认成员当前的模型/)).toBeNull();
+      select("思考强度", /跟随 CLI/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: null,
+        expectedModel: model,
+        expectedEffort: "high",
+      });
+    },
+  );
+
+  it.each(["follow", "persistent", "fallback"])(
+    "checks both member fields before a standalone effort change (%s)",
+    async (choice) => {
+      const { select, field, models, refresh, updateSettings } = await openCodexSettings();
+      if (choice === "fallback") {
+        models.mockResolvedValueOnce({ ...codexList, configurationChanged: true });
+        await refresh();
+        expect(field("思考强度")).toHaveProperty("disabled", true);
+        fireEvent.click(screen.getByRole("button", { name: "跟随 CLI" }));
+      } else select("思考强度", choice === "persistent" ? /persistent/ : /跟随 CLI/);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        effort: choice === "persistent" ? "persistent" : null,
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      });
+    },
+  );
+
+  it.each(["conflict", "late success"])(
+    "requires a new snapshot when rereading fails after %s and restores on poll",
+    async (result) => {
+      const refreshAgent = vi.fn(async () => {
+        throw new Error("offline");
+      });
+      const { field, snapshot, select, delaySave, updateSettings } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { finish, reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      snapshot("astra", "ultra");
+      await act(async () => {
+        if (result === "conflict")
+          reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}));
+        else finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" });
+      });
+      expect(field("模型")).toHaveProperty("disabled", true);
+      expect(field("思考强度")).toHaveProperty("disabled", true);
+      expect(screen.getByText(/暂时无法确认成员当前的模型/)).toBeTruthy();
+      expect(screen.queryByText(/^已保存。从下一次回复开始生效/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await waitFor(() => expect(refreshAgent).toHaveBeenCalledTimes(2));
+      expect(field("思考强度")).toHaveProperty("disabled", true);
+      snapshot("gpt-5.5", "xhigh");
+      expect(field("模型")).toHaveProperty("disabled", false);
+      expect(field("思考强度").textContent).toContain("xhigh");
+      expect(screen.queryByText(/暂时无法确认成员当前的模型/)).toBeNull();
+      select("思考强度", / · high/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "high",
+        expectedModel: "gpt-5.5",
+        expectedEffort: "xhigh",
+      });
+    },
+  );
+
+  it.each(["模型", "思考强度"])(
+    "closes an open %s menu until a new poll arrives and ignores a late manual refresh",
+    async (name) => {
+      let complete!: (value: LocalAgent) => void;
+      const late = new Promise<LocalAgent>((resolve) => {
+        complete = resolve;
+      });
+      const refreshAgent = vi.fn(async () => late).mockRejectedValueOnce(new Error("offline"));
+      const { field, snapshot, select, delaySave, updateSettings } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      fireEvent.click(field(name));
+      expect(screen.getByRole("listbox")).toBeTruthy();
+      await act(async () =>
+        reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+      );
+      expect(screen.queryByRole("listbox")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      expect(refreshAgent).toHaveBeenCalledTimes(2);
+      snapshot("gpt-5.5", "high");
+      await act(async () => complete(codexMember));
+      expect(field("模型").textContent).toContain("gpt-5.5");
+      expect(field("思考强度").textContent).toContain(" · high");
+      expect(field("思考强度")).toHaveProperty("disabled", false);
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("discards an unfinished model edit when a failed conflict reread closes the editor", async () => {
+    const { select, delaySave, field, updateSettings, snapshot } = await openCodexSettings(
+      codexMember,
+      codexList,
+      async () => {
+        throw new Error("offline");
+      },
+    );
+    const { reject } = delaySave();
+    select("模型", /^gpt-5.5/);
+    select("模型", /^手动输入/);
+    fireEvent.change(screen.getByRole("textbox", { name: "模型名" }), {
+      target: { value: "unfinished" },
+    });
+    await act(async () =>
+      reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+    );
+    expect(field("模型")).toHaveProperty("disabled", true);
+    snapshot("gpt-5.5", "high");
+    expect(screen.queryByRole("textbox", { name: "模型名" })).toBeNull();
+    expect(field("模型").textContent).toContain("gpt-5.5");
+    select("思考强度", /跟随 CLI/);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      effort: null,
+      expectedModel: "gpt-5.5",
+      expectedEffort: "high",
+    });
+  });
+
+  it("stops the queued downgrade even if the conflict reread failed", async () => {
+    const { select, delaySave, field, updateSettings, snapshot } = await openCodexSettings(
+      codexMember,
+      codexList,
+      async () => {
+        throw new Error("offline");
+      },
+    );
+    const { reject } = delaySave();
+    select("模型", /^gpt-5.5/);
+    select("模型", /^astra/);
+    await act(async () =>
+      reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {})),
+    );
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(field("思考强度").textContent).toContain("Ultra");
+    snapshot("astra", "high");
+    expect(field("思考强度").textContent).toContain(" · high");
+  });
+
+  it.each(["offline", "rejected"])(
+    "keeps a failed model write from sending its queued effort, without affecting other fields (%s)",
+    async (mode) => {
+      const { select, delaySave, field, updateSettings } = await openCodexSettings();
+      const { reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("模型", /^astra/);
+      fireEvent.click(screen.getByRole("checkbox", { name: /人发的消息自动引导/ }));
+      await act(async () =>
+        reject(
+          mode === "offline"
+            ? new Error("offline")
+            : new LocalApiError("rejected", 400, "INVALID", {}),
+        ),
+      );
+      expect(updateSettings).toHaveBeenCalledTimes(2);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { autoSteer: true });
+      expect(screen.getByText(new RegExp("保存失败.*" + mode))).toBeTruthy();
+      expect(field("思考强度").textContent).toContain("Ultra");
+    },
+  );
+
+  it.each(["reverted", "offline", "superseded", "early poll"])(
+    "checks an unchanged member poll against the late model receipt (%s)",
+    async (mode) => {
+      const updated = { ...codexMember, model: "gpt-5.5", effort: "xhigh" };
+      const refreshAgent = vi.fn(async () => {
+        if (mode === "offline") throw new Error("offline");
+        if (mode === "superseded") return;
+        return mode === "early poll" ? updated : codexMember;
+      });
+      const { select, field, snapshot, updateSettings, delaySave } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { finish } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("思考强度", / · high/);
+      snapshot("astra", "ultra");
+      expect(field("思考强度").textContent).toContain(" · high");
+      await act(async () => finish(updated));
+      if (mode === "early poll") {
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+          effort: "high",
+          expectedEffort: "xhigh",
+          expectedModel: "gpt-5.5",
+        });
+      } else {
+        expect(updateSettings).toHaveBeenCalledTimes(1);
+        expect(field("模型").textContent).toContain("astra");
+        expect(field("思考强度").textContent).toContain("Ultra");
+        snapshot("astra", "ultra");
+        expect(field("模型").textContent).toContain("astra");
+      }
+      expect(refreshAgent).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reconciles a same-value poll after saving, even if it never observed the intermediate model", async () => {
+    const { select, field, snapshot, delaySave } = await openCodexSettings();
+    const { finish } = delaySave();
+    select("模型", /^gpt-5.5/);
+    await act(async () => finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" }));
+    expect(field("模型").textContent).toContain("gpt-5.5");
+    snapshot("astra", "ultra");
+    expect(field("模型").textContent).toContain("astra");
+    expect(field("思考强度").textContent).toContain("Ultra");
+  });
+
+  it.each(["conflict", "success"])(
+    "ignores a stale reread if another snapshot arrived during reconciliation (%s)",
+    async (mode) => {
+      let release!: (value: LocalAgent) => void;
+      const reread = new Promise<LocalAgent>((resolve) => {
+        release = resolve;
+      });
+      const refreshAgent = vi.fn(() => reread);
+      const { select, field, snapshot, delaySave, updateSettings } = await openCodexSettings(
+        codexMember,
+        codexList,
+        refreshAgent,
+      );
+      const { finish, reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      snapshot("astra", "ultra");
+      await act(async () => {
+        if (mode === "conflict")
+          reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}));
+        else finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" });
+      });
+      expect(refreshAgent).toHaveBeenCalledTimes(1);
+      snapshot("astra", "high");
+      select("模型", /^手动输入/);
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: "custom" } });
+      await act(async () => release(codexMember));
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(field("思考强度").textContent).toContain(" · high");
+      expect(input).toHaveProperty("value", "custom");
+      fireEvent.blur(input);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "custom",
+        effort: null,
+        expectedModel: "astra",
+        expectedEffort: "high",
+      });
+    },
+  );
+
+  it("guards both the original member settings and the configured target on return to the CLI default", async () => {
+    const { select, updateSettings } = await openCodexSettings(codexMember, {
+      ...codexList,
+      cliEffort: { layers: [], fallback: "model", defaultModel: "gpt-5.5" },
+    });
+    select("模型", /^运行时默认/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: null,
+      effort: "xhigh",
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+      expectedDefaultModel: "gpt-5.5",
+    });
+  });
+
+  it("keeps the default model check when a typed model is cleared during refresh", async () => {
+    const { select, models, updateSettings } = await openCodexSettings(codexMember, {
+      ...codexList,
+      cliEffort: { layers: [], fallback: "model", defaultModel: "astra" },
+    });
+    let finish!: (result: LocalAgentModelsResponse) => void;
+    models.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    select("模型", /^手动输入/);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.blur(input);
+    await act(async () => finish(codexList));
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: null,
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+      expectedDefaultModel: "astra",
+    });
+  });
+
+  it.each([
+    ["success", false],
+    ["success", true],
+    ["failure", false],
+    ["failure", true],
+  ] as const)(
+    "keeps a member restored to its original settings across a late %s (queued %s)",
+    async (outcome, queued) => {
+      const { select, snapshot, updateSettings, field, refresh, delaySave } =
+        await openCodexSettings();
+      const { finish, reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      if (queued) select("思考强度", / · high/);
+      snapshot("gpt-5.5", "xhigh");
+      snapshot("astra", "ultra");
+      await act(async () => {
+        if (outcome === "success") finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" });
+        else reject(new Error("late failure"));
+      });
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(field("模型").textContent).toContain("astra");
+      expect(field("思考强度").textContent).toContain("Ultra");
+      snapshot("astra", "ultra");
+      await refresh();
+      expect(field("模型").textContent).toContain("astra");
+      select("思考强度", /persistent/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "persistent",
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      });
+    },
+  );
+
+  it("keeps a manual draft while the saved member returns to its original settings", async () => {
+    const { select, snapshot, updateSettings, delaySave } = await openCodexSettings();
+    const { finish } = delaySave();
+    select("模型", /^gpt-5.5/);
+    snapshot("gpt-5.5", "xhigh");
+    select("模型", /^手动输入/);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "custom" } });
+    snapshot("astra", "ultra");
+    await act(async () => finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" }));
+    expect(input).toHaveProperty("value", "custom");
+    fireEvent.blur(input);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "custom",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+    });
+  });
+
+  it("fits an inherited effort to a known local model after a name-only refresh", async () => {
+    const { select, models, refresh, updateSettings } = await openCodexSettings();
+    models.mockResolvedValueOnce({
+      ...codexList,
+      models: [{ id: "astra", isDefault: true }, { id: "gpt-5.5" }],
+      error: "model/list timeout",
+    });
+    await refresh();
+    select("模型", /^gpt-5.5/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: "xhigh",
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+    });
+  });
+
+  const omittedModel = { ...codexList, models: codexList.models.slice(0, 1) };
+  const omittedCurrent: LocalAgentModelsResponse = {
+    ...codexList,
+    models: [{ id: "gpt-5.5", isDefault: true, efforts: ["high", "xhigh"] }],
+    cliEffort: { layers: [], fallback: "model", defaultModel: "gpt-5.5" },
+  };
+
+  it.each(
+    ["blur", "enter"].flatMap((commit) => ["gpt-5.5", ""].map((model) => ({ commit, model }))),
+  )(
+    "commits the automatic model input for an omitted member after polling ($commit, $model)",
+    async ({ commit, model }) => {
+      const effort = commit === "blur" ? "ultra" : "persistent";
+      const { field, snapshot, updateSettings } = await openCodexSettings(
+        { ...codexMember, effort },
+        omittedCurrent,
+      );
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: model } });
+      snapshot("astra", effort);
+      expect(screen.queryByRole("textbox", { name: "模型名" })).toBe(input);
+      expect(input).toHaveProperty("value", model);
+      expect(updateSettings).not.toHaveBeenCalled();
+      if (commit === "enter") fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: model || null,
+        effort: "xhigh",
+        expectedModel: "astra",
+        expectedEffort: effort,
+        ...(!model && { expectedDefaultModel: "gpt-5.5" }),
+      });
+      expect(field("模型").textContent).toContain(model || "运行时默认");
+      expect(field("思考强度").textContent).toContain("xhigh");
+    },
+  );
+
+  it("does not save an unchanged omitted model after matching a listed name mid-edit", async () => {
+    const { field, updateSettings } = await openCodexSettings(codexMember, omittedCurrent);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gpt-5.5" } });
+    fireEvent.change(input, { target: { value: "astra" } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(input).toHaveProperty("value", "astra"));
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(field("思考强度").textContent).toContain("Ultra");
+  });
+
+  it("restores the automatic model input after a failed save and allows a retry", async () => {
+    const { updateSettings, field } = await openCodexSettings(codexMember, omittedCurrent);
+    updateSettings.mockRejectedValueOnce(new Error("offline"));
+    const user = userEvent.setup();
+    const input = () => screen.getByRole("textbox", { name: "模型名" });
+    await user.clear(input());
+    await user.type(input(), "gpt-5.5{Enter}");
+    await screen.findByText(/保存失败：offline/);
+    expect(input()).toHaveProperty("value", "astra");
+    expect(field("思考强度").textContent).toContain("Ultra");
+    await user.clear(input());
+    await user.type(input(), "gpt-5.5");
+    await user.tab();
+    await screen.findByText(/^已保存。从下一次回复开始生效/);
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect(field("思考强度").textContent).toContain("xhigh");
+  });
+
+  const namesOnly = {
+    ...codexList,
+    models: [{ id: "astra", isDefault: true }, { id: "gpt-5.5" }],
+  };
+
+  it.each(
+    ["blur", "enter"].flatMap((commit) =>
+      ["omitted", "names", "listed"].map((list) => ({ commit, list })),
+    ),
+  )(
+    "fits or clears the carried effort when typing a model ($list, $commit)",
+    async ({ commit, list }) => {
+      const { select, field, updateSettings } = await openCodexSettings(
+        codexMember,
+        list === "omitted" ? omittedModel : list === "names" ? namesOnly : codexList,
+      );
+      select("模型", /^手动输入/);
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: " gpt-5.5 " } });
+      if (commit === "enter") fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.blur(input);
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: "gpt-5.5",
+        effort: list === "listed" ? "xhigh" : null,
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      });
+      expect(field("思考强度").textContent).not.toContain("Ultra");
+      if (list === "listed") return;
+      select("思考强度", / · high$/);
+      await screen.findByText(/^已保存。从下一次回复开始生效/);
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "high",
+        expectedModel: "gpt-5.5",
+        expectedEffort: null,
+      });
+      fireEvent.blur(input);
+      expect(updateSettings).toHaveBeenCalledTimes(2);
+      expect(field("思考强度").textContent).toContain(" · high");
+    },
+  );
+
+  it("does not reuse a restored member effort for an omitted model after a failed conflict reread", async () => {
+    const restored = { ...codexMember, effort: "persistent" };
+    const refreshAgent = vi.fn(async () => restored).mockRejectedValueOnce(new Error("offline"));
+    const { select, models, refresh, updateSettings, field } = await openCodexSettings(
+      codexMember,
+      codexList,
+      refreshAgent,
+    );
+    updateSettings.mockRejectedValueOnce(
+      new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}),
+    );
+    select("模型", /^gpt-5.5/);
+    await screen.findByText(/暂时无法确认成员当前的模型/);
+    models.mockResolvedValueOnce(omittedModel);
+    await refresh();
+    expect(field("思考强度").textContent).toContain("persistent");
+    select("模型", /^手动输入/);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gpt-5.5" } });
+    fireEvent.blur(input);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "persistent",
+    });
+  });
+
+  it("rechecks an inherited level if the queued target disappeared during refresh", async () => {
+    const { select, models, refresh, updateSettings, delaySave } = await openCodexSettings();
+    const { finish } = delaySave();
+    select("思考强度", /persistent/);
+    select("模型", /^gpt-5.5/);
+    models.mockResolvedValueOnce(omittedModel);
+    await refresh();
+    await act(async () => finish({ ...codexMember, effort: "persistent" }));
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "persistent",
+    });
+  });
+
+  it("keeps an effort explicitly picked for a typed model while its first save is pending", async () => {
+    const { select, field, updateSettings, delaySave } = await openCodexSettings(
+      codexMember,
+      omittedModel,
+    );
+    const { finish } = delaySave();
+    select("模型", /^手动输入/);
+    const input = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(input, { target: { value: "gpt-5.5" } });
+    fireEvent.blur(input);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "ultra",
+    });
+    select("思考强度", / · high$/);
+    fireEvent.blur(input);
+    await act(async () => finish({ ...codexMember, model: "gpt-5.5", effort: null }));
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      effort: "high",
+      expectedModel: "gpt-5.5",
+      expectedEffort: null,
+    });
+    expect(field("思考强度").textContent).toContain(" · high");
+  });
+
+  it.each(["during", "after"])(
+    "does not transfer the old effort to an omitted model typed %s a refresh",
+    async (when) => {
+      const { select, models, updateSettings } = await openCodexSettings(codexMember, omittedModel);
+      let finish!: (result: LocalAgentModelsResponse) => void;
+      models.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      select("模型", /^手动输入/);
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      if (when === "after") await act(async () => finish(omittedModel));
+      const input = screen.getByRole("textbox", { name: "模型名" });
+      fireEvent.change(input, { target: { value: "gpt-5.5" } });
+      fireEvent.blur(input);
+      if (when === "during") await act(async () => finish(omittedModel));
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: "gpt-5.5",
+        effort: null,
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      });
+    },
+  );
+
+  it("keeps a known per-model runtime distinct from shared levels after a names-only refresh", async () => {
+    const { select, models, refresh, updateSettings } = await openCodexSettings({
+      ...codexMember,
+      provider: "agy",
+      effort: "high",
+    });
+    models.mockResolvedValueOnce(namesOnly);
+    await refresh();
+    select("模型", /^gpt-5.5/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-5.5",
+      effort: null,
+      expectedModel: "astra",
+      expectedEffort: "high",
+    });
+  });
+
+  it.each([null, "ultra"])(
+    "guards a concurrent effort change even when the list has no levels at all (%s)",
+    async (effort) => {
+      const { select, updateSettings } = await openCodexSettings(
+        { ...codexMember, effort },
+        { ...namesOnly, efforts: [] },
+      );
+      select("模型", /^gpt-5.5/);
+      expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+        model: "gpt-5.5",
+        ...(effort && { effort: null }),
+        expectedModel: "astra",
+        expectedEffort: effort,
+      });
+    },
+  );
+
+  it("keeps the shared effort when the provider has no model-specific levels", async () => {
+    const { select, updateSettings } = await openCodexSettings(
+      { ...agent, provider: "claude", model: "first", effort: "high" },
+      { ...modelList, efforts: ["low", "high"] },
+    );
+    select("模型", /^gpt-b/);
+    expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+      model: "gpt-b",
+      expectedModel: "first",
+      expectedEffort: "high",
+    });
+  });
+
+  it("does not carry a saved effort into an unverified local model", async () => {
+    const { select, models, refresh, updateSettings, field } = await openCodexSettings();
+    models.mockResolvedValueOnce({
+      ...codexList,
+      models: [{ id: "astra", isDefault: true }, { id: "new-model" }],
+      error: "model/list timeout",
+    });
+    await refresh();
+    select("模型", /^new-model/);
+    expect(updateSettings).not.toHaveBeenCalled();
+    await screen.findByText(/保存失败.*请刷新模型列表/);
+    expect(field("模型").textContent).toContain("astra");
+  });
+
+  it("does not borrow another profile's effort list when only model names are available", async () => {
+    const { field, select, models, snapshot, updateSettings } = await openCodexSettings();
+    models.mockResolvedValueOnce({
+      ...codexList,
+      models: [{ id: "astra", isDefault: true }, { id: "gpt-5.5" }],
+      error: "model/list timeout",
+    });
+    snapshot("astra", "ultra", "gateway.v2");
+    await waitFor(() => expect(field("模型")).toHaveProperty("disabled", false));
+    expect(models).toHaveBeenCalledTimes(2);
+    expect(field("思考强度")).toHaveProperty("disabled", true);
+    select("模型", /^gpt-5.5/);
+    expect(updateSettings).not.toHaveBeenCalled();
+    await screen.findByText(/保存失败.*请刷新模型列表/);
+  });
+
+  it("blocks an inherited effort on configuration churn, but still lets the user clear it", async () => {
+    const { select, models, refresh, updateSettings } = await openCodexSettings();
+    models.mockResolvedValueOnce({
+      source: "preset",
+      models: [],
+      efforts: [],
+      configurationChanged: true,
+      error: "changed",
+    });
+    await refresh();
+    select("模型", /^运行时默认/);
+    expect(updateSettings).not.toHaveBeenCalled();
+    await screen.findByText(/保存失败.*请刷新模型列表/);
+    fireEvent.click(screen.getByRole("button", { name: "跟随 CLI" }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: null,
+        expectedModel: "astra",
+        expectedEffort: "ultra",
+      }),
+    );
+    select("模型", /^运行时默认/);
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: null,
+        expectedEffort: null,
+        expectedModel: "astra",
+      }),
+    );
+  });
+
+  it("uses the latest member model and effort after another window updates them", async () => {
+    const { snapshot, refresh, field, updateSettings, select } = await openCodexSettings();
+    snapshot("gpt-5.5", "xhigh");
+    await refresh();
+    expect(field("模型").textContent).toContain("gpt-5.5");
+    expect(field("思考强度").textContent).toContain("xhigh");
+    fireEvent.click(field("思考强度"));
+    expect(screen.queryByRole("option", { name: /persistent/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: / · high/ }));
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      effort: "high",
+      expectedModel: "gpt-5.5",
+      expectedEffort: "xhigh",
+    });
+    await screen.findByText(/^已保存。从下一次回复开始生效/);
+    select("模型", /^astra/);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "astra",
+      expectedEffort: "high",
+      expectedModel: "gpt-5.5",
+    });
+  });
+
+  it.each(["conflict", "late success"])(
+    "uses the latest member snapshot on an effort save (%s)",
+    async (result) => {
+      const { select, field, snapshot, delaySave } = await openCodexSettings();
+      const { finish, reject } = delaySave();
+      select("思考强度", /persistent/);
+      snapshot("gpt-5.5", "xhigh");
+      if (result === "conflict") {
+        reject(new LocalApiError("conflict", 409, "LOCAL_AGENT_MODEL_CHANGED", {}));
+        await screen.findByText(/成员的模型或思考强度已变更/);
+      } else {
+        finish({ ...codexMember, effort: "persistent" });
+        await screen.findByText(/^已保存。从下一次回复开始生效/);
+      }
+      expect(field("模型").textContent).toContain("gpt-5.5");
+      expect(field("思考强度").textContent).toContain("xhigh");
+    },
+  );
+
+  it.each(["success", "lost response"])(
+    "does not overwrite a queued local change with an intermediate member snapshot (%s)",
+    async (outcome) => {
+      const { select, field, snapshot, updateSettings, delaySave } = await openCodexSettings();
+      const { finish, reject } = delaySave();
+      select("模型", /^gpt-5.5/);
+      select("思考强度", / · high/);
+      snapshot("gpt-5.5", "xhigh");
+      expect(field("思考强度").textContent).toContain(" · high");
+      if (outcome === "success") finish({ ...codexMember, model: "gpt-5.5", effort: "xhigh" });
+      else reject(new Error("lost response"));
+      await waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(2));
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "high",
+        expectedModel: "gpt-5.5",
+        expectedEffort: "xhigh",
+      });
+      expect(field("思考强度").textContent).toContain(" · high");
+    },
+  );
+
+  it("keeps manual input across snapshots and checks it against the new member model", async () => {
+    const { select, snapshot, updateSettings } = await openCodexSettings();
+    select("模型", /^手动输入/);
+    const typed = screen.getByRole("textbox", { name: "模型名" });
+    fireEvent.change(typed, { target: { value: "custom" } });
+    snapshot("gpt-5.5", "xhigh");
+    expect(typed).toHaveProperty("value", "custom");
+    fireEvent.blur(typed);
+    expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+      model: "custom",
+      effort: null,
+      expectedEffort: "xhigh",
+      expectedModel: "gpt-5.5",
+    });
+  });
+
+  it.each([null, "astra"])(
+    "guards an unknown default in local settings while allowing a reset or an explicit model (%s)",
+    async (model) => {
+      let current: LocalAgent = { ...agent, provider: "codex", model, effort: "ultra" };
+      const updateSettings = vi.fn(
+        async (_id: string, settings: { model?: string | null; effort?: string | null }) => {
+          current = { ...current, ...settings };
+          return current;
+        },
+      );
+      const models = vi
+        .fn<() => Promise<LocalAgentModelsResponse>>()
+        .mockResolvedValueOnce({
+          source: "runtime",
+          defaultModelUnknown: true,
+          error: "model/list timeout",
+          models: [
+            { id: "astra", efforts: ["ultra"] },
+            { id: "small", efforts: ["high"] },
+          ],
+          efforts: ["high", "ultra"],
+        })
+        .mockRejectedValueOnce(new Error("offline"));
+      render(
+        <AgentSettingsDialog
+          agent={current}
+          local={{
+            mcpServers: async () => listed,
+            updateSettings,
+            rename: async (_id, name) => ({ ...current, name }),
+            act: async () => undefined,
+            canManage: true,
+            logs: async () => [],
+            remove: async () => undefined,
+            models,
+          }}
+          onClose={vi.fn()}
+        />,
+      );
+      const section = within(
+        screen.getByRole("heading", { name: "模型与思考强度" }).closest("section")!,
+      );
+      const picker = () => section.getByRole("combobox", { name: "模型" });
+      const effort = () => section.getByRole("combobox", { name: "思考强度" });
+      const resetModel = () => {
+        fireEvent.click(picker());
+        fireEvent.click(screen.getByRole("option", { name: /运行时默认/ }));
+      };
+      await waitFor(() => expect(picker()).toHaveProperty("disabled", false));
+      if (model) {
+        resetModel();
+        expect(updateSettings).not.toHaveBeenCalled();
+        await section.findByText(/暂时无法确认默认模型.*跟随 CLI/);
+        expect(picker().textContent).toContain("astra");
+        fireEvent.click(effort());
+        fireEvent.click(screen.getByRole("option", { name: /跟随 CLI/ }));
+      } else {
+        expect(effort()).toHaveProperty("disabled", true);
+        fireEvent.click(section.getByRole("button", { name: "刷新" }));
+        await section.findByText(/offline/);
+        expect(effort()).toHaveProperty("disabled", true);
+        expect(updateSettings).not.toHaveBeenCalled();
+        fireEvent.click(section.getByRole("button", { name: "跟随 CLI" }));
+      }
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+          effort: null,
+          expectedModel: model,
+          expectedEffort: "ultra",
+        }),
+      );
+      if (model) {
+        resetModel();
+        await waitFor(() =>
+          expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+            model: null,
+            expectedEffort: null,
+            expectedModel: "astra",
+          }),
+        );
+      }
+      expect(effort()).toHaveProperty("disabled", true);
+      fireEvent.click(picker());
+      fireEvent.click(screen.getByRole("option", { name: "small" }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+          model: "small",
+          expectedEffort: null,
+          expectedModel: null,
+        }),
+      );
+      fireEvent.click(effort());
+      expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+      fireEvent.click(screen.getByRole("option", { name: /high/ }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+          effort: "high",
+          expectedModel: "small",
+          expectedEffort: null,
+        }),
+      );
+    },
+  );
+
+  it("supports agy per-model reasoning efforts, lowers xhigh to high, and clears effort on Orchestrator", async () => {
+    const agyModels: LocalAgentModelsResponse = {
+      source: "runtime",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          isDefault: true,
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+        },
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          efforts: ["low", "medium", "high"],
+        },
+        {
+          id: "gemini-pro-orchestrator-neon",
+          label: "Orchestrator (Neon)",
+          efforts: [],
+        },
+      ],
+      efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+    };
+    let current: LocalAgent = { ...agent, provider: "agy" };
+    const updateSettings = vi.fn(
+      async (_id: string, settings: { model?: string | null; effort?: string | null }) => {
+        current = { ...current, ...settings };
+        return current;
+      },
+    );
+    render(
+      <AgentSettingsDialog
+        agent={current}
+        local={{
+          mcpServers: async () => listed,
+          updateSettings,
+          rename: async (_id: string, name: string) => ({ ...current, name }),
+          act: async () => undefined,
+          canManage: true,
+          logs: async () => [],
+          remove: async () => undefined,
+          models: async () => agyModels,
+        }}
+        onClose={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "模型与思考强度" })).toBeTruthy();
+    const effort = await screen.findByRole("combobox", { name: "思考强度" });
+    await waitFor(() => expect(effort.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(effort);
+    // 默认模型 Gemini Neon 支持 low/medium/high/xhigh，不包含 none/max
+    expect(screen.queryByRole("option", { name: /none/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /max/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /xhigh/ }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        effort: "xhigh",
+        expectedModel: null,
+        expectedEffort: null,
+      }),
+    );
+
+    // 切到 Claude Opus 5.5：不支持 xhigh，自动降到 high 并一并保存
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /Claude Opus 5.5/ }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "claude-opus-5-5",
+        effort: "high",
+        expectedModel: null,
+        expectedEffort: "xhigh",
+      }),
+    );
+
+    // 切到 Orchestrator (Neon)：不支持思考强度，清空 effort 并显示提示
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /Orchestrator \(Neon\)/ }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "gemini-pro-orchestrator-neon",
+        effort: null,
+        expectedEffort: "high",
+        expectedModel: "claude-opus-5-5",
+      }),
+    );
+    expect(screen.getByText("这个模型不能调思考强度。")).toBeTruthy();
   });
 
   it("shows a loading line while the model list is read, with the effort field already in place", async () => {

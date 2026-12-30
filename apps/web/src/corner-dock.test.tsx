@@ -126,6 +126,69 @@ describe("CornerDock", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
+  it("悬浮提醒避开子会话导航和展开的草稿，关闭后撤掉位置和高度限制", () => {
+    const list = document.createElement("div");
+    let top = 52;
+    let height = 300;
+    vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, top, 800, height),
+    );
+    const { container, rerender } = render(
+      <CornerDock messageList={list}>
+        <Counter />
+      </CornerDock>,
+    );
+    const dock = container.querySelector<HTMLElement>(".corner-dock")!;
+    const limit = () => dock.style.getPropertyValue("--message-list-height");
+    const offset = () => dock.style.getPropertyValue("--message-list-top");
+    expect(offset()).toBe("52px");
+    expect(limit()).toBe("300px");
+    top = 85;
+    height = 26;
+    observed[0]!();
+    expect(offset()).toBe("85px");
+    expect(limit()).toBe("26px");
+    rerender(
+      <CornerDock messageList={null}>
+        <Counter />
+      </CornerDock>,
+    );
+    expect(limit()).toBe("");
+    expect(offset()).toBe("");
+  });
+
+  it("首个会话出现或最后一个归档时，列表即使一直是 26px 高也要移动提醒", async () => {
+    const panel = document.createElement("div");
+    const list = document.createElement("div");
+    const summary = document.createElement("div");
+    panel.append(list);
+    vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, summary.parentNode ? 85 : 52, 700, 26),
+    );
+    const { container, rerender } = render(
+      <CornerDock messageList={list}>
+        <Counter />
+      </CornerDock>,
+    );
+    const dock = container.querySelector<HTMLElement>(".corner-dock")!;
+    const offset = () => dock.style.getPropertyValue("--message-list-top");
+    expect(offset()).toBe("52px");
+    panel.prepend(summary);
+    await Promise.resolve();
+    expect(offset()).toBe("85px");
+    summary.remove();
+    await Promise.resolve();
+    expect(offset()).toBe("52px");
+    rerender(
+      <CornerDock messageList={null}>
+        <Counter />
+      </CornerDock>,
+    );
+    panel.prepend(summary);
+    await Promise.resolve();
+    expect(offset()).toBe("");
+  });
+
   it("老版本桌面端（挪不上去）：右边放着别人的房间时放到左下角的侧栏上，宽度不超过侧栏", () => {
     const { container, rerender } = render(
       <CornerDock besideWidth={236}>

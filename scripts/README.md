@@ -1,12 +1,15 @@
 # Live development supervisor
 
-`pnpm dev` runs the dependency-free `dev.mjs` launcher, which runs the mutable
-`dev-supervisor.mjs` outside Hive Server and its managed Agents. Restart an older
-`pnpm dev` once to adopt the new launcher. Keep the root `dev` entry pointing to
-`node scripts/dev.mjs`; the bootstrap does not execute arbitrary replacement dev commands.
+Run `pnpm run dev` from the repository root to start Electron with Vite HMR.
+`dev-desktop.mjs` starts the dev services or reuses a running instance from this
+checkout and waits for both Vite and Hive to be ready. Quitting the app leaves
+reused services running. Restart Electron after changing main or preload code.
 
-- Web source changes use Vite HMR. Use the Vite URL (normally port 5188), not
-  the Server's previously built static UI.
+Run `pnpm run dev-web` for Vite and Hive alone. Both commands leave the system
+browser closed. Open [http://localhost:5188](http://localhost:5188) manually.
+Keep `dev-web` pointing to `node scripts/dev.mjs`. This stable launcher runs
+`dev-supervisor.mjs` outside Hive Server and its managed Agents.
+
 - Server, protocol and Bridge source/config changes are debounced for 1.5 seconds.
   Each update stages the protocol build and checks Server + Bridge types before
   stopping the old Server. Only successful checks publish the protocol output.
@@ -49,14 +52,14 @@
   leaves the port free they wait for the dev Server (up to 60 seconds) instead of
   starting their own Hive on it. If it never comes up, the desktop app starts its
   built-in Hive on another port and `hive start` exits with the reason; neither takes
-  the dev port. A second `pnpm dev` on a port another live one owns refuses to start.
+  the dev port. A second `pnpm run dev-web` cannot take over an occupied port.
   `pnpm test:dev:port-guard` checks this for real in an isolated copy with a temporary
   HOME and ports: discover() and `hive start` launched inside the swap gap, the
   60-second fallback, a supervisor self-update and stopping `pnpm dev`.
 - `Ctrl+C` stops the managed processes. Occupied ports cause an error, never a
   kill of another dev instance. `HIVE_PORT`/`HIVE_HOST` still configure Server;
-  `HIVE_DEV_WEB_PORT` optionally changes Vite's port. For a non-default Server
-  endpoint, set the existing frontend setting `VITE_HIVE_SERVER` explicitly.
+  `HIVE_DEV_WEB_PORT` optionally changes Vite's port. When `HIVE_PORT` changes, Vite defaults to that loopback port unless
+  `VITE_HIVE_SERVER` is set explicitly.
 - Runtime scripts under `scripts/` (excluding the fixed bootstrap and tests/smoke scripts), root
   `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, and the manifests of the
   workspace packages matched by `pnpm-workspace.yaml` (`apps/*`, `packages/*`) are

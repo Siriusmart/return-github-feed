@@ -119,6 +119,11 @@
   overflow: auto;
 }
 
+/* 卸载确认框本身可以滚动。把命令末尾的包名也展示出来，避免在弹窗里再滚一层。 */
+.confirm-dialog .agent-cli-command {
+  max-height: none;
+}
+
 .agent-cli-hint {
   display: block;
   margin-bottom: 4px;
@@ -331,16 +336,7 @@
 .agent-cli-skeleton span {
   height: 12px;
   border-radius: var(--radius-pill);
-  background:
-    linear-gradient(
-        90deg,
-        transparent 0%,
-        var(--runtime-shimmer) 40%,
-        var(--runtime-shimmer) 60%,
-        transparent 100%
-      )
-      0 0 / 200% 100% no-repeat,
-    var(--border);
+  background: var(--border);
   animation: runtime-shimmer 1.4s ease-in-out infinite;
 }
 

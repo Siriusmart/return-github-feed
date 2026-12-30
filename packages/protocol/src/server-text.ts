@@ -60,6 +60,14 @@ export const serverTexts = {
     zh: "这个房间里没有所选白板事项。",
     en: "The selected whiteboard item was not found in this room.",
   },
+  "error.plugin.approvalChanged": {
+    zh: "插件或授权已更改，请刷新后重新核对权限。",
+    en: "The plugin or its access changed. Refresh and review the permissions again.",
+  },
+  "error.plugin.approvalMissing": {
+    zh: "请刷新网页或更新客户端，重新核对插件权限后再批准。",
+    en: "Reload the page or update the client, then review the plugin permissions before approving.",
+  },
   "error.workspaceFiles.notConfigured": {
     zh: "这个房间还没有设工作区。",
     en: "This room has no workspace yet.",
@@ -169,6 +177,14 @@ export const serverTexts = {
     zh: "任务目录 {path} 被换成了链接或别的路径，和登记的不是同一个目录：不能在里面开工。",
     en: "Task workspace {path} was replaced by a link or another path and is not the registered directory, so no work can start in it.",
   },
+  "error.worktree.unverifiedMarker": {
+    zh: "无法核实任务目录 {path} 的工作树标记，已暂停使用和清理。请房主在顶栏分支下拉菜单的「管理任务目录」中核对。",
+    en: 'Hive could not verify the worktree marker for {path}. Work and cleanup are paused for this directory. The owner can check it under "Manage task directories" in the branch dropdown in the top bar.',
+  },
+  "error.worktree.reviewLegacy": {
+    zh: "旧版登记的任务目录 {path} 需要重新确认。请房主在顶栏分支下拉菜单中打开「管理任务目录」，刷新列表并核对路径和分支后再操作。",
+    en: 'This directory was registered by an earlier version. The owner must open "Manage task directories" from the branch dropdown, refresh the list and verify the path and branch for {path} before proceeding.',
+  },
   "error.worktree.notCheckout": {
     zh: "任务目录 {path} 已不在仓库的 git worktree 列表里：不能在里面开工。",
     en: "Task workspace {path} is no longer listed by git worktree in the repository, so no work can start in it.",
@@ -221,8 +237,8 @@ export const serverTexts = {
     en: "it was cleaned up; this is a newly assigned task, not a continuation of that one",
   },
   "error.worktree.unfinished": {
-    zh: "任务目录 {path} 上次建立或清理没有完成：不能在里面开工。已合入且只缺了被删的文件时，后台扫描会自动接着清理；否则请房主在任务目录面板（顶栏分支下拉 →「管理任务目录」）里核对。",
-    en: 'Task workspace {path} was left half-created or half-removed, so no work can start in it. If it is merged and only deleted files are missing, the background scan finishes the removal; otherwise the owner needs to check it in the task directories panel (branch dropdown in the top bar → "Manage task directories").',
+    zh: "任务目录 {path} 上次建立或清理没有完成，暂时无法在里面开工。只有开启自动清理、能核实上次清理记录并再次通过检查时，后台才会继续清理。房主可在顶栏分支下拉 →「管理任务目录」里核对。",
+    en: 'Task workspace {path} was left half-created or half-removed, so work cannot start in it. Background cleanup resumes only when automatic cleanup is on, the previous removal is verified and all checks pass again. The owner can review it in the branch dropdown → "Manage task directories".',
   },
   "worktree.removalResumed": {
     zh: "上次没清理完的任务目录 {path} 已接着清理掉。",
@@ -248,6 +264,14 @@ export const serverTexts = {
     zh: "工作区不能清理：有改动、未跟踪/忽略文件、尚未合入或仍有任务占用。{path}",
     en: "Cannot remove this worktree: changes, untracked/ignored files, unmerged work or active tasks remain. {path}",
   },
+  "error.worktree.submodules": {
+    zh: "没有清理：目录里有初始化过的子模块，Git 不允许直接移除。子模块里可能有还没推送的提交，Hive 不会强制删除，请先自己核对。{path}",
+    en: "Not removed: this directory contains initialized submodules, and Git refuses to remove it. They may hold commits that were never pushed, so Hive does not force the removal. Please check them yourself first. {path}",
+  },
+  "error.worktree.targetBusy": {
+    zh: "没有清理：主分支 {branch} 正被别的 Git 操作占用，或刚刚有变化，目录和分支都没动。通常稍后就好；如果一直这样，多半是主仓库里留下了没清掉的 Git 锁文件。{path}",
+    en: "Not removed: the main branch {branch} is in use by another Git operation or has just changed. The directory and branch are untouched. This usually clears up on its own; if it keeps happening, the main repository probably has a leftover Git lock file. {path}",
+  },
   "worktree.focusOtherOwner": {
     zh: "它是 {owner} 发起的任务建的，这次的任务由 {requester} 发起；任务目录只沿用给同一位发起人的任务，{owner} 之后的任务照常沿用它",
     en: "it was created for a task started by {owner}, while this task was started by {requester}; a task workspace is only reused for tasks from the same person, and {owner}'s later tasks still use it",
@@ -267,6 +291,10 @@ export const serverTexts = {
   "error.worktree.discardUnsafe": {
     zh: "不能丢弃这个任务目录：已合入的请用普通清理；有改动、未跟踪/忽略文件、任务占用，或分支在你确认后又有了新提交，都不删。{path}",
     en: "Cannot discard this worktree: use normal cleanup if it is merged; it is kept when it has changes, untracked/ignored files, active tasks, or new commits since you confirmed. {path}",
+  },
+  "error.worktree.discardChanged": {
+    zh: "没有丢弃：你确认之后，要丢弃的提交有变化、主分支正被改动，或者上次丢弃没有完成。请刷新后重新点「丢弃并删除」，核对提交再确认。{path}",
+    en: 'Nothing was discarded: since you confirmed, the commits to discard changed, the main branch was being updated, or an earlier discard did not finish. Refresh, choose "Discard and delete" again and review the commits. {path}',
   },
   "worktree.discarded": {
     zh: "{by} 丢弃并删除了未合入的任务目录 {path}（分支 {branch}，丢弃 {count} 个提交）",
@@ -576,6 +604,10 @@ export const serverTexts = {
     zh: "跨站请求不能使用本机 Agent",
     en: "Cross-site requests can't use local agents",
   },
+  "error.local.credentialRequired": {
+    zh: "需要本机房主凭证：请通过启动链接打开，或输入房主凭据登录",
+    en: "Local owner credential required. Open from the local launch link or sign in with owner credentials.",
+  },
   "invocation.approvalWaiting": {
     zh: "等你批准：{summary}",
     en: "Waiting for your approval: {summary}",
@@ -628,6 +660,39 @@ export const serverTexts = {
   },
   "schedule.status.missed": { zh: "已错过", en: "Missed" },
   "schedule.status.failed": { zh: "没能发出", en: "Couldn't be sent" },
+  "error.github.unavailable": {
+    zh: "无法验证公开仓库。请检查仓库名和网络，若仓库已更名，请用新名称重新连接。",
+    en: "Could not verify the public repository. Check the name and network. If it was renamed, reconnect using the new name.",
+  },
+  "error.github.duplicate": {
+    zh: "该仓库已连接。请修改已有连接的房间，或断开后重新连接。",
+    en: "This repository is already connected. Edit its rooms or disconnect it first.",
+  },
+  "error.github.stale": {
+    zh: "房间或连接已变更，请刷新后重试。",
+    en: "The room or connection has changed. Refresh and try again.",
+  },
+  "action.actionsWatch": { zh: "跟踪 GitHub Actions 运行", en: "watch a GitHub Actions run" },
+  "actions.created": {
+    zh: "已跟踪 GitHub Actions · {run} · 截止 {deadline}\n{url}",
+    en: "Watching GitHub Actions · {run} · Until {deadline}\n{url}",
+  },
+  "actions.completed": {
+    zh: "GitHub Actions 已结束 · {run} · GitHub 结论 `{conclusion}`\n{url}",
+    en: "GitHub Actions finished · {run} · GitHub conclusion `{conclusion}`\n{url}",
+  },
+  "actions.cancelled": {
+    zh: "已停止跟踪 GitHub Actions · {run} · 未取消 GitHub 上的运行\n{url}",
+    en: "Stopped watching GitHub Actions · {run} · The run on GitHub is unaffected\n{url}",
+  },
+  "actions.timeout": {
+    zh: "GitHub Actions 等待超时，结果未知 · {run}\n{url}",
+    en: "GitHub Actions watch timed out, result unknown · {run}\n{url}",
+  },
+  "actions.unavailable": {
+    zh: "GitHub Actions 查询失败，无法公开访问或核对这次运行，结果未知 · {run}\n{url}",
+    en: "Could not publicly access or verify this GitHub Actions run, result unknown · {run}\n{url}",
+  },
   "schedule.cancelledBy": { zh: "{name} 取消了", en: "Cancelled by {name}" },
   "schedule.pausedBy": { zh: "{name} 暂停了", en: "Paused by {name}" },
   "schedule.skippedBusy": {
@@ -1057,6 +1122,7 @@ export const serverTexts = {
 
   /* ---------- 操作名（嵌进错误提示里） ---------- */
   "action.createRoom": { zh: "新建房间", en: "create rooms" },
+  "action.createSession": { zh: "新建子会话", en: "create sub-sessions" },
   "action.postToRoom": { zh: "到别的房间派活", en: "post tasks to other rooms" },
   "action.mail": { zh: "用房主的邮箱", en: "use the owner's mailbox" },
   "action.imGroupPost": { zh: "把消息发到飞书群", en: "post messages to Feishu groups" },
@@ -1169,8 +1235,20 @@ export const serverTexts = {
     en: "You're uploading too often. Try again in a moment.",
   },
   "error.attachment.roomQuota": {
-    zh: "这个房间的附件空间已满，请撤回不需要的附件。",
-    en: "This room's attachment storage is full. Unsend attachments you no longer need.",
+    zh: "房间附件空间不足，房主可在房间设置里提高上限或清理旧附件。",
+    en: "Not enough attachment space. The owner can raise the limit or clear older attachments in room settings.",
+  },
+  "error.attachment.belowUsage": {
+    zh: "上限不能低于当前用量，请先清理旧附件或提高上限。",
+    en: "The limit is below current usage. Clear older attachments or raise the limit.",
+  },
+  "error.attachment.noticeChanged": {
+    zh: "附件空间已变化，请查看最新提醒。",
+    en: "Attachment storage has changed. Check the latest notice.",
+  },
+  "error.attachment.previewChanged": {
+    zh: "可清理的附件已变化，请重新预览。",
+    en: "The attachments have changed. Review the updated preview before clearing.",
   },
   "error.attachment.sentElsewhere": {
     zh: "附件已随另一条消息发出，请重新上传。",
@@ -1808,6 +1886,42 @@ export const serverTexts = {
     zh: "不能在网页上切换：{reason}",
     en: "Can't switch here: {reason}",
   },
+  "error.runtimeProfiles.googleLocalOnly": {
+    zh: "带入其他房间需要沿用 CLI 并完整加载 Hive 工具。请在成员设置中确认这两项已生效。",
+    en: "To bring this agent into another room, select CLI authentication and the full Hive tool list in agent settings and wait for both to take effect.",
+  },
+  "error.runtimeProfiles.changed": {
+    zh: "认证配置已更新，请刷新成员设置后重新选择模型。",
+    en: "Authentication changed. Refresh agent settings and select a model again.",
+  },
+  "error.runtimeProfiles.localOnly": {
+    zh: "独立配置仅在本机接入时使用。带进其他房间请改选使用终端配置的 Agent。",
+    en: "Remote joins require an agent using the terminal configuration.",
+  },
+  "error.runtimeProfiles.inUse": {
+    zh: "这套配置仍是 Hive 默认或已绑定成员，请先更换配置。",
+    en: "Change the Hive default or unpin this profile from agents before deleting it.",
+  },
+  "error.runtimeProfiles.unavailable": {
+    zh: "此运行时不支持独立配置。",
+    en: "This runtime does not support per-agent profiles.",
+  },
+  "error.runtimeProfiles.conflict": {
+    zh: "项目或托管设置指定了其他接入方式，无法使用独立配置。请先核对 Claude Code 设置。",
+    en: "Project or managed settings conflict with this profile. Check Claude Code settings first.",
+  },
+  "error.runtimeProfiles.workspaceConflict": {
+    zh: "未更改配置。请先检查这些成员的项目或托管设置：{names}。",
+    en: "No changes saved. Check project or managed settings for {names}.",
+  },
+  "error.runtimeProfiles.loginRequired": {
+    zh: "请先在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅。",
+    en: "Sign in to your subscription in Settings → Agent runtimes → Claude Code → Connection.",
+  },
+  "error.runtimeProfiles.invalid": {
+    zh: "这套配置的地址或密钥无效，请在 Agent 运行时设置中检查。",
+    en: "Check this profile’s URL and key in Agent runtimes.",
+  },
   "error.runtimeProfiles.notFound": {
     zh: "没有这套供应商，可能已经删掉了。",
     en: "That provider profile no longer exists.",
@@ -1823,6 +1937,22 @@ export const serverTexts = {
   "error.runtimeProfiles.terminal": {
     zh: "没能打开终端，请自己在终端里运行：{command}",
     en: "Couldn't open a terminal; run this in a terminal yourself: {command}",
+  },
+  "error.runtimeProfiles.loginFailed": {
+    zh: "没能在浏览器中完成登录，请重试或改用「在终端登录」。",
+    en: "Couldn't finish browser sign-in. Try again or sign in from a terminal.",
+  },
+  "error.runtimeProfiles.loginTimedOut": {
+    zh: "等待浏览器登录超时，请重新打开登录页，或改用「在终端登录」。",
+    en: "Timed out waiting for browser sign-in. Reopen the sign-in page or sign in from a terminal.",
+  },
+  "error.runtimeProfiles.loginCliMissing": {
+    zh: "没找到 {command} 命令，请先安装对应 CLI，或改用「在终端登录」。",
+    en: "Couldn't find the {command} command. Install the CLI first or sign in from a terminal.",
+  },
+  "error.runtimeProfiles.loginNotDetected": {
+    zh: "登录流程已结束，但还没检测到官方订阅登录态，请重试或改用「在终端登录」。",
+    en: "Sign-in finished, but no subscription session was detected. Try again or sign in from a terminal.",
   },
   "runtimeProfiles.note.ccSwitchProxy": {
     zh: "cc-switch 正在用本机代理接管这个运行时，请先在 cc-switch 里关掉代理接管再切换",
@@ -1956,6 +2086,18 @@ export const serverTexts = {
   "error.localAgent.configChanged": {
     zh: "Agent 的配置在批准后变了，已停下没有启动，请重新申请批准。",
     en: "The agent's configuration changed after approval, so it was stopped instead of started. Request approval again.",
+  },
+  "error.localAgent.memberChanged": {
+    zh: "无法确认这个成员仍对应原来的本机 Agent，请重新打开成员菜单。",
+    en: "This member could not be matched to the same local agent. Reopen the member menu.",
+  },
+  "error.localAgent.modelChanged": {
+    zh: "成员的模型或思考强度已变更，请刷新成员设置后重试。",
+    en: "The agent’s model or reasoning effort changed. Refresh the agent settings and try again.",
+  },
+  "error.localAgent.previewChanged": {
+    zh: "默认模型已变更，请重新打开模型列表，核对思考强度后重试。",
+    en: "The default model changed. Reopen the model list and check the reasoning effort before retrying.",
   },
   "error.localAgent.cwdAbsolute": {
     zh: "工作目录需要是绝对路径，例如 /Users/me/project。",
@@ -2277,12 +2419,24 @@ export const serverTexts = {
   "error.request.invalid": { zh: "参数不正确。", en: "Invalid parameters." },
   "error.request.missingActor": { zh: "缺少操作人。", en: "The acting person is missing." },
   "error.agentCli.busy": {
-    zh: "{tool} 已经在安装或升级了，等它结束再试。",
-    en: "{tool} is already being installed or updated. Wait for it to finish.",
+    zh: "{tool} 还有操作在进行，等它结束再试。",
+    en: "Another operation on {tool} is in progress. Wait for it to finish.",
   },
   "error.agentCli.planChanged": {
-    zh: "{tool} 的安装情况变了，升级命令和你确认的不一样，没有执行。请刷新后重新确认。",
-    en: "{tool}'s installation changed and the update command no longer matches what you confirmed, so nothing was run. Refresh and confirm again.",
+    zh: "{tool} 的安装情况变了，命令和你确认的不一样，没有执行。请重新检测后再确认。",
+    en: "The command for {tool} has changed. Nothing was run. Click Check again and review the new command.",
+  },
+  "error.agentCli.notUninstallable": {
+    zh: "无法确认这份 {tool} 由 SuperHive 托管，未执行卸载。请重新检测。",
+    en: "SuperHive couldn't verify that it manages this copy of {tool}. Nothing was uninstalled. Click Check again.",
+  },
+  "error.agentCli.inUse": {
+    zh: "还有本机 Agent 在用 {tool}。请先在成员设置里点「下线」，再重新检测。",
+    en: "Local agents are using {tool}. Select Take offline in their member settings, then click Check again.",
+  },
+  "error.agentCli.uninstallIncomplete": {
+    zh: "无法确认已移除 SuperHive 托管的 {tool} 程序和命令入口，请重新检测。",
+    en: "SuperHive couldn't verify that the managed {tool} package and its launcher were removed. Click Check again.",
   },
   "error.agentCli.notUpgradable": {
     zh: "{tool} 现在不能一键升级：{reason}",
@@ -2360,6 +2514,10 @@ export const serverTexts = {
     zh: "命令出错退出（退出码 {code}）。",
     en: "The command failed (exit code {code}).",
   },
+  "error.agentCli.npmRenameCollision": {
+    zh: "npm 升级时旧包的临时备份目录发生冲突（ENOTEMPTY）。请先检查完整输出中的 path 和 dest，确认没有其他 npm 更新，再将残留备份移到安全位置后重试。不要删除当前安装目录。",
+    en: "npm found a conflicting temporary package backup (ENOTEMPTY). Check path and dest in the full output, make sure no other npm update is running, then move the stale backup to a safe location and retry. Do not delete the current installation.",
+  },
   "error.agentCli.windowsBusy": {
     zh: "{tool} 的文件正被占用，多半是有 Agent 或终端还开着它。先停掉用 {tool} 的 Agent、关掉开着它的终端，再试一次。",
     en: "{tool}'s files are in use, most likely by an agent or a terminal that still has it open. Stop the agents using {tool}, close terminals running it, then try again.",
@@ -2412,6 +2570,22 @@ export const serverTexts = {
     zh: "#{room} 里还没有在线的 {agents}，稍后再试或换一个 Agent。",
     en: "{agents} isn't online in #{room} yet. Try again shortly or pick another agent.",
   },
+  "error.room.excluded": {
+    zh: "房主未允许这个 Agent 加入该房间。",
+    en: "The owner has excluded this agent from this room.",
+  },
+  "error.room.busyAgent": {
+    zh: "@{name} 在 #{room} 还有任务，请先完成或停止任务。",
+    en: "Finish or stop @{name}’s tasks in #{room} first.",
+  },
+  "error.room.invalidScope": {
+    zh: "房间或 Agent 不存在，请刷新后重试。",
+    en: "Room or agent not found. Refresh and try again.",
+  },
+  "error.room.identityScope": {
+    zh: "设置了身份的房间需要在所选范围内。",
+    en: "Include the room where you set this agent’s identity.",
+  },
   "error.room.archivedJoin": {
     zh: "这个房间已归档，不再接受新成员。",
     en: "This room is archived and no longer accepts new members.",
@@ -2431,6 +2605,54 @@ export const serverTexts = {
   "error.room.pruneBusy": {
     zh: "正在删除这个房间的旧消息，等这一批删完再试。",
     en: "Old messages in this room are being deleted. Try again when this batch is done.",
+  },
+  "error.session.missing": {
+    zh: "这个子话题已不存在。",
+    en: "This session no longer exists.",
+  },
+  "error.session.targetAmbiguous": {
+    zh: "#{room} 里有多个叫「{session}」的未归档子会话：{candidates}。请改用子会话 ID 重试。",
+    en: 'Multiple open sub-sessions in #{room} match "{session}": {candidates}. Retry using the sub-session ID.',
+  },
+  "error.session.targetNotFound": {
+    zh: "#{room} 里找不到未归档的子会话「{session}」。当前可用的子会话：{candidates}（主对话填 main）。",
+    en: 'No open sub-session named "{session}" in #{room}. Available sub-sessions: {candidates} (use "main" for the main timeline).',
+  },
+  "error.session.targetNoneAvailable": {
+    zh: "#{room} 里还没有未归档的子会话（找不到「{session}」）；主对话填 main，或先用 hive_session_create 新建。",
+    en: 'No open sub-sessions exist in #{room} ("{session}" not found). Use "main" for the main timeline, or create one with hive_session_create.',
+  },
+  "error.session.samePost": {
+    zh: "不能用 hive_room_post 发到当前正在执行的同一会话；当前会话内请直接用 hive_message_send 或 hive_invoke。",
+    en: "Can't use hive_room_post to post to the same session you're currently running in. Use hive_message_send or hive_invoke instead.",
+  },
+  "error.session.remoteUnsupported": {
+    zh: "别的 Hive 上的房间暂不支持指定子会话 session；去掉 session 参数发到对方主对话，或换本机房间。",
+    en: "Posting to a specific sub-session on another Hive isn't supported yet. Omit session to post to their main timeline, or target a local room.",
+  },
+  "error.session.sourceInvalid": {
+    zh: "sourceMessageId 必须是本房间内存在且未撤回的消息 ID。",
+    en: "sourceMessageId must be an existing, non-recalled message ID in this room.",
+  },
+  "error.session.titleInvalid": {
+    zh: "子会话标题不能为空，且不超过 80 个字符。",
+    en: "Sub-session title must be 1–80 characters.",
+  },
+  "error.mcp.sessionHeaderRequired": {
+    zh: "当前有多个子会话并发执行，MCP 请求缺少 X-Hive-Session 归属头，已拒绝。",
+    en: "Multiple sub-sessions are running concurrently; MCP request rejected because X-Hive-Session header is missing.",
+  },
+  "error.session.changed": {
+    zh: "子话题的消息有变化，请查看后再删除。",
+    en: "Messages have changed. Review the session before deleting it.",
+  },
+  "error.session.busy": {
+    zh: "请先处理子话题中未完成的任务、提问或申请。",
+    en: "Finish pending tasks, questions or approvals in this session first.",
+  },
+  "error.session.linked": {
+    zh: "请先处理关联的定时任务、待办或进行中的白板事项。",
+    en: "Resolve linked schedules, to-dos or active whiteboard items first.",
   },
   "error.storage.compactSpace": {
     zh: "磁盘空余空间不够整理数据库，先腾出一些空间再试。",

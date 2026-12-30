@@ -42,3 +42,52 @@ export function useDesktopJump(onJump: (jump: DesktopJump) => void): void {
     return () => window.removeEventListener(DESKTOP_JUMP_EVENT, take);
   }, []);
 }
+
+/**
+ * 客户端让这一页切到指定子会话，或打开「全部会话 / 新建子会话」弹窗
+ * （见 apps/desktop/src/remote-embed.ts 的 remoteSessionScript）。同页切换不重载页面
+ */
+export type DesktopSessionTarget = {
+  roomId: string;
+  sessionId?: string;
+  action?: "all" | "create";
+};
+
+export const DESKTOP_SESSION_EVENT = "superhive:session";
+const SESSION_ID = /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function parseDesktopSession(value: unknown): DesktopSessionTarget | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { roomId, sessionId, action } = value as Record<string, unknown>;
+  if (typeof roomId !== "string" || !roomIdPattern.test(roomId)) return undefined;
+  const validSession =
+    typeof sessionId === "string" && SESSION_ID.test(sessionId)
+      ? sessionId === "main"
+        ? "main"
+        : sessionId.toLowerCase()
+      : undefined;
+  const validAction = action === "all" || action === "create" ? action : undefined;
+  if (!validSession && !validAction) return undefined;
+  return {
+    roomId,
+    ...(validSession ? { sessionId: validSession } : {}),
+    ...(validAction ? { action: validAction } : {}),
+  };
+}
+
+/** 收客户端让切会话 / 开全部会话的指令：读完即清，不重复触发 */
+export function useDesktopSession(onSession: (target: DesktopSessionTarget) => void): void {
+  const onSessionRef = useRef(onSession);
+  onSessionRef.current = onSession;
+  useEffect(() => {
+    const take = () => {
+      const holder = window as { __superhiveSession?: unknown };
+      const target = parseDesktopSession(holder.__superhiveSession);
+      delete holder.__superhiveSession;
+      if (target) onSessionRef.current(target);
+    };
+    take();
+    window.addEventListener(DESKTOP_SESSION_EVENT, take);
+    return () => window.removeEventListener(DESKTOP_SESSION_EVENT, take);
+  }, []);
+}

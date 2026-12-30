@@ -13,7 +13,21 @@ import { remoteKeySchema, remoteTierSchema } from "./remote-rooms.js";
  */
 
 const ROOM_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SESSION_ID = /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const TOKEN = /^[A-Za-z0-9_-]{8,256}$/;
+
+/** 别人房间里的一个子会话摘要（侧栏折叠树显示用，名字是纯文本） */
+export const guestRoomSessionSchema = z.object({
+  id: z.string().regex(SESSION_ID),
+  /** 子会话标题，去掉了控制字符；主对话是空串 */
+  title: z.string().max(80),
+  archived: z.boolean(),
+  firstSeq: z.number().int().nonnegative(),
+  latestSeq: z.number().int().nonnegative(),
+  /** 这个会话有没有未读消息（按我在那边的已读位置算） */
+  unread: z.boolean(),
+});
+export type GuestRoomSession = z.infer<typeof guestRoomSessionSchema>;
 
 /** 列表里一台对方服务器上的一个房间：只有显示要用的几项，名字是纯文本 */
 export const guestRoomEntrySchema = z.object({
@@ -24,6 +38,8 @@ export const guestRoomEntrySchema = z.object({
   unread: z.boolean(),
   /** 最近一条消息的时间（还没有消息的是创建时间）；对方是旧版本没给时没有 */
   lastActivityAt: z.string().datetime().optional(),
+  /** 房间开启了子会话时才有（主对话 + 子会话摘要）；对方旧版本或没有子会话时没有 */
+  sessions: z.array(guestRoomSessionSchema).max(50).optional(),
 });
 export type GuestRoomEntry = z.infer<typeof guestRoomEntrySchema>;
 
@@ -102,10 +118,12 @@ export type GuestRoomsJoinRequest = z.infer<typeof guestRoomsJoinRequestSchema>;
 /** 对方是老版本、连不上：面板照原来的方式打开链接，同时把房间记进侧栏 */
 export const guestRoomsRememberRequestSchema = z.object({ url: z.string().min(1).max(4096) });
 
-/** 点开一个房间：要一个带交接码的地址 */
+/** 点开一个房间：要一个带交接码的地址（可选定位到某个子会话或打开全部/新建会话） */
 export const guestRoomsOpenRequestSchema = z.object({
   origin: z.string().min(1).max(2048),
   roomId: z.string().regex(ROOM_ID),
+  sessionId: z.string().regex(SESSION_ID).optional(),
+  sessionAction: z.enum(["all", "create"]).optional(),
 });
 export type GuestRoomsOpenRequest = z.infer<typeof guestRoomsOpenRequestSchema>;
 

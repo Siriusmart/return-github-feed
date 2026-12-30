@@ -77,7 +77,8 @@ export type InstallState =
    * 没有数据进来时每秒重算一次，会降到 0）；
    * cancelable=这一步能不能取消；
    * stalled=网络卡住了：好几秒没收到数据，或者连接断了正在等着重试（Range 接着下），收到数据就去掉；
-   * fallback=自己下载没走通，改用系统自带的下载方式（Windows 的 Squirrel 联网下载，只认系统代理）：没有进度、不能取消
+   * fallback=自己下载没走通，改用系统自带的下载方式（Windows 的 Squirrel 联网下载，只认系统代理）：没有进度、不能取消；
+   * auto=由自动更新模式在后台静默发起（下载中和失败时不自动弹打扰卡片）
    */
   | {
       phase: "downloading";
@@ -87,15 +88,17 @@ export type InstallState =
       cancelable?: boolean;
       stalled?: true;
       fallback?: true;
+      auto?: true;
     }
   /** 下好了在校验、解压、准备（Windows 是 Squirrel 在装，不能中断，cancelable=false） */
-  | { phase: "verifying"; cancelable?: boolean }
-  | { phase: "ready" }
+  | { phase: "verifying"; cancelable?: boolean; auto?: true }
+  | { phase: "ready"; auto?: true }
   /**
    * 网络、代理问题失败时带上当时走的代理，网页写清楚；reason / proxy 是自己下载那一次的。
-   * fallback=之后也改用系统自带的下载方式试过，同样没成功
+   * fallback=之后也改用系统自带的下载方式试过，同样没成功；
+   * auto=后台自动下载失败（网页不自动弹红卡片，只在打开更新弹窗时提示原因）
    */
-  | { phase: "failed"; reason: InstallFailure; proxy?: ProxyView; fallback?: true };
+  | { phase: "failed"; reason: InstallFailure; proxy?: ProxyView; fallback?: true; auto?: true };
 
 /** 交给网页的安装状态 */
 export type InstallView = {
@@ -149,6 +152,8 @@ export type UpdateInstallerOptions = {
   backend: InstallBackend | undefined;
   /** 状态变了（进度至多每 throttleMs 一次） */
   onChange: () => void;
+  /** 阶段切换（下载、校验、就绪、失败、空闲）时通知协调器 */
+  onStateChange?: (version: string | undefined, state: InstallState) => void;
   /** 这次下载走的代理；网络、代理问题失败时带给网页 */
   proxy?: () => ProxyView | undefined;
   now?: () => number;
@@ -193,6 +198,8 @@ export class UpdateInstaller {
   private state: InstallState = { phase: "idle" };
   /** 当前状态对应的版本：查到更新的版本以后，旧版本的状态作废 */
   private version: string | undefined;
+  /** 当前这次更新是否由自动更新模式在后台静默发起 */
+  private auto = false;
   private lastProgressAt = 0;
   /** 下载中每秒重算速度的定时器 */
   private stopTicking: (() => void) | undefined;
@@ -208,6 +215,14 @@ export class UpdateInstaller {
 
   get phase(): InstallState["phase"] {
     return this.state.phase;
+  }
+
+  get activeVersion(): string | undefined {
+    return this.state.phase === "idle" ? undefined : this.version;
+  }
+
+  get isAuto(): boolean {
+    return this.state.phase !== "idle" && this.auto;
   }
 
   /** 网页看到的状态；pkg 是检查器给出的当前新版的包（没有就是 Release 里缺文件） */
@@ -226,18 +241,36 @@ export class UpdateInstaller {
     return { available: !reason, size: pkg?.size ?? 0, state };
   }
 
-  /** 「下载并更新」：只在空闲或上次失败时开始；正在下 / 已就绪时什么都不做 */
-  start(pkg: InstallPackage | undefined): boolean {
+  /**
+   * 「下载并更新」：只在空闲或上次失败时开始；正在下 / 已就绪时什么都不做。
+   * 若同版本正在后台自动下载（auto=true）且用户手动点击下载（auto=false），则就地提升为手动下载并展示进度卡片。
+   */
+  start(pkg: InstallPackage | undefined, options?: { auto?: boolean }): boolean {
     const backend = this.options.backend;
     if (!backend || !pkg) return false;
-    if (this.version === pkg.version && ["downloading", "verifying", "ready"].includes(this.phase))
-      return false;
+    const auto = options?.auto === true;
+    if (this.version === pkg.version) {
+      if (
+        !auto &&
+        this.auto &&
+        (this.state.phase === "downloading" || this.state.phase === "verifying")
+      ) {
+        this.auto = false;
+        const next = { ...this.state };
+        delete next.auto;
+        this.set(next);
+        return true;
+      }
+      if (["downloading", "verifying", "ready"].includes(this.phase)) return false;
+    }
     if (this.version !== pkg.version && this.busy()) return false;
     if (backend.unavailableReason()) return false;
     this.version = pkg.version;
+    this.auto = auto;
     const attempt = new AbortController();
     this.attempt = attempt;
     const current = () => this.attempt === attempt && this.version === pkg.version;
+    const autoFlag = (): { auto?: true } => (this.auto ? { auto: true } : {});
     let meter = new SpeedMeter();
     meter.add(this.now(), 0);
     /** 这一次改用过系统自带的下载方式 */
@@ -257,6 +290,7 @@ export class UpdateInstaller {
         cancelable: true,
         ...(speed !== undefined ? { bytesPerSecond: speed } : {}),
         ...(stalled ? { stalled: true as const } : {}),
+        ...autoFlag(),
       };
       const now = this.now();
       if (!force && now - this.lastProgressAt < (this.options.throttleMs ?? 250)) return;
@@ -276,7 +310,13 @@ export class UpdateInstaller {
       stalled = nextStalled;
       publish(true);
     }, SPEED_TICK_MS);
-    this.set({ phase: "downloading", received: 0, total: pkg.size, cancelable: true });
+    this.set({
+      phase: "downloading",
+      received: 0,
+      total: pkg.size,
+      cancelable: true,
+      ...autoFlag(),
+    });
     const launch = (): Promise<void> => {
       if (!current()) return Promise.reject(new InstallError("canceled"));
       try {
@@ -309,7 +349,11 @@ export class UpdateInstaller {
           },
           verifying: (options) => {
             if (current() && !fellBack)
-              this.set({ phase: "verifying", cancelable: options?.cancelable !== false });
+              this.set({
+                phase: "verifying",
+                cancelable: options?.cancelable !== false,
+                ...autoFlag(),
+              });
           },
           fallback: () => {
             if (!current()) return;
@@ -320,6 +364,7 @@ export class UpdateInstaller {
               total: 0,
               cancelable: false,
               fallback: true,
+              ...autoFlag(),
             });
           },
         });
@@ -330,13 +375,16 @@ export class UpdateInstaller {
     // 上一次刚取消、还在收尾（删文件）：等它收完再开始，免得删掉这次的文件
     const run = (this.settling ? this.settling.then(launch) : launch()).then(
       () => {
-        if (current()) this.set({ phase: "ready" });
+        if (current()) this.set({ phase: "ready", ...autoFlag() });
       },
       (error: unknown) => {
         if (!current()) return;
         const reason = error instanceof InstallError ? error.reason : "unknown";
         // 没点取消却收到 canceled（不该有）：当作没开始过
-        if (reason === "canceled") return this.set({ phase: "idle" });
+        if (reason === "canceled") {
+          this.auto = false;
+          return this.set({ phase: "idle" });
+        }
         const proxy =
           reason === "network" || reason === "proxy" ? this.options.proxy?.() : undefined;
         this.set({
@@ -344,6 +392,7 @@ export class UpdateInstaller {
           reason,
           ...(proxy ? { proxy } : {}),
           ...(fellBack ? { fallback: true as const } : {}),
+          ...autoFlag(),
         });
       },
     );
@@ -364,7 +413,16 @@ export class UpdateInstaller {
     if (state.cancelable === false || !this.attempt) return false;
     const attempt = this.attempt;
     this.attempt = undefined;
+    this.auto = false;
     attempt.abort();
+    this.set({ phase: "idle" });
+    return true;
+  }
+
+  /** 清除静默后台下载留下的失败态（切离自动模式时调用）；不影响用户手动下载的失败态 */
+  clearAutoFailure(): boolean {
+    if (this.state.phase !== "failed" || !this.state.auto) return false;
+    this.auto = false;
     this.set({ phase: "idle" });
     return true;
   }
@@ -401,6 +459,7 @@ export class UpdateInstaller {
       this.stopTicking = undefined;
     }
     this.state = state;
+    this.options.onStateChange?.(this.version, state);
     this.options.onChange();
   }
 }

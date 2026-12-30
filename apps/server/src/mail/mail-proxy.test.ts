@@ -248,7 +248,13 @@ describe("Server 的邮箱跟着底栏「网络代理」走", () => {
       }),
     );
     await until(() => events.find((event) => event.type === "room.snapshot"));
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };

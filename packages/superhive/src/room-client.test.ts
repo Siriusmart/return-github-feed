@@ -37,6 +37,63 @@ describe("RoomClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it("only passes validated counts from a joined connection to MCP diagnostics", async () => {
+    server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const stats = { type: "agent.mcp-tool-stats", count: 27, bytes: 32000 };
+    server.on("connection", (peer) => {
+      peer.once("message", () => {
+        for (const data of [
+          stats,
+          {
+            type: "room.snapshot",
+            self: { id: "self" },
+            messages: [],
+            participants: [],
+            latestSeq: 0,
+          },
+          { ...stats, count: "private" },
+          { ...stats, count: -1 },
+          { ...stats, bytes: { value: "private" } },
+          { ...stats, bytes: 5.2 },
+          { ...stats, bytes: Number.MAX_SAFE_INTEGER + 1 },
+          { ...stats, extra: "private" },
+          { ...stats, bytes: 2, count: 0 },
+        ])
+          peer.send(JSON.stringify(data));
+      });
+    });
+    const seen: number[][] = [];
+    const done = waitFor<void>((resolve) => {
+      client = new RoomClient(
+        {
+          serverUrl: `http://127.0.0.1:${port}`,
+          roomId: "general",
+          username: "a",
+          token: "t",
+          provider: "agy",
+          features: ["mcp-tool-stats"],
+        },
+        {
+          onSnapshot: () => undefined,
+          onMention: () => undefined,
+          onError: () => undefined,
+          onMcpToolStats: (count, bytes) => {
+            seen.push([count, bytes]);
+            if (count === 0) resolve();
+          },
+        },
+      );
+      client.start();
+    });
+    await done;
+    expect(seen).toEqual([
+      [27, 32000],
+      [0, 2],
+    ]);
+  });
+
   it("reads a receipt result at its exact sequence without truncating the content", async () => {
     const message = {
       id: "00000000-0000-4000-8000-000000000001",
@@ -108,7 +165,10 @@ describe("RoomClient", () => {
     1_000,
   );
 
-  it("refuses to run Git tasks when an old server cannot pin the requested commit", async () => {
+  it.each([
+    [{ gitProject: "demo" }, "GIT_HANDOFF_UNSUPPORTED"],
+    [{ requireCompactTools: true }, "COMPACT_TOOLS_UNSUPPORTED"],
+  ] as const)("refuses an old server without a required capability %j", async (options, code) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -129,18 +189,18 @@ describe("RoomClient", () => {
           roomId: "general",
           username: "a",
           token: "t",
-          gitProject: "demo",
+          ...options,
         },
         { onSnapshot, onMention, onError },
       );
       client.start();
     });
-    expect(error).toMatchObject({ code: "GIT_HANDOFF_UNSUPPORTED" });
+    expect(error).toMatchObject({ code });
     expect(onSnapshot).not.toHaveBeenCalled();
     expect(onMention).not.toHaveBeenCalled();
   });
 
-  it("holds delivery until the snapshot is applied, and recognizes a private usage receipt", async () => {
+  it.each([false, true])("waits for sync and acks usage, compact=%s", async (compact) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -165,7 +225,13 @@ describe("RoomClient", () => {
     });
     const syncing = waitFor<void>((resolve) => {
       client = new RoomClient(
-        { serverUrl: `http://127.0.0.1:${port}`, roomId: "general", username: "a", token: "t" },
+        {
+          serverUrl: `http://127.0.0.1:${port}`,
+          roomId: "general",
+          username: "a",
+          token: "t",
+          requireCompactTools: compact,
+        },
         {
           onSnapshot: () => {
             resolve();
@@ -188,7 +254,7 @@ describe("RoomClient", () => {
         participants: [],
         messages: [],
         latestSeq: 0,
-        features: ["usage-ack"],
+        features: compact ? ["usage-ack", "compact-hive-tools"] : ["usage-ack"],
       }),
     );
     await syncing;
@@ -392,7 +458,9 @@ describe("RoomClient", () => {
     let resolveRoom!: (room: RoomSummary) => void;
     let resolveDeleted!: (message: ChatMessage) => void;
     let resolveError!: (error: Error) => void;
+    const onSnapshotLead = vi.fn();
     const handlers: RoomClientHandlers = {
+      onSnapshotLead,
       onSnapshot: (snapshot) => resolveSnapshot(snapshot),
       onMention: () => undefined,
       onMessageDeleted: (message) => resolveDeleted(message),
@@ -405,6 +473,7 @@ describe("RoomClient", () => {
         roomId: "general",
         username: "test-agent",
         token: "test-token",
+        localLaunchId: "00000000-0000-4000-8000-000000000070",
         provider: "echo",
       },
       handlers,
@@ -416,6 +485,7 @@ describe("RoomClient", () => {
       participantType: "agent",
       roomId: "general",
       token: "test-token",
+      localLaunchId: "00000000-0000-4000-8000-000000000070",
       // 源码运行：包版本之外还带上启动时的提交和 Agent 代码指纹
       version: {
         package: expect.stringMatching(/^\d+\.\d+\.\d+/),
@@ -436,6 +506,20 @@ describe("RoomClient", () => {
     const snapshotPromise = waitFor<Snapshot>((resolve) => (resolveSnapshot = resolve));
     sendEvent({ type: "room.snapshot", self, participants: [self], messages: [], latestSeq: 7 });
     expect((await snapshotPromise).latestSeq).toBe(7);
+    expect(onSnapshotLead).not.toHaveBeenCalled();
+    for (const leadAgent of ["new-lead", null]) {
+      const next = waitFor<Snapshot>((resolve) => (resolveSnapshot = resolve));
+      sendEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [],
+        latestSeq: 7,
+        leadAgent,
+      });
+      await next;
+      expect(onSnapshotLead).toHaveBeenLastCalledWith(leadAgent ?? undefined);
+    }
 
     const roomPromise = waitFor<RoomSummary>((resolve) => (resolveRoom = resolve));
     sendEvent({
@@ -484,6 +568,34 @@ describe("RoomClient reports", () => {
   afterEach(async () => {
     client?.stop();
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+  });
+
+  it("keeps saved terminal reports replayable when an old Bridge stored oversized usage labels", () => {
+    client = new RoomClient(
+      { serverUrl: "http://hive.test", roomId: "general", username: "agent", token: "test" },
+      { onSnapshot: vi.fn(), onMention: vi.fn(), onError: vi.fn() },
+    );
+    const counts = {
+      inputTokens: 42,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 3,
+      outputTokens: 11,
+      requests: 1,
+      peakContextTokens: 51,
+      peakCacheWriteTokens: 3,
+    };
+    const saved = {
+      messageId: "silent",
+      status: "completed" as const,
+      attempt: 2,
+      usageId: "ledger",
+      usage: { ...counts, model: "m".repeat(111) + "[redacted]", effort: "high" },
+    };
+    client.report(saved);
+    expect(client.undeliveredReports()).toEqual([
+      { ...saved, type: "invocation.report", usage: { ...counts, effort: "high" } },
+    ]);
+    expect(saved.usage.model).toHaveLength(121);
   });
 
   it("keeps an OPEN socket's terminal report through usage and stale acknowledgements until its own retry is confirmed", async () => {
@@ -1224,6 +1336,34 @@ describe("RoomClient with an older server", () => {
     return room;
   };
 
+  it("只补发旧用量时也省略超长强度，保留原账目编号、模型和计数", async () => {
+    const { received } = snapshotServer([], ["usage-ack"]);
+    client = await startClient();
+    await vi.waitFor(() => expect(client!.supportsUsageReceipts).toBe(true));
+    const usage = {
+      model: "m".repeat(120),
+      inputTokens: 42,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 3,
+      outputTokens: 11,
+      requests: 1,
+      peakContextTokens: 51,
+      peakCacheWriteTokens: 3,
+    };
+    const entry = {
+      messageId: "completed",
+      status: "received" as const,
+      usageOnly: true,
+      usageId: "ledger",
+    };
+    client.report({ ...entry, usage: { ...usage, effort: "e".repeat(23) + "[redacted]" } });
+    await vi.waitFor(() =>
+      expect(received.filter((event) => event.type === "invocation.report")).toEqual([
+        { type: "invocation.report", ...entry, usage },
+      ]),
+    );
+  });
+
   it("连着的时候生效、恰好断了：生效通知重连后补发一次，再断一次不重复", async () => {
     const { received, joining, afterJoin } = snapshotServer([]);
     client = await startClient();
@@ -1548,7 +1688,11 @@ describe("RoomClient with an older server", () => {
     expect(refresh).not.toHaveBeenCalled();
     expect(received.filter((event) => event.type !== "participant.join")).toEqual([]);
   });
-  it("re-announces that it is busy after reconnecting mid-task", async () => {
+  it.each([
+    { turn: undefined },
+    { turn: [] },
+    { turn: [{ messageId: crypto.randomUUID(), attempt: 2 }] },
+  ])("resends busy status and active dispatch on reconnect %#", async ({ turn }) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -1579,11 +1723,15 @@ describe("RoomClient with an older server", () => {
     const snapshot = waitFor<void>((resolve) => (resolveSnapshot = resolve));
     client = new RoomClient(
       { serverUrl: `http://127.0.0.1:${port}`, roomId: "general", username: "a", token: "t" },
-      { onSnapshot: () => resolveSnapshot(), onMention: () => undefined, onError: () => undefined },
+      {
+        onSnapshot: () => resolveSnapshot(),
+        onMention: () => undefined,
+        onError: () => undefined,
+      },
     );
     client.start();
     await snapshot;
-    client.setTyping(true);
+    client.setTyping(true, turn);
     await new Promise((resolve) => setTimeout(resolve, 50));
     // 服务端重启：连接断开，重连后服务端把它当成刚上线（空闲）
     for (const connection of server.clients) connection.terminate();
@@ -1592,7 +1740,11 @@ describe("RoomClient with an older server", () => {
     const afterReconnect = received.slice(
       received.map((event) => event.type).lastIndexOf("participant.join"),
     );
-    expect(afterReconnect).toContainEqual({ type: "agent.typing", active: true });
+    expect(afterReconnect).toContainEqual({
+      type: "agent.typing",
+      active: true,
+      ...(turn ? { turn } : {}),
+    });
   });
 });
 
@@ -1623,6 +1775,19 @@ describe("fetchRooms", () => {
     expect(fetchMock).toHaveBeenCalledWith("http://hive.test:8787/api/rooms", {
       headers: { Authorization: "Bearer secret-token" },
     });
+  });
+
+  it("按 Agent 名称请求允许加入的房间，保留中文名称", async () => {
+    const request = vi.fn(async () => Response.json({ rooms: [] }));
+    vi.stubGlobal("fetch", request);
+    const agent = "协作助手";
+    expect(await fetchRooms("http://hive.test:8787", "test-token", agent)).toEqual([]);
+    expect(request).toHaveBeenCalledWith(
+      "http://hive.test:8787/api/rooms?agent=" + encodeURIComponent(agent),
+      {
+        headers: { Authorization: "Bearer test-token" },
+      },
+    );
   });
 
   it("throws on non-2xx responses", async () => {

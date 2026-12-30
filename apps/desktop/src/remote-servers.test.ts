@@ -135,6 +135,12 @@ describe("服务器列表", () => {
     expect(rememberedUrl("http://a:8787/?login=hop_secret123#r1")).toBe("http://a:8787/#r1");
     expect(rememberedUrl("http://a:8787/?setup=hos_secret123&x=1")).toBe("http://a:8787/?x=1");
     expect(rememberedUrl("http://a:8787/#r1?invite=hvi_1")).toBe("http://a:8787/#r1?invite=hvi_1");
+    expect(
+      rememberedUrl(
+        "http://a:8787/#r1?handoff=abcdefghijklmnopqrst&session=11111111-2222-4333-8444-55555555555a",
+      ),
+    ).toBe("http://a:8787/#r1");
+    expect(rememberedUrl("http://a:8787/#r1?sessions=all")).toBe("http://a:8787/#r1");
     const list = upsertRemoteServer(
       [],
       { origin: "http://a:8787", url: "http://a:8787/?login=hop_secret123" },

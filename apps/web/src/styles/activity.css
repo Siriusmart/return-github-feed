@@ -506,7 +506,7 @@
   opacity: 1;
 }
 
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .task-row .task-open,
   .task-side .task-stop {
     opacity: 1;

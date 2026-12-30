@@ -174,8 +174,8 @@
   border-top: 1px solid var(--border-light);
 }
 
-.incident-list > li.escalated {
-  box-shadow: inset 3px 0 0 var(--danger);
+.incident-list > li.escalated .incident-title {
+  font-weight: var(--weight-semibold);
 }
 
 .incident-list > li.focused {
@@ -274,7 +274,8 @@
 
 .incident-status.escalated {
   background: var(--danger-soft);
-  color: var(--danger);
+  color: var(--chat-danger);
+  font-weight: var(--weight-semibold);
 }
 
 .incident-status.fixing,
@@ -380,13 +381,13 @@
   margin-left: auto;
 }
 
-/* 待批准的规则提议：要人读完再决定，原文整段显示；左边一条警示色 */
+/* 待批准的规则提议和待答问题共用底色，原文整段显示 */
 .incident-proposal {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
-  padding: 10px 12px 10px 14px;
-  box-shadow: inset 3px 0 0 var(--warning);
+  padding: 10px 12px;
+  background: var(--chat-question);
 }
 
 .incident-proposal-text {

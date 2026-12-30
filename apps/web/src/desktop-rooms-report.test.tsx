@@ -122,6 +122,87 @@ describe("buildRoomsReport", () => {
       ["general", 0, 0],
     ]);
   });
+
+  it("开启子会话的房间透传精简 sessions（含当前会话、未读、状态），并控制体积不超过老版本桌面端 16KB 上限", () => {
+    const subA = "11111111-2222-4333-8444-55555555555a";
+    const subB = "22222222-2222-4333-8444-55555555555b";
+    const report = buildRoomsReport({
+      name: "小明的 Hive",
+      rooms: [
+        room("kx001", {
+          sessions: [
+            { id: "main", title: "", archived: false, firstSeq: 0, latestSeq: 10, unreadSeq: 10 },
+            {
+              id: subA,
+              title: "设计评审",
+              archived: false,
+              firstSeq: 11,
+              latestSeq: 25,
+              unreadSeq: 25,
+            },
+            {
+              id: subB,
+              title: "旧话题",
+              archived: true,
+              firstSeq: 3,
+              latestSeq: 8,
+              unreadSeq: 8,
+            },
+          ],
+        }),
+        room("general"),
+      ],
+      currentRoomId: "kx001",
+      currentSessionId: subA,
+      readSeqs: { kx001: 10, [`kx001/${subA}`]: 20, [`kx001/${subB}`]: 8 },
+      mentionMessages: [],
+      taskCounts: new Map(),
+      attentionCounts: new Map(),
+      sessionStatus: new Map([[`kx001/${subA}`, { kind: "running" }]]),
+    });
+    expect(report.rooms[0]?.sessions).toEqual([
+      { id: "main", firstSeq: 0, latestSeq: 10 },
+      {
+        id: subA,
+        title: "设计评审",
+        firstSeq: 11,
+        latestSeq: 25,
+        unread: true,
+        current: true,
+        status: "running",
+      },
+      { id: subB, title: "旧话题", archived: true, firstSeq: 3, latestSeq: 8 },
+    ]);
+    expect(report.rooms[1]).not.toHaveProperty("sessions");
+
+    // 60 个房间各带大量子会话时，自动裁剪以兼容老版本 16KB 单行限制
+    const bigRooms = Array.from({ length: 60 }, (_, r) =>
+      room(`r${r}`, {
+        sessions: [
+          { id: "main", title: "", archived: false, firstSeq: 0, latestSeq: 1, unreadSeq: 1 },
+          ...Array.from({ length: 12 }, (_, s) => ({
+            id: `00000000-0000-4000-8000-${String(r * 100 + s).padStart(12, "0")}`,
+            title: `很长的子会话名称用于测试体积裁剪-${r}-${s}`,
+            archived: false,
+            firstSeq: s + 1,
+            latestSeq: s + 10,
+            unreadSeq: s + 10,
+          })),
+        ],
+      }),
+    );
+    const bounded = buildRoomsReport({
+      name: "大 Hive",
+      rooms: bigRooms,
+      currentRoomId: "r0",
+      readSeqs: {},
+      mentionMessages: [],
+      taskCounts: new Map(),
+      attentionCounts: new Map(),
+    });
+    expect(roomsMessage({ kind: "rooms", ...bounded }).length).toBeLessThanOrEqual(16_000);
+    expect(bounded.rooms).toHaveLength(60);
+  });
 });
 
 describe("汇报走控制台", () => {

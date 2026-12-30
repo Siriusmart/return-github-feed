@@ -20,6 +20,7 @@ import {
   runTerminalCommand,
   serverAlive,
   shotDir,
+  smokeEnv,
 } from "./flows.js";
 
 let app: ElectronApplication;
@@ -41,12 +42,11 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(path.join(os.tmpdir(), "superhive-desktop-smoke-"));
   app = await electron.launch({
     args: [path.join(desktopDir, ".stage/app")],
-    env: {
-      ...process.env,
+    env: smokeEnv({
       SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
       SUPERHIVE_DESKTOP_PORT: String(port),
       HIVE_NO_OPEN: "1",
-    } as Record<string, string>,
+    }),
   });
   page = await mainWindow(app);
   await page.waitForLoadState("domcontentloaded");

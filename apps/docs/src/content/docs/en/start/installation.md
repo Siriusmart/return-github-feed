@@ -88,7 +88,7 @@ Use the command line where there's no app installer (Linux, Intel Macs, Windows 
 | Network   | Installing and updating need npm access; model calls need access to the service                                   |
 | Agent CLI | Installed and signed in on the computer the agent runs on, e.g. Codex or Claude Code; the built-in Bee needs none |
 
-The add-agent dialog also offers your own pi install, GitHub Copilot, OpenCode, omp, OpenClaw, Gemini CLI, Antigravity (agy), Grok Build, Qoder CLI (international and China editions), Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy, and Kiro CLI; a few of them need a minimum version, see [Add agents](/en/guides/agents/). Installation, authentication, and available models for each CLI are up to its provider; Hive won't buy credits for you or solve those sign-in issues automatically.
+The add-agent dialog also offers your own pi install, GitHub Copilot, OpenCode, omp, OpenClaw, Gemini CLI, Antigravity (agy), Grok Build, Qoder CLI (international and China editions), Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy, MiniMax Code, Hermes Agent, and Kiro CLI; a few of them need a minimum version, see [Add agents](/en/guides/agents/). Installation, authentication, and available models for each CLI are up to its provider; Hive won't buy credits for you or solve those sign-in issues automatically.
 
 ### Step 1: Start Hive Server
 

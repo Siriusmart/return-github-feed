@@ -65,7 +65,13 @@ describe("/api/local/remote-joins", () => {
       },
     });
     closeApp = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     return { app, owner: { "x-hive-owner": session.ownerToken ?? "" } };
@@ -75,11 +81,17 @@ describe("/api/local/remote-joins", () => {
     provider: LocalAgentProvider,
     access: LocalAgentAccess,
     overrides: Pick<CreateRemoteJoinRequest, "runtime" | "access">,
+    source?: { profileId: string; hiveTools: "full" | "compact"; launchedProfile?: string },
   ) {
     const databasePath = path.join(dir, "hive.sqlite");
     const db = new HiveDatabase(databasePath);
     const { id } = db.createLocalAgent({ provider, name: "local", access, cwd: dir, model: null });
     db.setLocalAgentAutostart(id, false);
+    if (source) {
+      db.setLocalAgentProfile(id, source.profileId);
+      db.setLocalAgentHiveTools(id, source.hiveTools);
+      if (source.launchedProfile) db.setLaunchedProfile(id, source.launchedProfile);
+    }
     db.close();
     const runJoinCli = vi.fn<RunJoinCli>(async (_, args) => {
       const option = (name: string) => args.find((arg) => arg.startsWith(name))!.slice(name.length);
@@ -106,6 +118,24 @@ describe("/api/local/remote-joins", () => {
     return { response, launches: runJoinCli.mock.calls.length };
   }
 
+  describe.each(["agy", "gemini"] as const)("%s remote join", (provider) => {
+    it.each([
+      { profileId: "official", hiveTools: "full" },
+      { profileId: "00000000-0000-4000-8000-000000000001", hiveTools: "full" },
+      { profileId: "cli", hiveTools: "compact" },
+      { profileId: "cli", hiveTools: "full", launchedProfile: provider + ":official" },
+    ] as const)("blocks a lossy clone of %j before invoking the CLI", async (source) => {
+      const { response, launches } = await joinFromAgent(provider, "workspace", {}, source);
+      expect(response.statusCode).toBe(409);
+      expect(response.json().code).toBe("RUNTIME_PROFILE_LOCAL_ONLY");
+      expect(launches).toBe(0);
+    });
+    it("keeps legacy CLI joins", async () => {
+      const { response, launches } = await joinFromAgent(provider, "workspace", {});
+      expect(response.statusCode).toBe(201);
+      expect(launches).toBe(1);
+    });
+  });
   it("lists the shared registry and needs the owner", async () => {
     const { app, owner } = await setup();
     expect((await app.inject({ method: "GET", url: "/api/local/remote-joins" })).statusCode).toBe(

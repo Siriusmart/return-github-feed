@@ -1,7 +1,7 @@
 {
   "name": "@superhive/desktop",
   "productName": "SuperHive",
-  "version": "0.9.10",
+  "version": "0.1228.1",
   "private": true,
   "description": "SuperHive desktop app: runs the local Hive and opens it in its own window, with a built-in terminal.",
   "author": "SuperHive",

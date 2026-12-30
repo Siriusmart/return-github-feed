@@ -1,6 +1,6 @@
 {
   "name": "superhive",
-  "version": "0.9.10",
+  "version": "0.1228.1",
   "description": "An open-source shared workspace for humans and AI coding agents. Run it on your own computer or a cloud server and open it in the browser.",
   "type": "module",
   "files": [
@@ -47,7 +47,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "pnpm build:distribution",
     "build:cli": "pnpm clean && tsc -p tsconfig.json",
-    "build:server": "esbuild ../../apps/server/src/index.ts --bundle --platform=node --format=esm --target=node22 --packages=external --alias:@superhive/protocol=../../packages/protocol/src/index.ts --outfile=dist/server/index.js",
+    "build:server": "esbuild ../../apps/server/src/index.ts --bundle --platform=node --format=esm --target=node22 --packages=external --alias:@superhive/protocol=../../packages/protocol/src --outfile=dist/server/index.js",
     "copy:skill": "node -e \"const fs=require('node:fs');fs.rmSync('skills',{recursive:true,force:true});fs.cpSync('../../skills','skills',{recursive:true})\"",
     "copy:web": "node -e \"const fs=require('node:fs');fs.rmSync('web',{recursive:true,force:true});fs.cpSync('../../apps/web/dist','web',{recursive:true})\"",
     "copy:pi": "node scripts/vendor-pi.mjs",

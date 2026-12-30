@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LIMITS, serverText, type Participant } from "@superhive/protocol";
 import Database from "better-sqlite3";
-import { HiveDatabase, HiveError } from "./database.js";
+import { type CreateMessageInput, HiveDatabase, HiveError } from "./database.js";
 
 describe("HiveDatabase", () => {
   let db: HiveDatabase;
@@ -20,6 +20,158 @@ describe("HiveDatabase", () => {
   });
 
   afterEach(() => db.close());
+
+  it("提问只核对本会话当前话题中派给自己的排队人类消息", () => {
+    const queue = (
+      content: string,
+      input: Partial<CreateMessageInput> = {},
+      sender = human,
+      agent = agentA,
+    ) => {
+      const message = db.createMessage(sender, {
+        clientMessageId: content,
+        content,
+        ...input,
+      }).message;
+      const { invocation } = db.createInvocation({ message, agent, status: "queued" });
+      return { message, invocation };
+    };
+    const sessionId = db.createSession(human.roomId, "讨论");
+    queue("上一话题");
+    const sub = queue("子会话", { sessionId });
+    db.createMessage(human, { content: "新话题", clientMessageId: "topic", kind: "topic" });
+    queue("通知", { kind: "notice" });
+    queue("定时任务", { kind: "schedule" });
+    queue("邮件", { kind: "mail" });
+    queue("飞书机器人", { via: { channel: "feishu", bot: true } });
+    queue("群闲聊", { via: { channel: "feishu", passive: true } });
+    queue("其他 Agent 的消息", {}, agentB);
+    queue("其他 Agent 的任务", {}, human, agentB);
+    db.deleteMessage(human, queue("已撤回").message.id);
+    for (const status of ["running", "cancelled", "blocked", "completed"] as const)
+      db.updateInvocation(queue(status).invocation.id, { status });
+    const direct = queue("主 Agent 接话");
+    const im = queue("飞书补充", { via: { channel: "feishu" } });
+    expect(db.queuedHumanMessages(agentA, 0).map((m) => m.id)).toEqual([
+      direct.message.id,
+      im.message.id,
+    ]);
+    expect(db.queuedHumanMessages(agentA, direct.message.seq).map((m) => m.id)).toEqual([
+      im.message.id,
+    ]);
+    expect(db.queuedHumanMessages(agentA, 0, sessionId).map((m) => m.id)).toEqual([sub.message.id]);
+  });
+
+  it("keeps sparse histories, source references and inbox positions scoped through archive and clear", () => {
+    const source = db.createMessage(human, {
+      clientMessageId: "original",
+      content: "Brief",
+    }).message;
+    const other = db.upsertParticipant({ roomId: "other", username: "Other", type: "human" });
+    expect(() => db.createSession(other.roomId, "copy", source.id)).toThrow(HiveError);
+    const a = db.createSession(human.roomId, "A", source.id);
+    const b = db.createSession(human.roomId, "B");
+    expect(() =>
+      db.createMessage(other, { clientMessageId: "bad", content: "hello", sessionId: a }),
+    ).toThrow(HiveError);
+    for (let i = 1; i <= 120; i++)
+      db.createMessage(human, {
+        clientMessageId: String(i),
+        content: String(i),
+        sessionId: i % 40 ? b : a,
+      });
+    expect(
+      db.getMessagesBefore("general", Number.MAX_SAFE_INTEGER, 2, a).map((m) => m.content),
+    ).toEqual(["80", "120"]);
+    expect(db.getMessages("general", 0, 100, "main").map((m) => m.id)).toEqual([source.id]);
+    expect(db.archiveSession("other", a, true)).toBe(false);
+    expect(db.archiveSession("general", a, true)).toBe(true);
+    expect(() =>
+      db.createMessage(human, { clientMessageId: "archived", content: "hello", sessionId: a }),
+    ).toThrow(HiveError);
+    const parent = db.getMessages("general", 0, 1, a)[0]!;
+    expect(() =>
+      db.createMessage(agentA, {
+        parentMessageId: parent.id,
+        clientMessageId: "wrong",
+        content: "reply",
+        sessionId: b,
+      }),
+    ).toThrow(HiveError);
+    expect(
+      db.createMessage(agentA, {
+        parentMessageId: parent.id,
+        clientMessageId: "reply",
+        content: "ok",
+      }).message.sessionId,
+    ).toBe(a);
+    db.setInboxCursor(agentA.id, 120, a);
+    expect(db.getInboxCursor(agentA.id, b)).toBeUndefined();
+    expect(db.getInboxCursor(agentA.id, a)).toBe(120);
+    db.deleteMessage(human, source.id);
+    expect(db.sessions("general").find((item) => item.id === a)?.source).toBeUndefined();
+    db.clearRoom("general");
+    expect(db.sessions("general")).toEqual([]);
+    expect(db.getInboxCursor(agentA.id, a)).toBeUndefined();
+  });
+
+  it("renames sub-sessions with title normalization and keeps history, source and archived state intact", () => {
+    const source = db.createMessage(human, {
+      clientMessageId: "rename-source",
+      content: "Origin",
+    }).message;
+    const other = db.upsertParticipant({ roomId: "other", username: "Other", type: "human" });
+    const a = db.createSession(human.roomId, "旧标题", source.id);
+    const msg = db.createMessage(human, {
+      clientMessageId: "rename-msg",
+      content: "inside",
+      sessionId: a,
+    }).message;
+    db.setInboxCursor(agentA.id, msg.seq, a);
+
+    expect(db.renameSession("general", a, "新设计稿")).toBe(true);
+    expect(db.sessions("general").find((item) => item.id === a)).toMatchObject({
+      id: a,
+      title: "新设计稿",
+      archived: false,
+      firstSeq: msg.seq,
+      latestSeq: msg.seq,
+      unreadSeq: msg.seq,
+      source: { messageId: source.id, seq: source.seq, senderName: human.username },
+    });
+    expect(db.getMessages("general", 0, 10, a).map((m) => m.id)).toEqual([msg.id]);
+    expect(db.getInboxCursor(agentA.id, a)).toBe(msg.seq);
+
+    // 空白折叠、不可见危险字符清洗、同名幂等、80 字上限
+    expect(db.renameSession("general", a, "  架构\u202e\n\t  评审  ")).toBe(true);
+    expect(db.sessions("general").find((item) => item.id === a)?.title).toBe("架构 评审");
+    expect(db.renameSession("general", a, "架构 评审")).toBe(true);
+    const maxTitle = "字".repeat(80);
+    expect(db.renameSession("general", a, maxTitle)).toBe(true);
+    expect(db.sessions("general").find((item) => item.id === a)?.title).toBe(maxTitle);
+
+    for (const invalid of ["", "   ", "\u202e\u202c", "\u0007\u200f", "字".repeat(81)]) {
+      expect(() => db.renameSession("general", a, invalid)).toThrow(
+        expect.objectContaining({ code: "INVALID_SESSION" }),
+      );
+    }
+
+    // 跨房间、不存在的 ID、main 均返回 false 且不改动原标题
+    expect(db.renameSession(other.roomId, a, "跨房")).toBe(false);
+    expect(db.renameSession("general", "00000000-0000-4000-8000-000000000099", "不存在")).toBe(
+      false,
+    );
+    expect(db.renameSession("general", "main", "改主对话")).toBe(false);
+    expect(db.sessions("general").find((item) => item.id === a)?.title).toBe(maxTitle);
+
+    // 已归档子会话也可安全重命名且保持归档状态
+    expect(db.archiveSession("general", a, true)).toBe(true);
+    expect(db.renameSession("general", a, "归档复盘")).toBe(true);
+    expect(db.sessions("general").find((item) => item.id === a)).toMatchObject({
+      title: "归档复盘",
+      archived: true,
+    });
+  });
 
   it("pages backwards by seq within one room through the room/seq index", () => {
     const other = db.upsertParticipant({ roomId: "other", username: "Bob", type: "human" });
@@ -1372,6 +1524,34 @@ describe("HiveDatabase", () => {
     expect(db.ensureRoom("backend", "Bob").created).toBe(true);
   });
 
+  it("keeps same-id room creation times distinct across repeated recreation, restart and clock rollback", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "hive-room-created-"));
+    const filename = path.join(directory, "test.sqlite");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    vi.setSystemTime(now);
+    let disk = new HiveDatabase(filename);
+    try {
+      for (let generation = 0; generation < 4; generation++) {
+        if (generation === 2) {
+          disk.close();
+          disk = new HiveDatabase(filename);
+        }
+        if (generation === 3) vi.setSystemTime(now - 1_000);
+        const room = disk.createRoom({ id: "dev" });
+        expect(room.createdAt).toBe(new Date(now + generation).toISOString());
+        disk.deleteRoomRecords("dev");
+      }
+      expect(disk.createRoom({ id: "other" }).createdAt).toBe(new Date().toISOString());
+      vi.setSystemTime(now + 1_000);
+      expect(disk.createRoom({ id: "dev" }).createdAt).toBe(new Date().toISOString());
+    } finally {
+      vi.useRealTimers();
+      disk.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("renames, archives, and restores rooms while protecting the default room", () => {
     db.createRoom({ id: "frontend" });
     expect(db.updateRoom("frontend", { name: "前端" }).name).toBe("前端");
@@ -1466,6 +1646,71 @@ describe("HiveDatabase", () => {
       used: 0,
       limit: LIMITS.maxConsecutiveAgentTurns,
     });
+  });
+
+  it("部分停止的调研题在重启和同轮恢复后仍失效，真正结束或换轮才释放旧键", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "hive-deferred-stop-"));
+    const filename = path.join(directory, "hive.sqlite");
+    let disk = new HiveDatabase(filename);
+    try {
+      const user = disk.upsertParticipant({ roomId: "general", username: "Alice", type: "human" });
+      const agent = disk.upsertParticipant({
+        roomId: "general",
+        username: "helper",
+        type: "agent",
+      });
+      const start = (clientMessageId: string) => {
+        const message = disk.createMessage(user, {
+          clientMessageId,
+          content: "@helper 评估",
+        }).message;
+        const { invocation } = disk.createInvocation({ message, agent, status: "queued" });
+        return disk.updateInvocation(invocation.id, { status: "running" });
+      };
+      const first = start("request");
+      const other = start("steer");
+      const draft = {
+        id: crypto.randomUUID(),
+        clientMessageId: "original",
+        question: "不再需要的题干",
+      };
+      disk.setDeferredQuestion(first, draft);
+      disk.setDeferredQuestion(first, draft, "duplicate");
+      disk.updateInvocation(first.id, { status: "cancelling" });
+      disk.close();
+      disk = new HiveDatabase(filename);
+      const raw = () =>
+        disk
+          .connection()
+          .prepare("SELECT deferred_question FROM invocations WHERE id = ?")
+          .pluck()
+          .get(first.id);
+      expect(raw()).not.toContain(draft.question);
+      for (const status of ["cancelling", "timed_out", "running"] as const) {
+        const current = disk.updateInvocation(first.id, { status });
+        expect(disk.questionStopped(current)).toBe(true);
+        expect(disk.deferredQuestion(current)).toBeUndefined();
+        for (const clientMessageId of ["original", "duplicate"]) {
+          expect(() => disk.setDeferredQuestion(other, { ...draft, clientMessageId })).toThrow(
+            expect.objectContaining({ code: "CLIENT_MESSAGE_ID_IN_USE" }),
+          );
+        }
+      }
+      const retry = disk.updateInvocation(first.id, {
+        status: "running",
+        attempts: first.attempts + 1,
+      });
+      expect(raw()).toBeNull();
+      expect(disk.questionStopped(retry)).toBe(false);
+      disk.setDeferredQuestion(retry, draft);
+      disk.updateInvocation(retry.id, { status: "cancelled" });
+      expect(raw()).toBeNull();
+      disk.setDeferredQuestion(other, draft);
+      expect(disk.deferredQuestion(other)?.id).toBe(draft.id);
+    } finally {
+      disk.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("creates one invocation per message and agent and counts pair turns", () => {

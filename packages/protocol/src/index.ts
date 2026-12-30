@@ -112,6 +112,10 @@ export const LIMITS = {
   maxTraceStepsPerEvent: 50,
 } as const;
 
+/** 房间会话归属："main"（主对话）或子会话 UUID */
+export const roomSessionScopeSchema = z.union([z.literal("main"), z.string().uuid()]);
+export type RoomSessionScope = z.infer<typeof roomSessionScopeSchema>;
+
 export const participantTypeSchema = z.enum(["human", "agent"]);
 export const participantStatusSchema = z.enum(["online", "offline", "busy"]);
 export const agentProviderSchema = z
@@ -284,6 +288,8 @@ export const participantSchema = z.object({
   quotaRefresh: z.enum(["ready", "loading", "failed"]).optional(),
   /** 房主给它换了新会话，它手上的任务做完才换（按房间；换好、断线后没有） */
   newSessionPending: z.boolean().optional(),
+  /** 房主按单个房间会话（"main" 或子会话 UUID）安排了换新会话，该会话上的任务做完再换 */
+  newSessionPendingSessions: z.array(roomSessionScopeSchema).max(64).optional(),
   /** Agent 在这个房间最近一轮实际用的模型（从用量账本取，Hive 重启后也在） */
   lastModel: agentLastModelSchema.optional(),
   /**
@@ -291,6 +297,10 @@ export const participantSchema = z.object({
    * 没有时界面按 provider 显示运行时的图标；认不出的值当作没有
    */
   avatar: agentAvatarSchema.optional().catch(undefined),
+  roomSinceSeq: z.number().int().nonnegative().optional(),
+  roomBlocked: z.boolean().optional(),
+  /** 服务端核实由本机启动的成员，每次加入都会换一个版本。与进程的私有启动标记无关。 */
+  managedRevision: z.string().uuid().optional(),
   hidden: z.boolean().optional(),
 });
 
@@ -450,6 +460,7 @@ export const messageQuoteSchema = z.object({
 });
 
 export const chatMessageSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   seq: z.number().int().positive(),
@@ -498,6 +509,8 @@ export const chatMessageSchema = z.object({
   via: messageViaSchema.optional(),
   /** 随消息发出的附件；撤回后清空 */
   attachments: z.array(attachmentSchema).max(LIMITS.maxAttachmentsPerMessage).optional(),
+  /** 房主清理了此消息的旧附件，保留消息本身（包括只发了图片的消息）。 */
+  attachmentsCleared: z.literal(true).optional(),
   /** 引用的原消息；撤回后清空 */
   quote: messageQuoteSchema.optional(),
   /**
@@ -518,6 +531,8 @@ export const participantJoinEventSchema = z.object({
   participantType: participantTypeSchema,
   roomId: z.string().trim().min(1).max(64).default("general"),
   token: z.string().min(1).max(256),
+  /** 仅本机拉起的 Bridge 随加入发送。不得回传到成员、快照或日志。 */
+  localLaunchId: z.string().uuid().optional(),
   persona: z.string().trim().max(500).optional(),
   provider: agentProviderSchema.optional(),
   /** Agent 运行的代码版本；格式不对时当作没上报，不影响加入 */
@@ -551,9 +566,16 @@ export const AGENT_FEATURES = {
   settings: "settings",
   models: "models",
   newSession: "new-session",
+  roomSessions: "room-sessions",
+  concurrentSessions: "concurrent-sessions",
+  activeTurn: "active-turn",
   quotaRefresh: "quota-refresh",
   quotaPools: "quota-pools",
+  mcpToolStats: "mcp-tool-stats",
 } as const;
+
+/** room.snapshot 能力：按成员限制 Hive MCP 工具。 */
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
 
 /**
  * 网页上给「用 hive join 接进来的房主自己的 Agent」设的模型和思考强度（Server 按 Agent 名字存）。
@@ -590,6 +612,8 @@ export const agentModelsEventSchema = z.object({
 export const agentNewSessionRequestEventSchema = z.object({
   type: z.literal("agent.new-session"),
   requestId: z.string().uuid(),
+  /** 指定只换这一个房间会话（"main" 或子会话 UUID）；省略时重置整个房间（兼容旧版） */
+  sessionId: roomSessionScopeSchema.optional(),
 });
 
 /**
@@ -600,10 +624,12 @@ export const agentNewSessionAckEventSchema = z.object({
   type: z.literal("agent.new-session.ack"),
   requestId: z.string().uuid(),
   queued: z.boolean(),
+  sessionId: roomSessionScopeSchema.optional(),
 });
 /** Bridge → Server：换新会话已生效，旧会话不再使用（排在任务后面的在换好时发；没排队的也发一次） */
 export const agentNewSessionAppliedEventSchema = z.object({
   type: z.literal("agent.new-session.applied"),
+  sessionId: roomSessionScopeSchema.optional(),
 });
 
 export const roomSwitchEventSchema = z.object({
@@ -617,6 +643,7 @@ export const roomSwitchEventSchema = z.object({
 });
 
 export const messageSendEventSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   type: z.literal("message.send"),
   clientMessageId: z.string().min(1).max(100),
   // 只发附件时正文可以为空；正文与附件都为空由服务端拒绝
@@ -636,9 +663,27 @@ export const messageSendEventSchema = z.object({
 });
 
 export const heartbeatEventSchema = z.object({ type: z.literal("presence.heartbeat") });
+const turnItemSchema = z.object({
+  messageId: z.string().uuid(),
+  attempt: z.number().int().positive(),
+});
 export const typingEventSchema = z.object({
   type: z.literal("agent.typing"),
   active: z.boolean(),
+  /** 当前实际执行的批次（兼容单会话模式）。等待自动重试时仍显示忙，但 turn 为空。 */
+  turn: z.array(turnItemSchema).max(500).optional(),
+  /**
+   * 按房间会话（"main" 或子会话 UUID）上报当前实际执行的批次。
+   * 声明了 concurrent-sessions 的 Bridge 上报此字段；旧版 Server 忽略它。
+   */
+  turnsBySession: z
+    .record(z.string(), z.array(turnItemSchema).max(500))
+    .refine(
+      (value) =>
+        Object.keys(value).length <= 64 &&
+        Object.keys(value).every((key) => roomSessionScopeSchema.safeParse(key).success),
+    )
+    .optional(),
 });
 export const messageAckEventSchema = z.object({
   type: z.literal("message.ack"),
@@ -666,7 +711,10 @@ export const questionAnswerEventSchema = z.object({
 });
 
 /** 人开启新话题：服务端插入一条 kind=topic 的分隔消息 */
-export const topicStartEventSchema = z.object({ type: z.literal("topic.start") });
+export const topicStartEventSchema = z.object({
+  type: z.literal("topic.start"),
+  sessionId: z.string().uuid().optional(),
+});
 
 /**
  * 一次 @ 唤醒对应一条 invocation：服务端在派发 agent.mentioned 时创建，
@@ -915,13 +963,20 @@ export type UsageSummary = z.infer<typeof usageSummarySchema>;
 export type RuntimeObservation = z.infer<typeof runtimeObservationSchema>;
 
 export const invocationSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   gitHandoff: gitHandoffSchema.optional(),
   gitHead: gitShaSchema.optional(),
+  /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
+  lead: z.boolean().optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   messageId: z.string().uuid(),
   agentId: z.string().uuid(),
   agentName: z.string(),
+  /** 目标 Agent 显示用的头像图标（服务端按设置或模型算出；老服务端或认不出时没有，网页按 agentProvider 兜底） */
+  agentAvatar: agentAvatarSchema.optional().catch(undefined),
+  /** 目标 Agent 的运行时（provider），跨房间展示运行图标时兜底；老服务端或认不出时没有 */
+  agentProvider: agentProviderSchema.optional().catch(undefined),
   /** 发起方成员 ID；同名成员改名或重建后仍能准确追溯 */
   requesterId: z.string().uuid().optional(),
   requesterName: z.string(),
@@ -1087,6 +1142,8 @@ export const whiteboardArchiveRequestSchema = z.object({
 export const roomClearRequestSchema = z
   .object({
     username: z.string().trim().min(1),
+    /** 打开确认框时看到的房间创建时间。防止旧弹窗清空同 ID 重建的房间，旧客户端可省略。 */
+    expectedCreatedAt: z.string().datetime().optional(),
     whiteboard: z.enum(["archive", "keep"]).default("archive"),
     entries: z
       .array(z.object({ id: z.string().uuid(), updatedAt: z.string().datetime() }))
@@ -1123,15 +1180,71 @@ export const RETENTION_KEEP_RECENT = 100;
 /** 手动删除「N 天前的消息」能填的范围 */
 export const ROOM_PRUNE_MAX_DAYS = 3650;
 
+/** 打开房间设置时看到的房间创建时间：同 ID 的房间重建过，就不看也不改新房间。旧客户端可省略。 */
+export const expectedRoomSchema = z.object({
+  expectedCreatedAt: z.string().datetime().optional(),
+});
+
 /** PUT /api/local/rooms/:roomId/retention：改保留设置；days、scope 都不给（reset）就回到默认 */
 export const updateRoomRetentionRequestSchema = z.union([
-  roomRetentionSchema.strict(),
-  z.object({ reset: z.literal(true) }).strict(),
+  roomRetentionSchema.merge(expectedRoomSchema).strict(),
+  expectedRoomSchema.extend({ reset: z.literal(true) }).strict(),
 ]);
 
+/** 单房间附件上限，按整 MB 设置；null 恢复服务器默认值。 */
+export const roomAttachmentQuotaRequestSchema = expectedRoomSchema
+  .extend({
+    quotaBytes: z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .multipleOf(1024 * 1024)
+      .nullable(),
+  })
+  .strict();
+
+export const roomAttachmentRollingRequestSchema = expectedRoomSchema
+  .extend({ enabled: z.boolean() })
+  .strict();
+export const roomAttachmentDismissRequestSchema = expectedRoomSchema
+  .extend({ id: z.string().uuid() })
+  .strict();
+
+/** 只发给房主页面。提醒按房间去重，从预警升级为存不下时换一个 id。 */
+export const roomAttachmentSpaceSchema = z.object({
+  roomId: z.string().min(1).max(64),
+  attachments: z.number().int().nonnegative(),
+  attachmentBytes: z.number().int().nonnegative(),
+  attachmentQuotaBytes: z.number().int().nonnegative(),
+  attachmentRolling: z.boolean(),
+  notice: z.object({ id: z.string().uuid(), level: z.enum(["warning", "full"]) }).optional(),
+});
+export type RoomAttachmentSpace = z.infer<typeof roomAttachmentSpaceSchema>;
+
+/** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
+export const roomAttachmentPreviewRequestSchema = expectedRoomSchema
+  .extend({
+    days: z.union([z.literal(7), z.literal(30), z.literal(90)]),
+  })
+  .strict();
+export const roomAttachmentPruneRequestSchema = roomAttachmentPreviewRequestSchema.extend({
+  before: z.string().datetime(),
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type RoomAttachmentPruneRequest = z.infer<typeof roomAttachmentPruneRequestSchema>;
+export const roomAttachmentPreviewSchema = roomAttachmentPruneRequestSchema
+  .omit({ expectedCreatedAt: true })
+  .extend({
+    attachments: z.number().int().nonnegative(),
+    attachmentBytes: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+  });
+export type RoomAttachmentPreview = z.infer<typeof roomAttachmentPreviewSchema>;
+
 /** 手动删除前的预览和删除：删 days 天前的、范围同保留设置 */
-export const roomPruneRequestSchema = z
-  .object({
+export const roomPruneRequestSchema = expectedRoomSchema
+  .extend({
     /** 操作的人：要是这个房间里的人类成员（同清空房间），写进房间提示 */
     username: z.string().trim().min(1).max(32),
     days: z.number().int().min(1).max(ROOM_PRUNE_MAX_DAYS),
@@ -1177,6 +1290,9 @@ export const roomStorageSchema = z.object({
   attachmentBytes: z.number().int().nonnegative(),
   /** 附件上限（满了以后图片存不下） */
   attachmentQuotaBytes: z.number().int().nonnegative(),
+  defaultAttachmentQuotaBytes: z.number().int().nonnegative().optional(),
+  /** 未开启时不自动清附件。旧服务器不提供此字段。 */
+  attachmentRolling: z.boolean().optional(),
   oldestAt: z.string().datetime().optional(),
   /** 最近一次自动删除 */
   lastRun: z
@@ -1330,6 +1446,8 @@ export const agentSessionEventSchema = z.object({
     .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/),
   /** Provider 实际的工作目录：Claude 等按目录存会话，resume 要在同一个目录里 */
   cwd: z.string().min(1).max(4096),
+  /** 所属的房间会话（"main" 或子会话 UUID）；省略时视为 "main"（旧版 Bridge 兼容） */
+  roomSessionId: roomSessionScopeSchema.optional(),
 });
 
 /** Agent 的 Hive 工具（MCP）这一轮连上了没有：Bridge 从运行时的启动信息里得知，状态变了才发 */
@@ -1475,6 +1593,9 @@ export const clientEventSchema = z.discriminatedUnion("type", [
 
 export const roomSnapshotEventSchema = z.object({
   type: z.literal("room.snapshot"),
+  attachmentSpace: roomAttachmentSpaceSchema.optional(),
+  /** Agent 重连时的当前主 Agent。null 表示未设置，旧服务端省略。 */
+  leadAgent: z.string().max(32).nullable().optional(),
   /** 仅当重连的房主 Agent 给出的请求编号与最后采用的额度相符时回传。 */
   acceptedQuotaRequestId: z.string().uuid().optional(),
   self: participantSchema,
@@ -1551,6 +1672,12 @@ export const messagesPrunedEventSchema = z.object({
   notice: chatMessageSchema.optional(),
   firstSeq: z.number().int().nonnegative(),
 });
+/** 只清了附件。原消息、序号、正文与其余元数据都在。 */
+export const attachmentsPrunedEventSchema = z.object({
+  type: z.literal("attachments.pruned"),
+  roomId: z.string().min(1).max(64),
+  seqs: z.array(z.number().int().positive()),
+});
 export const agentMentionedEventSchema = z.object({
   type: z.literal("agent.mentioned"),
   message: chatMessageSchema,
@@ -1562,7 +1689,7 @@ export const agentMentionedEventSchema = z.object({
   steer: z.boolean().optional(),
   /** 人要求停下当前任务改做这条：排到队首，下一轮只做它 */
   first: z.boolean().optional(),
-  /** 这条没有 @ 任何人，派给你是因为你是房间的主 Agent */
+  /** 这条消息在派发时交给了你以主 Agent 身份接话 */
   lead: z.boolean().optional(),
   /** 人点「换个模型重试」选的模型：只对这一次生效 */
   model: z.string().trim().min(1).max(200).optional(),
@@ -1655,7 +1782,55 @@ export const roomIdSchema = z
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+export const githubRepositorySchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i);
+const githubRoom = z.object({ id: roomIdSchema, createdAt: z.string().min(1).max(64) }).strict();
+const githubGrant = githubRoom.extend({ grantId: z.string().uuid() });
+export const GITHUB_ROOM_LIMIT = 500;
+const uniqueRooms = (rooms: { id: string }[]) =>
+  new Set(rooms.map((room) => room.id)).size === rooms.length;
+const githubRooms = z.array(githubRoom).max(GITHUB_ROOM_LIMIT).refine(uniqueRooms);
+export const connectGithubSchema = z
+  .object({ repository: githubRepositorySchema, rooms: githubRooms })
+  .strict()
+  .refine((input) => input.rooms.length > 0);
+// 编辑只传本次增删。撤销绑定到看到的那次授权，避免误删同房间的新授权。
+export const updateGithubConnectionSchema = z
+  .object({
+    add: githubRooms,
+    remove: z.array(githubGrant).max(GITHUB_ROOM_LIMIT).refine(uniqueRooms),
+  })
+  .strict()
+  .refine(({ add, remove }) => uniqueRooms([...add, ...remove]));
+export type GithubRoom = z.infer<typeof githubRoom>;
+export type GithubGrant = z.infer<typeof githubGrant>;
+export type GithubRoomChanges = z.infer<typeof updateGithubConnectionSchema>;
+export type GithubConnection = {
+  id: string;
+  repositoryId: number;
+  repository: string;
+  rooms: GithubGrant[];
+};
+
+/** 主对话沿用原消息和房间已读键，子会话由房间内的 UUID 区分。 */
+export const roomSessionSchema = z.object({
+  id: z.union([z.literal("main"), z.string().uuid()]),
+  title: z.string().max(80),
+  archived: z.boolean(),
+  firstSeq: z.number().int().nonnegative(),
+  latestSeq: z.number().int().nonnegative(),
+  unreadSeq: z.number().int().nonnegative(),
+  source: messageQuoteSchema.optional(),
+});
+export type RoomSession = z.infer<typeof roomSessionSchema>;
+export function sessionReadKey(roomId: string, sessionId = "main"): string {
+  return sessionId === "main" ? roomId : `${roomId}/${sessionId}`;
+}
+
 export const roomSummarySchema = z.object({
+  sessions: z.array(roomSessionSchema).optional(),
   id: roomIdSchema,
   name: z.string().min(1).max(64),
   createdAt: z.string().datetime(),
@@ -1707,6 +1882,8 @@ export const roomSummarySchema = z.object({
 export const roomDeleteRequestSchema = z.object({
   username: z.string().trim().min(1).max(64),
   confirmName: z.string().trim().min(1).max(64),
+  /** 打开确认框时看到的房间创建时间。防止旧弹窗删掉同 ID 重建的房间，旧客户端可省略。 */
+  expectedCreatedAt: roomSummarySchema.shape.createdAt.optional(),
 });
 
 /** 删除一个房间会删掉多少条：删除前的预览和删除后的删除日志用同一份 */
@@ -1800,6 +1977,8 @@ export const roomPinsRequestSchema = z.object({
 export const roomsChangedEventSchema = z.object({
   type: z.literal("rooms.changed"),
   room: roomSummarySchema,
+  /** 仅永久删除成功时给出。旧的房间摘要可能比创建响应晚到，缺项本身不代表删除。 */
+  deletedSessionId: z.string().uuid().optional(),
 });
 
 /** mention 事件里正文最多带多少个字（按字数截，不切开 emoji） */
@@ -1822,6 +2001,7 @@ export const mentionEventSchema = z.object({
 export type MentionEvent = z.infer<typeof mentionEventSchema>;
 
 export const roomActivityEventSchema = z.object({
+  sessions: z.array(roomSessionSchema).optional(),
   type: z.literal("room.activity"),
   roomId: z.string(),
   latestSeq: z.number().int().nonnegative(),
@@ -1851,7 +2031,10 @@ export const readStateSchema = z.object({
 /** 写已读状态：只带变了的部分；比 Server 上旧的值会被忽略 */
 export const readStateUpdateSchema = z.object({
   rooms: z
-    .record(roomIdSchema, z.number().int().nonnegative())
+    .record(
+      z.union([roomIdSchema, z.string().regex(/^[A-Za-z0-9_-]{1,64}\/[a-f0-9-]{36}$/)]),
+      z.number().int().nonnegative(),
+    )
     .refine((rooms) => Object.keys(rooms).length <= 1000)
     .optional(),
   schedulesSeenAt: z.string().datetime().optional(),
@@ -1956,12 +2139,22 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   messageUpdatedEventSchema,
   roomClearedEventSchema,
   messagesPrunedEventSchema,
+  attachmentsPrunedEventSchema,
+  z.object({ type: z.literal("attachments.space"), space: roomAttachmentSpaceSchema }),
   agentMentionedEventSchema,
   agentCancelEventSchema,
   agentShutdownEventSchema,
   agentSettingsEventSchema,
   agentModelsRequestEventSchema,
   agentNewSessionRequestEventSchema,
+  // 只发回声明了此能力的原 Bridge。一次 Hive MCP tools/list 回包中的工具数和定义数组的 UTF-8 字节数。
+  z
+    .object({
+      type: z.literal("agent.mcp-tool-stats"),
+      count: z.number().int().nonnegative().safe(),
+      bytes: z.number().int().min(2).safe(),
+    })
+    .strict(),
   z.object({
     type: z.literal("git.publish"),
     requestId: z.string().uuid(),
@@ -2008,6 +2201,7 @@ export const serverEventSchema = z.discriminatedUnion("type", [
 ]);
 
 export const messagesResponseSchema = z.object({
+  sessionSource: chatMessageSchema.optional(),
   messages: z.array(chatMessageSchema),
   latestSeq: z.number().int().nonnegative(),
   /** 房间现存最早一条的 seq（没有消息为 0）：网页往上翻时据此判断是否已经到最早。旧服务端不带 */
@@ -2067,7 +2261,38 @@ export const roomWorkspaceSchema = z
     "请填写绝对路径（以 /、~ 或盘符如 C:\\ 开头）",
   );
 
+/** all 跟随新房间，except 只排除点名移出的房间；selected 只进入显式选择的房间。 */
+export const agentRoomScopeSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("all"), except: z.array(roomIdSchema) }).strict(),
+  z.object({ mode: z.literal("selected"), rooms: z.array(roomIdSchema) }).strict(),
+]);
+export type AgentRoomScope = z.infer<typeof agentRoomScopeSchema>;
+export function agentJoinsRoom(scope: AgentRoomScope | undefined, id: string): boolean {
+  return !scope || (scope.mode === "all" ? !scope.except.includes(id) : scope.rooms.includes(id));
+}
+export function withAgentRoom(
+  scope: AgentRoomScope | undefined,
+  id: string,
+  join: boolean,
+): AgentRoomScope {
+  const selected = scope?.mode === "selected";
+  const ids = new Set(selected ? scope.rooms : scope?.except);
+  if (join === selected) ids.add(id);
+  else ids.delete(id);
+  return selected ? { mode: "selected", rooms: [...ids] } : { mode: "all", except: [...ids] };
+}
+const roomAgentChangesSchema = z
+  .array(
+    z.object({
+      // 托管 Agent 用配置 ID，其他 Agent 用本房间成员 ID，不能由外部传入名字。
+      id: z.string().uuid(),
+      join: z.boolean(),
+    }),
+  )
+  .max(500);
+
 export const createRoomRequestSchema = z.object({
+  agentChanges: roomAgentChangesSchema.optional(),
   id: roomIdSchema,
   name: z.string().trim().min(1).max(64).optional(),
   createdBy: z.string().trim().min(1).max(32).optional(),
@@ -2075,6 +2300,9 @@ export const createRoomRequestSchema = z.object({
 });
 
 export const updateRoomRequestSchema = z.object({
+  /** 编辑时看到的房间创建时间。防止旧草稿覆盖同 ID 重建的房间，旧客户端可省略。 */
+  expectedCreatedAt: roomSummarySchema.shape.createdAt.optional(),
+  agentChanges: roomAgentChangesSchema.optional(),
   name: z.string().trim().min(1).max(64).optional(),
   archived: z.boolean().optional(),
   workspace: roomWorkspaceSchema.nullable().optional(),
@@ -2601,6 +2829,21 @@ export const localAgentStatusSchema = z.enum([
   "crashed",
 ]);
 
+/** 成员菜单的确认只对打开时的房间成员、连接和本机进程有效。 */
+export const removeAgentMemberRequestSchema = z
+  .object({
+    scope: z.enum(["room", "all"]),
+    roomId: roomIdSchema,
+    memberId: z.string().uuid(),
+    revision: z.string().uuid(),
+    memberStatus: participantStatusSchema,
+    status: localAgentStatusSchema,
+    pid: z.number().int().nullable(),
+    startedAt: z.string().datetime().nullable(),
+  })
+  .strict();
+export type RemoveAgentMemberRequest = z.infer<typeof removeAgentMemberRequestSchema>;
+
 /** 本机 Agent 的名字：接入和改名共用；字母、数字、_ . -，最长 32 */
 export const localAgentNameSchema = z
   .string()
@@ -2609,21 +2852,58 @@ export const localAgentNameSchema = z
   .max(32)
   .regex(/^[\p{L}\p{N}_.-]+$/u);
 
+export const googleAgentProviderSchema = z.enum(["agy", "gemini"]);
+export type GoogleAgentProvider = z.infer<typeof googleAgentProviderSchema>;
+export function isGoogleAgent(provider: unknown): provider is GoogleAgentProvider {
+  return provider === "agy" || provider === "gemini";
+}
+const hiveToolsSchema = z.enum(["full", "compact"]);
+/** cli 沿用终端，official 使用已有登录，default 仅 Claude 可以跟随 Hive 默认。 */
+export const runtimeProfileIdSchema = z.union([
+  z.literal("cli"),
+  z.literal("official"),
+  z.string().uuid(),
+]);
+export const agentProfileIdSchema = z.union([z.literal("default"), runtimeProfileIdSchema]);
+export const launchModelsRequestSchema = z.object({
+  cwd: z.string().trim().min(1).max(4096).optional(),
+  /** 预览这个房间的项目配置。房间未绑定工作区或目录失效时按成员自己的 cwd。 */
+  roomId: roomIdSchema.optional(),
+  provider: localAgentProviderSchema,
+  profileId: agentProfileIdSchema.optional(),
+  refresh: z.boolean().optional(),
+});
+
 export const createLocalAgentRequestSchema = z.object({
+  roomScope: agentRoomScopeSchema.optional(),
   provider: localAgentProviderSchema,
   name: localAgentNameSchema,
+  hiveTools: hiveToolsSchema.optional(),
+  profileId: agentProfileIdSchema.optional(),
   access: localAgentAccessSchema,
   /** 只改发起接入的房间。重新接入时省略即保留，显式空串恢复默认。 */
   roomIdentity: updateAgentIdentityRequestSchema.extend({ roomId: roomIdSchema }).optional(),
   /** workspace / full 必填：本机绝对路径 */
   cwd: z.string().trim().min(1).max(4096).optional(),
   model: z.string().trim().min(1).max(200).optional(),
+  /** 从首次启动起生效，省略时跟随运行时配置。 */
+  effort: reasoningEffortSchema.optional(),
+  /** 使用默认模型并指定强度时，创建前按预览的房间重新核对配置。仅用于校验。 */
+  expectedDefaultModel: z.string().trim().min(1).max(200).nullable().optional(),
+  previewRoomId: roomIdSchema.optional(),
   /** 接入时就关掉的本机 MCP（仅 Claude Code / Codex），之后可在 Agent 设置里改 */
   mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
   rejoinParticipantId: z.string().uuid().optional(),
 });
 
 export const localAgentSchema = z.object({
+  hiveTools: hiveToolsSchema.optional(),
+  /** 配置更新后隔离模型列表的版本标记，只有 ID，无凭据。 */
+  profileRevision: z.string().optional(),
+  profileId: agentProfileIdSchema.optional(),
+  resolvedProfileId: runtimeProfileIdSchema.optional(),
+  profilePendingRestart: z.boolean().optional(),
+  roomScope: agentRoomScopeSchema.optional(),
   id: z.string().uuid(),
   provider: localAgentProviderSchema,
   name: z.string(),
@@ -2688,7 +2968,11 @@ export const renameLocalAgentRequestSchema = z.object({ name: localAgentNameSche
  * 给本机 Agent 换新会话：它在 roomId 这个房间里丢掉当前的会话，下一轮带完整上下文从新会话开始，聊天记录不动。
  * 它不在线、或还在用不认这条消息的旧版程序时拒绝（见 error.newSession.*）；它手上有任务时做完再换
  */
-export const newSessionLocalAgentRequestSchema = z.object({ roomId: roomIdSchema });
+export const newSessionLocalAgentRequestSchema = z.object({
+  roomId: roomIdSchema,
+  /** 指定只换这一个房间会话（"main" 或子会话 UUID）；省略时重置整个房间 */
+  sessionId: roomSessionScopeSchema.optional(),
+});
 /** queued：已安排，手上的任务做完再换 */
 export const localAgentNewSessionResponseSchema = z.object({
   agent: localAgentSchema,
@@ -2700,6 +2984,16 @@ export const localAgentAutoUpdateSchema = z.object({ enabled: z.boolean() });
 
 export const updateLocalAgentSettingsRequestSchema = z
   .object({
+    /** 保存模型时携带选取该模型时的认证版本。 */
+    profileRevision: z.string().min(1).max(128).optional(),
+    /** 保存模型或强度前核对的成员原模型。null 表示跟随运行时，旧客户端可省略。 */
+    expectedModel: z.string().trim().min(1).max(200).nullable().optional(),
+    /** 跟随 Codex 默认时，选择档位时读到的项目或全局模型。null 表示未配置模型。 */
+    expectedDefaultModel: z.string().trim().min(1).max(200).nullable().optional(),
+    /** 只切模型时，保证沿用的仍是客户端校验过的档位。 */
+    expectedEffort: reasoningEffortSchema.nullable().optional(),
+    hiveTools: hiveToolsSchema.optional(),
+    profileId: agentProfileIdSchema.optional(),
     mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
     autoSteer: z.boolean().optional(),
     /** 这个 Agent 用的模型；null 或空串表示用运行时自己的默认。下一轮生效，不用重启 */
@@ -2719,6 +3013,8 @@ export const updateLocalAgentSettingsRequestSchema = z
   })
   .refine(
     (value) =>
+      value.hiveTools !== undefined ||
+      value.profileId !== undefined ||
       value.access !== undefined ||
       value.cwd !== undefined ||
       value.mcpDisabled !== undefined ||
@@ -2817,6 +3113,14 @@ export const localAgentModelsResponseSchema = z.object({
   efforts: z.array(z.string()).default([]),
   /** 拉取失败的原因 */
   error: z.string().optional(),
+  /** 读取期间模型配置持续变化，旧列表及其档位已失效，不能按普通网络错误回退。 */
+  configurationChanged: z.boolean().optional(),
+  /** 当前配置没有指定模型，目录读取不完整，不能沿用上一次的默认模型。 */
+  defaultModelUnknown: z.boolean().optional(),
+  /** 接入时房间工作区不可用，改按成员目录读取，不与其他回退目录共享。 */
+  roomWorkspaceUnavailable: z.boolean().optional(),
+  /** 全局 Codex 列表读完时的 model 字段。null 表示沿用 CLI 默认，和列表中 isDefault 的模型名不同。 */
+  configuredModel: z.string().nullable().optional(),
   /**
    * 为什么只给常用选项（不算失败）：oauth=Claude 用账号登录、没有 API key；cloud=走 Bedrock / Vertex 等云平台；
    * login=Copilot 没登录 GitHub
@@ -2893,12 +3197,13 @@ export const localSessionResponseSchema = z.union([
     reasonText: serverTextSchema.optional(),
     /**
      * 本机 Agent 关着（--no-local-agents）但请求方是房主：不用本机 Agent 的房主操作（消息保留、手动清理、
-     * 数据占用）照样能用。local 带房主令牌，device 用设备令牌
+     * 数据占用、在其他设备登录、房主密码、对外访问地址）照样能用。local 带房主令牌，device 用设备令牌
      */
     owner: z
       .object({
         mode: z.enum(["local", "device"]),
         ownerToken: z.string().optional(),
+        deviceId: z.string().optional(),
         hostLabel: z.string(),
       })
       .optional(),
@@ -3142,7 +3447,10 @@ export type UpdateRuntimeCredentialsRequest = z.infer<typeof updateRuntimeCreden
  * （Claude Code、Codex 用账号登录，不配地址和 key），一键切换。存的 key 在 Server 数据库里加密，
  * 列表只给打码后的值；切换时只改 CLI 自己的配置（先备份、原子替换），生效规则同运行时地址与密钥。
  */
+const claudeAuthSchema = z.enum(["auto", "api-key", "bearer"]);
 export const runtimeProfileSchema = z.object({
+  revision: z.string().optional(),
+  claudeAuth: claudeAuthSchema.optional(),
   id: z.string(),
   name: z.string(),
   baseUrl: z.string().nullable(),
@@ -3167,8 +3475,15 @@ export const ccSwitchProviderSchema = z.object({
   /** 地址和 key 已经存在这里了 */
   imported: z.boolean(),
 });
+// agy、Gemini 只管理 Hive 的 API 配置，绝不进入改写终端配置的路由。
+export const runtimeProfileProviderSchema = z.union([
+  runtimeCredentialProviderSchema,
+  googleAgentProviderSchema,
+]);
+export type RuntimeProfileProvider = z.infer<typeof runtimeProfileProviderSchema>;
 export const runtimeProfilesSchema = z.object({
-  provider: runtimeCredentialProviderSchema,
+  hiveDefault: runtimeProfileIdSchema.optional(),
+  provider: runtimeProfileProviderSchema,
   profiles: z.array(runtimeProfileSchema),
   /** 官方订阅（账号登录）：只有 Claude Code、Codex 有 */
   official: z
@@ -3202,6 +3517,7 @@ const profileNameSchema = z.string().trim().min(1).max(60);
 export const createRuntimeProfileRequestSchema = z.union([
   z.object({
     name: profileNameSchema,
+    claudeAuth: claudeAuthSchema.optional(),
     baseUrl: runtimeBaseUrlSchema,
     apiKey: runtimeApiKeySchema,
   }),
@@ -3211,6 +3527,7 @@ export const createRuntimeProfileRequestSchema = z.union([
 export const updateRuntimeProfileRequestSchema = z
   .object({
     name: profileNameSchema.optional(),
+    claudeAuth: claudeAuthSchema.optional(),
     baseUrl: runtimeBaseUrlSchema.optional(),
     apiKey: runtimeApiKeySchema.optional(),
   })
@@ -3222,12 +3539,47 @@ export const switchRuntimeProfileRequestSchema = z.union([
 export const importCcSwitchProvidersRequestSchema = z.object({
   ids: z.array(z.string().min(1).max(200)).min(1).max(50),
 });
+export const runtimeLoginStateSchema = z.enum([
+  "idle",
+  "pending",
+  "succeeded",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
+/** 调用失败后的本机复检，配置与凭据本身不进入房间。 */
+export const runtimeLoginRecoverySchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("configuration") }),
+  z.object({ mode: z.literal("official"), login: z.enum(["yes", "no", "unknown"]) }),
+]);
+export type RuntimeLoginRecovery = z.infer<typeof runtimeLoginRecoverySchema>;
+export const startRuntimeLoginRequestSchema = z.object({
+  /** 认证失败后，已有的登录记录也可能过期。 */
+  reauthenticate: z.boolean().optional(),
+  reopen: z.boolean().optional(),
+});
+export const runtimeLoginSessionSchema = z.object({
+  provider: runtimeCredentialProviderSchema,
+  state: runtimeLoginStateSchema,
+  id: z.string().optional(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
+  errorText: serverTextSchema.optional(),
+});
+export const runtimeLoginResponseSchema = z.object({
+  session: runtimeLoginSessionSchema,
+  profiles: runtimeProfilesSchema.optional(),
+});
 export type RuntimeProfile = z.infer<typeof runtimeProfileSchema>;
 export type CcSwitchProvider = z.infer<typeof ccSwitchProviderSchema>;
 export type RuntimeProfiles = z.infer<typeof runtimeProfilesSchema>;
 export type CreateRuntimeProfileRequest = z.infer<typeof createRuntimeProfileRequestSchema>;
 export type UpdateRuntimeProfileRequest = z.infer<typeof updateRuntimeProfileRequestSchema>;
 export type SwitchRuntimeProfileRequest = z.infer<typeof switchRuntimeProfileRequestSchema>;
+export type RuntimeLoginState = z.infer<typeof runtimeLoginStateSchema>;
+export type RuntimeLoginSession = z.infer<typeof runtimeLoginSessionSchema>;
+export type RuntimeLoginResponse = z.infer<typeof runtimeLoginResponseSchema>;
 
 /**
  * Agent CLI 的配置面板（只限本机房主）：在接入地址与密钥之外，补上模型等附加项、常用行为设置、
@@ -3339,6 +3691,8 @@ export const putRuntimeMcpServerRequestSchema = z.object({
   server: runtimeMcpServerInputSchema,
 });
 export const updateRuntimeConfigFieldsRequestSchema = z.object({
+  /** 修改 Codex 思考强度时核对的全局模型。null 表示已确认未指定模型，旧客户端省略。 */
+  expectedModel: z.string().max(4096).nullable().optional(),
   /** null 表示删掉这一项、回到 CLI 默认 */
   values: z.record(z.string(), z.union([z.string().max(4096), z.boolean()]).nullable()),
 });
@@ -3948,6 +4302,7 @@ export * from "./guest-rooms.js";
 export * from "./remote-rooms.js";
 export * from "./agent-tunnel.js";
 export * from "./plugin-manifest.js";
+export * from "./plugin-market.js";
 export * from "./skill-market.js";
 export * from "./telemetry.js";
 export * from "./mcp-signin.js";

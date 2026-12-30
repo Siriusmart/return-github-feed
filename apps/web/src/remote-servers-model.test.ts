@@ -382,6 +382,142 @@ describe("buildRemoteGroups", () => {
     expect(remoteJoinOrigin("file:///x")).toBeUndefined();
     expect(remoteJoinOrigin("不是地址")).toBeUndefined();
     expect(remoteRoomUrl("http://a:8787", "kx001")).toBe("http://a:8787/#kx001");
+    expect(remoteRoomUrl("http://a:8787", "kx001", { sessionId: "main" })).toBe(
+      "http://a:8787/#kx001",
+    );
+    expect(
+      remoteRoomUrl("http://a:8787", "kx001", {
+        sessionId: "11111111-2222-4333-8444-555555555555",
+      }),
+    ).toBe("http://a:8787/#kx001?session=11111111-2222-4333-8444-555555555555");
+    expect(remoteRoomUrl("http://a:8787", "kx001", { sessionAction: "all" })).toBe(
+      "http://a:8787/#kx001?sessions=all",
+    );
+    expect(remoteRoomUrl("http://a:8787", "kx001", { sessionAction: "create" })).toBe(
+      "http://a:8787/#kx001?sessions=new",
+    );
+  });
+
+  it("桌面端离线缓存没有 sessions 时，回退补用本机 Hive 轮询到的 sessions；桌面端在线实时汇报时以桌面端为准", () => {
+    const subId = "11111111-2222-4333-8444-555555555555";
+    const hive: GuestServer[] = [
+      {
+        origin: "http://a:8787",
+        key: "0123456789ab",
+        host: "a:8787",
+        rooms: [
+          {
+            id: "kx001",
+            name: "设计评审",
+            unread: true,
+            sessions: [
+              { id: "main", title: "", archived: false, firstSeq: 0, latestSeq: 2, unread: false },
+              {
+                id: subId,
+                title: "子话题",
+                archived: false,
+                firstSeq: 3,
+                latestSeq: 5,
+                unread: true,
+              },
+            ],
+          },
+        ],
+        status: "ok",
+        addedAt: "2026-12-01T00:00:00Z",
+        refreshedAt: new Date(now - 5_000).toISOString(),
+        pushMentions: true,
+      },
+    ];
+    // 桌面端未打开（stale = closed）：自动补用 Hive 轮询到的 sessions
+    const staleMerged = buildRemoteGroups(
+      [server("http://a:8787", { open: false, rooms: [room("kx001")] })],
+      [],
+      hive,
+      now,
+    );
+    expect(staleMerged[0]?.guest[0]?.room.sessions?.map((s) => s.id)).toEqual(["main", subId]);
+
+    // 桌面端在线且已汇报（无 stale）且没有 sessions：尊重桌面端最新汇报，不用旧 Hive 数据覆盖
+    const freshMerged = buildRemoteGroups(
+      [
+        server("http://a:8787", {
+          open: true,
+          reportedAt: new Date(now - 2_000).toISOString(),
+          rooms: [room("kx001")],
+        }),
+      ],
+      [],
+      hive,
+      now,
+    );
+    expect(freshMerged[0]?.guest[0]?.room.sessions).toBeUndefined();
+  });
+
+  it("0.9.12 房间连续汇报不丢树，按来源和房间取有效列表，桌面状态保留", () => {
+    const origin = "https://peer.example";
+    const id = "11111111-2222-4333-8444-555555555555";
+    const session = { id, title: "测试", archived: false, firstSeq: 0, latestSeq: 0, unread: true };
+    const sync: GuestServer = {
+      origin,
+      host: "peer.example",
+      key: "0123456789ab",
+      pushMentions: true,
+      addedAt: new Date(now - 60_000).toISOString(),
+      refreshedAt: new Date(now - 5_000).toISOString(),
+      status: "ok",
+      rooms: [
+        {
+          id: "a",
+          name: "同步旧名",
+          unread: true,
+          sessions: [{ ...session, id: "main", title: "" }, session],
+        },
+      ],
+    };
+    const page = {
+      open: true,
+      reportedAt: new Date(now).toISOString(),
+      legacySession: { roomId: "a", sessionId: id },
+      rooms: [room("a", { current: true, mention: true, running: 3 }), room("b")],
+    };
+    const list = (change: Partial<GuestServer> = {}, desktop: Partial<DesktopRemoteServer> = {}) =>
+      remoteGuestRooms(
+        buildRemoteGroups(
+          [server(origin, { ...page, ...desktop }), server("https://other.example", page)],
+          [],
+          [{ ...sync, ...change }],
+          now,
+        ),
+      ).map((entry) => entry.room);
+    expect(list()[0]).toMatchObject({
+      name: "房间 a",
+      current: true,
+      mention: true,
+      running: 3,
+      unread: false,
+      sessions: [
+        { id: "main", current: false },
+        { ...session, current: true },
+      ],
+    });
+    expect(
+      list()
+        .slice(1)
+        .map((row) => row.sessions),
+    ).toEqual([undefined, undefined, undefined]);
+    expect(list({}, { window: true })[0]?.sessions?.[1]?.current).toBe(true);
+    for (const status of ["ended", "unreachable", "pending", "legacy"] as const)
+      expect(list({ status })[0]?.sessions).toBeUndefined();
+    expect(list({ expiresAt: new Date(now - 1).toISOString() })[0]?.sessions).toBeUndefined();
+    expect(
+      list({ refreshedAt: new Date(now - 300_000).toISOString() })[0]?.sessions,
+    ).toBeUndefined();
+    expect(list({ rooms: [] })[0]?.sessions).toBeUndefined();
+    expect(list({ rooms: [{ id: "a", name: "a", unread: false }] })[0]?.sessions).toBeUndefined();
+    const live = [{ ...session, title: "新版改名", current: false }];
+    expect(list({}, { rooms: [room("a", { sessions: live })] })[0]?.sessions).toEqual(live);
+    expect(list({}, { rooms: [room("a", { sessions: [] })] })[0]?.sessions).toEqual([]);
   });
 
   it("旧数据的时间说明：写短，一行放得下", () => {

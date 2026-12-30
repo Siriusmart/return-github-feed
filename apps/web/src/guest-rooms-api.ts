@@ -8,11 +8,17 @@ import {
   REMOTE_KEY_PATTERN,
   remoteMentionSchema,
   remoteTierSchema,
+  type GuestRoomSession,
   type GuestRoomsOpenResponse,
   type GuestServer,
   type GuestServersResponse,
   type RemoteMention,
 } from "@superhive/protocol";
+
+export type GuestRoomsOpenOptions = {
+  sessionId?: string | undefined;
+  sessionAction?: "all" | "create" | undefined;
+};
 
 export type GuestRoomsApi = {
   list(): Promise<GuestServer[]>;
@@ -27,8 +33,12 @@ export type GuestRoomsApi = {
   }): Promise<unknown>;
   /** 对方是老版本、连不上，面板照原来的方式打开链接：把房间记进侧栏 */
   remember(url: string): Promise<void>;
-  /** 点开一个房间：带交接码的地址（对方老版本、身份没了时是原来的地址） */
-  open(origin: string, roomId: string): Promise<GuestRoomsOpenResponse>;
+  /** 点开一个房间：带交接码的地址（对方老版本、身份没了时是原来的地址；可选定位到子会话或全部/新建会话） */
+  open(
+    origin: string,
+    roomId: string,
+    options?: GuestRoomsOpenOptions,
+  ): Promise<GuestRoomsOpenResponse>;
   /** 忘掉这台服务器：本机 Hive 记的身份和房间都删掉 */
   forget(origin: string): Promise<void>;
   /**
@@ -57,9 +67,14 @@ export function createGuestRoomsApi(request: Request): GuestRoomsApi {
     remember: async (url) => {
       await post("/api/local/guest-rooms/remember", { url });
     },
-    open: async (origin, roomId) =>
+    open: async (origin, roomId, options) =>
       (await (
-        await post("/api/local/guest-rooms/open", { origin, roomId })
+        await post("/api/local/guest-rooms/open", {
+          origin,
+          roomId,
+          ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+          ...(options?.sessionAction ? { sessionAction: options.sessionAction } : {}),
+        })
       ).json()) as GuestRoomsOpenResponse,
     forget: async (origin) => {
       await post("/api/local/guest-rooms/forget", { origin });
@@ -136,23 +151,55 @@ export function sanitizeGuestServers(value: unknown): GuestServer[] {
     } catch {
       return [];
     }
-    const rooms = server.rooms.flatMap((room) =>
-      room &&
-      typeof room.id === "string" &&
-      /^[A-Za-z0-9_-]{1,64}$/.test(room.id) &&
-      typeof room.name === "string"
-        ? [
-            {
-              id: room.id,
-              name: room.name,
-              unread: room.unread === true,
-              ...(typeof room.lastActivityAt === "string"
-                ? { lastActivityAt: room.lastActivityAt }
-                : {}),
-            },
-          ]
-        : [],
-    );
+    const sessionIdPattern =
+      /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+    const sanitizeSessions = (raw: unknown): GuestRoomSession[] | undefined => {
+      if (!Array.isArray(raw)) return undefined;
+      const out: GuestRoomSession[] = [];
+      const seen = new Set<string>();
+      const seq = (n: unknown) =>
+        typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : 0;
+      for (const entry of raw) {
+        if (!entry || typeof entry !== "object") continue;
+        const s = entry as Partial<GuestRoomSession>;
+        if (typeof s.id !== "string" || !sessionIdPattern.test(s.id)) continue;
+        const id = s.id === "main" ? "main" : s.id.toLowerCase();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          title:
+            id === "main" ? "" : typeof s.title === "string" && s.title ? s.title : id.slice(-6),
+          archived: s.archived === true,
+          firstSeq: seq(s.firstSeq),
+          latestSeq: seq(s.latestSeq),
+          unread: s.unread === true,
+        });
+        if (out.length >= 50) break;
+      }
+      return out.length ? out : undefined;
+    };
+    const rooms = server.rooms.flatMap((room) => {
+      if (
+        !room ||
+        typeof room.id !== "string" ||
+        !/^[A-Za-z0-9_-]{1,64}$/.test(room.id) ||
+        typeof room.name !== "string"
+      )
+        return [];
+      const sessions = sanitizeSessions(room.sessions);
+      return [
+        {
+          id: room.id,
+          name: room.name,
+          unread: room.unread === true,
+          ...(typeof room.lastActivityAt === "string"
+            ? { lastActivityAt: room.lastActivityAt }
+            : {}),
+          ...(sessions ? { sessions } : {}),
+        },
+      ];
+    });
     const tier =
       typeof server.tier === "string" && tiers.has(server.tier) ? server.tier : undefined;
     return [

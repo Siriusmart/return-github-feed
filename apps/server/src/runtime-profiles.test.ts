@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { buildApp } from "./app.js";
 import { SecretBox } from "./im/secret-box.js";
 import type { SpawnAgent } from "./local-agents.js";
 import { RuntimeCredentialStore } from "./runtime-credentials.js";
+import type { RuntimeLoginChild, RuntimeLoginSpawner } from "./runtime-login.js";
 import { RuntimeProfileStore, type RuntimeProfileStoreOptions } from "./runtime-profiles.js";
 
 const GW_KEY = "sk-gateway-secret-0123456789";
@@ -46,7 +48,7 @@ function fixture(options: Partial<RuntimeProfileStoreOptions> = {}) {
   const settings = path.join(claudeDir, "settings.json");
   const config = path.join(codexHome, "config.toml");
   const readJson = () => JSON.parse(readFileSync(settings, "utf8")) as Record<string, unknown>;
-  return { home, claudeDir, codexHome, db, store, settings, config, readJson };
+  return { home, claudeDir, codexHome, db, store, settings, config, readJson, credentials };
 }
 
 const CLAUDE_SETTINGS = {
@@ -59,7 +61,192 @@ const CLAUDE_SETTINGS = {
   enabledPlugins: { "figma@claude-plugins-official": true },
 };
 
+describe("runtime login recovery", () => {
+  it("respects the resolved Hive profile and checks CLI overrides only in the affected workspace", async () => {
+    const { home, db, store, settings, credentials, config } = fixture();
+    try {
+      writeFileSync(settings, JSON.stringify(CLAUDE_SETTINGS));
+      const official = { cwd: home, resolvedProfileId: "official" };
+      expect(await store.loginRecovery("claude", official)).toEqual({
+        mode: "official",
+        login: "no",
+      });
+      expect(
+        await store.loginRecovery("claude", { ...official, profilePendingRestart: true }),
+      ).toEqual({ mode: "configuration" });
+      writeFileSync(settings, "{}");
+      const api = { mode: "configuration" };
+      expect(
+        await store.loginRecovery("claude", { cwd: home, resolvedProfileId: "custom" }),
+      ).toEqual(api);
+      const project = path.join(home, "project");
+      mkdirSync(path.join(project, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(project, ".claude/settings.local.json"),
+        JSON.stringify(CLAUDE_SETTINGS),
+      );
+      expect(await store.loginRecovery("claude", { cwd: project })).toEqual(api);
+      expect(await store.loginRecovery("claude", { cwd: home })).toEqual({
+        mode: "official",
+        login: "no",
+      });
+      credentials.env.ANTHROPIC_API_KEY = KIMI_KEY;
+      expect(await store.loginRecovery("claude", { cwd: home })).toEqual(api);
+      writeFileSync(config, 'model_provider = "gateway"');
+      expect(await store.loginRecovery("codex", { cwd: home })).toEqual(api);
+      const gateway = '[profiles.work]\nmodel_provider = "gateway"';
+      writeFileSync(config, 'profile = "work"\n' + gateway);
+      expect(await store.loginRecovery("codex", { cwd: home })).toEqual(api);
+      writeFileSync(config, gateway);
+      expect(await store.loginRecovery("codex", { cwd: home })).toEqual({
+        mode: "official",
+        login: "no",
+      });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("RuntimeProfileStore: per-agent Google profiles", () => {
+  it.each(["agy", "gemini"] as const)(
+    "encrypts %s keys, strips ambient routes and rolls back invalid edits",
+    async (provider) => {
+      const { home, db, store, credentials } = fixture();
+      try {
+        Object.assign(credentials.env, {
+          GEMINI_API_KEY: "terminal",
+          Google_Api_Key: "other",
+          GOOGLE_GENAI_USE_VERTEXAI: "true",
+          GOOGLE_GEMINI_BASE_URL: "https://cli.example",
+          GEMINI_MODEL: "terminal-only",
+        });
+        const existing = readdirSync(home);
+        const baseUrl = "https://gateway.example/v1";
+        const id = store.create(provider, { name: "Gateway", baseUrl, apiKey: GW_KEY });
+        expect(JSON.stringify(db.prepare("SELECT * FROM runtime_profiles").all())).not.toContain(
+          GW_KEY,
+        );
+        expect(JSON.stringify(await store.list(provider))).not.toContain(GW_KEY);
+        expect(store.googleLaunch(provider, "cli")).toBeUndefined();
+        const official = store.googleLaunch(provider, "official")!;
+        expect(official.unset).toEqual(
+          expect.arrayContaining([
+            "GEMINI_API_KEY",
+            "Google_Api_Key",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GEMINI_MODEL",
+          ]),
+        );
+        expect(official.set).toEqual({});
+        for (const url of [
+          "https://gateway.example/?key=x",
+          "https://u:p@gateway.example",
+          "file:///example",
+          "https://gateway.example/#token",
+        ]) {
+          expect(() => store.update(provider, id, { apiKey: KIMI_KEY, baseUrl: url })).toThrow();
+          expect(store.profileStamp(provider, id)).toBe(id);
+          expect(store.googleLaunch(provider, id)?.set).toEqual({
+            GEMINI_API_KEY: GW_KEY,
+            GOOGLE_GEMINI_BASE_URL: baseUrl,
+          });
+        }
+        expect(credentials.env.GEMINI_API_KEY).toBe("terminal");
+        expect(readdirSync(home)).toEqual(existing);
+      } finally {
+        db.close();
+      }
+    },
+  );
+});
+
 describe("RuntimeProfileStore: Claude Code", () => {
+  it("uses the matching API-key header on old profiles and lets a gateway override it without changing the terminal", async () => {
+    const { store, db, settings, readJson } = fixture();
+    const url = "https://gateway.example/api";
+    const terminal = { env: { ANTHROPIC_API_KEY: GW_KEY, ANTHROPIC_BASE_URL: url + "/" } };
+    writeFileSync(settings, JSON.stringify(terminal));
+    const manual = store.create("claude", { name: "Manual", baseUrl: url, apiKey: KIMI_KEY });
+    const old = store.create("claude", { name: "Old", fromCurrent: true });
+    db.prepare("UPDATE runtime_profiles SET provider_id=NULL WHERE id=?").run(old);
+    expect(store.claudeLaunch(old)?.set.ANTHROPIC_API_KEY).toBe(GW_KEY);
+    expect(store.claudeLaunch(manual)?.set.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    const another = store.create("claude", {
+      name: "Other",
+      baseUrl: url + "-other",
+      apiKey: CC_KEY,
+      claudeAuth: "api-key",
+    });
+    expect(store.claudeLaunch(another)?.set.ANTHROPIC_API_KEY).toBe(CC_KEY);
+    const first = store.profileStamp("claude", manual);
+    store.update("claude", manual, { claudeAuth: "bearer" });
+    expect(store.profileStamp("claude", manual)).not.toBe(first);
+    expect(store.claudeLaunch(manual)?.set.ANTHROPIC_AUTH_TOKEN).toBe(KIMI_KEY);
+    expect(store.claudeLaunch(manual)?.set).not.toHaveProperty("ANTHROPIC_API_KEY");
+    const list = await store.list("claude");
+    expect(list.profiles.find((p) => p.id === manual)?.claudeAuth).toBe("bearer");
+    expect(JSON.stringify(list)).not.toContain(KIMI_KEY);
+    store.update("claude", manual, { claudeAuth: "auto" });
+    expect(store.claudeLaunch(manual)?.set.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    expect(readJson()).toEqual(terminal);
+  });
+
+  it("remembers an inferred header for old and manual profiles after the terminal changes", () => {
+    const { store: previous, db, settings, credentials } = fixture();
+    const baseUrl = "https://gw.example.com";
+    writeFileSync(
+      settings,
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_API_KEY: GW_KEY } }),
+    );
+    const old = previous.create("claude", { name: "Legacy", fromCurrent: true });
+    db.prepare("UPDATE runtime_profiles SET provider_id=NULL WHERE id=?").run(old);
+    const store = new RuntimeProfileStore({
+      db,
+      credentials,
+      box: new SecretBox(Buffer.alloc(32, 7)),
+      platform: "linux",
+      keychainHas: async () => false,
+    });
+    const manual = store.create("claude", { name: "Manual", baseUrl, apiKey: KIMI_KEY });
+    for (const url of ["https://other.example.com", baseUrl]) {
+      writeFileSync(
+        settings,
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: CC_KEY } }),
+      );
+      expect(store.claudeLaunch(old)?.set.ANTHROPIC_API_KEY).toBe(GW_KEY);
+      expect(store.claudeLaunch(manual)?.set.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    }
+    store.update("claude", old, { claudeAuth: "auto" });
+    expect(store.claudeLaunch(old)?.set.ANTHROPIC_AUTH_TOKEN).toBe(GW_KEY);
+  });
+
+  it("pins a copy of the terminal gateway and rotates only on a credential change", () => {
+    const { store, settings, readJson } = fixture();
+    const current = {
+      env: { ANTHROPIC_BASE_URL: "https://company.example", ANTHROPIC_API_KEY: GW_KEY },
+    };
+    writeFileSync(settings, JSON.stringify(current));
+    const id = store.create("claude", { fromCurrent: true, name: "Company" });
+    store.setHiveDefault(id);
+    const first = store.claudeLaunch(id)?.set;
+    expect(first).toMatchObject({
+      ANTHROPIC_API_KEY: GW_KEY,
+      ANTHROPIC_BASE_URL: "https://company.example",
+    });
+    expect(first).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
+    store.update("claude", id, { name: "Renamed" });
+    expect(store.claudeLaunch(id)?.set).toEqual(first);
+    store.update("claude", id, { apiKey: KIMI_KEY });
+    const next = store.claudeLaunch(id)?.set;
+    expect(next?.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    expect(next?.HIVE_CLAUDE_PROFILE).not.toBe(first?.HIVE_CLAUDE_PROFILE);
+    expect(readJson()).toEqual(current);
+    expect(() => store.remove("claude", id)).toThrow();
+    expect(() => store.claudeLaunch("unavailable")).toThrow();
+  });
+
   it("keeps the current config, switches to a saved one and to the official subscription", async () => {
     const { store, settings, readJson, claudeDir, db } = fixture();
     writeFileSync(settings, JSON.stringify(CLAUDE_SETTINGS, null, 2));
@@ -366,7 +553,14 @@ describe("runtime profile routes", () => {
     close = undefined;
   });
 
-  async function setup() {
+  async function setup(
+    extra: {
+      spawnRuntimeLogin?: RuntimeLoginSpawner;
+      runtimeLoginTimeoutMs?: number;
+      runtimeLoginGraceMs?: number;
+      env?: Record<string, string | undefined>;
+    } = {},
+  ) {
     const { home, claudeDir, codexHome, settings, readJson } = fixture();
     writeFileSync(settings, JSON.stringify(CLAUDE_SETTINGS));
     const logs: string[] = [];
@@ -379,28 +573,52 @@ describe("runtime profile routes", () => {
       logger: { level: "info", stream: { write: (line: string) => void logs.push(line) } },
       runtimeCredentials: new RuntimeCredentialStore({
         home,
-        env: {},
+        env: extra.env ?? {},
         claudeDir,
         codexHome,
         claudeManagedSettings: path.join(home, "managed-settings.json"),
       }),
       runtimeProfileOptions: { keychainHas: async () => false, platform: "linux" },
       openTerminal,
+      ...(extra.spawnRuntimeLogin ? { spawnRuntimeLogin: extra.spawnRuntimeLogin } : {}),
+      ...(extra.runtimeLoginTimeoutMs !== undefined
+        ? { runtimeLoginTimeoutMs: extra.runtimeLoginTimeoutMs }
+        : {}),
+      ...(extra.runtimeLoginGraceMs !== undefined
+        ? { runtimeLoginGraceMs: extra.runtimeLoginGraceMs }
+        : {}),
       localAgents: {
         cli: { command: "/usr/bin/node", args: ["cli.js"] },
         serverUrl: "http://127.0.0.1:8787",
-        spawn: vi.fn<SpawnAgent>(),
+        spawn: vi.fn<SpawnAgent>(() => {
+          let exit: (code: number) => void;
+          return {
+            pid: 12345,
+            onOutput: vi.fn(),
+            onExit: (listener) => {
+              exit = listener;
+            },
+            kill: () => exit(0),
+          };
+        }),
         probe: async () => ({ installed: true, version: "1.0.0" }),
         listModels,
         home: () => home,
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     return {
       app,
+      home,
       owner: { "x-hive-owner": session.ownerToken },
       logs,
       openTerminal,
@@ -408,6 +626,90 @@ describe("runtime profile routes", () => {
       listModels,
     };
   }
+
+  it("reports only the affected local agent's recovery mode and detects terminal login on return", async () => {
+    const { app, owner, home, logs, openTerminal } = await setup();
+    const create = async (provider: "claude" | "codex") => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider, name: "test-" + provider, cwd: home, access: "workspace" },
+      });
+      expect(response.statusCode, response.body).toBe(201);
+      return response.json().agent.id as string;
+    };
+    const claude = await create("claude");
+    const codex = await create("codex");
+    const base = "/api/local/runtime-config";
+    const url = `${base}/codex/login-recovery/${codex}`;
+    const check = () => app.inject({ method: "GET", headers: owner, url });
+    expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          headers: owner,
+          url: `${base}/claude/login-recovery/${codex}`,
+        })
+      ).statusCode,
+    ).toBe(400);
+    const api = await app.inject({
+      method: "GET",
+      headers: owner,
+      url: `${base}/claude/login-recovery/${claude}`,
+    });
+    expect(api.json()).toEqual({ mode: "configuration" });
+    const before = await check();
+    expect(before.headers["cache-control"]).toBe("no-store");
+    expect(before.json()).toEqual({ mode: "official", login: "no" });
+    await app.inject({ method: "POST", headers: owner, url: `${base}/codex/login` });
+    expect(openTerminal).toHaveBeenCalledWith("codex login");
+    const auth = path.join(home, ".codex", "auth.json");
+    writeFileSync(auth, JSON.stringify({ tokens: { access_token: KIMI_KEY } }));
+    expect((await check()).json()).toEqual({ mode: "official", login: "yes" });
+    writeFileSync(auth, JSON.stringify({ OPENAI_API_KEY: CC_KEY }));
+    expect((await check()).json()).toEqual({ mode: "configuration" });
+    for (const key of [GW_KEY, KIMI_KEY, CC_KEY]) expect(logs.join(" ")).not.toContain(key);
+  });
+
+  it("keeps Hive defaults, model caches and the terminal configuration separate", async () => {
+    const { app, owner, logs, readJson, listModels } = await setup();
+    const url = "/api/local/runtime-config/claude/profiles";
+    const created = await app.inject({
+      method: "POST",
+      url,
+      headers: owner,
+      payload: { name: "Personal", baseUrl: "https://personal.example", apiKey: KIMI_KEY },
+    });
+    expect(created.json().profiles.hiveDefault).toBe("cli");
+    const profileId = created.json().profiles.profiles[0].id as string;
+    const select = { method: "POST" as const, url: url + "/default", payload: { profileId } };
+    expect((await app.inject(select)).statusCode).toBe(401);
+    const selected = await app.inject({ ...select, headers: owner });
+    expect(selected.json().profiles.hiveDefault).toBe(profileId);
+    expect(selected.body).not.toContain(KIMI_KEY);
+    const models = (id: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/local/launch-models",
+        headers: owner,
+        payload: { provider: "claude", profileId: id },
+      });
+    for (const id of ["default", profileId, "official", "cli"])
+      expect((await models(id)).statusCode).toBe(200);
+    expect(listModels).toHaveBeenCalledTimes(3);
+    expect(listModels).toHaveBeenCalledWith("claude", { profileId });
+    expect(listModels).toHaveBeenCalledWith("claude", { profileId: "official" });
+    const remove = () =>
+      app.inject({ method: "DELETE", url: url + "/" + profileId, headers: owner });
+    expect((await remove()).statusCode).toBe(409);
+    await app.inject({ ...select, headers: owner, payload: { profileId: "cli" } });
+    expect((await remove()).statusCode).toBe(200);
+    expect((await models(profileId)).statusCode).toBe(404);
+    expect(readJson()).toEqual(CLAUDE_SETTINGS);
+    expect(logs.join(" ")).not.toContain(KIMI_KEY);
+  });
 
   it("adds, switches and opens the login terminal for the local owner, without logging keys", async () => {
     const { app, owner, logs, openTerminal, readJson, listModels } = await setup();
@@ -498,5 +800,200 @@ describe("runtime profile routes", () => {
       payload: { profileId: "nope" },
     });
     expect(missing.statusCode).toBe(404);
+  });
+
+  it("runs claude auth login in the background, detects completion, supports reopen/cancel/timeout and blocks remote devices", async () => {
+    class FakeChild extends EventEmitter implements RuntimeLoginChild {
+      killed: Array<NodeJS.Signals | number | undefined> = [];
+      kill(signal?: NodeJS.Signals | number) {
+        this.killed.push(signal);
+        return true;
+      }
+    }
+    const spawned: Array<{
+      spec: Parameters<RuntimeLoginSpawner>[0];
+      child: FakeChild;
+    }> = [];
+    const spawnRuntimeLogin = vi.fn<RuntimeLoginSpawner>((spec) => {
+      const child = new FakeChild();
+      spawned.push({ spec, child });
+      return child;
+    });
+
+    const { app, home, owner, listModels } = await setup({
+      spawnRuntimeLogin,
+      runtimeLoginTimeoutMs: 80,
+      runtimeLoginGraceMs: 0,
+      env: { ANTHROPIC_BASE_URL: "https://gw.example.com", ANTHROPIC_AUTH_TOKEN: GW_KEY },
+    });
+    const base = "/api/local/runtime-config/claude";
+    const claudeJson = path.join(home, ".claude.json");
+
+    // 先缓存一次模型列表，登录成功后应作废缓存
+    await app.inject({ method: "GET", url: `${base}/models`, headers: owner });
+    expect(listModels).toHaveBeenCalledTimes(1);
+
+    // 初始 idle
+    const initial = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().session.state).toBe("idle");
+
+    // 非 claude 不支持后台登录会话
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/runtime-config/codex/login-session",
+          headers: owner,
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    // 启动后台登录，且环境清理掉终端导出的网关变量
+    const started = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: {},
+    });
+    expect(started.statusCode).toBe(200);
+    expect(started.json().session.state).toBe("pending");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(1);
+    expect(spawned[0]!.spec.args.slice(-2)).toEqual(["auth", "login"]);
+    expect(spawned[0]!.spec.env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(spawned[0]!.spec.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+
+    // 幂等复用：不带 reopen 不会再起一个进程
+    const dup = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: {},
+    });
+    expect(dup.json().session.state).toBe("pending");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(1);
+
+    // 重新打开：停掉旧进程，新起一个
+    const reopened = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: { reopen: true },
+    });
+    expect(reopened.json().session.state).toBe("pending");
+    expect(spawned[0]!.child.killed).toContain("SIGTERM");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(2);
+
+    // 取消登录
+    const cancelled = await app.inject({
+      method: "DELETE",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(cancelled.json().session.state).toBe("cancelled");
+    expect(spawned[1]!.child.killed).toContain("SIGTERM");
+
+    // 退出码非 0 -> failed
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    spawned[2]!.child.emit("exit", 1, null);
+    const failed = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(failed.json().session.state).toBe("failed");
+    expect(failed.json().session.errorText.key).toBe("error.runtimeProfiles.loginFailed");
+
+    // 退出码 0 但没检测到凭据 -> failed (loginNotDetected)
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    spawned[3]!.child.emit("exit", 0, null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const missingCreds = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(missingCreds.json().session.state).toBe("failed");
+    expect(missingCreds.json().session.errorText.key).toBe(
+      "error.runtimeProfiles.loginNotDetected",
+    );
+
+    // 超时 -> timed_out 并停掉进程
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const timedOut = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(timedOut.json().session.state).toBe("timed_out");
+    expect(spawned[4]!.child.killed).toContain("SIGTERM");
+
+    // 非本机访问拒绝
+    const remote = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      remoteAddress: "10.0.0.20",
+      payload: {},
+    });
+    expect(remote.statusCode).toBe(403);
+
+    // 正常完成：写好 oauthAccount 并退出 0 -> succeeded 且返回最新 profiles、清模型缓存
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    writeFileSync(claudeJson, JSON.stringify({ oauthAccount: { accountUuid: "acc-1" } }));
+    spawned[5]!.child.emit("exit", 0, null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const done = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(done.json().session.state).toBe("succeeded");
+    expect(done.json().profiles.official.login).toBe("yes");
+    await app.inject({ method: "GET", url: `${base}/models`, headers: owner });
+    expect(listModels).toHaveBeenCalledTimes(2);
+
+    // 已登录时再 POST：直接返回 succeeded，不再起子进程
+    const already = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: {},
+    });
+    expect(already.json().session.state).toBe("succeeded");
+    expect(already.json().profiles.official.login).toBe("yes");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(6);
+
+    // 失败卡显式要求重新登录，旧 oauthAccount 记录不能绕过登录或让轮询判为成功。
+    const renewed = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: { reauthenticate: true },
+    });
+    expect(renewed.json().session.state).toBe("pending");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(7);
+    for (let index = 0; index < 2; index++) {
+      const poll = await app.inject({
+        method: "GET",
+        url: `${base}/login-session`,
+        headers: owner,
+      });
+      expect(poll.json().session.state).toBe("pending");
+    }
+    spawned[6]!.child.emit("exit", 0, null);
+    await vi.waitFor(async () => {
+      const poll = await app.inject({
+        method: "GET",
+        url: `${base}/login-session`,
+        headers: owner,
+      });
+      expect(poll.json().session.state).toBe("succeeded");
+    });
   });
 });

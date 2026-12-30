@@ -50,7 +50,7 @@ async function setup() {
     drivers: { feishu: driver("feishu"), wechat: driver("wechat") },
     requestWorktreeCleanup: request,
     getRoom: (id) => database.getRoom(id),
-    listRoomIds: () => ["general"],
+    listRoomNames: () => database.listRoomNames(),
     findParticipant: (id, name) => database.findParticipant(id, name),
     getMessage: () => undefined,
     getInvocation: () => undefined,

@@ -49,6 +49,23 @@ export type QuitImpact = {
   schedules?: number | undefined;
 };
 
+/** 向本机 Hive 查退出会断掉什么（GET /api/local/stop-impact）；查不到的项是 undefined */
+export async function readStopImpact(
+  get: (pathname: string) => Promise<unknown>,
+): Promise<QuitImpact> {
+  const body = (await get("/api/local/stop-impact")) as
+    Record<keyof QuitImpact, unknown> | undefined;
+  const count = (key: keyof QuitImpact) =>
+    typeof body?.[key] === "number" ? (body[key] as number) : undefined;
+  return {
+    localAgents: count("localAgents"),
+    imConnections: count("imConnections"),
+    otherAgents: count("otherAgents"),
+    remoteDevices: count("remoteDevices"),
+    schedules: count("schedules"),
+  };
+}
+
 const IMPACT_KEYS = [
   "localAgents",
   "imConnections",

@@ -17,7 +17,13 @@ import { isListenJoin, listenCommand } from "./agent-listen.js";
 import { agentsCommand, leaveCommand } from "./remote-join-command.js";
 import { run } from "./run.js";
 import { redirectOutputToLog } from "./self-log.js";
-import { restartService, serviceRunning, startService, stopService } from "./service.js";
+import {
+  openService,
+  restartService,
+  serviceRunning,
+  startService,
+  stopService,
+} from "./service.js";
 import { readSkill } from "./skill.js";
 import { skillInstallCommand, skillStatusCommand, skillUninstallCommand } from "./skill-command.js";
 import { telemetryCommand } from "./telemetry-command.js";
@@ -48,6 +54,7 @@ SuperHive（命令：hive；未全局安装时用 npx superhive 代替 hive）
 用法：
   hive [选项]         同 hive start：启动 Hive Server 并在浏览器打开（已在运行就直接打开）
   hive start [选项]   启动自己的 Hive Server 和 Web UI
+  hive open [选项]    带着本机房主凭证用浏览器打开当前运行的 Hive（--print 只打印链接）
   hive stop [选项]    停止由 hive start 启动的 Server（也可以写 hive off）
   hive restart [选项] 重启 Server，并沿用原有启动配置
   hive update [--check]  更新到最新版；Server 在运行就用新版本自动重启
@@ -170,6 +177,7 @@ async function main(): Promise<void> {
     if (foreground()) stackNotices(command);
     return startService();
   }
+  if (command === "open") return openService();
   if (command === "stop" || command === "off") return stopService();
   if (command === "restart") {
     if (foreground()) stackNotices(command);

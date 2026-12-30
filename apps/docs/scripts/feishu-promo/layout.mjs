@@ -119,13 +119,13 @@ export const TEXT = {
       bot: "SuperHive",
       botTag: "Bot",
       welcomeTitle: "Connected to “Checkout revamp”",
-      welcomeBody: "Messages sync to the room. @ me to start a task.",
+      welcomeBody: "Syncs to the room. @ me to run tasks.",
       ask: {
         who: "Wang",
         avatar: "W",
         color: "#d1495b",
         mention: "@SuperHive",
-        text: " @claude is discount in cents or yuan?",
+        text: " @claude discount: cents or yuan?",
       },
       replyWho: "claude · Done",
       replyText: "Cents. Format only for display.",
@@ -331,11 +331,11 @@ export function promoHtml({ format, locale, theme, side, chat }) {
   }
   .screen {
     display: flex; flex-direction: column; height: 100%; overflow: hidden;
-    border-radius: 27px; background: ${c.phoneBg}; font-size: 11.5px; line-height: 1.45;
+    border-radius: 27px; background: ${c.phoneBg}; font-size: 11px; line-height: 1.4;
     /* 中文只在标点、空格处换行：不把「结算改版项目群」拆成两半 */
     word-break: keep-all; overflow-wrap: anywhere;
   }
-  .island { flex: none; align-self: center; width: 70px; height: 20px; margin: 9px 0 6px; border-radius: 12px; background: #000; }
+  .island { flex: none; align-self: center; width: 68px; height: 18px; margin: 7px 0 5px; border-radius: 12px; background: #000; }
   .bar {
     flex: none; display: flex; align-items: center; gap: 6px; padding: 4px 14px 9px;
     border-bottom: 1px solid ${c.line}; background: ${c.surface}; font-size: 13px; font-weight: 650;
@@ -343,7 +343,7 @@ export function promoHtml({ format, locale, theme, side, chat }) {
   .bar .back { color: ${c.dim}; font-weight: 400; font-size: 17px; line-height: 1; margin-right: 2px; }
   .bar .count { color: ${c.dim}; font-weight: 400; }
   .bar svg { margin-left: auto; }
-  .chat { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 9px; padding: 10px 10px 12px; overflow: hidden; }
+  .chat { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 7px; padding: 8px 10px 10px; overflow: hidden; }
   .notice { align-self: center; padding: 3px 10px; border-radius: 999px; background: ${c.line}; color: ${c.dim}; font-size: 10.5px; }
   .msg { display: flex; gap: 7px; align-items: flex-start; }
   .msg > div { min-width: 0; flex: 1; display: flex; flex-direction: column; align-items: flex-start; }
@@ -357,15 +357,15 @@ export function promoHtml({ format, locale, theme, side, chat }) {
   .bubble { max-width: 100%; padding: 6px 9px; border-radius: 4px 12px 12px; background: ${c.bubble}; }
   .at { color: ${c.mention}; font-weight: 500; }
   .card {
-    width: 100%; padding: 8px 10px; border: 1px solid ${c.line}; border-radius: 4px 12px 12px;
+    width: 100%; padding: 7px 9px; border: 1px solid ${c.line}; border-radius: 4px 12px 12px;
     background: ${c.bubble};
   }
-  .card strong { display: block; font-size: 11.5px; font-weight: 650; margin-bottom: 2px; }
+  .card strong { display: block; font-size: 11px; font-weight: 650; margin-bottom: 2px; }
   .card p { color: ${c.muted}; }
   .nb { white-space: nowrap; }
   .card .done { display: block; color: ${c.ok}; font-size: 10.5px; font-weight: 650; margin-bottom: 2px; }
   .input {
-    flex: none; margin: 0 10px 12px; padding: 7px 12px; border-radius: 999px;
+    flex: none; margin: 0 10px 10px; padding: 6px 12px; border-radius: 999px;
     border: 1px solid ${c.line}; background: ${c.surface}; color: ${c.dim}; font-size: 11px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }

@@ -1,3 +1,4 @@
+import { sessionReadKey } from "@superhive/protocol";
 /**
  * 页面把自己知道的房间汇报给桌面端主进程：别人服务器窗口里的页面 → 本机侧栏「别人的服务器」那一组。
  *
@@ -11,11 +12,27 @@
 import { useEffect, useMemo, useRef } from "react";
 import { roomHasUnread } from "./read-state";
 import { roomActivity } from "./room-reorder";
+import type { SessionStatusKind } from "./room-sessions";
 
 /** 和 apps/desktop/src/remote-rooms.ts 的 ROOMS_PREFIX 一致 */
 export const ROOMS_PREFIX = "[superhive-rooms]";
 /** 主进程那边最多收 60 个房间 */
 const ROOMS_MAX = 60;
+/** 每个房间最多上报多少个子会话（优先主对话、当前会话与最近活跃会话） */
+const ROOM_SESSIONS_MAX = 12;
+/** 兼容旧版桌面端的单行上限（16_384），超出时自动收紧 sessions 数量，保证整份房间列表不丢 */
+const LEGACY_REPORT_MAX_CHARS = 16_000;
+
+export type RoomsReportSession = {
+  id: string;
+  title?: string;
+  archived?: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unread?: boolean;
+  current?: boolean;
+  status?: SessionStatusKind;
+};
 
 export type RoomsReportRoom = {
   id: string;
@@ -27,6 +44,8 @@ export type RoomsReportRoom = {
   current: boolean;
   /** 最近活跃的时间（见 buildRoomsReport）；算不出来就不带 */
   lastActivityAt?: string;
+  /** 开启了子会话的房间带上精简会话摘要（主对话 + 子会话） */
+  sessions?: RoomsReportSession[];
 };
 
 export type RoomsReport = { name?: string; rooms: RoomsReportRoom[] };
@@ -40,14 +59,17 @@ export type RoomsReportInput = {
     archivedAt?: string;
     latestSeq: number;
     unreadSeq?: number;
+    sessions?: import("@superhive/protocol").RoomSession[];
     /** 最近一条消息的时间；没有消息的房间用创建时间（和本机侧栏排序同一个口径，见 roomActivity） */
     lastActivityAt?: string;
     createdAt?: string;
   }[];
   currentRoomId: string;
+  /** 当前房间的当前子会话 ID；主对话时省略或 "main" */
+  currentSessionId?: string | undefined;
   readSeqs: Readonly<Record<string, number>>;
   /** @ 我的消息（已经拉到的那份） */
-  mentionMessages: readonly { roomId: string; seq: number }[];
+  mentionMessages: readonly { roomId: string; seq: number; sessionId?: string | undefined }[];
   /** 每个房间进行中的任务数（转圈），和侧栏房间行同一个口径 */
   taskCounts: ReadonlyMap<string, { running: number }>;
   /**
@@ -55,15 +77,86 @@ export type RoomsReportInput = {
    * 房主是整个房间的，访客、成员只算和自己有关的，本机选了 Agent 时只算那个 Agent 的
    */
   attentionCounts: ReadonlyMap<string, { count: number }>;
+  /** 每个会话的运行/待处理状态（sessionStatuses 的结果），按 sessionReadKey 索引 */
+  sessionStatus?: ReadonlyMap<string, { kind: SessionStatusKind }> | undefined;
 };
+
+function selectRoomSessions(
+  roomId: string,
+  sessions: readonly import("@superhive/protocol").RoomSession[],
+  isCurrentRoom: boolean,
+  activeSessionId: string,
+  readSeqs: Readonly<Record<string, number>>,
+  sessionStatus: ReadonlyMap<string, { kind: SessionStatusKind }> | undefined,
+  limit: number,
+): RoomsReportSession[] {
+  const ordered = [...sessions].sort(
+    (a, b) =>
+      Number(b.id === "main") - Number(a.id === "main") ||
+      Number(isCurrentRoom && b.id === activeSessionId) -
+        Number(isCurrentRoom && a.id === activeSessionId) ||
+      Number(a.archived) - Number(b.archived) ||
+      b.latestSeq - a.latestSeq,
+  );
+  return ordered.slice(0, limit).map((item) => {
+    const key = sessionReadKey(roomId, item.id);
+    const current = isCurrentRoom && item.id === activeSessionId;
+    const unread = item.unreadSeq > (readSeqs[key] ?? 0);
+    const status = sessionStatus?.get(key)?.kind;
+    return {
+      id: item.id,
+      ...(item.id !== "main" && item.title ? { title: item.title } : {}),
+      ...(item.archived ? { archived: true } : {}),
+      firstSeq: item.firstSeq,
+      latestSeq: item.latestSeq,
+      ...(unread ? { unread: true } : {}),
+      ...(current ? { current: true } : {}),
+      ...(status ? { status } : {}),
+    };
+  });
+}
+
+function withoutSessions(room: RoomsReportRoom): RoomsReportRoom {
+  if (!room.sessions) return room;
+  const copy: RoomsReportRoom = { ...room };
+  delete copy.sessions;
+  return copy;
+}
+
+function fitReportBudget(report: RoomsReport): RoomsReport {
+  if (roomsMessage({ kind: "rooms", ...report }).length <= LEGACY_REPORT_MAX_CHARS) return report;
+  const trimmed: RoomsReport = {
+    ...report,
+    rooms: report.rooms.map((room) =>
+      room.sessions && room.sessions.length > 4
+        ? { ...room, sessions: room.sessions.slice(0, 4) }
+        : room,
+    ),
+  };
+  if (roomsMessage({ kind: "rooms", ...trimmed }).length <= LEGACY_REPORT_MAX_CHARS) return trimmed;
+  const currentOnly: RoomsReport = {
+    ...trimmed,
+    rooms: trimmed.rooms.map((room) => (room.current ? room : withoutSessions(room))),
+  };
+  if (roomsMessage({ kind: "rooms", ...currentOnly }).length <= LEGACY_REPORT_MAX_CHARS)
+    return currentOnly;
+  return {
+    ...currentOnly,
+    rooms: currentOnly.rooms.map((room) => withoutSessions(room)),
+  };
+}
 
 /** 一份汇报：口径和本机侧栏的房间行一样（见 App 的 roomStatusOf）——当前房间不标未读，已归档的不列 */
 export function buildRoomsReport(input: RoomsReportInput): RoomsReport {
   const mentioned = new Set(
     input.mentionMessages
-      .filter((message) => message.seq > (input.readSeqs[message.roomId] ?? 0))
+      .filter(
+        (message) =>
+          message.seq > (input.readSeqs[sessionReadKey(message.roomId, message.sessionId)] ?? 0),
+      )
       .map((message) => message.roomId),
   );
+  const activeSessionId = input.currentSessionId || "main";
   const rooms: RoomsReportRoom[] = [];
   for (const room of input.rooms) {
     if (room.archivedAt) continue;
@@ -71,21 +164,34 @@ export function buildRoomsReport(input: RoomsReportInput): RoomsReport {
       lastActivityAt: room.lastActivityAt,
       createdAt: room.createdAt ?? "",
     });
+    const isCurrentRoom = room.id === input.currentRoomId;
+    const sessions = room.sessions?.length
+      ? selectRoomSessions(
+          room.id,
+          room.sessions,
+          isCurrentRoom,
+          activeSessionId,
+          input.readSeqs,
+          input.sessionStatus,
+          ROOM_SESSIONS_MAX,
+        )
+      : undefined;
     rooms.push({
       id: room.id,
       name: room.name,
-      unread: room.id !== input.currentRoomId && roomHasUnread(room, input.readSeqs),
+      unread: (!isCurrentRoom || !!room.sessions?.length) && roomHasUnread(room, input.readSeqs),
       mention: mentioned.has(room.id),
       attention: input.attentionCounts.get(room.id)?.count ?? 0,
       running: input.taskCounts.get(room.id)?.running ?? 0,
-      current: room.id === input.currentRoomId,
+      current: isCurrentRoom,
       // 和本机侧栏房间行同一个口径：最近一条消息的时间，没有消息的是创建时间
       ...(activity > 0 ? { lastActivityAt: new Date(activity).toISOString() } : {}),
+      ...(sessions?.length ? { sessions } : {}),
     });
     if (rooms.length >= ROOMS_MAX) break;
   }
   const name = input.name?.trim();
-  return { ...(name ? { name } : {}), rooms };
+  return fitReportBudget({ ...(name ? { name } : {}), rooms });
 }
 
 /** 打到控制台的那一行 */
@@ -221,11 +327,30 @@ const REPORT_EVERY_MS = 300;
 
 /** 房间、未读、等你处理有变化时打一行汇报；房间还没拉到时不打（刷新后主进程留着上次的） */
 export function useDesktopRoomsReport(input: RoomsReportInput): void {
-  const { rooms, currentRoomId, readSeqs, mentionMessages, taskCounts, attentionCounts, name } =
-    input;
+  const {
+    rooms,
+    currentRoomId,
+    currentSessionId,
+    readSeqs,
+    mentionMessages,
+    taskCounts,
+    attentionCounts,
+    sessionStatus,
+    name,
+  } = input;
   const json = useMemo(
     () => JSON.stringify(buildRoomsReport(input)),
-    [rooms, currentRoomId, readSeqs, mentionMessages, taskCounts, attentionCounts, name],
+    [
+      rooms,
+      currentRoomId,
+      currentSessionId,
+      readSeqs,
+      mentionMessages,
+      taskCounts,
+      attentionCounts,
+      sessionStatus,
+      name,
+    ],
   );
   /** 拉到过房间以后，列表真空了（被移出房间）也要汇报空列表 */
   const everLoaded = useRef(false);

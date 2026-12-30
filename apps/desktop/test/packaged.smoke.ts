@@ -26,6 +26,7 @@ import {
   runTerminalCommand,
   serverAlive,
   shotDir,
+  smokeEnv,
 } from "./flows.js";
 
 const executable = process.env.SUPERHIVE_DESKTOP_APP;
@@ -47,12 +48,14 @@ test.beforeAll(async () => {
   delete inherited.HIVE_LAUNCH_DIR;
   child = spawn(path.resolve(desktopDir, executable!), [`--remote-debugging-port=${debugPort}`], {
     cwd: launchCwd,
-    env: {
-      ...inherited,
-      SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
-      SUPERHIVE_DESKTOP_PORT: String(port),
-      HIVE_NO_OPEN: "1",
-    },
+    env: smokeEnv(
+      {
+        SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
+        SUPERHIVE_DESKTOP_PORT: String(port),
+        HIVE_NO_OPEN: "1",
+      },
+      inherited,
+    ),
     stdio: "ignore",
   });
   await expect.poll(() => serverAlive(port), { timeout: 60_000 }).toBe(true);
@@ -126,7 +129,7 @@ test("packaged app: terminal and local agents work with fuses on", async () => {
 
 test("packaged CLI starts a remote Agent in the background and can bring it back online", async () => {
   const server = `http://127.0.0.1:${port}`;
-  const { joinToken } = (await (await fetch(`${server}/api/meta`)).json()) as {
+  const { joinToken } = (await page.evaluate(async () => (await fetch("/api/meta")).json())) as {
     joinToken?: string;
   };
   expect(joinToken).toBeTruthy();
@@ -138,12 +141,14 @@ test("packaged CLI starts a remote Agent in the background and can bring it back
   const runCli = (...args: string[]) =>
     promisify(execFile)(path.resolve(desktopDir, executable!), ["--superhive-cli", ...args], {
       cwd: launchCwd,
-      env: {
-        ...inherited,
-        SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
-        HIVE_AGENT_TOKEN: joinToken,
-        HIVE_REMOTE_JOINS_DIR: path.join(dataDir, "remote-joins"),
-      },
+      env: smokeEnv(
+        {
+          SUPERHIVE_DESKTOP_DATA_DIR: dataDir,
+          HIVE_AGENT_TOKEN: joinToken,
+          HIVE_REMOTE_JOINS_DIR: path.join(dataDir, "remote-joins"),
+        },
+        inherited,
+      ),
       timeout: 45_000,
     });
   const expectOnline = async () => {

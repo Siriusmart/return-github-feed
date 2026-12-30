@@ -72,20 +72,38 @@ export function progressHeadline(summary: string): string {
     : sentence || summary.trim();
 }
 
+type AuthorMessageEntry = { createdAtMs: number; id: string; seq: number };
+
+function indexProgressMessages(messages: readonly ChatMessage[]): {
+  byId: Map<string, ChatMessage>;
+  byAuthorDesc: Map<string, AuthorMessageEntry[]>;
+} {
+  const byId = new Map<string, ChatMessage>();
+  const byAuthorDesc = new Map<string, AuthorMessageEntry[]>();
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.deletedAt) continue;
+    byId.set(message.id, message);
+    let bucket = byAuthorDesc.get(message.senderId);
+    if (!bucket) byAuthorDesc.set(message.senderId, (bucket = []));
+    bucket.push({ createdAtMs: Date.parse(message.createdAt), id: message.id, seq: message.seq });
+  }
+  return { byId, byAuthorDesc };
+}
+
 function entryTarget(
   entry: WhiteboardEntry,
-  messages: readonly ChatMessage[],
+  byAuthorDesc: ReadonlyMap<string, readonly AuthorMessageEntry[]>,
 ): ProgressTarget | undefined {
   if (entry.messageId) return { messageId: entry.messageId, messageSeq: entry.messageSeq };
   const seq = /#(\d+)/.exec(entry.summary)?.[1];
   if (seq) return { messageSeq: Number(seq) };
   // 旧条目没记来源：退回到作者在这次登记前后发的最后一条消息（只在已载入的消息里找）
+  const authored = byAuthorDesc.get(entry.authorId);
+  if (!authored) return undefined;
   const before = Date.parse(entry.updatedAt) + 60_000;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    if (message.deletedAt || message.senderId !== entry.authorId) continue;
-    if (Date.parse(message.createdAt) <= before)
-      return { messageId: message.id, messageSeq: message.seq };
+  for (const message of authored) {
+    if (message.createdAtMs <= before) return { messageId: message.id, messageSeq: message.seq };
   }
   return undefined;
 }
@@ -153,6 +171,7 @@ export function buildProgress({
     blocked: [],
     results: [],
   };
+  const { byId: messagesById, byAuthorDesc } = indexProgressMessages(messages);
   // 一条白板事项可多次更新。同一触发消息可能分给多个 Agent，只按明确的成员和消息 ID 关联。
   const latest = new Map<string, WhiteboardEntry>();
   for (const entry of entries) {
@@ -175,7 +194,7 @@ export function buildProgress({
       detail: entry.summary,
       who: entry.authorName,
       at: entry.updatedAt,
-      target: entryTarget(entry, messages),
+      target: entryTarget(entry, byAuthorDesc),
       ...(stale ? { stale } : {}),
       ...(group === "results"
         ? {
@@ -202,9 +221,7 @@ export function buildProgress({
           reported.has(`${invocation.agentId}:${invocation.messageId}`)
         )
           continue;
-        const trigger = messages.find(
-          (message) => message.id === invocation.messageId && !message.deletedAt,
-        );
+        const trigger = messagesById.get(invocation.messageId);
         const task = trigger && plainPreview(trigger.content).trim();
         const state =
           invocation.status === "queued"

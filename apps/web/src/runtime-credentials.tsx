@@ -4,8 +4,10 @@ import type {
   RuntimeCredentialField,
   RuntimeCredentialFieldInfo,
   RuntimeCredentialProvider,
+  RuntimeProfileProvider,
   UpdateRuntimeCredentialsRequest,
 } from "@superhive/protocol";
+import { isGoogleAgent } from "@superhive/protocol";
 import { Icon } from "./app-icons";
 import { t } from "./i18n";
 import type { LocalAgentsState, RuntimeCredentialsWithAgents } from "./local-agents";
@@ -45,9 +47,9 @@ export function isBuiltinRuntime(provider: string): boolean {
   return provider === "bee";
 }
 
-/** 网页上能改接口地址、密钥等配置的运行时（Gemini CLI、agy、Grok Build 还没有） */
-export function hasRuntimeConfig(tool: string): tool is RuntimeCredentialProvider {
-  return Object.hasOwn(RUNTIME_LABELS, tool);
+/** 有运行时设置页的 CLI。agy 和 Gemini 只管理独立 API 配置。 */
+export function hasRuntimeConfig(tool: string): tool is RuntimeProfileProvider {
+  return isGoogleAgent(tool) || Object.hasOwn(RUNTIME_LABELS, tool);
 }
 
 const fieldLabel = (field: RuntimeCredentialField) =>

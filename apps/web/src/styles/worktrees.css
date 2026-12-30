@@ -41,36 +41,62 @@
   border-radius: 8px;
 }
 
+.room-dialog .worktree-auto {
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.room-dialog .worktree-auto small {
+  font-size: var(--text-xs);
+}
+
+.worktree-auto-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--danger);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
 .worktree-row {
   display: flex;
   gap: 12px;
   padding: 16px 12px;
   border-bottom: 1px solid var(--border);
-  border-left: 3px solid transparent;
   align-items: flex-start;
 }
 
-.worktree-row.eligible {
-  border-left-color: var(--accent);
+.worktree-row.eligible .passed {
+  color: var(--chat-blue);
+  font-weight: var(--weight-semibold);
 }
 
-/* 被换了分支：警示色左边框，写明登记的和现在的分支，下面是房主的两个操作 */
+.worktree-row.eligible:has(input:checked) {
+  background: var(--accent-soft);
+}
+
+/* 被换了分支：登记信息和处理操作共用一块底色 */
+.worktree-entry:has(.worktree-switched) {
+  background: var(--chat-question);
+}
+
 .worktree-entry:has(.worktree-switched) .worktree-row {
-  border-left-color: var(--warning);
   border-bottom: none;
 }
 
 .worktree-switched {
   display: grid;
   gap: 8px;
-  padding: 0 12px 16px 43px;
+  padding: 0 12px 16px 40px;
   border-bottom: 1px solid var(--border);
-  border-left: 3px solid var(--warning);
 }
 
 .worktree-switched strong {
   font-size: 12px;
-  color: var(--warning);
+  color: var(--chat-amber);
   overflow-wrap: anywhere;
 }
 
@@ -164,7 +190,7 @@
 
 /* 尚未合入但能丢弃：按钮和确认框缩进到复选框右侧，和目录信息对齐 */
 .worktree-discard {
-  padding: 10px 12px 0 43px;
+  padding: 10px 12px 0 40px;
 }
 
 .worktree-discard small {
@@ -173,7 +199,7 @@
 }
 
 .worktree-discard-confirm {
-  margin: 10px 0 0 43px;
+  margin: 10px 0 0 40px;
 }
 
 .worktree-discard-commits {

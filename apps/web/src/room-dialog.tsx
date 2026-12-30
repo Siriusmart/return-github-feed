@@ -1,3 +1,4 @@
+import { RoomAgentPicker } from "./agent-room-scope";
 import { AUTO_LEAD, isAutoLead, leadChoiceOf } from "./lead-agent";
 import { t } from "./i18n";
 import { Icon } from "./app-icons";
@@ -11,6 +12,7 @@ import type { RoomSummary } from "@superhive/protocol";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { RoomImGroups } from "./im-groups-panel";
+import { RoomWorktreeCleanup } from "./worktree-auto-cleanup";
 import { RoomStorageSection } from "./room-storage";
 import { confirmAction } from "./confirm-dialog";
 import { RoomDeleteConfirmation } from "./room-delete-confirmation";
@@ -32,10 +34,15 @@ export function RoomDialog({
   deleteRoom,
   isOwner,
   leadCandidates,
+  participants,
+  agentChanges = {},
+  setAgentChanges,
   local,
   openImConnection,
   roomDialog,
   roomDialogBusy,
+  roomChanged,
+  onRoomChanged,
   roomDialogCloseRef,
   roomDialogError,
   roomDialogId,
@@ -71,11 +78,16 @@ export function RoomDialog({
   deleteRoom: (room: RoomSummary, confirmName: string) => Promise<void>;
   isOwner: boolean;
   leadCandidates: (room: RoomSummary) => string[];
+  participants?: import("@superhive/protocol").Participant[];
+  agentChanges?: Record<string, boolean>;
+  setAgentChanges?: Dispatch<SetStateAction<Record<string, boolean>>>;
   local: LocalAgentsState;
   /** 打开 IM 连接弹窗并定位到这个连接（飞书群区块的「更新授权」）；会先关掉房间设置 */
   openImConnection?: (connectionId: string) => void;
   roomDialog: { mode: "create" } | { mode: "manage"; room: RoomSummary };
   roomDialogBusy: boolean;
+  roomChanged?: boolean;
+  onRoomChanged?: () => void;
   roomDialogCloseRef: RefObject<HTMLButtonElement | null>;
   roomDialogError: string | undefined;
   roomDialogId: string;
@@ -111,6 +123,7 @@ export function RoomDialog({
     const dirty =
       roomDialogName.trim() !== room.name ||
       roomDialogWorkspace.trim() !== (room.workspace ?? "") ||
+      Object.keys(agentChanges).length > 0 ||
       roomDialogLead !== leadChoiceOf(room);
     if (
       dirty &&
@@ -146,6 +159,11 @@ export function RoomDialog({
                 ? t("新建房间")
                 : t("房间设置 · # {0}", { 0: roomDialog.room.id })}
             </h2>
+            {roomChanged && (
+              <p className="room-dialog-error" role="alert">
+                {t("原房间已删除或重建，请重新打开当前房间的设置。")}
+              </p>
+            )}
           </div>
           <IconButton
             ref={roomDialogCloseRef}
@@ -157,9 +175,11 @@ export function RoomDialog({
           </IconButton>
         </header>
         <form
+          inert={roomChanged}
           className="room-dialog-body"
           onSubmit={(event) => {
             event.preventDefault();
+            if (roomChanged || roomDialogBusy) return;
             if (roomDialog.mode === "create") void submitCreateRoom();
             else void submitRenameRoom(roomDialog.room);
           }}
@@ -217,6 +237,26 @@ export function RoomDialog({
                 )}
               </small>
             </div>
+          )}
+          {isOwner && local.enabled && roomDialog.mode === "manage" && (
+            <RoomWorktreeCleanup
+              key={JSON.stringify([roomDialog.room.id, roomDialog.room.createdAt])}
+              api={local}
+              roomId={roomDialog.room.id}
+              roomCreatedAt={roomDialog.room.createdAt}
+              onRoomChanged={onRoomChanged}
+              busy={roomDialogBusy}
+            />
+          )}
+          {isOwner && local.ownerAccess && setAgentChanges && (
+            <RoomAgentPicker
+              agents={local.agents ?? []}
+              participants={participants ?? []}
+              roomId={roomDialog.mode === "manage" ? roomDialog.room.id : undefined}
+              changes={agentChanges}
+              setChanges={setAgentChanges}
+              disabled={roomDialogBusy}
+            />
           )}
           {isOwner && roomDialog.mode === "manage" && (
             <div className="room-field" role="group" aria-labelledby="room-dialog-lead-label">
@@ -290,8 +330,11 @@ export function RoomDialog({
           )}
           {isOwner && roomDialog.mode === "manage" && local.ownerAccess && (
             <RoomStorageSection
+              key={JSON.stringify(["storage", roomDialog.room.id, roomDialog.room.createdAt])}
               local={local}
               roomId={roomDialog.room.id}
+              roomCreatedAt={roomDialog.room.createdAt}
+              onRoomChanged={onRoomChanged}
               username={username ?? ""}
             />
           )}
@@ -369,6 +412,7 @@ export function RoomDialog({
                 room={roomDialog.room}
                 busy={roomDialogBusy}
                 loadPreview={local.roomDeletePreview}
+                onRoomChanged={onRoomChanged}
                 onCancel={closeDeleteConfirm}
                 onDelete={(confirmName) => void deleteRoom(roomDialog.room, confirmName)}
               />

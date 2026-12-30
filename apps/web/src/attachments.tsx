@@ -5,9 +5,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { serverError } from "./server-text";
@@ -21,10 +23,9 @@ import { t } from "./i18n";
 import { createClientMessageId } from "./client-id";
 import { OfficePreview } from "./office-preview/office-preview";
 import { officeKind } from "./office-preview/office-kind";
-import { trapTab } from "./app-dialog";
 import { Icon } from "./app-icons";
-import { returnFocus } from "./focus-return";
 import { Tooltip } from "./tooltip";
+import { trapTab } from "./app-dialog";
 import { Button, IconButton } from "./button";
 import { Pressable } from "./pressable";
 
@@ -44,13 +45,17 @@ export const MAX_MESSAGE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (Math.round(bytes / 1024) < 1024)
+    return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  // 剩几 KB 就满时，避免显示成「1024.0 MB / 1.0 GB」。
+  const mb = (bytes / 1024 / 1024).toFixed(1);
+  if (Number(mb) < 1024) return `${mb} MB`;
   // 房间附件、数据目录的用量会到 GB
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
 export type QueuedAttachment = {
+  sessionId?: string;
   localId: string;
   file: File;
   name: string;
@@ -60,6 +65,8 @@ export type QueuedAttachment = {
   progress: number;
   attachment?: UploadedAttachment;
   error?: string;
+  /** 只识别服务端房间超额错误；旧服务端可能没给用量。 */
+  quota?: { used?: number; limit?: number; updated?: boolean };
   /** 本地图片预览（object URL），不经服务器 */
   previewUrl?: string;
 };
@@ -72,16 +79,23 @@ export function nameForPastedFile(file: File, index: number): string {
   return t("粘贴图片-{0}{1}.{2}", { 0: stamp, 1: index ? `-${index + 1}` : "", 2: ext });
 }
 
-function uploadError(status: number, body: string): string {
+function uploadError(status: number, body: string): Pick<QueuedAttachment, "error" | "quota"> {
   try {
-    const message = serverError(JSON.parse(body));
-    if (message) return message;
+    const response = JSON.parse(body);
+    if (response?.code === "ROOM_ATTACHMENT_QUOTA") {
+      const { attachmentBytes: used, attachmentQuotaBytes: limit } = response;
+      const valid =
+        Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit) && limit >= 0;
+      return { error: t("房间附件空间不足"), quota: valid ? { used, limit } : {} };
+    }
+    const message = serverError(response);
+    if (message) return { error: message };
   } catch {
     // 非 JSON 响应按状态码说明
   }
-  if (status === 413) return t("文件太大或空间已满");
-  if (status === 401 || status === 403) return t("没有上传权限");
-  return t("上传失败（{0}）", { 0: status || t("网络错误") });
+  if (status === 413) return { error: t("文件太大或空间已满") };
+  if (status === 401 || status === 403) return { error: t("没有上传权限") };
+  return { error: t("上传失败（{0}）", { 0: status || t("网络错误") }) };
 }
 
 /**
@@ -92,12 +106,14 @@ export function useAttachmentQueue(options: {
   base: string;
   token: string | undefined;
   roomId: string;
+  sessionId?: string | undefined;
 }) {
-  const { base, token, roomId } = options;
-  const [items, setItems] = useState<QueuedAttachment[]>([]);
+  const { base, token, roomId, sessionId } = options;
+  const [allItems, setItems] = useState<QueuedAttachment[]>([]);
+  const items = allItems.filter((item) => item.sessionId === sessionId);
   const requests = useRef(new Map<string, XMLHttpRequest>());
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
+  const itemsRef = useRef(allItems);
+  itemsRef.current = allItems;
 
   const patch = useCallback((localId: string, update: Partial<QueuedAttachment>) => {
     setItems((current) =>
@@ -130,7 +146,7 @@ export function useAttachmentQueue(options: {
         } else {
           patch(localId, {
             status: "error",
-            error: uploadError(request.status, request.responseText),
+            ...uploadError(request.status, request.responseText),
           });
         }
       };
@@ -147,7 +163,7 @@ export function useAttachmentQueue(options: {
 
   const add = useCallback(
     (files: File[]): string | undefined => {
-      const current = itemsRef.current;
+      const current = itemsRef.current.filter((item) => item.sessionId === sessionId);
       const room = MAX_ATTACHMENTS_PER_MESSAGE - current.length;
       if (room <= 0) return t("一条消息最多 {0} 个附件", { 0: MAX_ATTACHMENTS_PER_MESSAGE });
       let notice: string | undefined;
@@ -170,6 +186,7 @@ export function useAttachmentQueue(options: {
         const name = nameForPastedFile(file, index);
         const isImage = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
         accepted.push({
+          ...(sessionId ? { sessionId } : {}),
           localId: createClientMessageId(),
           file,
           name,
@@ -185,7 +202,7 @@ export function useAttachmentQueue(options: {
       }
       return notice;
     },
-    [start],
+    [start, sessionId],
   );
 
   const remove = useCallback(
@@ -209,45 +226,64 @@ export function useAttachmentQueue(options: {
   const retry = useCallback(
     (localId: string) => {
       const item = itemsRef.current.find((entry) => entry.localId === localId);
-      if (!item || item.status !== "error") return;
-      patch(localId, { status: "uploading", progress: 0, error: undefined });
+      if (!item || item.status !== "error" || requests.current.has(localId)) return;
+      patch(localId, { status: "uploading", progress: 0, error: undefined, quota: undefined });
       start(localId, item.file, item.name);
     },
     [patch, start],
   );
 
+  const updateQuota = useCallback((used: number, limit: number) => {
+    setItems((current) =>
+      current.map((item) =>
+        item.quota
+          ? {
+              ...item,
+              quota: { used, limit, updated: true },
+              error: used + item.size <= limit ? t("请重试上传") : t("房间附件空间不足"),
+            }
+          : item,
+      ),
+    );
+  }, []);
+
   /** 发出后清空队列；预览留给已发出的消息无用，一并释放 */
   const clear = useCallback(() => {
     for (const item of itemsRef.current) {
+      if (item.sessionId !== sessionId) continue;
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       requests.current.get(item.localId)?.abort();
     }
-    requests.current.clear();
-    setItems([]);
-  }, []);
+    setItems((current) => current.filter((item) => item.sessionId !== sessionId));
+  }, [sessionId]);
 
   /** 没发出去的消息放回输入框：已上传的附件原样放回队列，不重新上传 */
-  const restore = useCallback((attachments: readonly UploadedAttachment[]) => {
-    setItems((current) => {
-      const queued = new Set(
-        current.flatMap((item) => (item.attachment ? [item.attachment.id] : [])),
-      );
-      const restored = attachments
-        .filter((attachment) => !queued.has(attachment.id))
-        .slice(0, Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - current.length))
-        .map((attachment): QueuedAttachment => ({
-          localId: createClientMessageId(),
-          // 只用来重试上传；已上传完成的不会再传，放个空文件占位
-          file: new File([], attachment.name, { type: attachment.mime }),
-          name: attachment.name,
-          size: attachment.size,
-          status: "done",
-          progress: 1,
-          attachment,
-        }));
-      return restored.length ? [...current, ...restored] : current;
-    });
-  }, []);
+  const restore = useCallback(
+    (attachments: readonly UploadedAttachment[]) => {
+      setItems((current) => {
+        const own = current.filter((item) => item.sessionId === sessionId);
+        const queued = new Set(
+          own.flatMap((item) => (item.attachment ? [item.attachment.id] : [])),
+        );
+        const restored = attachments
+          .filter((attachment) => !queued.has(attachment.id))
+          .slice(0, Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - own.length))
+          .map((attachment): QueuedAttachment => ({
+            ...(sessionId ? { sessionId } : {}),
+            localId: createClientMessageId(),
+            // 只用来重试上传；已上传完成的不会再传，放个空文件占位
+            file: new File([], attachment.name, { type: attachment.mime }),
+            name: attachment.name,
+            size: attachment.size,
+            status: "done",
+            progress: 1,
+            attachment,
+          }));
+        return restored.length ? [...current, ...restored] : current;
+      });
+    },
+    [sessionId],
+  );
 
   // 切换房间：待发附件属于原来的房间，丢弃并通知服务端
   const roomRef = useRef(roomId);
@@ -269,6 +305,7 @@ export function useAttachmentQueue(options: {
     add,
     remove,
     retry,
+    updateQuota,
     clear,
     uploading: items.some((item) => item.status === "uploading"),
     failed: items.some((item) => item.status === "error"),
@@ -316,6 +353,13 @@ export function PaperclipIcon() {
   );
 }
 
+function queuedFileStatus(item: QueuedAttachment) {
+  // 房间额度说明已在队列旁显示，文件卡保留短状态，悬停可核对完整文件名。
+  if (item.status === "error") return item.quota ? t("上传失败") : item.error;
+  if (item.status === "uploading") return t("上传中 {0}%", { 0: Math.round(item.progress * 100) });
+  return formatBytes(item.size);
+}
+
 /** 输入框上方的待发附件：缩略图或文件卡片、上传进度、移除与重试 */
 export function ComposerAttachments({
   items,
@@ -335,7 +379,10 @@ export function ComposerAttachments({
   return (
     <ul className="composer-attachments" aria-label={t("待发送的附件")}>
       {items.map((item) => (
-        <Tooltip key={item.localId} content={item.error ?? item.name}>
+        <Tooltip
+          key={item.localId}
+          content={item.quota && !item.previewUrl ? item.name : (item.error ?? item.name)}
+        >
           <li className={`composer-attachment ${item.status}${item.previewUrl ? " image" : ""}`}>
             {item.previewUrl ? (
               <Pressable
@@ -353,13 +400,7 @@ export function ComposerAttachments({
             {!item.previewUrl && (
               <span className="composer-attachment-copy">
                 <strong>{item.name}</strong>
-                <small>
-                  {item.status === "error"
-                    ? item.error
-                    : item.status === "uploading"
-                      ? t("上传中 {0}%", { 0: Math.round(item.progress * 100) })
-                      : formatBytes(item.size)}
-                </small>
+                <small>{queuedFileStatus(item)}</small>
               </span>
             )}
             {item.status === "uploading" && (
@@ -499,7 +540,7 @@ function ImageAttachment({
   attachment: Attachment;
   base: string;
   token: string | undefined;
-  onOpen: (url: string) => void;
+  onOpen: (trigger: HTMLButtonElement) => void;
 }) {
   const { url, error } = useAttachmentUrl(base, token, attachment.id, true);
   const ratio =
@@ -511,7 +552,7 @@ function ImageAttachment({
         style={ratio ? { aspectRatio: `${Math.min(Math.max(ratio, 0.5), 3)}` } : undefined}
         onClick={(event) => {
           event.stopPropagation();
-          if (url) onOpen(url);
+          if (url) onOpen(event.currentTarget);
         }}
         disabled={!url}
         aria-label={t("查看图片 {0}", { 0: attachment.name })}
@@ -730,6 +771,32 @@ function codeFence(name: string, text: string): string {
   return `${fence}${language}\n${text}\n${fence}`;
 }
 
+/** 预览位于独立的 portal，Tab 留在这一层。没有显式入口的看图器记住打开时的焦点。 */
+function usePreviewFocus(trigger: HTMLButtonElement | "auto" | undefined) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!trigger) return;
+    // 消息缩略图在 shadow DOM 里，切图时始终保留最初的入口。
+    let previous = trigger === "auto" ? document.activeElement : trigger;
+    while (previous?.shadowRoot?.activeElement) previous = previous.shadowRoot.activeElement;
+    const close = closeRef.current;
+    const dialog = close?.closest<HTMLElement>('[role="dialog"]');
+    (trigger === "auto" ? dialog : close)?.focus({ preventScroll: true });
+    return () => {
+      const active = document.activeElement;
+      if (active !== document.body && !dialog?.contains(active)) return;
+      if (previous instanceof HTMLElement && previous.isConnected)
+        previous.focus({ preventScroll: true });
+    };
+  }, [trigger]);
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key === "Tab" && !event.defaultPrevented && !event.nativeEvent.isComposing)
+      trapTab(event, event.currentTarget, true, true);
+  };
+  // 点击正文或图片空白处时，焦点落在预览本身。下次 Tab 仍从这层开始。
+  return { closeRef, dialogProps: trigger ? { tabIndex: -1, onKeyDown } : undefined };
+}
+
 /**
  * 文件预览：默认是盖住页面的弹窗；docked 时改成对话区右边的一栏，对话和输入框照常能用，
  * 可以一边看文件一边让 Agent 改。弹窗顶部的「在右侧栏打开」由 onDock 提供，
@@ -740,6 +807,7 @@ export function FilePreview({
   base,
   token,
   onClose,
+  returnFocus,
   docked = false,
   onDock,
   onUndock,
@@ -751,6 +819,7 @@ export function FilePreview({
   base: string;
   token: string | undefined;
   onClose: () => void;
+  returnFocus?: HTMLButtonElement | undefined;
   docked?: boolean;
   onDock?: () => void;
   onUndock?: () => void;
@@ -823,7 +892,7 @@ export function FilePreview({
   const localOpen = useLocalOpen(
     useCallback((_: Attachment, message: string) => setDownloadError(message), []),
   );
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const { closeRef, dialogProps } = usePreviewFocus(docked ? undefined : returnFocus);
 
   // 音视频、PDF：按正确的 MIME 重新包一层 blob 再交给播放器 / PDF 查看器（Safari 不认
   // application/octet-stream；PDF 不是这个类型 iframe 会变成下载）
@@ -859,7 +928,7 @@ export function FilePreview({
   useEffect(() => {
     // 停靠在侧栏时不抢焦点、不接管 Esc：输入框里按 Esc 不该把侧栏关掉
     if (docked) return;
-    closeRef.current?.focus();
+    if (!returnFocus) closeRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       // 幻灯片全屏放映时 Esc 只退出全屏，不连预览一起关
@@ -870,7 +939,7 @@ export function FilePreview({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [docked, onClose]);
+  }, [docked, onClose, returnFocus, closeRef]);
 
   function startDownload() {
     if (!token) return;
@@ -1117,6 +1186,7 @@ export function FilePreview({
       aria-modal="true"
       aria-label={t("预览 {0}", { 0: attachment.name })}
       onClick={onClose}
+      {...dialogProps}
     >
       {panel}
     </div>,
@@ -1129,17 +1199,19 @@ function FileAttachment({
   base,
   token,
   onDock,
+  studio,
 }: {
   attachment: Attachment;
   base: string;
   token: string | undefined;
   onDock?: (attachment: Attachment) => void;
+  studio: boolean;
 }) {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [previewing, setPreviewing] = useState(false);
+  const [previewing, setPreviewing] = useState<HTMLButtonElement>();
   const previewable = previewKind(attachment) !== undefined;
-  const closePreview = useCallback(() => setPreviewing(false), []);
+  const closePreview = useCallback(() => setPreviewing(undefined), []);
   async function download() {
     if (!token || busy) return;
     setBusy(true);
@@ -1164,7 +1236,7 @@ function FileAttachment({
             event.stopPropagation();
             if (!previewable) void download();
             else if (onDock && loadPreviewDocked()) onDock(attachment);
-            else setPreviewing(true);
+            else setPreviewing(event.currentTarget);
           }}
           aria-label={label}
         >
@@ -1190,10 +1262,11 @@ function FileAttachment({
           base={base}
           token={token}
           onClose={closePreview}
+          returnFocus={studio ? previewing : undefined}
           onDock={
             onDock &&
             (() => {
-              setPreviewing(false);
+              closePreview();
               onDock(attachment);
             })
           }
@@ -1231,6 +1304,7 @@ export function Lightbox({
   token,
   onIndex,
   onClose,
+  returnFocus,
   actions,
   src,
 }: {
@@ -1240,6 +1314,7 @@ export function Lightbox({
   token: string | undefined;
   onIndex: (index: number) => void;
   onClose: () => void;
+  returnFocus?: HTMLButtonElement | undefined;
   /** 工具栏右侧的额外按钮（产物面板放「下载」「定位到消息」） */
   actions?: (current: LightboxImage) => ReactNode;
   /** 待发图片或工作区文件已有预览地址时，不按附件 id 拉取。 */
@@ -1255,6 +1330,7 @@ export function Lightbox({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number; ox: number; oy: number } | undefined>(undefined);
   const rootRef = useRef<HTMLDivElement>(null);
+  const { closeRef, dialogProps } = usePreviewFocus(returnFocus ?? "auto");
   const stageRef = useRef<HTMLDivElement>(null);
   const [wheeling, setWheeling] = useState(false);
   const wheelTimer = useRef<number | undefined>(undefined);
@@ -1275,18 +1351,16 @@ export function Lightbox({
     if (value <= 1) setOffset({ x: 0, y: 0 });
   }, []);
 
-  useEffect(() => {
-    // 消息缩略图在 shadow DOM 里，切图时始终保留打开预览的那个入口。
-    let trigger = document.activeElement;
-    while (trigger?.shadowRoot?.activeElement) trigger = trigger.shadowRoot.activeElement;
+  // 缩放到极限时按钮会禁用，进入历史版本时入口会消失。别让后续按键落到下层。
+  useLayoutEffect(() => {
+    const active = document.activeElement;
     const dialog = rootRef.current;
-    dialog?.focus({ preventScroll: true });
-    return () => {
-      const active = document.activeElement;
-      if (active !== document.body && !dialog?.contains(active)) return;
-      if (trigger instanceof HTMLElement && trigger.isConnected) returnFocus(trigger);
-    };
-  }, []);
+    if (
+      active === document.body ||
+      (active instanceof HTMLButtonElement && active.disabled && dialog?.contains(active))
+    )
+      dialog?.focus({ preventScroll: true });
+  }, [atMinZoom, atMaxZoom, actions, count, current.id]);
 
   // 滚轮 / 捏合缩放：以指针所在位置为中心，按滚动量平滑缩放。要拦住浏览器自己的页面缩放，
   // 得用非 passive 的原生监听（React 的 onWheel 是 passive，preventDefault 无效）
@@ -1369,11 +1443,8 @@ export function Lightbox({
       role="dialog"
       aria-modal="true"
       aria-label={current.name}
-      tabIndex={-1}
-      onKeyDown={(event) => {
-        if (event.key === "Tab") trapTab(event, event.currentTarget);
-      }}
       onClick={onClose}
+      {...dialogProps}
     >
       <div className="attachment-lightbox-stage" ref={stageRef}>
         {url ? (
@@ -1463,7 +1534,7 @@ export function Lightbox({
               disabled={atMinZoom}
               onClick={() => zoomTo(zoom / 1.5)}
             >
-              −
+              <Icon name="minus" size={20} />
             </Pressable>
           </Tooltip>
           <Tooltip content={t("复位缩放")} shortcut={["0"]}>
@@ -1485,7 +1556,7 @@ export function Lightbox({
               disabled={atMaxZoom}
               onClick={() => zoomTo(zoom * 1.5)}
             >
-              +
+              <Icon name="plus" size={20} />
             </Pressable>
           </Tooltip>
         </div>
@@ -1493,6 +1564,7 @@ export function Lightbox({
       </div>
       <Tooltip content={t("关闭")} shortcut={["Esc"]}>
         <Pressable
+          ref={closeRef}
           className="attachment-lightbox-close"
           aria-label={t("关闭")}
           onClick={(event) => {
@@ -1513,14 +1585,16 @@ export function MessageAttachments({
   base,
   token,
   onDock,
+  studio = false,
 }: {
   attachments: Attachment[];
   base: string;
   token: string | undefined;
   /** 给了就在文件预览顶部显示「在右侧栏打开」 */
   onDock?: (attachment: Attachment) => void;
+  studio?: boolean;
 }): ReactNode {
-  const [open, setOpen] = useState<number>();
+  const [open, setOpen] = useState<{ index: number; trigger: HTMLButtonElement }>();
   const images = attachments.filter((item) => item.kind === "image");
   const files = attachments.filter((item) => item.kind !== "image");
   const close = useCallback(() => setOpen(undefined), []);
@@ -1534,21 +1608,29 @@ export function MessageAttachments({
               attachment={item}
               base={base}
               token={token}
-              onOpen={() => setOpen(index)}
+              onOpen={(trigger) => setOpen({ index, trigger })}
             />
           ))}
         </div>
       )}
       {files.map((item) => (
-        <FileAttachment key={item.id} attachment={item} base={base} token={token} onDock={onDock} />
-      ))}
-      {open !== undefined && images[open] && (
-        <Lightbox
-          images={images}
-          index={open}
+        <FileAttachment
+          key={item.id}
+          attachment={item}
           base={base}
           token={token}
-          onIndex={setOpen}
+          onDock={onDock}
+          studio={studio}
+        />
+      ))}
+      {open && images[open.index] && (
+        <Lightbox
+          images={images}
+          index={open.index}
+          base={base}
+          token={token}
+          onIndex={(index) => setOpen({ ...open, index })}
+          returnFocus={studio ? open.trigger : undefined}
           onClose={close}
         />
       )}

@@ -29,7 +29,12 @@ export type StdioTransport = {
 export type StdioTransportFactory = (
   command: string,
   args: string[],
-  options: { cwd: string; env?: Record<string, string> },
+  options: {
+    cwd: string;
+    env?: Record<string, string>;
+    forwardStderr?: boolean;
+    silentStderr?: boolean;
+  },
 ) => StdioTransport;
 
 const STDERR_TAIL_LIMIT = 4_000;
@@ -59,7 +64,8 @@ export const spawnStdioTransport: StdioTransportFactory = (command, args, option
     for (const listener of lineListeners) listener(line);
   });
   child.stderr!.on("data", (chunk: Buffer) => {
-    process.stderr.write(chunk);
+    if (options.silentStderr) return;
+    if (options.forwardStderr !== false) process.stderr.write(chunk);
     stderrTail = (stderrTail + chunk.toString("utf8")).slice(-STDERR_TAIL_LIMIT);
   });
   // stdin 写入失败（进程已退出）时不要抛出未处理异常，退出事件会负责收尾

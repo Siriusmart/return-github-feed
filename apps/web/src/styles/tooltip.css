@@ -91,7 +91,7 @@
   }
 }
 
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .tooltip {
     display: none;
   }

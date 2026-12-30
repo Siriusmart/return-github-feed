@@ -58,9 +58,13 @@ describe("server texts in the web UI", () => {
     expect(localizeServerPayload({ detail: "只有中文" }).detail).toBe("只有中文");
     expect(serverError({ error: "只有中文" })).toBe("只有中文");
     // 执行过程里的 text 是字符串，不是结构化文案
-    expect(localizeServerPayload({ steps: [{ kind: "text", text: "中途说的话" }] })).toEqual({
-      steps: [{ kind: "text", text: "中途说的话" }],
-    });
+    const unchanged = { steps: [{ kind: "text", text: "中途说的话" }] };
+    const localized = localizeServerPayload(unchanged);
+    expect(localized).toEqual(unchanged);
+    // 无任何结构化文案变更时直接复用原对象与数组引用，避免大快照深拷贝
+    expect(localized).toBe(unchanged);
+    expect(localized.steps).toBe(unchanged.steps);
+    expect(localized.steps[0]).toBe(unchanged.steps[0]);
   });
 
   it("translates the two options of a permission request", () => {

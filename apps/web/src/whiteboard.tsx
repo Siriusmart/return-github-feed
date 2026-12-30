@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { confirmAction } from "./confirm-dialog";
 import {
   isTaskDirectoryEntry,
@@ -109,6 +109,11 @@ function CloseIcon() {
   );
 }
 
+/** 每个分组默认首屏渲染条数：避免几百条未归档白板一次挂载上万 DOM 节点阻塞主线程 */
+export const WHITEBOARD_PAGE_SIZE = 50;
+/** 任务目录分组默认收起，首屏仅保留最近一批以兼顾页内搜索与重房间性能 */
+export const WHITEBOARD_DIRECTORY_PAGE_SIZE = 20;
+
 export function WhiteboardPanel({
   entries,
   onRemove,
@@ -128,6 +133,7 @@ export function WhiteboardPanel({
   const [view, setView] = useState<"current" | "archived">("current");
   const [slotFilter, setSlotFilter] = useState<WhiteboardSlot | "all">("all");
   const [selected, setSelected] = useState(new Map<string, WhiteboardEntry>());
+  const [slotLimits, setSlotLimits] = useState<Record<string, number>>({});
   const [busy, setBusy] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -152,6 +158,10 @@ export function WhiteboardPanel({
   useEffect(() => {
     setHistoryLoaded(false);
   }, [historyEpoch]);
+
+  useEffect(() => {
+    setSlotLimits({});
+  }, [view, slotFilter]);
 
   useEffect(() => {
     if (view !== "archived") {
@@ -179,30 +189,45 @@ export function WhiteboardPanel({
     };
   }, [view, historyLoaded, loadHistory, historyEpoch]);
 
-  const sorted = [...entries.values()]
-    .filter((entry) => Boolean(entry.archivedAt) === (view === "archived"))
-    .filter((entry) => slotFilter === "all" || entry.slot === slotFilter)
-    .sort((first, second) => second.updatedAt.localeCompare(first.updatedAt));
-  const selectable = sorted.filter((entry) => view === "archived" || !entry.archiveProtected);
-  const canSelect = (entry: WhiteboardEntry) => selectable.some((item) => item.id === entry.id);
-  // 一键全选只挑已经收尾的成果；进行中、阻塞的要房主逐条勾，免得把还在推进的活一起归档
-  const bulkSelectable = selectable.filter(
-    (entry) =>
-      !isTaskDirectoryEntry(entry) &&
-      (view === "archived" || (entry.slot !== "in_progress" && entry.slot !== "blocked")),
-  );
-  const groups = [
-    ...whiteboardSlots.map(({ slot, label }) => ({
-      slot,
-      label,
-      slotEntries: sorted.filter((entry) => !isTaskDirectoryEntry(entry) && entry.slot === slot),
-    })),
-    {
-      slot: "task_directory",
-      label: t("任务目录"),
-      slotEntries: sorted.filter(isTaskDirectoryEntry),
-    },
-  ];
+  const locale = getLocale();
+  const canSelect = (entry: WhiteboardEntry) => view === "archived" || !entry.archiveProtected;
+  const { sorted, bulkSelectable, groups } = useMemo(() => {
+    const nextSorted = [...entries.values()]
+      .filter((entry) => Boolean(entry.archivedAt) === (view === "archived"))
+      .filter((entry) => slotFilter === "all" || entry.slot === slotFilter)
+      .sort((first, second) => second.updatedAt.localeCompare(first.updatedAt));
+    // 一键全选只挑已经收尾的成果；进行中、阻塞的要房主逐条勾，免得把还在推进的活一起归档
+    const nextBulkSelectable = nextSorted.filter(
+      (entry) =>
+        (view === "archived" || !entry.archiveProtected) &&
+        !isTaskDirectoryEntry(entry) &&
+        (view === "archived" || (entry.slot !== "in_progress" && entry.slot !== "blocked")),
+    );
+    const bySlot = new Map<WhiteboardSlot, WhiteboardEntry[]>();
+    const directoryEntries: WhiteboardEntry[] = [];
+    for (const entry of nextSorted) {
+      if (isTaskDirectoryEntry(entry)) {
+        directoryEntries.push(entry);
+        continue;
+      }
+      let list = bySlot.get(entry.slot);
+      if (!list) bySlot.set(entry.slot, (list = []));
+      list.push(entry);
+    }
+    const nextGroups = [
+      ...whiteboardSlots.map(({ slot, label }) => ({
+        slot,
+        label,
+        slotEntries: bySlot.get(slot) ?? [],
+      })),
+      {
+        slot: "task_directory",
+        label: t("任务目录"),
+        slotEntries: directoryEntries,
+      },
+    ];
+    return { sorted: nextSorted, bulkSelectable: nextBulkSelectable, groups: nextGroups };
+  }, [entries, view, slotFilter, locale]);
 
   async function changeArchive(items: WhiteboardEntry[]) {
     const archive = view === "current";
@@ -377,6 +402,10 @@ export function WhiteboardPanel({
         if (slotEntries.length === 0) return null;
         const headingId = `whiteboard-slot-${slot}`;
         const directoryGroup = slot === "task_directory";
+        const pageSize = directoryGroup ? WHITEBOARD_DIRECTORY_PAGE_SIZE : WHITEBOARD_PAGE_SIZE;
+        const limit = slotLimits[slot] ?? pageSize;
+        const visibleEntries = slotEntries.slice(0, limit);
+        const remaining = slotEntries.length - visibleEntries.length;
         const heading = (
           <>
             <span className="whiteboard-slot-dot" aria-hidden="true" />
@@ -385,7 +414,7 @@ export function WhiteboardPanel({
             {directoryGroup && <ChevronIcon />}
           </>
         );
-        const body = (
+        const renderBody = () => (
           <>
             {directoryGroup && (
               <p className="whiteboard-directory-hint">
@@ -393,7 +422,7 @@ export function WhiteboardPanel({
               </p>
             )}
             <ul>
-              {slotEntries.map((entry) => (
+              {visibleEntries.map((entry) => (
                 <li key={entry.id} className="whiteboard-entry">
                   {directoryGroup && (
                     <p className="whiteboard-directory-state">
@@ -506,6 +535,21 @@ export function WhiteboardPanel({
                 </li>
               ))}
             </ul>
+            {remaining > 0 && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="whiteboard-more"
+                onClick={() =>
+                  setSlotLimits((current) => ({
+                    ...current,
+                    [slot]: (current[slot] ?? pageSize) + pageSize,
+                  }))
+                }
+              >
+                {t("显示更多（还有 {0} 条）", { 0: remaining })}
+              </Button>
+            )}
           </>
         );
         // 目录登记默认收起：整行可点的折叠块，右边自己画了箭头；别的分组是普通的小节
@@ -518,12 +562,12 @@ export function WhiteboardPanel({
             summaryId={headingId}
             summary={heading}
           >
-            {body}
+            {renderBody()}
           </Disclosure>
         ) : (
           <section key={slot} className={`whiteboard-slot ${slot}`} aria-labelledby={headingId}>
             <h3 id={headingId}>{heading}</h3>
-            {body}
+            {renderBody()}
           </section>
         );
       })}

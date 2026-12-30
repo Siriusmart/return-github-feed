@@ -33,8 +33,15 @@
   top: 4px;
 }
 
-.message.selectable > .message-content {
+/* 勾选框始终在最右侧，自己的消息要连同头像一起让出位置。 */
+.message.selectable:not(.own) > .message-content {
   padding-right: 28px;
+}
+
+.message.selectable.own {
+  /* 给勾选圈单留一列，保持气泡和图片所用的容器宽度不变。
+     窄屏日期会向右伸出 10px，刚好占满列间距，圈前再留 4px。 */
+  grid-template-columns: minmax(0, 1fr) var(--avatar-column) 24px;
 }
 
 /* 操作条：安静的浅底胶囊条，按钮为幽灵胶囊 */
@@ -181,7 +188,7 @@
 }
 
 /* 触屏上选择圈始终可见 */
-@media (hover: none) {
+@media (any-hover: none) and (pointer: coarse) {
   .select-indicator {
     opacity: 1;
   }

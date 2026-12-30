@@ -1,4 +1,11 @@
-import { useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import type { ChatMessage, MessagesResponse } from "@superhive/protocol";
 import { localizeServerPayload } from "./server-text";
 import { mergeMessages } from "./timeline";
@@ -30,6 +37,7 @@ export type EarlierMessages = {
  * 所以游标就是已载入的最早一条；房间第一条的 seq 来自快照和每次响应里的 firstSeq
  */
 export function useEarlierMessages({
+  sessionId,
   roomId,
   base,
   authToken,
@@ -45,6 +53,7 @@ export function useEarlierMessages({
   captureScrollAnchor,
 }: {
   roomId: string;
+  sessionId?: string | undefined;
   base: string;
   authToken: string | undefined;
   messages: ChatMessage[];
@@ -67,12 +76,17 @@ export function useEarlierMessages({
   /** 翻到最早时那一条的 seq：房间被清空、换了第一条以后就不再显示「已经到最早」 */
   const [reached, setReached] = useState<{ roomId: string; seq: number }>();
   const tokenRef = useRef(0);
-  const inflightRef = useRef<{ epoch: number; token: number } | undefined>(undefined);
-  const earliest = messages[0]?.seq;
+  const inflightRef = useRef<{ scope: string; epoch: number; token: number } | undefined>(
+    undefined,
+  );
+  const scope = roomId + "/" + (sessionId ?? "main");
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const earliest = messages[0]?.seq ?? (firstSeq ? Number.MAX_SAFE_INTEGER : undefined);
   // 旧服务端的快照不带 firstSeq：不知道还有没有更早的，就不向它要（它也不认 beforeSeq）
   const moreOnServer =
     messagesLoaded && earliest !== undefined && firstSeq !== undefined && earliest > firstSeq;
-  const status = request?.roomId === roomId ? request.status : "idle";
+  const status = request?.roomId === scope ? request.status : "idle";
 
   async function loadEarlier() {
     if (hiddenCount > 0) {
@@ -82,23 +96,23 @@ export function useEarlierMessages({
     }
     if (earlierTopicCount > 0 || !moreOnServer || earliest === undefined || !authToken) return;
     const epoch = roomEpochRef.current;
-    if (inflightRef.current?.epoch === epoch) return;
+    if (inflightRef.current?.epoch === epoch && inflightRef.current.scope === scope) return;
     const token = ++tokenRef.current;
-    inflightRef.current = { epoch, token };
-    setRequest({ roomId, token, status: "loading" });
+    inflightRef.current = { scope, epoch, token };
+    setRequest({ roomId: scope, token, status: "loading" });
     const settle = (next: "failed" | undefined) =>
       setRequest((current) =>
         current?.token !== token ? current : next ? { ...current, status: next } : undefined,
       );
     try {
       const response = await fetch(
-        `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?beforeSeq=${earliest}&limit=${EARLIER_PAGE_SIZE}`,
+        `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?beforeSeq=${earliest}&limit=${EARLIER_PAGE_SIZE}${sessionId ? "&sessionId=" + sessionId : ""}`,
         { headers: { Authorization: `Bearer ${authToken}` } },
       );
       if (!response.ok) throw new Error(t("消息加载失败 ({0})", { 0: response.status }));
       const payload = localizeServerPayload((await response.json()) as MessagesResponse);
       // 等的时候换了房间、房间被清空：这一页作废
-      if (roomEpochRef.current !== epoch) {
+      if (roomEpochRef.current !== epoch || scopeRef.current !== scope) {
         settle(undefined);
         return;
       }
@@ -108,28 +122,40 @@ export function useEarlierMessages({
       const first = page.length ? (payload.firstSeq ?? firstSeq ?? newEarliest) : newEarliest;
       if (page.length) {
         // 插到上方：记下视口到底部的距离，渲染后按它恢复，正在读的那条不动
-        captureScrollAnchor();
+        if (messages.length) captureScrollAnchor();
         setMessages((current) => mergeMessages(current, page));
         // 取回来的都放进渲染窗口：点一次就看得到这一页，不用再点「加载更早」展开
         setVisibleLimit((current) => current + page.length);
       }
-      setFirstSeq(first);
-      if (newEarliest <= first) setReached({ roomId, seq: newEarliest });
+      if (!sessionId) setFirstSeq(first);
+      if (newEarliest <= first) setReached({ roomId: scope, seq: newEarliest });
       settle(undefined);
     } catch {
-      if (roomEpochRef.current === epoch) settle("failed");
+      if (roomEpochRef.current === epoch && scopeRef.current === scope) settle("failed");
       else settle(undefined);
     } finally {
       if (inflightRef.current?.token === token) inflightRef.current = undefined;
     }
   }
 
+  // 整个房间的最近 100 条可能一条都不在眼前的会话里。
+  useEffect(() => {
+    if (
+      sessionId &&
+      messages.length < 25 &&
+      moreOnServer &&
+      status === "idle" &&
+      !earlierTopicCount &&
+      !hiddenCount
+    )
+      void loadEarlier();
+  }, [scope, moreOnServer, authToken, messages.length]);
   return {
     moreOnServer,
     status,
     reachedStart:
       !moreOnServer &&
-      reached?.roomId === roomId &&
+      reached?.roomId === scope &&
       earliest !== undefined &&
       reached.seq === earliest,
     loadEarlier: () => void loadEarlier(),
