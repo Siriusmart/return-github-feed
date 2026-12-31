@@ -1110,6 +1110,60 @@ describe("飞书私聊入站和补读的材料归属", () => {
     expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
   });
 
+  it("原卡补齐另一种同值编号或序号的 open_id 后，歧义提及不查询父附件", async () => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, files: true }),
+    });
+    messages.set("om_p", [{ message_id: "om_p", ...image }]);
+    const key = "@_user_1";
+    for (const [message_id, attrs] of [
+      ["om_bare", { id: "shared", user_name: "writer" }],
+      ["om_conflict", { id: key, user_id: "w" }],
+      ["om_typed", { union_id: "shared" }],
+    ] as const) {
+      messages.set(message_id, [
+        {
+          message_id,
+          msg_type: "interactive",
+          body: {
+            content: JSON.stringify({
+              schema: "2.0",
+              body: { elements: [{ tag: "at", ...attrs }] },
+            }),
+          },
+          mentions: [
+            { key, id: "ou_helper", id_type: "open_id" },
+            { key: "@_user_10", id: "shared", id_type: "union_id" },
+          ],
+        },
+      ]);
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id,
+          message_type: "interactive",
+          content: "{}",
+          parent_id: "om_p",
+          mentions: [
+            { key, id: { user_id: "shared" }, name: "helper" },
+            { key: "@_user_10", id: { user_id: "w", open_id: "ou_writer" }, name: "writer" },
+          ],
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(3));
+    for (const message of received) {
+      if (message.externalId === "om_typed") {
+        expect(message.text).toContain("@writer");
+        expect(message.files).toMatchObject([{ key: "img_ok" }]);
+      } else {
+        expect(message.placeholderOnly).toBe(true);
+        expect(message.files).toBeUndefined();
+      }
+    }
+    expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+  });
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),

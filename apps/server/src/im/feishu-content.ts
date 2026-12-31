@@ -470,6 +470,7 @@ function combineIds(records: Iterable<MentionIds | undefined>): MentionIds | und
 type MentionBucket = {
   rows: FeishuMention[];
   openId?: string;
+  person?: symbol;
   ids: MentionIds | undefined;
   name?: string;
   omit?: boolean;
@@ -591,11 +592,14 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
   }
   // 相同 open_id 的不同序号可共用已确认的姓名和机器人标记。
   for (const group of [...people.values(), ...unassigned]) {
+    // 没有 open_id 时也要区分已关联的记录和仅仅同名、编号碰巧相同的两个人。
+    const person = Symbol();
     const all = [...group].flatMap((bucket) => bucket.rows);
     const ids = combineIds(all);
     const omit = all.some(isBot);
     const names = mentionValues(all, "name");
     for (const bucket of group) {
+      bucket.person = person;
       bucket.ids = ids;
       bucket.omit = omit;
       const known = names.size > 1 ? mentionValues(bucket.rows, "name") : names;
@@ -606,6 +610,23 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     index.id.set(botOpenId, { rows: [], openId: botOpenId, ids: { id: botOpenId }, omit: true });
   }
   return index;
+}
+
+function hasBucket(entry: MentionBucket | undefined): entry is MentionBucket {
+  return !!entry;
+}
+
+function samePerson(a: MentionBucket, b: MentionBucket) {
+  return a === b || (a.person !== undefined && a.person === b.person);
+}
+
+/** 无类型的 id 可能同时命中多种编号。只接受已关联到同一人的记录，
+ * 或能由节点的其他明确标识区分的记录。不能按查询顺序选人。 */
+function resolveBareId(hits: MentionBucket[], typed: MentionBucket[]) {
+  if (hits.length < 2) return hits;
+  const confirmed = hits.filter((hit) => typed.some((entry) => samePerson(hit, entry)));
+  const matches = confirmed.length ? confirmed : hits;
+  return matches.every((entry) => samePerson(matches[0]!, entry)) ? matches : undefined;
 }
 
 /** 只扫描原文中的完整序号，不在换入的名字里继续替换。没有姓名的提及不能算作正文。 */
@@ -635,33 +656,57 @@ function contentReader(
     const user = str(node.user_id ?? nested?.user_id).trim();
     const union = str(node.union_id ?? nested?.union_id).trim();
     const id = str(node.id).trim();
-    // 富文本的 user_id 也可能直接装提及序号或 open_id。标签的 id 没有指定类型。
-    const reference = entries.get(id) ?? byOpen.get(id);
+    // 提及序号也会出现在有类型的字段里。从序号查到的 open_id 并非节点明确指定的本人。
+    const openKey = byOpen.has(open) ? undefined : entries.get(open);
+    const explicitOpen = openKey ? "" : open;
+    const idKey = entries.get(id);
     const userKey = byUser.has(user) ? undefined : entries.get(user);
     const unionKey = byUnion.has(union) ? undefined : entries.get(union);
-    const direct = open
-      ? (byOpen.get(open) ?? entries.get(open))
-      : (reference ?? userKey ?? unionKey);
-    const userOpen = !open && !userKey && !byUser.has(user) ? byOpen.get(user) : undefined;
-    const aliases = [
-      byUser.get(user) ?? userKey ?? userOpen,
-      byUnion.get(union) ?? unionKey,
-      reference ?? byUser.get(id) ?? byUnion.get(id),
-    ].filter((entry): entry is MentionBucket => !!entry);
+    const slots = [openKey, idKey, userKey, unionKey].filter(hasBucket);
+    const slot = slots[0];
+    const userOpen = !explicitOpen && !userKey && !byUser.has(user) ? byOpen.get(user) : undefined;
+    const typed = [byUser.get(user) ?? userOpen, byUnion.get(union), ...slots].filter(hasBucket);
+    const bareOpen = byOpen.get(id);
+    const matches =
+      !id || idKey
+        ? []
+        : resolveBareId([bareOpen, byUser.get(id), byUnion.get(id)].filter(hasBucket), typed);
+    const direct = explicitOpen
+      ? byOpen.get(explicitOpen)
+      : (slot ?? (bareOpen && matches?.includes(bareOpen) ? bareOpen : undefined));
+    const aliases = matches ? [...typed, ...matches] : typed;
     // 序号或 open_id 确定的人优先。借用其他行的姓名、机器人标记前，
     // 还要同时核对节点和提及表，不能只看双方有没有 open_id。
-    const owner = direct?.openId || open;
+    const owner = explicitOpen || direct?.openId || "";
     const extra = aliases.filter((entry) => !entry.ambiguous && !(owner && entry.openId));
     const nodeIds = {
       id: owner,
       ...(!userKey && !userOpen && { userId: user }),
       ...(!unionKey && { unionId: union }),
     };
-    const compatible = combineIds([
-      nodeIds,
-      ...(direct && owner ? [direct.ids] : []),
-      ...extra.map((entry) => entry.ids),
-    ]);
+    // 序号关联的编号必须和节点一致。user_id 里放的 open_id 及无类型 id
+    // 不在 nodeIds 的员工编号、union_id 中，需要按解析出的实际身份核对。
+    // 节点明确给出 open_id 时仍可采用本人的姓名，但不能沿冲突记录借名。
+    const conflict = slot
+      ? slot.ambiguous ||
+        slots.some((entry) => !samePerson(slot, entry)) ||
+        !combineIds([
+          nodeIds,
+          slot.ids,
+          ...(userOpen ? [userOpen.ids] : []),
+          ...(matches ?? []).map((entry) => entry.ids),
+        ])
+      : !matches;
+    if (!explicitOpen && conflict) {
+      return `[${text(locale, "im.content.someone")}]`;
+    }
+    const compatible =
+      !conflict &&
+      combineIds([
+        nodeIds,
+        ...(direct && owner ? [direct.ids] : []),
+        ...extra.map((entry) => entry.ids),
+      ]);
     // 独立序号能确认真人时，不沿其他人的编号剔除该提及。仅有节点显示名
     // 则不能覆盖平台标明的机器人身份。
     const directName = owner || compatible ? direct?.name : undefined;
