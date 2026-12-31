@@ -180,7 +180,7 @@ export function claudeQuota(info: unknown): Reading[] {
     : readings;
 }
 
-/** Copilot 的 assistant.usage.quotaSnapshots，忽略单次调用的 token 和计费倍数。 */
+/** Copilot 的 quotaSnapshots（assistant.usage 或 account.getQuota），忽略单次调用的 token 和计费倍数。 */
 export function copilotQuota(snapshots: unknown): Reading[] {
   const data = record(snapshots);
   const result: Reading[] = [];
@@ -192,7 +192,8 @@ export function copilotQuota(snapshots: unknown): Reading[] {
       result.push({ kind, status: "unlimited" });
     } else if (percent(value.remainingPercentage)) {
       const date = typeof value.resetDate === "string" ? Date.parse(value.resetDate) : NaN;
-      result.push({ kind, remaining: value.remainingPercentage, ...reset(date / 1000) });
+      const remaining = value.remainingPercentage === 0 ? 0 : value.remainingPercentage;
+      result.push({ kind, remaining, ...reset(date / 1000) });
     }
   }
   return result;

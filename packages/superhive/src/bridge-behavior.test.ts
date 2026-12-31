@@ -589,18 +589,28 @@ describe("AgentBridge", () => {
     },
   );
 
-  it.each(["agy", "grok"] as const)(
+  it.each(["agy", "grok", "copilot"] as const)(
     "%s 回合结束后为主人自动补查并上报额度，访客不查、并发刷新复用同一次查询",
     async (provider) => {
-      const quota = [
-        {
-          kind: "primary" as const,
-          minutes: 300,
-          remaining: 64,
-          at: new Date().toISOString(),
-          ...(provider === "agy" ? { pool: "gemini" as const } : {}),
-        },
-      ];
+      const quota =
+        provider === "copilot"
+          ? [
+              {
+                kind: "premium" as const,
+                remaining: 5.2,
+                resetsAt: "2027-01-01T00:00:00.000Z",
+                at: new Date().toISOString(),
+              },
+            ]
+          : [
+              {
+                kind: "primary" as const,
+                minutes: 300,
+                remaining: 64,
+                at: new Date().toISOString(),
+                ...(provider === "agy" ? { pool: "gemini" as const } : {}),
+              },
+            ];
       let resolveRefresh!: (value: typeof quota) => void;
       const refreshQuota = vi.fn(
         () =>
@@ -614,7 +624,8 @@ describe("AgentBridge", () => {
         store,
         responder,
         () => undefined,
-        (_options, handlers) => {
+        (options, handlers) => {
+          expect(options.features).toContain(provider === "agy" ? "quota-pools" : "quota-refresh");
           room.handlers = handlers;
           return room as unknown as RoomClient;
         },
@@ -637,6 +648,86 @@ describe("AgentBridge", () => {
       expect(room.reportQuota).toHaveBeenCalledWith(quota);
     },
   );
+
+  it("copilot 额度耗尽上报 0、保留回合内事件兼容、查询失败不影响回复且额度报错后补查", async () => {
+    const exhausted = [
+      {
+        kind: "premium" as const,
+        remaining: 0,
+        resetsAt: "2027-01-01T00:00:00.000Z",
+        at: new Date().toISOString(),
+      },
+      { kind: "chat" as const, status: "unlimited" as const, at: new Date().toISOString() },
+    ];
+    const refreshQuota = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(exhausted)
+      .mockResolvedValueOnce(exhausted);
+    Object.assign(responder, { refreshQuota });
+    bridge = new AgentBridge(
+      { ...identity, persona: "p", provider: "copilot", token: "t", tuning: { batchWindowMs: 20 } },
+      store,
+      responder,
+      () => undefined,
+      (options, handlers) => {
+        expect(options.features).toContain("quota-refresh");
+        room.handlers = handlers;
+        return room as unknown as RoomClient;
+      },
+    );
+    await bridge.start();
+    await room.handlers.onSnapshot({ self, latestSeq: 0, messages: [], participants: [self] });
+
+    // 1. 回合内未报额度且补查返回 undefined：正常回复不受影响，绝不误报 0
+    const m1 = chat("第一轮");
+    room.messages.push(m1);
+    room.handlers.onMention(m1, m1.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    responder.finish("正常回复");
+    await waitUntil(() => room.statuses(m1.id).includes("completed"));
+    await waitUntil(() => refreshQuota.mock.calls.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(room.sent.at(-1)?.content).toBe("正常回复");
+    expect(room.reportQuota).not.toHaveBeenCalled();
+
+    // 2. 回合内通过旧事件 assistant.usage 上报过额度：保留兼容，回合后不再重复查
+    const m2 = chat("第二轮");
+    room.messages.push(m2);
+    room.handlers.onMention(m2, m2.seq, false);
+    await waitUntil(() => responder.calls.length === 2);
+    const inTurn = [{ kind: "premium" as const, remaining: 40, at: new Date().toISOString() }];
+    responder.calls[1]!.onQuota?.(inTurn);
+    responder.finish("事件上报完成");
+    await waitUntil(() => room.statuses(m2.id).includes("completed"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(refreshQuota).toHaveBeenCalledTimes(1);
+    expect(room.reportQuota).toHaveBeenLastCalledWith(inTurn);
+
+    // 3. 回合完成后补查返回已耗尽（remaining: 0）：如实上报 0 与重置时间
+    const m3 = chat("第三轮");
+    room.messages.push(m3);
+    room.handlers.onMention(m3, m3.seq, false);
+    await waitUntil(() => responder.calls.length === 3);
+    responder.finish("最后一轮");
+    await waitUntil(() => room.statuses(m3.id).includes("completed"));
+    await waitUntil(() => refreshQuota.mock.calls.length === 2);
+    await waitUntil(() => room.reportQuota.mock.calls.length === 2);
+    expect(room.reportQuota).toHaveBeenLastCalledWith(exhausted);
+
+    // 4. 回合因额度耗尽（402 / quota）失败时，也在后台补查一次刷新 0%
+    const m4 = chat("第四轮");
+    room.messages.push(m4);
+    room.handlers.onMention(m4, m4.seq, false);
+    await waitUntil(() => responder.calls.length === 4);
+    responder.fail(
+      new AgentUpstreamError("HTTP 402: You have exceeded your monthly quota", undefined, "quota"),
+    );
+    await waitUntil(() => room.statuses(m4.id).includes("failed"));
+    await waitUntil(() => refreshQuota.mock.calls.length === 3);
+    await waitUntil(() => room.reportQuota.mock.calls.length === 3);
+    expect(room.reportQuota).toHaveBeenLastCalledWith(exhausted);
+  });
 
   it("agy 回合后补查在访客令牌、本轮已上报或刷新抛错时安全跳过", async () => {
     const refreshQuota = vi.fn().mockRejectedValue(new Error("boom"));

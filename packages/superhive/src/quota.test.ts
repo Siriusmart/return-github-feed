@@ -256,4 +256,59 @@ describe("service quota readings", () => {
       { kind: "chat", status: "unlimited" },
     ]);
   });
+
+  it("parses exhausted and fractional Copilot account.getQuota snapshots without fabricating 0 on missing fields", () => {
+    expect(
+      copilotQuota({
+        chat: {
+          isUnlimitedEntitlement: true,
+          entitlementRequests: 0,
+          usedRequests: 0,
+          remainingPercentage: 100,
+        },
+        completions: {
+          isUnlimitedEntitlement: true,
+          entitlementRequests: 0,
+          usedRequests: 0,
+          remainingPercentage: 100,
+        },
+        premium_interactions: {
+          isUnlimitedEntitlement: false,
+          entitlementRequests: 1500,
+          usedRequests: 1500,
+          remainingPercentage: 0,
+          resetDate: "2027-01-01T00:00:00.000Z",
+          hasQuota: false,
+        },
+      }),
+    ).toEqual([
+      { kind: "premium", remaining: 0, resetsAt: "2027-01-01T00:00:00.000Z" },
+      { kind: "chat", status: "unlimited" },
+      { kind: "completions", status: "unlimited" },
+    ]);
+
+    expect(
+      copilotQuota({
+        premium_interactions: { remainingPercentage: 5.2, resetDate: "not-a-date" },
+        chat: { remainingPercentage: -0 },
+      }),
+    ).toEqual([
+      { kind: "premium", remaining: 5.2 },
+      { kind: "chat", remaining: 0 },
+    ]);
+
+    for (const bad of [
+      undefined,
+      null,
+      {},
+      { premium_interactions: {} },
+      { premium_interactions: { isUnlimitedEntitlement: false } },
+      { premium_interactions: { remainingPercentage: null } },
+      { premium_interactions: { remainingPercentage: Number.NaN } },
+      { premium_interactions: { remainingPercentage: "0" } },
+      { premium_interactions: { remainingPercentage: 101 } },
+    ]) {
+      expect(copilotQuota(bad)).toEqual([]);
+    }
+  });
 });

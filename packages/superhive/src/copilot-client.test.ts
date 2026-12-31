@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { CommandRunner } from "./command-runner.js";
-import { CopilotResponder, copilotCloudFlag } from "./copilot-client.js";
+import {
+  CopilotResponder,
+  copilotCloudFlag,
+  isCopilotByokOrOffline,
+  readCopilotQuota,
+  type CopilotRpcExit,
+  type CopilotRpcProcess,
+  type CopilotRpcSpawner,
+} from "./copilot-client.js";
 
 const hive = {
   serverUrl: "http://localhost:8787",
@@ -16,6 +24,111 @@ function lastRun(runner: { mock: { calls: Parameters<CommandRunner>[] } }) {
 }
 
 const reply = JSON.stringify({ type: "assistant.message", data: { content: "ok" } });
+
+function frame(payload: unknown): Buffer {
+  const body = JSON.stringify(payload);
+  return Buffer.from(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`, "utf8");
+}
+
+function parseFrames(chunks: Buffer[]): unknown[] {
+  let buf = Buffer.concat(chunks);
+  const messages: unknown[] = [];
+  while (buf.length > 0) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const match = buf
+      .subarray(0, sep)
+      .toString("latin1")
+      .match(/content-length:\s*(\d+)/i);
+    if (!match) break;
+    const len = Number(match[1]);
+    const start = sep + 4;
+    if (buf.length < start + len) break;
+    messages.push(JSON.parse(buf.subarray(start, start + len).toString("utf8")));
+    buf = buf.subarray(start + len);
+  }
+  return messages;
+}
+
+function fakeRpcSpawner(
+  onRequest?: (
+    message: Record<string, unknown>,
+    emit: {
+      stdout: (chunk: Buffer | string) => void;
+      exit: (exit?: Partial<CopilotRpcExit>) => void;
+    },
+  ) => void,
+) {
+  const written: Buffer[] = [];
+  const calls: Array<{
+    command: string;
+    args: string[];
+    options: { cwd: string; env?: Record<string, string>; baseEnv?: NodeJS.ProcessEnv };
+  }> = [];
+  const kills: number[] = [];
+  let activeEmit:
+    | {
+        stdout: (chunk: Buffer | string) => void;
+        exit: (exit?: Partial<CopilotRpcExit>) => void;
+      }
+    | undefined;
+
+  const spawner: CopilotRpcSpawner = (command, args, options) => {
+    calls.push({ command, args, options });
+    const stdoutListeners: Array<(chunk: Buffer) => void> = [];
+    const exitListeners: Array<(exit: CopilotRpcExit) => void> = [];
+    let killed = false;
+    let exited = false;
+    const emit = {
+      stdout(chunk: Buffer | string) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+        for (const listener of stdoutListeners) listener(buf);
+      },
+      exit(exit: Partial<CopilotRpcExit> = {}) {
+        if (exited) return;
+        exited = true;
+        const full: CopilotRpcExit = {
+          code: exit.code ?? 0,
+          signal: exit.signal ?? null,
+          ...(exit.error ? { error: exit.error } : {}),
+        };
+        for (const listener of exitListeners) listener(full);
+      },
+    };
+    activeEmit = emit;
+    const proc: CopilotRpcProcess = {
+      write(data) {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+        written.push(buf);
+        for (const message of parseFrames([buf])) {
+          if (message && typeof message === "object" && !Array.isArray(message)) {
+            onRequest?.(message as Record<string, unknown>, emit);
+          }
+        }
+      },
+      onStdout(listener) {
+        stdoutListeners.push(listener);
+      },
+      onExit(listener) {
+        exitListeners.push(listener);
+      },
+      kill() {
+        if (killed) return;
+        killed = true;
+        kills.push(calls.length);
+      },
+    };
+    return proc;
+  };
+
+  return {
+    spawner,
+    calls,
+    kills,
+    sentMessages: () => parseFrames(written),
+    emit: () => activeEmit,
+  };
+}
 
 describe("CopilotResponder", () => {
   it("passes the per-turn reasoning effort with --reasoning-effort only when one is set", async () => {
@@ -252,5 +365,318 @@ describe("CopilotResponder", () => {
     await expect(responder.reply({ instructions: "rules", prompt: "context" })).rejects.toThrow(
       /没有返回/,
     );
+  });
+
+  it("ignores trailing empty assistant.usage snapshots and keeps the last valid event reading", async () => {
+    const runner = vi.fn<CommandRunner>(async () => ({
+      stdout: [
+        JSON.stringify({
+          type: "assistant.usage",
+          data: {
+            quotaSnapshots: {
+              premium_interactions: { remainingPercentage: 18, resetDate: "2027-02-01T00:00:00Z" },
+            },
+          },
+        }),
+        JSON.stringify({ type: "assistant.usage", data: { quotaSnapshots: {} } }),
+        reply,
+      ].join("\n"),
+      stderr: "",
+    }));
+    const onQuota = vi.fn();
+    const responder = new CopilotResponder({ command: "copilot", cwd: "/workspace", hive, runner });
+    await responder.reply({ instructions: "r", prompt: "p", onQuota });
+    expect(onQuota).toHaveBeenCalledWith([
+      {
+        kind: "premium",
+        remaining: 18,
+        resetsAt: "2027-02-01T00:00:00.000Z",
+        at: expect.any(String),
+      },
+    ]);
+  });
+
+  it("queries account.getQuota over --headless --stdio for both fractional and exhausted (0%) readings", async () => {
+    let payload: Record<string, unknown> = {
+      quotaSnapshots: {
+        premium_interactions: {
+          isUnlimitedEntitlement: false,
+          entitlementRequests: 1500,
+          usedRequests: 1422,
+          remainingPercentage: 5.2,
+          resetDate: "2027-01-01T00:00:00.000Z",
+        },
+        chat: { isUnlimitedEntitlement: true, remainingPercentage: 100 },
+        completions: { isUnlimitedEntitlement: true, remainingPercentage: 100 },
+      },
+    };
+    const fake = fakeRpcSpawner((msg, emit) => {
+      if (msg.method === "account.getQuota") {
+        emit.stdout(frame({ jsonrpc: "2.0", id: msg.id, result: payload }));
+      }
+    });
+    const responder = new CopilotResponder({
+      command: "/bin/copilot",
+      cwd: "/workspace",
+      hive,
+      quotaSpawner: fake.spawner,
+      env: {},
+    });
+
+    const first = await responder.refreshQuota?.();
+    expect(first).toEqual([
+      {
+        kind: "premium",
+        remaining: 5.2,
+        resetsAt: "2027-01-01T00:00:00.000Z",
+        at: expect.any(String),
+      },
+      { kind: "chat", status: "unlimited", at: expect.any(String) },
+      { kind: "completions", status: "unlimited", at: expect.any(String) },
+    ]);
+    expect(fake.calls[0]?.command).toBe("/bin/copilot");
+    expect(fake.calls[0]?.args).toEqual(["--headless", "--stdio"]);
+    expect(fake.calls[0]?.options.cwd).not.toBe("/workspace");
+    // 临时查询目录应在查询后清理，环境变量不覆写 HOME
+    expect(existsSync(fake.calls[0]!.options.cwd)).toBe(false);
+    expect(fake.calls[0]?.options.env).toEqual({ CI: "1", NO_BROWSER: "1" });
+    expect(fake.sentMessages()).toContainEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "account.getQuota",
+      params: {},
+    });
+    expect(fake.kills).toEqual([1]);
+
+    // 额度耗尽时必须准确上报 remaining: 0 与重置时间
+    payload = {
+      quotaSnapshots: {
+        premium_interactions: {
+          isUnlimitedEntitlement: false,
+          entitlementRequests: 1500,
+          usedRequests: 1500,
+          remainingPercentage: 0,
+          resetDate: "2027-01-01T00:00:00.000Z",
+          hasQuota: false,
+        },
+        chat: { isUnlimitedEntitlement: true, remainingPercentage: 100 },
+        completions: { isUnlimitedEntitlement: true, remainingPercentage: 100 },
+      },
+    };
+    const exhausted = await responder.refreshQuota?.();
+    expect(exhausted).toEqual([
+      {
+        kind: "premium",
+        remaining: 0,
+        resetsAt: "2027-01-01T00:00:00.000Z",
+        at: expect.any(String),
+      },
+      { kind: "chat", status: "unlimited", at: expect.any(String) },
+      { kind: "completions", status: "unlimited", at: expect.any(String) },
+    ]);
+  });
+
+  it("handles chunked Content-Length frames, UTF-8 payloads, notifications, and server requests", async () => {
+    const fake = fakeRpcSpawner((msg, emit) => {
+      if (msg.method !== "account.getQuota") return;
+      const notification = frame({
+        jsonrpc: "2.0",
+        method: "session.notice",
+        params: { text: "中文通知 🚀" },
+      });
+      const serverReq = frame({
+        jsonrpc: "2.0",
+        id: "srv-1",
+        method: "client.ping",
+        params: { label: "多字节校验" },
+      });
+      const response = Buffer.from(
+        `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: ${Buffer.byteLength(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              note: "多字节载荷",
+              quotaSnapshots: {
+                premium_interactions: {
+                  isUnlimitedEntitlement: false,
+                  remainingPercentage: 25,
+                  resetDate: "2027-03-01T00:00:00Z",
+                },
+              },
+            },
+          }),
+          "utf8",
+        )}\r\n\r\n${JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            note: "多字节载荷",
+            quotaSnapshots: {
+              premium_interactions: {
+                isUnlimitedEntitlement: false,
+                remainingPercentage: 25,
+                resetDate: "2027-03-01T00:00:00Z",
+              },
+            },
+          },
+        })}`,
+        "utf8",
+      );
+      const combined = Buffer.concat([notification, serverReq, response]);
+      // 故意按小字节块切分，覆盖 header 跨块、UTF-8 跨块与单块多帧
+      for (let i = 0; i < combined.length; i += 7) {
+        emit.stdout(combined.subarray(i, i + 7));
+      }
+    });
+
+    const quota = await readCopilotQuota("copilot", {
+      spawner: fake.spawner,
+      env: {},
+      now: () => Date.parse("2027-01-01T02:00:00.000Z"),
+    });
+    expect(quota).toEqual([
+      {
+        kind: "premium",
+        remaining: 25,
+        resetsAt: "2027-03-01T00:00:00.000Z",
+        at: "2027-01-01T02:00:00.000Z",
+      },
+    ]);
+    expect(fake.sentMessages()).toContainEqual({
+      jsonrpc: "2.0",
+      id: "srv-1",
+      error: { code: -32601, message: "unsupported" },
+    });
+  });
+
+  it("never reports 0 on unsupported CLI, RPC error, malformed output, spawn failure, or timeout", async () => {
+    // 1. 旧 CLI 不支持 account.getQuota（JSON-RPC -32601）
+    const methodNotFound = fakeRpcSpawner((msg, emit) => {
+      emit.stdout(
+        frame({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Method not found" },
+        }),
+      );
+    });
+    expect(
+      await readCopilotQuota("copilot", { spawner: methodNotFound.spawner, env: {} }),
+    ).toBeUndefined();
+
+    // 2. 旧 CLI 不认识 --headless / --stdio，直接非零退出
+    const immediateExit = fakeRpcSpawner((_msg, emit) => {
+      emit.exit({ code: 2 });
+    });
+    expect(
+      await readCopilotQuota("copilot", { spawner: immediateExit.spawner, env: {} }),
+    ).toBeUndefined();
+
+    // 3. 非 Content-Length 普通输出（如旧 CLI 打印帮助文本）
+    const plainText = fakeRpcSpawner((_msg, emit) => {
+      emit.stdout("Usage: copilot [OPTIONS]\n\nUnknown option --headless\n");
+    });
+    expect(
+      await readCopilotQuota("copilot", { spawner: plainText.spawner, env: {} }),
+    ).toBeUndefined();
+
+    // 4. 空或缺少百分比的 quotaSnapshots 不得误报 0
+    const emptySnapshots = fakeRpcSpawner((msg, emit) => {
+      emit.stdout(
+        frame({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { quotaSnapshots: { premium_interactions: { isUnlimitedEntitlement: false } } },
+        }),
+      );
+    });
+    expect(
+      await readCopilotQuota("copilot", { spawner: emptySnapshots.spawner, env: {} }),
+    ).toBeUndefined();
+
+    // 5. spawn 直接抛错（命令不存在）
+    const throwingSpawner: CopilotRpcSpawner = () => {
+      throw new Error("spawn copilot ENOENT");
+    };
+    expect(
+      await readCopilotQuota("copilot", { spawner: throwingSpawner, env: {} }),
+    ).toBeUndefined();
+
+    // 6. 超时：终止子进程并返回 undefined
+    const hanging = fakeRpcSpawner();
+    expect(
+      await readCopilotQuota("copilot", { spawner: hanging.spawner, timeoutMs: 25, env: {} }),
+    ).toBeUndefined();
+    expect(hanging.kills).toEqual([1]);
+  });
+
+  it("skips refreshQuota while a turn is active and aborts in-flight queries on close", async () => {
+    let finishTurn!: () => void;
+    const runner = vi.fn<CommandRunner>(async (_command, args) => {
+      if (args.includes("--help")) return { stdout: "", stderr: "" };
+      await new Promise<void>((resolve) => {
+        finishTurn = resolve;
+      });
+      return { stdout: reply, stderr: "" };
+    });
+    const fake = fakeRpcSpawner();
+    const responder = new CopilotResponder({
+      command: "copilot",
+      cwd: "/workspace",
+      hive,
+      runner,
+      quotaSpawner: fake.spawner,
+      env: {},
+    });
+
+    const turn = responder.reply({ instructions: "r", prompt: "p" });
+    await vi.waitFor(() => expect(finishTurn).toBeDefined());
+    // 回合进行中不发起并发查询
+    expect(await responder.refreshQuota?.()).toBeUndefined();
+    expect(fake.calls).toHaveLength(0);
+    finishTurn();
+    await expect(turn).resolves.toMatchObject({ text: "ok" });
+
+    // 空闲时发起查询并在返回前关闭：立即中止并杀掉子进程
+    const pending = responder.refreshQuota?.();
+    await vi.waitFor(() => expect(fake.calls).toHaveLength(1));
+    await responder.close();
+    expect(await pending).toBeUndefined();
+    expect(fake.kills).toEqual([1]);
+    // 关闭后再查也不再起进程
+    expect(await responder.refreshQuota?.()).toBeUndefined();
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("disables official quota queries only for explicit BYOK env or offline mode", async () => {
+    expect(isCopilotByokOrOffline({})).toBe(false);
+    expect(isCopilotByokOrOffline({ COPILOT_OFFLINE: "true" })).toBe(true);
+    expect(isCopilotByokOrOffline({ COPILOT_PROVIDER_BASE_URL: "https://byok.example" })).toBe(
+      true,
+    );
+    expect(
+      isCopilotByokOrOffline({
+        COPILOT_PROVIDER_BASE_URL: "https://byok.example",
+        COPILOT_PROVIDERS_CONFIG: "/tmp/providers.json",
+      }),
+    ).toBe(false);
+
+    const fake = fakeRpcSpawner();
+    const byok = new CopilotResponder({
+      command: "copilot",
+      cwd: "/workspace",
+      hive,
+      quotaSpawner: fake.spawner,
+      env: { COPILOT_PROVIDER_BASE_URL: "https://byok.example" },
+    });
+    expect(byok.refreshQuota).toBeUndefined();
+    expect(
+      await readCopilotQuota("copilot", {
+        spawner: fake.spawner,
+        env: { COPILOT_OFFLINE: "true" },
+      }),
+    ).toBeUndefined();
+    expect(fake.calls).toHaveLength(0);
   });
 });

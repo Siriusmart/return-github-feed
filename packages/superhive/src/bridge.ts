@@ -340,8 +340,8 @@ function roomSessionOf(lane = MAIN_LANE): string {
  */
 const COMPACTION_REPORTING_PROVIDERS = new Set(["claude", "codex", "bee", "picli"]);
 
-/** 回合过程中不随响应头或流式事件上报额度、只支持主动查询的 Runtime：回合完成后顺带刷新一次。 */
-const POST_TURN_QUOTA_PROVIDERS = new Set(["agy", "grok"]);
+/** 回合过程中可能不随响应头或流式事件上报额度、支持主动查询的 Runtime：回合完成后顺带刷新一次。 */
+const POST_TURN_QUOTA_PROVIDERS = new Set(["agy", "grok", "copilot"]);
 
 /** 放回队列、排在手上这一轮后面时报的进度（等完自动继续、失败后稍后重试都一样） */
 const QUEUED_BEHIND_TURN = "已到接着做的时间，排在手上正在做的这一轮后面，做完就接着做";
@@ -2746,6 +2746,7 @@ export class AgentBridge {
     let delivering = false;
     let turnCompleted = false;
     let quotaReportedInTurn = false;
+    let quotaRefreshOnFailure = false;
     let traceTimer: NodeJS.Timeout | undefined;
     // 回合结束前把攒着的执行过程发出去：Server 在调用结束后就不再收，最后一段思考、最后一步的结果会丢
     let flushPendingTrace: () => void = () => undefined;
@@ -3498,6 +3499,13 @@ export class AgentBridge {
       );
     } catch (error) {
       flushPendingTrace();
+      if (
+        this.options.provider === "copilot" &&
+        error instanceof AgentUpstreamError &&
+        (error.kind === "quota" || error.kind === "billing")
+      ) {
+        quotaRefreshOnFailure = true;
+      }
       const failure =
         delivering &&
         !isCancelled(error, active.controller.signal) &&
@@ -3525,7 +3533,8 @@ export class AgentBridge {
       // 等上游恢复后自动继续的任务还算在办：成员列表显示忙，不然对话流里还在「执行中」，列表却是空闲
       this.syncTyping();
       await this.applyDeferredNewSessions();
-      if (turnCompleted && !quotaReportedInTurn) this.schedulePostTurnQuotaRefresh();
+      if ((turnCompleted || quotaRefreshOnFailure) && !quotaReportedInTurn)
+        this.schedulePostTurnQuotaRefresh();
     }
   }
 
@@ -3546,8 +3555,8 @@ export class AgentBridge {
   }
 
   /**
-   * agy / grok 回合中不会随响应流带回额度：全部会话槽位结束且空闲时后台补查一次并上报，
-   * 不阻塞回复交付，也不打断排队中的下一轮。
+   * agy / grok / copilot 回合中可能不随响应流带回额度（如 Copilot CLI 1.0.129 过滤了 assistant.usage）：
+   * 全部会话槽位结束且空闲时后台补查一次并上报，不阻塞回复交付，也不打断排队中的下一轮。
    */
   private schedulePostTurnQuotaRefresh(): void {
     const runtime = this.mainSlot.responder;
