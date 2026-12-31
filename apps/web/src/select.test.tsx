@@ -436,3 +436,147 @@ describe("Select：筛选条胶囊", () => {
     expect(screen.getByRole("combobox", { name: "成员：rd" }).className).toContain("active");
   });
 });
+
+describe("Select：悬停不触发滚动、键盘导航准确滚入可见区", () => {
+  const models: SelectOption[] = Array.from({ length: 10 }, (_, index) => ({
+    value: `model-${index}`,
+    label: `Model ${index}`,
+    description: `desc-${index}`,
+  }));
+
+  function mockListGeometry(
+    list: HTMLElement,
+    options: HTMLElement[],
+    {
+      listTop = 100,
+      clientHeight = 140,
+      rowHeight = 40,
+      filterOffset = 0,
+    }: { listTop?: number; clientHeight?: number; rowHeight?: number; filterOffset?: number } = {},
+  ) {
+    Object.defineProperties(list, {
+      clientHeight: { value: clientHeight, configurable: true },
+      clientTop: { value: 0, configurable: true },
+      offsetTop: { value: filterOffset, configurable: true },
+    });
+    list.getBoundingClientRect = () =>
+      ({
+        top: listTop,
+        bottom: listTop + clientHeight,
+        left: 0,
+        right: 300,
+        width: 300,
+        height: clientHeight,
+        x: 0,
+        y: listTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    options.forEach((option, index) => {
+      Object.defineProperties(option, {
+        offsetTop: { value: filterOffset + index * rowHeight, configurable: true },
+        offsetHeight: { value: rowHeight, configurable: true },
+      });
+      option.getBoundingClientRect = () => {
+        const top = listTop + index * rowHeight - list.scrollTop;
+        return {
+          top,
+          bottom: top + rowHeight,
+          left: 0,
+          right: 300,
+          width: 300,
+          height: rowHeight,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+    });
+  }
+
+  function moveMouse(target: Element, movementY: number, clientX = 120, clientY = 220) {
+    const event = new MouseEvent("mousemove", { bubbles: true, clientX, clientY });
+    Object.defineProperties(event, {
+      movementX: { value: 0 },
+      movementY: { value: movementY },
+    });
+    fireEvent(target, event);
+  }
+
+  it("带过滤框的下拉：鼠标移到底部半露或可见选项只改高亮不滚动；键盘导航按列表自身坐标准确滚动", () => {
+    render(
+      <Select
+        aria-label="模型"
+        value="model-0"
+        options={models}
+        filter
+        filterLabel="过滤模型"
+        onChange={() => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    const list = screen.getByRole("listbox");
+    const items = screen.getAllByRole("option");
+    // 顶部有 40px 过滤框，列表可视高 140px，每项 40px：第 4 项（下标 3）位于 120..160，底部半露
+    mockListGeometry(list, items, {
+      listTop: 140,
+      clientHeight: 140,
+      rowHeight: 40,
+      filterOffset: 40,
+    });
+    list.scrollTop = 0;
+
+    // 鼠标移到完全可见的第 3 项（下标 2）和底部半露的第 4 项（下标 3）：只改高亮，scrollTop 不动
+    moveMouse(items[2]!, 6, 120, 240);
+    expect(items[2]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+
+    moveMouse(items[3]!, 6, 120, 270);
+    expect(items[3]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+
+    // 键盘按 ↓ 到下标 4（160..200）：scrollTop 滚到 200 - 140 = 60（不多算 40px 过滤框高度）
+    const filterInput = screen.getByRole("combobox", { name: "过滤模型" });
+    fireEvent.keyDown(filterInput, { key: "ArrowDown" });
+    expect(items[4]!.className).toContain("active");
+    expect(list.scrollTop).toBe(60);
+
+    // 滚动后静止鼠标补发的 mousemove（坐标和位移都为 0）不抢走键盘高亮
+    moveMouse(items[2]!, 0, 120, 270);
+    expect(items[4]!.className).toContain("active");
+
+    // 键盘一路按 ↑ 回到下标 0：scrollTop 回到 0（不卡在 40px）
+    for (let step = 0; step < 4; step += 1) fireEvent.keyDown(filterInput, { key: "ArrowUp" });
+    expect(items[0]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+  });
+
+  it("普通无过滤框下拉：鼠标移到底部半露项不触发滚动，键盘 End/Home 正常滚动", () => {
+    render(
+      <Select
+        aria-label="选项"
+        value="model-0"
+        options={models.slice(0, 6)}
+        onChange={() => undefined}
+      />,
+    );
+    const button = screen.getByRole("combobox", { name: "选项" });
+    fireEvent.click(button);
+    const list = screen.getByRole("listbox");
+    const items = screen.getAllByRole("option");
+    mockListGeometry(list, items, { listTop: 100, clientHeight: 140, rowHeight: 40 });
+    list.scrollTop = 0;
+
+    // 悬停底部半露项（下标 3）：只改高亮，不滚动
+    moveMouse(items[3]!, 5, 100, 230);
+    expect(items[3]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+
+    // 键盘 End：滚到底部；Home：滚回顶部
+    fireEvent.keyDown(button, { key: "End" });
+    expect(items[5]!.className).toContain("active");
+    expect(list.scrollTop).toBe(100);
+    fireEvent.keyDown(button, { key: "Home" });
+    expect(items[0]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+  });
+});

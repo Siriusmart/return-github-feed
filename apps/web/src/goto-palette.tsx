@@ -7,6 +7,7 @@ import "./styles/goto.css";
 import { Tooltip } from "./tooltip";
 import { Input } from "./input";
 import { Pressable } from "./pressable";
+import { didPointerMove, type PointerSpot } from "./ui-utils";
 
 const filters: { value: GoToFilter; label: string }[] = [
   { value: "all", label: "全部" },
@@ -45,6 +46,10 @@ export function GoToPalette({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<GoToFilter>("all");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [revealTick, setRevealTick] = useState(0);
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+  const pointerRef = useRef<PointerSpot | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const results = useMemo(
@@ -53,12 +58,17 @@ export function GoToPalette({
   );
   const attentionTotal = items.filter((item) => item.kind === "task" && item.attention).length;
 
-  useEffect(() => setActiveIndex(0), [query, filter]);
   useEffect(() => {
+    setActiveIndex(0);
+    setRevealTick((tick) => tick + 1);
+  }, [query, filter]);
+  // 仅在过滤重置或键盘 ↑↓ 切换时把高亮项滚进可见区；鼠标悬停只改高亮、不触发滚动
+  useEffect(() => {
+    if (revealTick === 0) return;
     listRef.current
-      ?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`)
+      ?.querySelector<HTMLElement>(`[data-index="${activeIndexRef.current}"]`)
       ?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex]);
+  }, [revealTick]);
 
   const choose = (item: GoToItem | undefined) => {
     if (!item) return;
@@ -76,9 +86,11 @@ export function GoToPalette({
     } else if (event.key === "ArrowDown" && results.length) {
       event.preventDefault();
       setActiveIndex((index) => (index + 1) % results.length);
+      setRevealTick((tick) => tick + 1);
     } else if (event.key === "ArrowUp" && results.length) {
       event.preventDefault();
       setActiveIndex((index) => (index - 1 + results.length) % results.length);
+      setRevealTick((tick) => tick + 1);
     } else if (event.key === "Enter") {
       event.preventDefault();
       choose(results[activeIndex]);
@@ -179,7 +191,10 @@ export function GoToPalette({
               role="option"
               aria-selected={index === activeIndex}
               className={`goto-item ${item.kind}${index === activeIndex ? " active" : ""}`}
-              onMouseMove={() => setActiveIndex(index)}
+              onMouseMove={(event) => {
+                if (!didPointerMove(pointerRef, event) || index === activeIndex) return;
+                setActiveIndex(index);
+              }}
               onClick={() => choose(item)}
             >
               <span className="goto-kind">{t(kindLabels[item.kind])}</span>

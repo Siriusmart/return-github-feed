@@ -15,6 +15,7 @@ import { Input } from "./input";
 import "./styles/select.css";
 import { Pressable } from "./pressable";
 import { Tooltip } from "./tooltip";
+import { didPointerMove, revealInList, type PointerSpot } from "./ui-utils";
 
 /**
  * 下拉选择规范：全项目只用这一个组件，不写原生 <select>，也不另做一套下拉。
@@ -158,13 +159,7 @@ export function filterOptions<T extends string>(
 
 /** 只滚列表自己，把某一项滚进可见区；不连带滚动外面的弹窗 */
 function reveal(list: HTMLElement | null, index: number) {
-  const item = list?.querySelector<HTMLElement>(`[data-index="${index}"]`);
-  if (!list || !item) return;
-  if (item.offsetTop < list.scrollTop) {
-    list.scrollTop = item.offsetTop;
-  } else if (item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight) {
-    list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight;
-  }
+  revealInList(list, list?.querySelector<HTMLElement>(`[data-index="${index}"]`));
 }
 
 export function Chevron() {
@@ -232,6 +227,10 @@ export function Select<T extends string = string>({
   const inputRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
+  const [revealTick, setRevealTick] = useState(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const pointerRef = useRef<PointerSpot | null>(null);
   const [query, setQuery] = useState("");
   const [placement, setPlacement] = useState<Placement>();
   const typeahead = useRef({ text: "", at: 0 });
@@ -273,13 +272,19 @@ export function Select<T extends string = string>({
   const first = () => move(-1, 1);
   const last = () => move(items.length, -1);
 
-  const show = (index?: number, initialQuery = "") => {
+  const highlightAndReveal = (next: number | ((current: number) => number)) => {
+    setActive(next);
+    setRevealTick((tick) => tick + 1);
+  };
+
+  const show = (index?: number, initialQuery = "", pointer?: PointerSpot) => {
     if (disabled || !triggerRef.current) return;
     setPlacement(place(triggerRef.current, minWidth, maxHeight));
     setQuery(initialQuery);
+    pointerRef.current = pointer ?? null;
     // 打开时 items 还是完整列表（过滤框是空的），和 options 下标一致
     const start = index ?? (enabled(selectedIndex) ? selectedIndex : first());
-    setActive(initialQuery ? 0 : start);
+    highlightAndReveal(initialQuery ? 0 : start);
     setOpen(true);
     onOpen?.();
   };
@@ -287,6 +292,7 @@ export function Select<T extends string = string>({
     setOpen(false);
     setActive(-1);
     setQuery("");
+    pointerRef.current = null;
     typeahead.current = { text: "", at: 0 };
     if (refocus) triggerRef.current?.focus({ preventScroll: true });
   }, []);
@@ -377,7 +383,7 @@ export function Select<T extends string = string>({
         event.preventDefault();
         event.stopPropagation();
         if (event.altKey) return;
-        setActive((current) => move(current, 1));
+        highlightAndReveal((current) => move(current, 1));
         return;
       case "ArrowUp":
         event.preventDefault();
@@ -386,17 +392,17 @@ export function Select<T extends string = string>({
           choose(active);
           return;
         }
-        setActive((current) => move(current, -1));
+        highlightAndReveal((current) => move(current, -1));
         return;
       case "Home":
         event.preventDefault();
         event.stopPropagation();
-        setActive(first());
+        highlightAndReveal(first());
         return;
       case "End":
         event.preventDefault();
         event.stopPropagation();
-        setActive(last());
+        highlightAndReveal(last());
         return;
       case "Enter":
       case " ":
@@ -414,7 +420,7 @@ export function Select<T extends string = string>({
       default:
         if (printable(event)) {
           const index = findByTyping(key);
-          if (index >= 0) setActive(index);
+          if (index >= 0) highlightAndReveal(index);
         }
     }
   };
@@ -426,11 +432,11 @@ export function Select<T extends string = string>({
     switch (event.key) {
       case "ArrowDown":
         event.preventDefault();
-        setActive((current) => move(current, 1));
+        highlightAndReveal((current) => move(current, 1));
         return;
       case "ArrowUp":
         event.preventDefault();
-        setActive((current) => move(current, -1));
+        highlightAndReveal((current) => move(current, -1));
         return;
       case "Enter":
         event.preventDefault();
@@ -452,11 +458,11 @@ export function Select<T extends string = string>({
     if (open && filterable) inputRef.current?.focus({ preventScroll: true });
   }, [open, filterable]);
 
-  // 高亮的选项始终在列表可见范围内（只滚列表自己）
+  // 仅在打开、键盘导航或过滤变化时把高亮项滚进可见区（只滚列表自己）；鼠标悬停绝不触发滚动
   useLayoutEffect(() => {
-    if (!open || active < 0) return;
-    reveal(listRef.current, active);
-  }, [active, open]);
+    if (!open || activeRef.current < 0 || revealTick === 0) return;
+    reveal(listRef.current, activeRef.current);
+  }, [open, revealTick]);
 
   // 打开时：点外面关闭；窗口缩放、外层滚动时跟着重新定位（列表自己滚动不算）
   useEffect(() => {
@@ -535,7 +541,9 @@ export function Select<T extends string = string>({
           .join(" ")}
         // 不让面板抢走焦点：焦点留在触发框（或过滤框）上
         onMouseDown={(event) => event.preventDefault()}
-        onMouseMove={() => {
+        onMouseMove={(event) => {
+          // 键盘滚动把新选项移到静止指针下方时不抢高亮；真实悬停也只改高亮、不滚动列表
+          if (!didPointerMove(pointerRef, event)) return;
           if (!item.disabled && index !== active) setActive(index);
         }}
         onClick={() => choose(index)}
@@ -605,7 +613,15 @@ export function Select<T extends string = string>({
           : {})}
         aria-invalid={invalid || undefined}
         disabled={disabled}
-        onClick={() => (open ? close(true) : show())}
+        onClick={(event) => {
+          if (open) close(true);
+          else
+            show(
+              undefined,
+              "",
+              event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : undefined,
+            );
+        }}
         onKeyDown={onTriggerKeyDown}
       >
         {selected?.icon && (
@@ -662,10 +678,18 @@ export function Select<T extends string = string>({
                 onChange={(event) => {
                   const next = event.target.value;
                   setQuery(next);
-                  const matched = filterOptions(options, next.trim());
-                  setActive(matched.findIndex((option) => !option.disabled));
-                  if (matched.every((option) => option.disabled) && customizable && next.trim())
-                    setActive(matched.length);
+                  const trimmed = next.trim();
+                  const matched = filterOptions(options, trimmed);
+                  const firstEnabled = matched.findIndex((option) => !option.disabled);
+                  highlightAndReveal(
+                    firstEnabled >= 0
+                      ? firstEnabled
+                      : customizable &&
+                          trimmed &&
+                          !options.some((option) => option.value === trimmed)
+                        ? matched.length
+                        : -1,
+                  );
                 }}
                 onKeyDown={onFilterKeyDown}
               />

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { MAX_MESSAGE_LENGTH, MESSAGE_LENGTH_WARNING_RATIO } from "./collapsible-message";
 import { highlightDraft } from "./draft-highlight";
 import { AttachmentQuotaNotice } from "./attachment-storage";
@@ -19,6 +19,7 @@ import { Button, IconButton } from "./button";
 import { TextArea } from "./input";
 import { startPressSeries } from "./press-series";
 import { Pressable } from "./pressable";
+import { didPointerMove, type PointerSpot } from "./ui-utils";
 import { uncoverEntry } from "./studio-cover";
 import { VoiceButton, VoiceStrip, useVoicePhase } from "./voice/voice-ui";
 import { useSteadyPress } from "./voice/use-steady-press";
@@ -179,6 +180,10 @@ export function Composer({
     voicePhase === "starting" || voicePhase === "listening" || voicePhase === "finishing";
   const studioRef = useStudioComposer(studio);
   const mentionMenuRef = useMentionPosition(mentionContext, studio);
+  const mentionPointerRef = useRef<PointerSpot | null>(null);
+  useEffect(() => {
+    if (!mentionContext) mentionPointerRef.current = null;
+  }, [mentionContext]);
   const composerPlaceholder =
     fingerTyping && !composer.leadAgent ? composer.shortPlaceholder : composer.composerPlaceholder;
   // 3D 房间的空输入栏收为一行。仍是同一个编辑器，输入或展开后留出完整工具栏。
@@ -355,8 +360,11 @@ export function Composer({
                   className={`mention-option ${index === activeMentionIndex ? "active" : ""}`}
                   key={participant.id}
                   onMouseMove={(event) => {
-                    // 键盘翻动使列表滚到静止的鼠标下时，浏览器也会补发鼠标事件，不能让它抢走选中项
-                    if (event.movementX || event.movementY) setActiveMentionIndex(index);
+                    // 键盘翻动使列表滚到静止的鼠标下时，浏览器也会补发鼠标事件，不能让它抢走选中项；
+                    // 真实移动鼠标也只改高亮、不触发滚动
+                    if (didPointerMove(mentionPointerRef, event) && index !== activeMentionIndex) {
+                      setActiveMentionIndex(index, false);
+                    }
                   }}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => chooseMention(participant)}
