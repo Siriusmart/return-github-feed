@@ -1066,6 +1066,50 @@ describe("飞书私聊入站和补读的材料归属", () => {
     expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
   });
 
+  it("事件和原卡分别给出不同姓名时，单靠混用的编号不能带出父附件", async () => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, files: true }),
+    });
+    messages.set("om_p", [{ message_id: "om_p", ...image }]);
+    const writer = { key: "@_user_10", id: "on_w", id_type: "union_id", name: "writer" };
+    const mixed = { tag: "at", user_id: "employee_h", union_id: writer.id };
+    for (const [message_id, node] of [
+      ["om_mixed", mixed],
+      ["om_fallback", { ...mixed, user_name: "writer" }],
+      ["om_key", { ...mixed, id: writer.key }],
+    ] as const) {
+      messages.set(message_id, [
+        {
+          message_id,
+          msg_type: "interactive",
+          body: { content: JSON.stringify({ schema: "2.0", body: { elements: [node] } }) },
+          mentions: [writer],
+        },
+      ]);
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id,
+          message_type: "interactive",
+          content: "{}",
+          parent_id: "om_p",
+          mentions: [{ key: "@_user_1", id: { user_id: mixed.user_id }, name: "helper" }],
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(3));
+    for (const message of received) {
+      if (message.externalId === "om_key") {
+        expect(message.text).toContain("@writer");
+        expect(message.files).toMatchObject([{ key: "img_ok" }]);
+      } else {
+        expect(message.placeholderOnly).toBe(true);
+        expect(message.files).toBeUndefined();
+      }
+    }
+    expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+  });
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),

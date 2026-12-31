@@ -682,6 +682,108 @@ describe("飞书消息内容归一", () => {
     expect(result.text).not.toContain("@");
   });
 
+  it.each([
+    { first: "ou_helper", second: "" },
+    { first: "", second: "ou_writer" },
+    { first: "", second: "" },
+  ])("两个编号各有不同姓名时不按字段顺序猜人，open_id 为 %j", ({ first, second }) => {
+    const helper = { key: "@_user_1", id: first, userId: "employee", name: "helper" };
+    const writer = { key: "@_user_10", id: second, unionId: "on_writer", name: "writer" };
+    const ids = { user_id: helper.userId, union_id: writer.unionId };
+    const mixed = { tag: "at", ...ids };
+    for (const mentions of [
+      [helper, writer],
+      [writer, helper],
+    ]) {
+      const parse = (...nodes: object[]) =>
+        parseFeishuContent("post", JSON.stringify({ content: [nodes] }), { ...zh, mentions });
+      for (const node of [
+        mixed,
+        { tag: "at", id: ids },
+        { ...mixed, user_name: "writer" },
+        { tag: "md", text: "<at union_id=on_writer user_id=employee>helper</at>" },
+      ]) {
+        expect(parse(node)).toEqual({ text: "[某人]", files: [], placeholderOnly: true });
+      }
+      expect(
+        parse(mixed, { tag: "text", text: " 请核对" }, { tag: "img", image_key: "diagram" }),
+      ).toEqual({
+        text: "[某人] 请核对",
+        files: [{ key: "diagram", kind: "image" }],
+      });
+      expect(parse({ tag: "at", user_id: ids.user_id }).text).toBe("@helper");
+      expect(parse({ tag: "at", union_id: ids.union_id }).text).toBe("@writer");
+      expect(parse({ ...mixed, id: writer.key }).text).toBe("@writer");
+      expect(parse({ ...mixed, open_id: "ou_writer", user_name: "writer" }).text).toBe("@writer");
+    }
+  });
+
+  it("独立序号明确指向真人时，不继承另一个编号的机器人标记", () => {
+    const bot = { key: "@_user_1", id: "ou_bot", userId: "employee", name: "helper" };
+    const writer = { key: "@_user_10", unionId: "on_writer", name: "writer" };
+    const parse = (id: string) =>
+      parseFeishuContent(
+        "post",
+        JSON.stringify({
+          content: [[{ tag: "at", id, user_id: bot.userId, union_id: writer.unionId }]],
+        }),
+        { ...zh, mentions: [bot, writer], botOpenId: bot.id },
+      );
+    expect(parse(writer.key).text).toBe("@writer");
+    expect(parse(bot.key).placeholderOnly).toBe(true);
+    expect(parse("").placeholderOnly).toBe(true);
+  });
+
+  it("机器人自身 ID 未知时，节点补上的姓名不能覆盖提及表的机器人标记", () => {
+    const bot = { key: "@_user_1", userId: "employee", name: "helper", omit: true };
+    const node = { tag: "at", open_id: "ou_bot", user_id: bot.userId, user_name: bot.name };
+    const content = JSON.stringify({ content: [[node]] });
+    expect(parseFeishuContent("post", content, { ...zh, mentions: [bot] })).toMatchObject({
+      text: "",
+      placeholderOnly: true,
+    });
+  });
+
+  it("没有序号时也核对候选姓名，节点给出表外 open_id 不能据此选第一个人", () => {
+    const mentions = [
+      { key: "", userId: "employee", name: "helper" },
+      { key: "", unionId: "on_writer", name: "writer" },
+    ];
+    for (const open_id of ["", "ou_unknown"]) {
+      const node = { tag: "at", open_id, user_id: "employee", union_id: "on_writer" };
+      const result = parseFeishuContent("post", JSON.stringify({ content: [[node]] }), {
+        ...zh,
+        mentions,
+      });
+      expect(result.placeholderOnly).toBe(true);
+    }
+  });
+
+  it("同一人的两个编号分行给出，保留可确认的姓名和机器人身份", () => {
+    const key = "@_user_1";
+    const node = { tag: "at", user_id: "employee", union_id: "on_writer" };
+    const content = JSON.stringify({ content: [[node]] });
+    const first = { key, userId: node.user_id };
+    const second = { key: "@_user_10", unionId: node.union_id, name: "writer" };
+    for (const mentions of [
+      [first, { ...second, key }],
+      [
+        { ...first, id: "ou_writer" },
+        { ...second, id: "ou_writer" },
+      ],
+      [first, { key: "", userId: first.userId, unionId: second.unionId }, second],
+    ]) {
+      expect(parseFeishuContent("post", content, { ...zh, mentions }).text).toBe("@writer");
+    }
+    const mentions = [
+      { ...first, id: "ou_bot" },
+      { ...second, key },
+    ];
+    expect(
+      parseFeishuContent("post", content, { ...zh, mentions, botOpenId: "ou_bot" }),
+    ).toMatchObject({ text: "", placeholderOnly: true });
+  });
+
   it("只有一人提供 open_id 时，不能跨不同员工编号共用这个人的姓名", () => {
     const first = {
       key: "@_user_1",
@@ -770,6 +872,7 @@ describe("飞书消息内容归一", () => {
       true,
     );
     expect(parse({ id: { user_id: "w", union_id: "on_h" } }).placeholderOnly).toBe(true);
+    expect(parse({ id: "@_user_2", user_id: "h", union_id: "on_w" }).placeholderOnly).toBe(true);
     expect(parse({ user_id: "w", union_id: "on_w" }).text).toBe("@writer");
     expect(parse({ user_id: "h", union_id: "on_h" }).text).toBe("@helper");
   });

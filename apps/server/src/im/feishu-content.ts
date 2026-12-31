@@ -662,16 +662,20 @@ function contentReader(
       ...(direct && owner ? [direct.ids] : []),
       ...extra.map((entry) => entry.ids),
     ]);
-    const matches = compatible ? [direct, ...extra] : owner ? [direct] : [];
-    if (matches.some((entry) => entry?.omit)) {
+    // 独立序号能确认真人时，不沿其他人的编号剔除该提及。仅有节点显示名
+    // 则不能覆盖平台标明的机器人身份。
+    const directName = owner || compatible ? direct?.name : undefined;
+    if (direct?.omit || (!directName && compatible && extra.some((entry) => entry.omit))) {
       omittedBot = true;
       return " ";
     }
-    const ambiguous = !owner && (!compatible || (aliases.length > 0 && !extra.length));
+    // 两行各给一种编号时，字段不冲突也不能证明是同一个人。没有明确点名时，
+    // 不能按编号查询顺序选人，也不能用节点显示名消除两个候选姓名的分歧。
+    const names = new Set(extra.map((entry) => entry.name).filter(Boolean));
+    const ambiguous = !compatible || names.size > 1 || (aliases.length > 0 && !extra.length);
+    const [candidate] = names;
     const label = nonBlank(node.user_name) || nonBlank(node.name);
-    const name = ambiguous
-      ? ""
-      : (owner && (direct?.name || label)) || matches.find((entry) => entry?.name)?.name || label;
+    const name = directName || (owner && label) || (ambiguous ? "" : candidate || label);
     mark(name);
     const key = !mentions && [open, user, union, id].find((value) => value.startsWith("@_"));
     if (key) return key;
