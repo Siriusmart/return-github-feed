@@ -581,6 +581,130 @@ describe("飞书消息内容归一", () => {
     }
   });
 
+  it.each([
+    ["userId", "user_id", "unionId"],
+    ["unionId", "union_id", "userId"],
+  ] as const)("冲突的 %s 经同一序号或中间记录补全，不能决定收件人", (field, attr, other) => {
+    const key = "@_user_1";
+    const shared = { [field]: "shared" };
+    const helper = { key: "@_user_10", id: "ou_helper", name: "helper", ...shared };
+    const at = { tag: "at", [attr]: "shared" };
+    for (const id of ["ou_writer", "ou_bot"]) {
+      for (const rows of [
+        [
+          { key, id },
+          { key, ...shared },
+        ],
+        [
+          { key, id, [other]: "link" },
+          { key: "", [other]: "link", ...shared },
+        ],
+      ]) {
+        const all = [helper, ...rows];
+        for (const mentions of [all, [...all].reverse()]) {
+          const parse = (...nodes: object[]) =>
+            parseFeishuContent("post", JSON.stringify({ content: [nodes] }), {
+              ...zh,
+              mentions,
+              botOpenId: "ou_bot",
+            });
+          expect(parse(at).placeholderOnly).toBe(true);
+          expect(parse({ ...at, user_name: "helper" }).placeholderOnly).toBe(true);
+          expect(parse({ ...at, open_id: helper.id }).text).toBe("@helper");
+          const expected = id === "ou_bot" ? "" : "@writer";
+          expect(parse({ ...at, open_id: id, user_name: "writer" }).text).toBe(expected);
+          expect(parse({ ...at, id: key, user_name: "writer" }).text).toBe(expected);
+          expect(
+            parse({ tag: "md", text: `<at ${attr}=shared open_id=${id}>writer</at>` }).text,
+          ).toBe(expected);
+          expect(parse(at, { tag: "img", image_key: "diagram" })).toEqual({
+            text: "[某人]",
+            files: [{ key: "diagram", kind: "image" }],
+          });
+        }
+      }
+    }
+  });
+
+  it("明确的 open_id 不继承其他人的姓名或机器人标记，未冲突的别名仍可用", () => {
+    const bot = { key: "@_user_1", id: "ou_bot", userId: "shared", name: "助手" };
+    const person = { key: "@_user_2", id: "ou_a", unionId: "on_a" };
+    const extra = { key: person.key, userId: "shared", name: "writer" };
+    const parse = (node: object, ...mentions: FeishuMention[]) =>
+      parseFeishuContent("post", JSON.stringify({ content: [[{ tag: "at", ...node }]] }), {
+        ...zh,
+        mentions,
+        botOpenId: bot.id,
+      });
+    const explicit = { open_id: person.id, user_id: "shared", user_name: "writer" };
+    expect(parse(explicit, bot).text).toBe("@writer");
+    expect(parse(explicit, { ...bot, id: "ou_other", name: "helper" }).text).toBe("@writer");
+    expect(parse({ open_id: person.id, user_id: "shared" }, extra).text).toBe("@writer");
+    expect(parse({ union_id: person.unionId }, bot, person, extra).text).toBe("@writer");
+    expect(parse({ open_id: person.id }, bot, person, extra).text).toBe("@writer");
+    expect(parse({ user_id: "shared" }, bot, person, extra).placeholderOnly).toBe(true);
+  });
+
+  it("重复行不能让已知冲突的编号影响另一人独有的标识", () => {
+    const writer = {
+      key: "@_user_1",
+      id: "ou_writer",
+      userId: "shared",
+      unionId: "on_writer",
+      name: "writer",
+    };
+    const helper = { key: "@_user_2", id: "ou_helper", userId: "shared", name: "helper" };
+    const extra = { key: "@_user_3", userId: "shared", name: "helper" };
+    const rows = [writer, helper, extra, { key: "", userId: "shared", unionId: writer.unionId }];
+    for (const mentions of [rows, [...rows].reverse()]) {
+      const parse = (node: object) =>
+        parseFeishuContent("post", JSON.stringify({ content: [[{ tag: "at", ...node }]] }), {
+          ...zh,
+          mentions,
+        });
+      expect(parse({ union_id: writer.unionId }).text).toBe("@writer");
+      expect(parse({ user_id: "shared", union_id: writer.unionId }).text).toBe("@writer");
+      expect(parse({ user_id: "shared" }).placeholderOnly).toBe(true);
+      expect(parse({ id: extra.key, user_name: "helper" }).placeholderOnly).toBe(true);
+    }
+  });
+
+  it("节点的员工编号和 union_id 各自指向不同的人时不猜姓名", () => {
+    const node = { tag: "at", user_id: "employee", union_id: "on_writer", user_name: "helper" };
+    const result = parseFeishuContent("post", JSON.stringify({ content: [[node]] }), {
+      ...zh,
+      mentions: [
+        { key: "@_user_1", id: "ou_helper", userId: node.user_id, name: "helper" },
+        { key: "@_user_2", id: "ou_writer", unionId: node.union_id, name: "writer" },
+      ],
+    });
+    expect(result.placeholderOnly).toBe(true);
+    expect(result.text).not.toContain("@");
+  });
+
+  it("只有一人提供 open_id 时，不能跨不同员工编号共用这个人的姓名", () => {
+    const first = {
+      key: "@_user_1",
+      id: "ou_helper",
+      userId: "emp1",
+      unionId: "shared",
+      name: "helper",
+    };
+    const second = { key: "@_user_2", userId: "emp2", unionId: "shared" };
+    for (const user_id of [second.key, second.userId]) {
+      const result = parseFeishuContent(
+        "post",
+        JSON.stringify({ content: [[{ tag: "at", user_id }]] }),
+        {
+          ...zh,
+          mentions: [first, second],
+        },
+      );
+      expect(result.placeholderOnly).toBe(true);
+      expect(result.text).not.toContain("helper");
+    }
+  });
+
   it("同一序号分两次提供标识后，仍可经员工编号认出另一个序号", () => {
     const rows = [
       { key: "@_user_1", id: " ou_bot ", name: "helper" },

@@ -452,20 +452,20 @@ function timeRange(start: unknown, end: unknown, now?: number): string {
 
 type MentionBucket = {
   rows: FeishuMention[];
+  openId?: string;
   name?: string;
   omit?: boolean;
   ambiguous?: boolean;
 };
 
-function mentionValues(rows: FeishuMention[], field: "id" | "userId" | "unionId" | "name") {
-  return new Set(rows.map((row) => nonBlank(row[field]).trim()).filter(Boolean));
+function mentionValues(rows: Iterable<FeishuMention>, field: "id" | "userId" | "unionId" | "name") {
+  return new Set(Array.from(rows, (row) => nonBlank(row[field]).trim()).filter(Boolean));
 }
 
 /** 同一条消息里，一个人可以被提到多次。事件和原卡也可能各自只给出一部分标识。
  * 按非空序号或同类型 ID 关联所有记录，不能让最后一行决定前面几次提及的身份。 */
 function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
-  const identifiers = ["id", "userId", "unionId"] as const;
-  const fields = ["key", ...identifiers] as const;
+  const fields = ["key", "id", "userId", "unionId"] as const;
   const isBot = (row: FeishuMention) => row.omit || (botOpenId && str(row.id).trim() === botOpenId);
   const index = {
     key: new Map<string, MentionBucket>(),
@@ -487,37 +487,83 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
       bucket.rows.push(row);
     }
   }
+  // 同一序号在事件和原卡中指同一次提及。先补全它，避免把只写了员工编号的
+  // 那一行算到另一人名下。不同 open_id 争用同一序号时，不能再按序号关联。
+  for (const bucket of index.key.values()) {
+    const ids = mentionValues(bucket.rows, "id");
+    if (ids.size === 1) bucket.openId = [...ids][0]!;
+    if (ids.size > 1) bucket.ambiguous = true;
+  }
+
+  const ownerOf = (row: FeishuMention) =>
+    nonBlank(row.id).trim() || index.key.get(str(row.key).trim())?.openId;
+  // 先移除已知共用的编号。例如另一条记录重复提供共用员工编号和某人的
+  // 独有 union_id 时，仍能单独按后者认人。
+  for (const bucket of [...index.userId.values(), ...index.unionId.values()]) {
+    if (new Set(bucket.rows.map(ownerOf).filter(Boolean)).size > 1) bucket.ambiguous = true;
+  }
+
+  // 只沿尚未确定身份的记录继续查找。遇到明确的人就记为候选并停下，
+  // 否则有冲突的员工编号会沿着这个人污染他独有的序号、union_id 和姓名。
+  const people = new Map<string, Set<MentionBucket>>();
+  const unassigned: Set<MentionBucket>[] = [];
   for (const first of buckets) {
-    // 一条无序号的记录也能把只含员工编号和只含 union_id 的两次提及连起来。
+    if (first.ambiguous) continue;
     const linked = new Set([first]);
     const rows = new Set<FeishuMention>();
+    const candidates = new Set<string>();
+    let touchesConflict = false;
+    let hasPartial = false;
     for (const bucket of linked) {
       buckets.delete(bucket);
       for (const row of bucket.rows) {
         if (rows.has(row)) continue;
         rows.add(row);
+        const open = ownerOf(row);
+        if (open) {
+          candidates.add(open);
+          continue;
+        }
+        hasPartial = true;
         for (const field of fields) {
           const related = index[field].get(str(row[field]).trim());
-          if (related) linked.add(related);
+          if (related?.ambiguous) touchesConflict = true;
+          else if (related) linked.add(related);
         }
       }
     }
-    const all = [...rows];
-    const conflict = identifiers.some((field) => mentionValues(all, field).size > 1);
+    const [open] = candidates;
+    // 部分记录还要核对同类型编号，避免一方缺 open_id 时继承另一方的身份。
+    const inconsistent =
+      hasPartial &&
+      (mentionValues(rows, "userId").size > 1 || mentionValues(rows, "unionId").size > 1);
+    if (candidates.size > 1 || inconsistent || (!open && touchesConflict)) {
+      for (const bucket of linked) bucket.ambiguous = true;
+      continue;
+    }
+    if (open) {
+      const person = people.get(open) ?? new Set<MentionBucket>();
+      people.set(open, person);
+      for (const bucket of linked) {
+        bucket.openId = open;
+        person.add(bucket);
+      }
+    } else {
+      unassigned.push(linked);
+    }
+  }
+  // 相同 open_id 的不同序号可共用已确认的姓名和机器人标记。
+  for (const group of [...people.values(), ...unassigned]) {
+    const all = [...group].flatMap((bucket) => bucket.rows);
     const omit = all.some(isBot);
     const names = mentionValues(all, "name");
-    for (const bucket of linked) {
-      // 同类型 ID 矛盾时不跨记录推断。仍保留有明确 open_id 的独立提及。
-      if (conflict && mentionValues(bucket.rows, "id").size !== 1) {
-        bucket.ambiguous = true;
-        continue;
-      }
-      bucket.omit = conflict ? bucket.rows.some(isBot) : omit;
-      const known = conflict || names.size > 1 ? mentionValues(bucket.rows, "name") : names;
+    for (const bucket of group) {
+      bucket.omit = omit;
+      const known = names.size > 1 ? mentionValues(bucket.rows, "name") : names;
       if (known.size === 1) bucket.name = [...known][0]!;
     }
   }
-  if (botOpenId) index.id.set(botOpenId, { rows: [], omit: true });
+  if (botOpenId) index.id.set(botOpenId, { rows: [], openId: botOpenId, omit: true });
   return index;
 }
 
@@ -549,22 +595,35 @@ function contentReader(
     const union = str(node.union_id ?? nested?.union_id).trim();
     const id = str(node.id).trim();
     // 富文本的 user_id 也可能直接装提及序号或 open_id。标签的 id 没有指定类型。
-    const matches = [
-      byOpen.get(open) ?? entries.get(open),
-      byUser.get(user) ?? entries.get(user) ?? (open ? undefined : byOpen.get(user)),
-      byUnion.get(union) ?? entries.get(union),
-      entries.get(id) ?? byOpen.get(id) ?? byUser.get(id) ?? byUnion.get(id),
+    const reference = entries.get(id) ?? byOpen.get(id);
+    const userKey = byUser.has(user) ? undefined : entries.get(user);
+    const unionKey = byUnion.has(union) ? undefined : entries.get(union);
+    const direct = open
+      ? (byOpen.get(open) ?? entries.get(open))
+      : (reference ?? userKey ?? unionKey);
+    const aliases = [
+      byUser.get(user) ?? userKey ?? (open ? undefined : byOpen.get(user)),
+      byUnion.get(union) ?? unionKey,
+      reference ?? byUser.get(id) ?? byUnion.get(id),
     ];
+    // 节点可以比提及表更完整。明确的 open_id 或独立序号优先。其他记录
+    // 只有在未绑定到别人的情况下，才能为这个节点补充缺失信息。
+    const owner = direct?.openId || open;
+    const matches = owner
+      ? [direct, ...aliases.filter((entry) => entry && !entry.openId && !entry.ambiguous)]
+      : aliases;
     if (matches.some((entry) => entry?.omit)) {
       omittedBot = true;
       return " ";
     }
-    const ambiguous = matches.some((m) => m?.ambiguous) && !matches.some((m) => m && !m.ambiguous);
+    const ambiguous =
+      !owner &&
+      (new Set(matches.map((m) => m?.openId).filter(Boolean)).size > 1 ||
+        (matches.some((m) => m?.ambiguous) && !matches.some((m) => m && !m.ambiguous)));
+    const label = nonBlank(node.user_name) || nonBlank(node.name);
     const name = ambiguous
       ? ""
-      : matches.find((entry) => entry?.name)?.name ||
-        nonBlank(node.user_name) ||
-        nonBlank(node.name);
+      : (owner && (direct?.name || label)) || matches.find((entry) => entry?.name)?.name || label;
     mark(name);
     const key = !mentions && [open, user, union, id].find((value) => value.startsWith("@_"));
     if (key) return key;

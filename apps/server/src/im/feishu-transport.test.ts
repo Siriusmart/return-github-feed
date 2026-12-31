@@ -952,6 +952,68 @@ describe("飞书私聊入站和补读的材料归属", () => {
     },
   );
 
+  it.each(["同一序号", "union_id"])(
+    "通过 %s 补读到冲突编号时，按明确身份决定是否读取父文件",
+    async (form) => {
+      const { received, emit } = await started({
+        contextWanted: () => ({ parent: true, files: true }),
+      });
+      messages.set("om_p", [{ message_id: "om_p", ...image }]);
+      const user_id = "shared";
+      const key = "@_user_1";
+      const viaUnion = form === "union_id";
+      for (const [mode, open_id, other] of [
+        ["writer", "ou_writer", "ou_helper"],
+        ["ambiguous", BOT, "ou_helper"],
+        ["person", "ou_writer", BOT],
+      ] as const) {
+        const message_id = "om_" + mode;
+        const node = {
+          tag: "at",
+          user_id,
+          ...(mode !== "ambiguous" && { open_id }),
+          user_name: mode === "ambiguous" ? "helper" : "writer",
+        };
+        messages.set(message_id, [
+          {
+            message_id,
+            msg_type: "interactive",
+            body: { content: JSON.stringify({ schema: "2.0", body: { elements: [node] } }) },
+            mentions: [
+              viaUnion
+                ? { id: { union_id: "link", user_id } }
+                : { key, id_type: "user_id", id: user_id },
+            ],
+          },
+        ]);
+        emit(
+          event({
+            chat_type: "p2p",
+            message_id,
+            message_type: "interactive",
+            content: "{}",
+            parent_id: "om_p",
+            mentions: [
+              { key: "@_user_10", id: { open_id: other, user_id }, name: "helper" },
+              { key, id: { open_id, ...(viaUnion && { union_id: "link" }) } },
+            ],
+          }),
+        );
+      }
+      await vi.waitFor(() => expect(received).toHaveLength(3));
+      for (const message of received) {
+        if (message.externalId === "om_ambiguous") {
+          expect(message.placeholderOnly).toBe(true);
+          expect(message.files).toBeUndefined();
+        } else {
+          expect(message.text).toContain("@writer");
+          expect(message.files).toMatchObject([{ key: "img_ok" }]);
+        }
+      }
+      expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(2);
+    },
+  );
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),
