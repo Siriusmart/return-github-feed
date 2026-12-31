@@ -68,13 +68,22 @@ type Rows = QuotaService[];
 type Refresh = ((agentId: string) => void) | undefined;
 
 export function quotaSummary(rows: Rows) {
-  // 摘要仍限两个服务。为 Codex 保留位置；只用未过期的在线读数，不能拿历史值报余量。
+  // 摘要仍限两个服务（按最近使用排序后的列表顺序取前两项）。为在线或已有读数的 Codex 保留位置；只用未过期的在线读数，不能拿历史值报余量。
   const visible = rows
     .map(({ key, label, logo, agents }) => {
       const latest = latestReport(agents);
-      return { key, label, logo, lowest: latest?.lowest, source: latest?.agent.username };
+      const active = agents.some((row) => row.agent.status !== "offline");
+      return {
+        key,
+        label,
+        logo,
+        lowest: latest?.lowest,
+        source: latest?.agent.username,
+        active,
+        latest,
+      };
     })
-    .filter(({ key, lowest }) => key === "codex" || lowest)
+    .filter(({ key, lowest, active, latest }) => lowest || (key === "codex" && (active || latest)))
     .slice(0, 2);
   const count = t("{0} 个服务", { 0: rows.length });
   const hasValue = visible.some((row) => row.lowest);

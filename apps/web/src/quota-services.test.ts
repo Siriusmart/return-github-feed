@@ -111,3 +111,190 @@ describe("reportsDiffer", () => {
     expect(compare("codex", [{ ...week, minutes }], [{ ...primaryWeek, minutes }])).toBe(true);
   });
 });
+
+describe("quotaRows 最近使用排序", () => {
+  const baseJoined = "2026-12-19T00:00:00.000Z";
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+  function member(
+    username: string,
+    provider: string,
+    extra: Partial<Participant> = {},
+  ): Participant {
+    return {
+      id: crypto.randomUUID(),
+      roomId: "build",
+      username,
+      provider,
+      type: "agent",
+      status: "online",
+      joinedAt: baseJoined,
+      lastSeenAt: baseJoined,
+      ...extra,
+    };
+  }
+
+  it("正在使用的 Codex 与 Antigravity 紧挨排顶部，离线未上报的 Claude 与 Copilot 沉底", () => {
+    const groups = quotaRows(
+      [
+        member("rd-claude", "claude", { status: "offline", lastActiveAt: baseJoined }),
+        member("rd-copilot", "copilot", { status: "offline", lastActiveAt: baseJoined }),
+        member("Grok", "grok", {
+          status: "online",
+          lastActiveAt: iso(45),
+          lastModel: { id: "grok-4.7", at: iso(45) },
+          quotaRefresh: "ready",
+        }),
+        member("Codex", "codex", {
+          status: "online",
+          lastActiveAt: iso(5),
+          quota: [{ ...week, remaining: 2, at: iso(2) }],
+          quotaRefresh: "ready",
+        }),
+        member("rd-agy", "agy", {
+          status: "busy",
+          lastActiveAt: iso(1),
+          quota: [
+            { ...five, pool: "gemini", remaining: 51, at: iso(1) },
+            { ...week, pool: "gemini", remaining: 80, at: iso(1) },
+          ],
+          quotaRefresh: "ready",
+        }),
+      ],
+      now,
+    );
+    expect(groups.map((g) => g.key)).toEqual(["agy", "codex", "grok", "claude", "copilot"]);
+  });
+
+  it("重连更新 lastSeenAt 或新加入尚未干活，不会扰动最近使用顺序", () => {
+    const groups = quotaRows(
+      [
+        member("rd-copilot", "copilot", {
+          status: "online",
+          // 刚加入但从未发消息或执行任务：Server 会把 lastActiveAt 初始化为 joinedAt
+          joinedAt: iso(0),
+          lastActiveAt: iso(0),
+          lastSeenAt: iso(0),
+        }),
+        member("rd-claude", "claude", {
+          status: "online",
+          // 重连只刷新 lastSeenAt，lastActiveAt 仍停在更早的使用时间
+          lastActiveAt: iso(30),
+          lastSeenAt: iso(0),
+        }),
+        member("Codex", "codex", {
+          status: "online",
+          lastActiveAt: iso(10),
+          lastSeenAt: iso(10),
+          quota: [{ ...week, at: iso(10) }],
+        }),
+        member("rd-agy", "agy", {
+          status: "online",
+          lastActiveAt: iso(3),
+          lastSeenAt: iso(8),
+          quota: [{ ...five, pool: "gemini", at: iso(3) }],
+        }),
+      ],
+      now,
+    );
+    expect(groups.map((g) => g.key)).toEqual(["agy", "codex", "claude", "copilot"]);
+  });
+
+  it("优先按真实使用时间排序，手动刷新旧服务不插队；缺省时兼容回落到额度上报时间", () => {
+    const withUsage = quotaRows(
+      [
+        member("rd-agy", "agy", {
+          lastActiveAt: iso(2),
+          quota: [{ ...five, at: iso(2) }],
+        }),
+        member("Codex", "codex", {
+          lastActiveAt: iso(6),
+          quota: [{ ...week, at: iso(6) }],
+        }),
+        member("Grok", "grok", {
+          // 40 分钟前用过，但刚刚手动点刷新拿到最新 quota.at，不应顶到正在用的服务前面
+          lastActiveAt: iso(40),
+          lastModel: { id: "grok-4.7", at: iso(40) },
+          quota: [{ ...five, at: iso(0) }],
+        }),
+      ],
+      now,
+    );
+    expect(withUsage.map((g) => g.key)).toEqual(["agy", "codex", "grok"]);
+
+    // 兼容旧版 Server：无 lastActiveAt / lastModel 时回落到 quota / lastQuota 的 at
+    const quotaOnly = quotaRows(
+      [
+        member("Codex", "codex", { quota: [{ ...week, at: iso(8) }] }),
+        member("rd-agy", "agy", { quota: [{ ...five, at: iso(2) }] }),
+        member("rd-claude", "claude", { status: "offline", lastQuota: [{ ...five, at: iso(1) }] }),
+      ],
+      now,
+    );
+    expect(quotaOnly.map((g) => g.key)).toEqual(["agy", "codex", "claude"]);
+  });
+
+  it("离线曾用与在线未用排在活跃服务后、完全离线未上报前；无活跃时间时回落默认顺序并兼容非法时间", () => {
+    const tiered = quotaRows(
+      [
+        member("rd-gemini", "gemini", { status: "offline", lastActiveAt: baseJoined }),
+        member("rd-copilot", "copilot", { status: "online", lastActiveAt: baseJoined }),
+        member("rd-claude", "claude", {
+          status: "offline",
+          lastActiveAt: iso(20),
+          lastModel: { id: "claude-opus", at: iso(20) },
+        }),
+        member("rd-agy", "agy", { status: "online", lastModel: { id: "gemini-3", at: iso(5) } }),
+      ],
+      now,
+    );
+    expect(tiered.map((g) => g.key)).toEqual(["agy", "claude", "copilot", "gemini"]);
+
+    const fallback = quotaRows(
+      [
+        member("z-agent", "zeta", { status: "offline", lastActiveAt: "bad-date" }),
+        member("a-agent", "alpha", { status: "offline" }),
+        member("g-agent", "gemini", { status: "offline" }),
+        member("agy-agent", "agy", { status: "offline" }),
+        member("grok-agent", "grok", { status: "offline" }),
+        member("cop-agent", "copilot", { status: "offline" }),
+        member("cl-agent", "claude", { status: "offline" }),
+        member("co-agent", "codex", { status: "offline" }),
+      ],
+      now,
+    );
+    expect(fallback.map((g) => g.key)).toEqual([
+      "codex",
+      "claude",
+      "copilot",
+      "grok",
+      "agy",
+      "gemini",
+      "alpha",
+      "zeta",
+    ]);
+  });
+
+  it("同一服务组内有多个 Agent 时取最新活跃时间，成员列表仍按名称稳定排序", () => {
+    const groups = quotaRows(
+      [
+        member("codex-a", "codex", { status: "offline", lastActiveAt: baseJoined }),
+        member("codex-b", "codex", {
+          status: "online",
+          lastActiveAt: iso(10),
+          quota: [{ ...week, at: iso(10) }],
+        }),
+        member("agy-z", "agy", { status: "offline", lastActiveAt: baseJoined }),
+        member("agy-a", "agy", {
+          status: "busy",
+          lastActiveAt: iso(1),
+          quota: [{ ...five, at: iso(1) }],
+        }),
+      ],
+      now,
+    );
+    expect(groups.map((g) => g.key)).toEqual(["agy", "codex"]);
+    expect(groups[0]!.agents.map((r) => r.agent.username)).toEqual(["agy-a", "agy-z"]);
+    expect(groups[1]!.agents.map((r) => r.agent.username)).toEqual(["codex-a", "codex-b"]);
+  });
+});
