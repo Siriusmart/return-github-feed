@@ -105,6 +105,7 @@ describe("compareVersions", () => {
   it("按数字比较，预发布版比同号正式版旧", () => {
     expect(compareVersions("0.3.10", "0.3.9")).toBeGreaterThan(0);
     expect(compareVersions("0.1228.1", "0.9.13")).toBeGreaterThan(0);
+    expect(compareVersions("2027.101.1", "0.1228.1")).toBeGreaterThan(0);
     expect(compareVersions("0.3.1", "0.3.1")).toBe(0);
     expect(compareVersions("1.0.0-beta.1", "1.0.0")).toBeLessThan(0);
     expect(compareVersions("0.4.0", "v0.3.9")).toBeGreaterThan(0);

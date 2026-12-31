@@ -487,6 +487,31 @@ describe("应用内更新包", () => {
     expect(checker.installPackage()).toMatchObject({ version, kind, sha256: SHA });
   });
 
+  it.each([
+    ["darwin", "arm64", "mac-zip"],
+    ["win32", "x64", "squirrel"],
+  ])("从 0.1228.1 升至 2027.101.1 时能选中 %s 更新包", async (platform, arch, kind) => {
+    const version = "2027.101.1";
+    const body = release(version, {
+      assets: [
+        ...release(version).assets,
+        ...[
+          "SuperHive-darwin-arm64-2027.101.1.zip",
+          "RELEASES",
+          "SuperHive-2027.101.1-full.nupkg",
+        ].map((name) => asset(name, { digest: `sha256:${SHA}` }, `v${version}`)),
+      ],
+    });
+    const { checker } = setup({
+      current: "0.1228.1",
+      platform,
+      arch,
+      replies: [response(200, body)],
+    });
+    expect(await checker.check()).toMatchObject({ version });
+    expect(checker.installPackage()).toMatchObject({ version, kind, sha256: SHA });
+  });
+
   it("parseDigest 只认 sha256:<64 位十六进制>", () => {
     expect(parseDigest(`sha256:${"A".repeat(64)}`)).toBe("a".repeat(64));
     expect(parseDigest(`sha1:${"a".repeat(40)}`)).toBeUndefined();
