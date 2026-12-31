@@ -25,6 +25,7 @@ import { mergeMessages, buildTimeline, type TimelineEntry } from "./timeline";
 import { windowStart } from "./chatter-fold";
 import { groupInvocationsByMessage } from "./invocations";
 import { compactReceiptMeta, isTurnProcessMessage } from "./turn-fold";
+import { mayBeInScheduleFold } from "./schedule-fold";
 import { EARLIER_PAGE_SIZE } from "./use-earlier-messages";
 import type { MessageScroll } from "./use-message-scroll";
 import type { ReadingWindow } from "./room-cache";
@@ -334,6 +335,7 @@ export function useMessageJump({
   setOpenMachineIds,
   setExpandedChatterIds,
   setExpandedTurnIds,
+  setExpandedScheduleIds,
   closeMobilePanel,
   setError,
   setGotoNotice,
@@ -371,6 +373,7 @@ export function useMessageJump({
   setOpenMachineIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
   setExpandedChatterIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
   setExpandedTurnIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setExpandedScheduleIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
   closeMobilePanel: (restoreFocus?: boolean) => void;
   setError: Dispatch<SetStateAction<string | undefined>>;
   setGotoNotice: Dispatch<SetStateAction<string | undefined>>;
@@ -897,6 +900,9 @@ export function useMessageJump({
     // 跳到折进同轮过程的进度/委派，或并入结果消息的紧凑回执：先把对应折叠块展开
     if (isTurnProcessMessage(message) || compactReceiptMeta(message))
       setExpandedTurnIds?.((current) => new Set(current).add(messageId));
+    // 跳到折进连续定时批次的触发、汇报或子过程：先把对应定时批次展开
+    if (mayBeInScheduleFold(message, visible))
+      setExpandedScheduleIds?.((current) => new Set(current).add(messageId));
     const { placed, instant } = readAroundRef.current(messageId);
     if (placed) {
       setPendingJump({ id: messageId, options, instant });

@@ -151,6 +151,10 @@ const RAW_BUTTON_CLASSES = new Set([
   // 同轮 Agent 过程折叠栏、并入结果消息的紧凑回执：整行点开、收起，和 trace-recap-toggle / chatter-fold-toggle 同款
   "turn-fold-toggle",
   "message-receipt-toggle",
+  // 定时触发紧凑系统卡、原设定消息跳转与连续定时批次折叠行：整行点开、收起，和 chatter-fold-toggle / message-reply-to 同款
+  "schedule-card-toggle",
+  "schedule-card-origin",
+  "schedule-fold-toggle",
   // 看图：大图上的半透明浮层控件
   "attachment-lightbox-nav",
   "attachment-lightbox-zoom",

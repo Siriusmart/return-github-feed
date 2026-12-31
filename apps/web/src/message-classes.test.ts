@@ -18,6 +18,7 @@ const MESSAGE_MODIFIERS = [
   "progress-update",
   "machine",
   "mail-notice",
+  "schedule-notice",
 ];
 
 describe("消息行修饰类", () => {
