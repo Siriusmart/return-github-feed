@@ -450,9 +450,27 @@ function timeRange(start: unknown, end: unknown, now?: number): string {
   return `${first}–${sameDay ? last.split(" ").pop() : last}`;
 }
 
+type MentionIds = Pick<FeishuMention, "id" | "userId" | "unionId">;
+
+/** 不同种类的编号各自核对。缺字段可以补齐，同一字段出现两个值就不能认作同一人。 */
+function combineIds(records: Iterable<MentionIds | undefined>): MentionIds | undefined {
+  const ids: MentionIds = {};
+  for (const record of records) {
+    if (!record) return undefined;
+    for (const field of ["id", "userId", "unionId"] as const) {
+      const value = nonBlank(record[field]).trim();
+      if (!value) continue;
+      if (ids[field] && ids[field] !== value) return undefined;
+      ids[field] = value;
+    }
+  }
+  return ids;
+}
+
 type MentionBucket = {
   rows: FeishuMention[];
   openId?: string;
+  ids: MentionIds | undefined;
   name?: string;
   omit?: boolean;
   ambiguous?: boolean;
@@ -480,7 +498,7 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
       if (!value) continue;
       let bucket = index[field].get(value);
       if (!bucket) {
-        bucket = { rows: [] };
+        bucket = { rows: [], ids: undefined };
         index[field].set(value, bucket);
         buckets.add(bucket);
       }
@@ -493,14 +511,28 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     const ids = mentionValues(bucket.rows, "id");
     if (ids.size === 1) bucket.openId = [...ids][0]!;
     if (ids.size > 1) bucket.ambiguous = true;
+    bucket.ids = combineIds(bucket.rows);
   }
 
   const ownerOf = (row: FeishuMention) =>
     nonBlank(row.id).trim() || index.key.get(str(row.key).trim())?.openId;
-  // 先移除已知共用的编号。例如另一条记录重复提供共用员工编号和某人的
-  // 独有 union_id 时，仍能单独按后者认人。
-  for (const bucket of [...index.userId.values(), ...index.unionId.values()]) {
-    if (new Set(bucket.rows.map(ownerOf).filter(Boolean)).size > 1) bucket.ambiguous = true;
+  // 先汇总同序号、同 open_id 的全部编号，查到一个人时就能核对其他行的标识。
+  for (const row of mentions) {
+    if (nonBlank(row.id)) continue;
+    const open = ownerOf(row);
+    if (open) index.id.get(open)!.rows.push(row);
+  }
+  for (const bucket of index.id.values()) bucket.ids = combineIds(bucket.rows);
+  // 共用的编号不能关联两人。即使缺少 open_id，另一类编号也可能足以区分他们。
+  const aliases = new Set([...index.userId.values(), ...index.unionId.values()]);
+  for (const bucket of aliases) {
+    const records = bucket.rows.map((row) => {
+      const open = ownerOf(row);
+      if (open) return index.id.get(open)?.ids;
+      const key = index.key.get(str(row.key).trim());
+      return key ? key.ids : row;
+    });
+    if (!combineIds(records)) bucket.ambiguous = true;
   }
 
   // 只沿尚未确定身份的记录继续查找。遇到明确的人就记为候选并停下，
@@ -535,9 +567,14 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     const [open] = candidates;
     // 部分记录还要核对同类型编号，避免一方缺 open_id 时继承另一方的身份。
     const inconsistent =
-      hasPartial &&
-      (mentionValues(rows, "userId").size > 1 || mentionValues(rows, "unionId").size > 1);
-    if (candidates.size > 1 || inconsistent || (!open && touchesConflict)) {
+      hasPartial && !combineIds(open ? [...rows, index.id.get(open)?.ids] : rows);
+    // 只有冲突编号的记录不能按节点显示名猜人。若提及表另有独立编号，
+    // 且它明确对应唯一姓名，则这条记录仍可单独使用。
+    const unresolved =
+      !open &&
+      touchesConflict &&
+      (![...linked].some((entry) => aliases.has(entry)) || mentionValues(rows, "name").size !== 1);
+    if (candidates.size > 1 || inconsistent || unresolved) {
       for (const bucket of linked) bucket.ambiguous = true;
       continue;
     }
@@ -555,15 +592,19 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
   // 相同 open_id 的不同序号可共用已确认的姓名和机器人标记。
   for (const group of [...people.values(), ...unassigned]) {
     const all = [...group].flatMap((bucket) => bucket.rows);
+    const ids = combineIds(all);
     const omit = all.some(isBot);
     const names = mentionValues(all, "name");
     for (const bucket of group) {
+      bucket.ids = ids;
       bucket.omit = omit;
       const known = names.size > 1 ? mentionValues(bucket.rows, "name") : names;
       if (known.size === 1) bucket.name = [...known][0]!;
     }
   }
-  if (botOpenId) index.id.set(botOpenId, { rows: [], openId: botOpenId, omit: true });
+  if (botOpenId && !index.id.has(botOpenId)) {
+    index.id.set(botOpenId, { rows: [], openId: botOpenId, ids: { id: botOpenId }, omit: true });
+  }
   return index;
 }
 
@@ -601,25 +642,32 @@ function contentReader(
     const direct = open
       ? (byOpen.get(open) ?? entries.get(open))
       : (reference ?? userKey ?? unionKey);
+    const userOpen = !open && !userKey && !byUser.has(user) ? byOpen.get(user) : undefined;
     const aliases = [
-      byUser.get(user) ?? userKey ?? (open ? undefined : byOpen.get(user)),
+      byUser.get(user) ?? userKey ?? userOpen,
       byUnion.get(union) ?? unionKey,
       reference ?? byUser.get(id) ?? byUnion.get(id),
-    ];
-    // 节点可以比提及表更完整。明确的 open_id 或独立序号优先。其他记录
-    // 只有在未绑定到别人的情况下，才能为这个节点补充缺失信息。
+    ].filter((entry): entry is MentionBucket => !!entry);
+    // 序号或 open_id 确定的人优先。借用其他行的姓名、机器人标记前，
+    // 还要同时核对节点和提及表，不能只看双方有没有 open_id。
     const owner = direct?.openId || open;
-    const matches = owner
-      ? [direct, ...aliases.filter((entry) => entry && !entry.openId && !entry.ambiguous)]
-      : aliases;
+    const extra = aliases.filter((entry) => !entry.ambiguous && !(owner && entry.openId));
+    const nodeIds = {
+      id: owner,
+      ...(!userKey && !userOpen && { userId: user }),
+      ...(!unionKey && { unionId: union }),
+    };
+    const compatible = combineIds([
+      nodeIds,
+      ...(direct && owner ? [direct.ids] : []),
+      ...extra.map((entry) => entry.ids),
+    ]);
+    const matches = compatible ? [direct, ...extra] : owner ? [direct] : [];
     if (matches.some((entry) => entry?.omit)) {
       omittedBot = true;
       return " ";
     }
-    const ambiguous =
-      !owner &&
-      (new Set(matches.map((m) => m?.openId).filter(Boolean)).size > 1 ||
-        (matches.some((m) => m?.ambiguous) && !matches.some((m) => m && !m.ambiguous)));
+    const ambiguous = !owner && (!compatible || (aliases.length > 0 && !extra.length));
     const label = nonBlank(node.user_name) || nonBlank(node.name);
     const name = ambiguous
       ? ""

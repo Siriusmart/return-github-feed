@@ -1014,6 +1014,58 @@ describe("飞书私聊入站和补读的材料归属", () => {
     },
   );
 
+  it("补读原卡后核对全部编号，只有矛盾提及时不查询父附件", async () => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, files: true }),
+    });
+    messages.set("om_p", [{ message_id: "om_p", ...image }]);
+    const key = "@_user_1";
+    const other = { key: "@_user_10", id: { user_id: "y", union_id: "common" } };
+    for (const [message_id, node] of [
+      ["om_split", { user_id: "y" }],
+      ["om_mixed", { user_id: "x", union_id: "common" }],
+      ["om_borrow", { open_id: "ou_writer", union_id: "common" }],
+      ["om_named", { open_id: "ou_writer", union_id: "common", user_name: "writer" }],
+    ] as const) {
+      const split = message_id === "om_split";
+      const elements = [{ tag: "at", ...node }];
+      messages.set(message_id, [
+        {
+          message_id,
+          msg_type: "interactive",
+          body: { content: JSON.stringify({ schema: "2.0", body: { elements } }) },
+          mentions: [{ key, id_type: "user_id", id: "x" }],
+        },
+      ]);
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id,
+          message_type: "interactive",
+          content: "{}",
+          parent_id: "om_p",
+          mentions: split
+            ? [{ key, id: { open_id: "ou_helper", union_id: "common" }, name: "helper" }, other]
+            : [
+                { key, id: { open_id: "ou_writer" } },
+                { ...other, name: "helper" },
+              ],
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(4));
+    for (const message of received) {
+      if (message.externalId === "om_named") {
+        expect(message.text).toContain("@writer");
+        expect(message.files).toMatchObject([{ key: "img_ok" }]);
+      } else {
+        expect(message.placeholderOnly).toBe(true);
+        expect(message.files).toBeUndefined();
+      }
+    }
+    expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+  });
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),

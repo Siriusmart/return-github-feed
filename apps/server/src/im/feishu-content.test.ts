@@ -705,6 +705,97 @@ describe("飞书消息内容归一", () => {
     }
   });
 
+  it.each([
+    ["userId", "user_id", "unionId", "union_id"],
+    ["unionId", "union_id", "userId", "user_id"],
+  ] as const)(
+    "同序号或同一 open_id 分行提供 %s，不能把姓名借给另一个人",
+    (own, attr, other, alias) => {
+      const key = "@_user_1";
+      const first = { key, id: "ou_helper", [other]: "common", name: "helper" };
+      const second = { key: "@_user_10", [own]: "y", [other]: "common" };
+      const node = { tag: "at", [attr]: "y" };
+      for (const extra of [{ key }, { key: "@_user_3", id: first.id }]) {
+        const rows = [first, second, { ...extra, [own]: "x" }];
+        for (const mentions of [rows, [...rows].reverse()]) {
+          const parse = (...nodes: object[]) =>
+            parseFeishuContent("post", JSON.stringify({ content: [nodes] }), { ...zh, mentions });
+          expect(parse(node).placeholderOnly).toBe(true);
+          expect(parse({ tag: "at", id: second.key }).placeholderOnly).toBe(true);
+          expect(parse({ tag: "md", text: `<at ${attr}=y>helper</at>` }).placeholderOnly).toBe(
+            true,
+          );
+          expect(parse(node, { tag: "img", image_key: "diagram" })).toEqual({
+            text: "[某人]",
+            files: [{ key: "diagram", kind: "image" }],
+          });
+          expect(parse({ ...node, open_id: "ou_writer", user_name: "writer" }).text).toBe(
+            "@writer",
+          );
+          expect(parse({ tag: "at", open_id: first.id, [alias]: "common" }).text).toBe("@helper");
+        }
+      }
+    },
+  );
+
+  it("共用编号时保留独立编号对应的姓名，不按共用编号猜人", () => {
+    const key = "@_user_1";
+    const first = { key, id: "ou_bot", unionId: "common", name: "helper" };
+    const second = { key: "@_user_2", userId: "y", unionId: "common", name: "writer" };
+    for (const rows of [[{ ...first, userId: "x" }], [first, { key, userId: "x" }]]) {
+      const parse = (node: object) =>
+        parseFeishuContent("post", JSON.stringify({ content: [[{ tag: "at", ...node }]] }), {
+          ...zh,
+          botOpenId: first.id,
+          mentions: [...rows, second],
+        });
+      expect(parse({ user_id: second.userId }).text).toBe("@writer");
+      expect(parse({ id: second.key }).text).toBe("@writer");
+      expect(parse({ union_id: "common", user_name: "helper" }).placeholderOnly).toBe(true);
+      expect(parse({ user_id: "x" }).text).toBe("");
+    }
+  });
+
+  it.each([undefined, "ou_helper"])("缺少 open_id 时仍核对两类编号是否指向同一人（%s）", (id) => {
+    const mentions = [
+      { key: "@_user_1", ...(id && { id }), userId: "h", unionId: "on_h", name: "helper" },
+      { key: "@_user_2", userId: "w", unionId: "on_w", name: "writer" },
+    ];
+    const parse = (node: object) =>
+      parseFeishuContent("post", JSON.stringify({ content: [[{ tag: "at", ...node }]] }), {
+        ...zh,
+        mentions,
+      });
+    expect(parse({ user_id: "h", union_id: "on_w", user_name: "helper" }).placeholderOnly).toBe(
+      true,
+    );
+    expect(parse({ id: { user_id: "w", union_id: "on_h" } }).placeholderOnly).toBe(true);
+    expect(parse({ user_id: "w", union_id: "on_w" }).text).toBe("@writer");
+    expect(parse({ user_id: "h", union_id: "on_h" }).text).toBe("@helper");
+  });
+
+  it("按明确身份补名时同时核对节点和提及表里的编号", () => {
+    const writer = { key: "@_user_1", id: "ou_writer", userId: "writerId" };
+    const helper = { key: "@_user_2", userId: "otherId", unionId: "alias", name: "helper" };
+    const parse = (node: object, ...mentions: FeishuMention[]) =>
+      parseFeishuContent(
+        "post",
+        JSON.stringify({ content: [[{ tag: "at", union_id: "alias", ...node }]] }),
+        {
+          ...zh,
+          mentions,
+        },
+      );
+    const explicit = { open_id: writer.id, user_id: writer.userId };
+    expect(parse(explicit, helper).placeholderOnly).toBe(true);
+    expect(parse({ open_id: writer.id }, writer, helper).placeholderOnly).toBe(true);
+    expect(parse({ id: writer.key }, writer, helper).placeholderOnly).toBe(true);
+    expect(parse({ ...explicit, user_name: "writer" }, writer, helper).text).toBe("@writer");
+    expect(parse(explicit, { ...helper, userId: writer.userId, name: "writer" }).text).toBe(
+      "@writer",
+    );
+  });
+
   it("同一序号分两次提供标识后，仍可经员工编号认出另一个序号", () => {
     const rows = [
       { key: "@_user_1", id: " ou_bot ", name: "helper" },
