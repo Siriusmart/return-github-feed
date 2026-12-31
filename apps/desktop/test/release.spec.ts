@@ -96,9 +96,14 @@ async function runApp(
   try {
     await expect
       .poll(
-        () =>
-          !running() ||
-          (existsSync(debug) && readFileSync(debug, "utf8").includes("/devtools/browser/")),
+        () => {
+          if (!running()) return true;
+          try {
+            return existsSync(debug) && readFileSync(debug, "utf8").includes("/devtools/browser/");
+          } catch {
+            return false;
+          }
+        },
         { timeout: 40_000 },
       )
       .toBe(true);

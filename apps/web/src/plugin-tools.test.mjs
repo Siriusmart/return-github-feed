@@ -22,7 +22,17 @@ it("scaffolds a standalone v2 plugin without overwriting existing work", async (
     const json = JSON.parse(await readFile(manifest, "utf8"));
     await writeFile(manifest, JSON.stringify({ ...json, id: "different" }));
     await expect(checkPlugin(dir)).rejects.toThrow("Folder name");
-    await writeFile(manifest, JSON.stringify({ ...json, engines: { superhive: ">=999.0.0" } }));
+    const { version: currentVersion } = JSON.parse(
+      await readFile(
+        path.resolve(import.meta.dirname, "../../../packages/superhive/package.json"),
+        "utf8",
+      ),
+    );
+    const nextMajor = Number(currentVersion.split(".")[0]) + 1;
+    await writeFile(
+      manifest,
+      JSON.stringify({ ...json, engines: { superhive: `>=${nextMajor}.0.0` } }),
+    );
     await expect(checkPlugin(dir)).rejects.toThrow("Incompatible");
     await writeFile(manifest, JSON.stringify(json));
     await rm(path.join(dir, "panel.html"));
