@@ -62,7 +62,7 @@ const threads = new Map<string, FeishuItem[]>();
 const failures = new Map<string, unknown>();
 
 const BOT = "ou_bot";
-const T0 = new Date(2026, 10, 30, 9, 0).getTime();
+const T0 = new Date(new Date().getFullYear(), 10, 30, 9, 0).getTime();
 const at = (minutes: number) => String(T0 + minutes * 60_000);
 const user = (id: string, name?: string) => ({
   id,

@@ -155,6 +155,7 @@ describe("agy ACP profile", () => {
   it("only offers manual usage on supported CLI versions without API-key mode, never opens an ACP session", async () => {
     vi.stubEnv("GEMINI_CLI_HOME", import.meta.dirname);
     vi.stubEnv("GEMINI_API_KEY", "");
+    vi.stubEnv("AGY_CLI_DISABLE_AUTO_UPDATE", undefined);
     try {
       const createTransport = vi.fn();
       const data = { groups: [{ buckets: [{ id: "3p-weekly", remaining_fraction: 0.5 }] }] };
@@ -447,14 +448,19 @@ describe("agy ACP profile", () => {
   ] as const)(
     "starts `agy acp` in %s access with the workspace and auto-update off",
     async (access, args) => {
-      const { responder, agents } = setupAgy(false, { access, model: "gemini-3.1-pro" });
-      await responder.reply({ instructions: "rules", prompt: "hi" });
+      vi.stubEnv("AGY_CLI_DISABLE_AUTO_UPDATE", undefined);
+      try {
+        const { responder, agents } = setupAgy(false, { access, model: "gemini-3.1-pro" });
+        await responder.reply({ instructions: "rules", prompt: "hi" });
 
-      expect(agents).toHaveLength(1);
-      expect(agents[0]!.command).toBe("agy");
-      expect(agents[0]!.args).toEqual(args);
-      expect(agents[0]!.options.cwd).toBe("/workspace");
-      expect(agents[0]!.options.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+        expect(agents).toHaveLength(1);
+        expect(agents[0]!.command).toBe("agy");
+        expect(agents[0]!.args).toEqual(args);
+        expect(agents[0]!.options.cwd).toBe("/workspace");
+        expect(agents[0]!.options.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+      } finally {
+        vi.unstubAllEnvs();
+      }
     },
   );
 
