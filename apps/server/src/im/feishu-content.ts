@@ -450,6 +450,77 @@ function timeRange(start: unknown, end: unknown, now?: number): string {
   return `${first}–${sameDay ? last.split(" ").pop() : last}`;
 }
 
+type MentionBucket = {
+  rows: FeishuMention[];
+  name?: string;
+  omit?: boolean;
+  ambiguous?: boolean;
+};
+
+function mentionValues(rows: FeishuMention[], field: "id" | "userId" | "unionId" | "name") {
+  return new Set(rows.map((row) => nonBlank(row[field]).trim()).filter(Boolean));
+}
+
+/** 同一条消息里，一个人可以被提到多次。事件和原卡也可能各自只给出一部分标识。
+ * 按非空序号或同类型 ID 关联所有记录，不能让最后一行决定前面几次提及的身份。 */
+function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
+  const identifiers = ["id", "userId", "unionId"] as const;
+  const fields = ["key", ...identifiers] as const;
+  const isBot = (row: FeishuMention) => row.omit || (botOpenId && str(row.id).trim() === botOpenId);
+  const index = {
+    key: new Map<string, MentionBucket>(),
+    id: new Map<string, MentionBucket>(),
+    userId: new Map<string, MentionBucket>(),
+    unionId: new Map<string, MentionBucket>(),
+  };
+  const buckets = new Set<MentionBucket>();
+  for (const row of mentions) {
+    for (const field of fields) {
+      const value = nonBlank(row[field]).trim();
+      if (!value) continue;
+      let bucket = index[field].get(value);
+      if (!bucket) {
+        bucket = { rows: [] };
+        index[field].set(value, bucket);
+        buckets.add(bucket);
+      }
+      bucket.rows.push(row);
+    }
+  }
+  for (const first of buckets) {
+    // 一条无序号的记录也能把只含员工编号和只含 union_id 的两次提及连起来。
+    const linked = new Set([first]);
+    const rows = new Set<FeishuMention>();
+    for (const bucket of linked) {
+      buckets.delete(bucket);
+      for (const row of bucket.rows) {
+        if (rows.has(row)) continue;
+        rows.add(row);
+        for (const field of fields) {
+          const related = index[field].get(str(row[field]).trim());
+          if (related) linked.add(related);
+        }
+      }
+    }
+    const all = [...rows];
+    const conflict = identifiers.some((field) => mentionValues(all, field).size > 1);
+    const omit = all.some(isBot);
+    const names = mentionValues(all, "name");
+    for (const bucket of linked) {
+      // 同类型 ID 矛盾时不跨记录推断。仍保留有明确 open_id 的独立提及。
+      if (conflict && mentionValues(bucket.rows, "id").size !== 1) {
+        bucket.ambiguous = true;
+        continue;
+      }
+      bucket.omit = conflict ? bucket.rows.some(isBot) : omit;
+      const known = conflict || names.size > 1 ? mentionValues(bucket.rows, "name") : names;
+      if (known.size === 1) bucket.name = [...known][0]!;
+    }
+  }
+  if (botOpenId) index.id.set(botOpenId, { rows: [], omit: true });
+  return index;
+}
+
 /** 只扫描原文中的完整序号，不在换入的名字里继续替换。没有姓名的提及不能算作正文。 */
 function contentReader(
   mentions: FeishuMention[] | undefined,
@@ -461,17 +532,12 @@ function contentReader(
   const mark = (value: string) => {
     if (!hasMaterial && nonBlank(value)) hasMaterial = true;
   };
-  const entries = new Map((mentions ?? []).filter((m) => nonBlank(m.key)).map((m) => [m.key, m]));
-  // 员工编号可以与另一人的 open_id 同值，先按节点给出的标识类型查找。
-  const byOpen = new Map<string, FeishuMention>();
-  const byUser = new Map<string, FeishuMention>();
-  const byUnion = new Map<string, FeishuMention>();
-  for (const entry of mentions ?? []) {
-    if (entry.id) byOpen.set(entry.id, entry);
-    if (entry.userId) byUser.set(entry.userId, entry);
-    if (entry.unionId) byUnion.set(entry.unionId, entry);
-  }
-  if (botOpenId) byOpen.set(botOpenId, { key: "", omit: true });
+  const {
+    key: entries,
+    id: byOpen,
+    userId: byUser,
+    unionId: byUnion,
+  } = indexMentions(mentions ?? [], botOpenId);
   const keys = [...entries.keys()]
     .sort((a, b) => b.length - a.length)
     .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
@@ -489,14 +555,16 @@ function contentReader(
       byUnion.get(union) ?? entries.get(union),
       entries.get(id) ?? byOpen.get(id) ?? byUser.get(id) ?? byUnion.get(id),
     ];
-    if (matches.some((entry) => entry?.omit || (botOpenId && entry?.id === botOpenId))) {
+    if (matches.some((entry) => entry?.omit)) {
       omittedBot = true;
       return " ";
     }
-    const name =
-      matches.map((entry) => nonBlank(entry?.name)).find(Boolean) ||
-      nonBlank(node.user_name) ||
-      nonBlank(node.name);
+    const ambiguous = matches.some((m) => m?.ambiguous) && !matches.some((m) => m && !m.ambiguous);
+    const name = ambiguous
+      ? ""
+      : matches.find((entry) => entry?.name)?.name ||
+        nonBlank(node.user_name) ||
+        nonBlank(node.name);
     mark(name);
     const key = !mentions && [open, user, union, id].find((value) => value.startsWith("@_"));
     if (key) return key;
@@ -739,7 +807,7 @@ export type FeishuItem = {
   }>;
 };
 
-/** 查询通常返回单个 ID，事件则可以同时带多种 ID。补读时按序号合并同一提及的标识。 */
+/** 查询通常返回单个 ID，事件则可以同时带多种 ID。保留类型和无序号的记录。 */
 export function itemMentions(item: FeishuItem): FeishuMention[] {
   return (item.mentions ?? []).map(({ key, id, id_type, name }) => {
     const ids = typeof id === "string" ? { [id_type || "open_id"]: id } : id;

@@ -896,6 +896,62 @@ describe("飞书私聊入站和补读的材料归属", () => {
     },
   );
 
+  it.each(["无序号", "不同序号", "同一序号", "两个节点", "事件同序号"])(
+    "原卡重复记录只有员工编号时保留事件里的身份与姓名（%s）",
+    async (form) => {
+      const { received, emit } = await started({
+        contextWanted: () => ({ parent: true, files: true }),
+      });
+      messages.set("om_p", [{ message_id: "om_p", ...image }]);
+      const user_id = "employee_42";
+      const key = "@_user_1";
+      const second = form === "同一序号" ? key : "@_user_2";
+      for (const open_id of [BOT, "ou_person"]) {
+        const message_id = "om_" + open_id;
+        const full = { key, id: { user_id, open_id }, name: "helper" };
+        const nodes = (form === "两个节点" ? [key, second] : [user_id]).map((id) => ({
+          tag: "at",
+          user_id: id,
+          ...(open_id === BOT && { user_name: "helper" }),
+        }));
+        messages.set(message_id, [
+          {
+            message_id,
+            msg_type: "interactive",
+            body: { content: JSON.stringify({ schema: "2.0", body: { elements: nodes } }) },
+            mentions: [
+              {
+                ...(form !== "无序号" && { key: second }),
+                id_type: "user_id",
+                id: user_id,
+                ...(open_id === BOT && { name: "helper" }),
+              },
+            ],
+          },
+        ]);
+        emit(
+          event({
+            chat_type: "p2p",
+            message_id,
+            message_type: "interactive",
+            content: "{}",
+            parent_id: "om_p",
+            mentions: form === "事件同序号" ? [full, { key, id: { user_id } }] : [full],
+          }),
+        );
+      }
+      await vi.waitFor(() => expect(received).toHaveLength(2));
+      expect(received[0]).toMatchObject({ externalId: "om_ou_bot", placeholderOnly: true });
+      expect(received[0]?.files).toBeUndefined();
+      expect(received[1]).toMatchObject({
+        externalId: "om_ou_person",
+        text: expect.stringContaining("@helper"),
+        files: [{ key: "img_ok" }],
+      });
+      expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+    },
+  );
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),

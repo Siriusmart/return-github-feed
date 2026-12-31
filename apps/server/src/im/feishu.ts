@@ -841,28 +841,13 @@ class FeishuTransport implements ImTransport {
         .then((items) => items.find((entry) => entry.message_id === inbound.externalId))
         .catch(missingUnlessForeign);
       fetched = item;
-      // 简化事件和原卡可能只一侧带有姓名。保留入站时认出的机器人，不能把它当成用户输入。
-      const names = new Map(mentions.filter((m) => m.key).map((m) => [m.key, m]));
-      const byIdOnly = mentions.filter((m) => !m.key);
-      for (const entry of item ? itemMentions(item) : []) {
-        if (!entry.key) {
-          byIdOnly.push(entry);
-          continue;
-        }
-        const original = names.get(entry.key);
-        names.set(entry.key, {
-          ...original,
-          ...entry,
-          name: entry.name?.trim() || original?.name || "",
-          omit: Boolean(original?.omit || (entry.id && entry.id === this.botOpenId)),
-        });
-      }
+      // 两侧可能各有同一人的多条记录，交给解析器一起认，不能按序号提前覆盖。
       const card =
         item && !(privateChatId && item.deleted)
           ? parseFeishuContent("interactive", item.body?.content, {
               locale: this.locale(),
               ...(privateChatId
-                ? { mentions: [...names.values(), ...byIdOnly], botOpenId: this.botOpenId }
+                ? { mentions: [...mentions, ...itemMentions(item)], botOpenId: this.botOpenId }
                 : {}),
             })
           : undefined;
