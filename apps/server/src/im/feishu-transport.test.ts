@@ -1240,6 +1240,58 @@ describe("飞书私聊入站和补读的材料归属", () => {
     expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
   });
 
+  it("补读原卡时只重复已有编号对，稳定编号仍能点名并带入父文件", async () => {
+    const { received, emit } = await started({
+      contextWanted: () => ({ parent: true, files: true }),
+    });
+    messages.set("om_p", [{ message_id: "om_p", ...image }]);
+    const key = "@_user_3";
+    for (const [message_id, id] of [
+      ["om_copy", "h"],
+      ["om_conflict", "new"],
+    ] as const) {
+      messages.set(message_id, [
+        {
+          message_id,
+          msg_type: "interactive",
+          body: {
+            content: JSON.stringify({
+              schema: "2.0",
+              body: { elements: [{ tag: "at", union_id: "stable" }] },
+            }),
+          },
+          mentions: [{ key, id, id_type: "user_id" }],
+        },
+      ]);
+      emit(
+        event({
+          chat_type: "p2p",
+          message_id,
+          message_type: "interactive",
+          content: "{}",
+          parent_id: "om_p",
+          mentions: [
+            ...["h", "alt"].map((user_id, i) => ({
+              key: `@_user_${i + 1}`,
+              id: { open_id: "ou_helper", user_id, union_id: "stable" },
+              name: "helper",
+            })),
+            { key, id: { union_id: "stable" } },
+          ],
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(2));
+    expect(received.find((m) => m.externalId === "om_copy")).toMatchObject({
+      text: expect.stringContaining("@helper"),
+      files: [{ key: "img_ok" }],
+    });
+    const conflict = received.find((m) => m.externalId === "om_conflict");
+    expect(conflict?.placeholderOnly).toBe(true);
+    expect(conflict?.files).toBeUndefined();
+    expect(getCalls().filter(({ url }) => url.endsWith("/om_p"))).toHaveLength(1);
+  });
+
   it("补读原卡仍沿用入站时的提及表，只有机器人时不借用父附件", async () => {
     const { received, emit } = await started({
       contextWanted: () => ({ parent: true, files: true }),

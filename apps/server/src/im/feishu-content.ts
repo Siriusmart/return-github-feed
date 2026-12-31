@@ -489,6 +489,12 @@ function mentionValues(rows: Iterable<FeishuMention>, field: "id" | "userId" | "
   return new Set(Array.from(rows, (row) => nonBlank(row[field]).trim()).filter(Boolean));
 }
 
+function mentionPair(ids: MentionIds | undefined) {
+  const user = nonBlank(ids?.userId).trim();
+  const union = nonBlank(ids?.unionId).trim();
+  return user && union ? JSON.stringify([user, union]) : undefined;
+}
+
 /** 同一条消息里，一个人可以被提到多次。事件和原卡也可能各自只给出一部分标识。
  * 按非空序号或同类型 ID 关联所有记录，不能让最后一行决定前面几次提及的身份。 */
 function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
@@ -531,12 +537,35 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     const open = ownerOf(row);
     if (open) index.id.get(open)!.rows.push(row);
   }
-  for (const bucket of index.id.values()) bucket.ids = combineIds(bucket.rows, true);
+  const localIds = (row: FeishuMention) => {
+    const key = index.key.get(str(row.key).trim());
+    return key ? key.ids : row;
+  };
+  // 同一人的附加编号有分歧时，汇总值 null 不再保留原值。只记录同一行或
+  // 同一序号确实给过的编号对，不能把不同记录里的两个值任意组合。
+  const pairs = new Map<string, MentionIds | undefined>();
+  for (const bucket of index.id.values()) {
+    const ids = combineIds(bucket.rows, true);
+    bucket.ids = ids;
+    if (!ids) continue;
+    const stable =
+      ids.userId === null ? ids.unionId : ids.unionId === null ? ids.userId : undefined;
+    if (!stable) continue;
+    for (const row of bucket.rows) {
+      const pair = mentionPair(row) ?? mentionPair(localIds(row));
+      if (!pair) continue;
+      if (!pairs.has(pair)) pairs.set(pair, ids);
+      else if (pairs.get(pair) !== ids) pairs.set(pair, undefined);
+    }
+  }
   const idsOf = (row: FeishuMention) => {
     const open = ownerOf(row);
     if (open) return index.id.get(open)?.ids;
-    const key = index.key.get(str(row.key).trim());
-    return key ? key.ids : row;
+    // 重复的部分记录按原组合核对，不让已知分歧连带否定稳定编号。
+    // 这里只用于一致性检查，序号归属仍须通过下方的候选人核对。
+    const local = localIds(row);
+    const pair = mentionPair(local);
+    return (pair && pairs.get(pair)) || local;
   };
   // 共用的编号不能关联两人。即使缺少 open_id，另一类编号也可能足以区分他们。
   const aliases = new Set([...index.userId.values(), ...index.unionId.values()]);

@@ -1035,6 +1035,55 @@ describe("飞书消息内容归一", () => {
     }
   });
 
+  it.each([
+    ["userId", "user_id", "unionId", "union_id"],
+    ["unionId", "union_id", "userId", "user_id"],
+  ] as const)("重复已有的编号对不能改变按 %s 点名的收件人", (stable, attr, other, disputed) => {
+    const first = { key: "@_user_1", id: "ou_helper", [stable]: "stable", [other]: "h" };
+    const second = { ...first, key: "@_user_2", [other]: "alt" };
+    const copy = { key: "", [stable]: "stable", [other]: "h" };
+    const key = "@_user_3";
+    const known = [
+      { ...first, name: "helper" },
+      { ...second, name: "helper" },
+    ];
+    const parse = (mentions: FeishuMention[], node: object, ...more: object[]) =>
+      parseFeishuContent("post", JSON.stringify({ content: [[{ tag: "at", ...node }, ...more]] }), {
+        ...zh,
+        mentions,
+        botOpenId: "ou_bot",
+      });
+    const target = { [attr]: "stable" };
+    const image = { tag: "img", image_key: "diagram" };
+    for (const rows of [
+      [...known, copy],
+      [...known, { ...copy, name: "helper" }, { ...copy, [other]: "alt" }],
+      [...known, { key, [other]: "h" }, { key, [stable]: "stable" }],
+      [first, second, { ...copy, key, name: "helper" }],
+    ]) {
+      for (const mentions of [rows, [...rows].reverse()]) {
+        expect(parse(mentions, target, image)).toEqual({
+          text: "@helper",
+          files: [{ kind: "image", key: "diagram" }],
+        });
+        expect(parse(mentions, { ...target, [disputed]: "h" }).text).toBe("@helper");
+        expect(parse(mentions, { id: first.key }).text).toBe("@helper");
+        expect(parse(mentions, { [disputed]: "h" }).placeholderOnly).toBe(true);
+        expect(parse(mentions, { id: first.key, [disputed]: "alt" }).placeholderOnly).toBe(true);
+      }
+    }
+    expect(parse([...known, { ...copy, key }], { id: key }).text).toBe("@helper");
+    for (const extra of [
+      { ...copy, [other]: "new" },
+      { ...copy, id: "ou_writer", name: "writer" },
+      { ...copy, id: "ou_bot", name: "helper" },
+    ])
+      expect(parse([...known, copy, extra], target).placeholderOnly).toBe(true);
+    // 两个值分别出现过，但从未成对出现。
+    const partial = { key: first.key, id: first.id, [other]: "h", name: "helper" };
+    expect(parse([partial, second, copy], target).placeholderOnly).toBe(true);
+  });
+
   it("无类型编号命中多人时，只有本人也在候选中才能用序号消歧", () => {
     const first = {
       key: "@_user_1",
