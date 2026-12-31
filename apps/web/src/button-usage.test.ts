@@ -133,6 +133,7 @@ const RAW_BUTTON_CLASSES = new Set([
   "composer-send",
   "composer-steer",
   "composer-attach",
+  "composer-mic",
   "jump-to-bottom",
   "jump-pill",
   // 消息正文里的行内控件：序号、展开、引用链接

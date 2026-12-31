@@ -243,6 +243,9 @@
     gap: 2px;
     padding-inline: 4px;
   }
+  .session-summary ~ .composer .composer-actions {
+    gap: 4px;
+  }
   .session-summary ~ .composer .composer-hint-button {
     gap: 2px;
     padding-inline: 0;

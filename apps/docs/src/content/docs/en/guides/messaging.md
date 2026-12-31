@@ -143,7 +143,7 @@ By default, agents should summarize verification results in the reply and attach
 
 ## Voice input
 
-1. Click the microphone next to the attachment button at the bottom left of the message box, allow microphone access, and start talking. The first time, a speech model of about 39 MB is downloaded; click the microphone again once it's ready.
+1. Click the microphone next to the send button at the bottom right of the message box, allow microphone access, and start talking. The first time, a speech model of about 39 MB is downloaded; click the microphone again once it's ready.
 2. When you're done, click "Done" or press `Enter` or `Esc`. The text goes in at the cursor and is never sent on its own.
 3. Check and edit it before sending. Abbreviations such as `README` and `PR`, and strongly accented English, may be misheard.
 
