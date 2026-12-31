@@ -1199,6 +1199,25 @@ export function MessageList({
                 </Fragment>
               );
             })}
+            {earlier?.newer && !win.loadNewer ? (
+              earlier.newer.status === "failed" ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="load-earlier"
+                  tone="danger"
+                  onClick={earlier.newer.load}
+                >
+                  <Icon name="refresh" size={14} />
+                  <span>{t("没加载出来，点这里重试")}</span>
+                </Button>
+              ) : (
+                <div className="load-earlier-status" role="status">
+                  <span className="load-earlier-spinner" aria-hidden="true" />
+                  {t("正在加载后面的消息…")}
+                </div>
+              )
+            ) : null}
             {pendingMessages.map((item, index) => {
               const previous = index > 0 ? undefined : timeline.at(-1)?.message;
               const previousPending = index > 0 ? pendingMessages[index - 1] : undefined;

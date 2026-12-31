@@ -1,10 +1,26 @@
 // @vitest-environment jsdom
 
-import { useRef, useState } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useRef, useState, type SetStateAction } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Invocation, MetaResponse } from "@superhive/protocol";
 import { useMessageJump, useMessageWindow } from "./use-message-timeline";
+import {
+  addHistoryPages,
+  gapKey,
+  NO_GAPS,
+  type HistoryGaps,
+  type LoadedHistory,
+} from "./history-gap";
+import { MessageChanges } from "./message-changes";
 import type { MessageScroll } from "./use-message-scroll";
 
 const at = "2026-11-26T00:00:00.000Z";
@@ -43,7 +59,11 @@ const setGotoNotice = vi.fn();
 const closeMobilePanel = vi.fn();
 let jump: ReturnType<typeof useMessageJump>;
 let latestMessages: ChatMessage[];
+let latestGaps: HistoryGaps;
+let changes = new MessageChanges();
 const scrollIntoView = vi.fn();
+const holdTarget = vi.fn();
+const nearBottomRef = { current: false };
 
 function Harness({
   snapshot,
@@ -51,14 +71,25 @@ function Harness({
   ready = true,
   sessionId,
   switchSession,
+  firstSeq,
 }: {
   snapshot: ChatMessage[];
+  firstSeq?: number | undefined;
   roomId?: string;
   ready?: boolean;
   sessionId?: string | undefined;
   switchSession?: (id?: string) => void;
 }) {
-  const [messages, setMessages] = useState(snapshot);
+  const [{ messages, gaps }, setHistory] = useState<LoadedHistory>({
+    messages: snapshot,
+    gaps: NO_GAPS,
+    unchecked: [],
+  });
+  const setMessages = (next: SetStateAction<ChatMessage[]>) =>
+    setHistory((current) => ({
+      ...current,
+      messages: typeof next === "function" ? next(current.messages) : next,
+    }));
   const previousSnapshot = useRef(snapshot);
   if (previousSnapshot.current !== snapshot) {
     previousSnapshot.current = snapshot;
@@ -66,22 +97,41 @@ function Harness({
   }
   latestMessages = messages;
   const visibleMessages = messages.filter((item) => item.sessionId === sessionId);
-  const window = useMessageWindow({ messages: visibleMessages });
+  const window = useMessageWindow({
+    messages: visibleMessages,
+    gaps: gaps.get(gapKey(sessionId)),
+  });
+  latestGaps = gaps;
   const messageListRef = useRef<HTMLDivElement>(null);
   const currentRoomIdRef = useRef(roomId);
   currentRoomIdRef.current = roomId;
   const scroll = {
     messageListRef,
+    nearBottomRef,
     bottomAnimationRef: useRef(0),
     detachAnimationCancelRef: useRef(undefined),
     releaseBottomPin: vi.fn(),
+    releasePlace: vi.fn(),
+    holdTarget,
+    releaseWindow: window.releaseWindow,
   } as unknown as MessageScroll;
   jump = useMessageJump({
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(switchSession ? { switchSession } : {}),
     messages,
+    gaps,
     messagesLoaded: ready,
-    setMessages,
+    changes,
+    addHistory: (pages, since) => {
+      if (changes.expired(since)) return false;
+      const fresh = pages.map((page) => ({
+        ...page,
+        messages: changes.apply(page.messages, since),
+      }));
+      setHistory((current) => addHistoryPages(current, fresh, changes.recordedSince(since)));
+      return true;
+    },
+    firstSeq,
     meta,
     authToken: "test",
     base: "",
@@ -128,6 +178,8 @@ function Harness({
 }
 
 beforeEach(() => {
+  nearBottomRef.current = false;
+  changes = new MessageChanges();
   vi.stubGlobal("fetch", vi.fn());
   vi.stubGlobal("cancelAnimationFrame", vi.fn());
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -495,7 +547,9 @@ describe("attention message navigation", () => {
 
   it("loads an unloaded recorded question from its own sequence instead of paging from the trigger", async () => {
     const loaded = message(200);
-    vi.mocked(fetch).mockResolvedValueOnce(respond([question, message(21), loaded], 300));
+    vi.mocked(fetch).mockResolvedValueOnce(
+      respond([question, message(21), loaded, message(300)], 300),
+    );
     render(<Harness snapshot={[loaded, message(300)]} />);
     act(() =>
       jump.locateAttention({ ...invocation, questionMessageId: question.id, questionSeq: 20 }),
@@ -503,9 +557,9 @@ describe("attention message navigation", () => {
     await waitFor(() => expect(jump.highlightedMessageId).toBe(question.id));
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(vi.mocked(fetch).mock.calls[0]![0]).toContain(
-      "/api/rooms/other/messages?afterSeq=19&limit=500",
+      "/api/rooms/other/messages?afterSeq=19&limit=100",
     );
-    // 从提问连续补到已载入的最早一条，列表里不留空档
+    // 取回的这一页已经接上已载入的最早一条，列表里不留空档
     expect(latestMessages.map((item) => item.seq)).toEqual([20, 21, 200, 300]);
   });
 
@@ -517,12 +571,13 @@ describe("attention message navigation", () => {
       const newer = message(21);
       vi.mocked(fetch).mockImplementation(async (url) => {
         const query = new URL(String(url), "http://localhost").searchParams;
-        const items = [reply, card, newer].filter(
-          (item) => item.seq > Number(query.get("afterSeq")),
+        const before = query.get("beforeSeq");
+        const items = [reply, card, newer].filter((item) =>
+          before ? item.seq < Number(before) : item.seq > Number(query.get("afterSeq")),
         );
         return respond(items.slice(0, Number(query.get("limit"))), 21);
       });
-      render(<Harness snapshot={loaded ? [card, newer] : [newer]} />);
+      render(<Harness snapshot={loaded ? [card, newer] : [newer]} firstSeq={1} />);
       act(() =>
         jump.locateAttention({
           ...invocation,
@@ -533,7 +588,7 @@ describe("attention message navigation", () => {
       );
       await waitFor(() => expect(jump.highlightedMessageId).toBe(card.id));
       expect(latestMessages.map((item) => item.id)).toEqual([reply.id, card.id, newer.id]);
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(loaded ? 1 : 2);
     },
   );
 
@@ -582,7 +637,7 @@ describe("attention message navigation", () => {
       }),
     );
     const recent = Array.from({ length: 30 }, (_, index) => message(trigger.seq + 1 + index));
-    vi.mocked(fetch).mockResolvedValueOnce(respond([trigger]));
+    vi.mocked(fetch).mockImplementation(async () => respond([trigger]));
     view.rerender(<Harness snapshot={recent} />);
     await waitFor(() => expect(jump.highlightedMessageId).toBe(trigger.id));
     expect(scrollIntoView.mock.instances.at(-1)).toBe(screen.getByText("继续或忽略"));
@@ -604,6 +659,7 @@ describe("attention message navigation", () => {
       );
       const composer = screen.getByRole("textbox");
       if (moved) composer.focus();
+      vi.mocked(fetch).mockImplementation(async () => respond([trigger]));
       finish(respond([trigger]));
       await waitFor(() => expect(jump.highlightedMessageId).toBe(trigger.id));
       expect(scrollIntoView.mock.instances.at(-1)).toBe(screen.getByText("继续或忽略"));
@@ -613,17 +669,23 @@ describe("attention message navigation", () => {
 
   it("loads an unseen result instead of its trigger, and falls back if the result is recalled", async () => {
     const reply = message(30);
-    vi.mocked(fetch).mockResolvedValueOnce(respond([reply], 200));
+    let current: ChatMessage = reply;
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const query = new URL(String(input), "http://hive.test").searchParams;
+      if (query.get("messageId") === reply.id) return respond([current], 200);
+      return respond(query.get("afterSeq") === "29" ? [current] : [trigger], 200);
+    });
     const view = render(<Harness snapshot={[trigger]} />);
     act(() =>
       jump.locateAttention({ ...invocation, status: "completed", replyMessageId: reply.id }),
     );
     await waitFor(() => expect(jump.highlightedMessageId).toBe(reply.id));
-    expect(vi.mocked(fetch).mock.calls[0]![0]).toContain(`messageId=${reply.id}&limit=1`);
-    view.rerender(<Harness snapshot={[trigger, { ...reply, deletedAt: at }]} />);
-    vi.mocked(fetch)
-      .mockResolvedValueOnce(respond([{ ...reply, deletedAt: at }], 200))
-      .mockResolvedValueOnce(respond([trigger], 200));
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
+      `/api/rooms/other/messages?messageId=${reply.id}&limit=1`,
+      "/api/rooms/other/messages?afterSeq=29&limit=100",
+    ]);
+    current = { ...reply, deletedAt: at };
+    view.rerender(<Harness snapshot={[trigger, current]} />);
     act(() =>
       jump.locateAttention({
         ...invocation,
@@ -634,30 +696,39 @@ describe("attention message navigation", () => {
     await waitFor(() => expect(jump.highlightedMessageId).toBe(trigger.id));
   });
 
-  it("keeps loading an attention target until it connects to the loaded messages, so paging up stays contiguous", async () => {
-    // 结果消息比已载入的最早一条早得多：按 ID 只取到它一条，接着往后补到接上为止，中间不留空档
-    const reply = message(30);
-    const history = [reply, ...Array.from({ length: 10 }, (_, index) => message(31 + index))];
+  it("提醒指着很久以前的结果：只取它附近的，和最近的消息之间记下断档，不往后一路补", async () => {
+    const history = Array.from({ length: 900 }, (_, index) => message(index + 1));
+    const reply = history[299]!;
     const loaded = message(1000);
     vi.mocked(fetch).mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://hive.test");
-      if (url.searchParams.get("messageId")) return respond([reply], 1000);
-      const after = Number(url.searchParams.get("afterSeq"));
-      return respond([...history, loaded].filter((item) => item.seq > after).slice(0, 500), 1000);
+      const query = new URL(String(input), "http://hive.test").searchParams;
+      if (query.get("messageId")) return respond([reply], 1000);
+      const before = query.get("beforeSeq");
+      const rows = before
+        ? history.filter((item) => item.seq < Number(before)).slice(-Number(query.get("limit")))
+        : [...history, loaded]
+            .filter((item) => item.seq > Number(query.get("afterSeq")))
+            .slice(0, Number(query.get("limit")));
+      return respond(rows, 1000);
     });
-    render(<Harness snapshot={[loaded]} />);
+    render(<Harness snapshot={[loaded]} firstSeq={1} />);
     act(() =>
       jump.locateAttention({ ...invocation, status: "completed", replyMessageId: reply.id }),
     );
     await waitFor(() => expect(jump.highlightedMessageId).toBe(reply.id));
     expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
       `/api/rooms/other/messages?messageId=${reply.id}&limit=1`,
-      "/api/rooms/other/messages?afterSeq=30&limit=500",
+      "/api/rooms/other/messages?beforeSeq=300&limit=50",
+      "/api/rooms/other/messages?afterSeq=299&limit=100",
     ]);
     expect(latestMessages.map((item) => item.seq)).toEqual([
-      ...history.map((item) => item.seq),
+      ...Array.from({ length: 150 }, (_, index) => index + 250),
       1000,
     ]);
+    expect([...latestGaps]).toEqual([["main", [399]]]);
+    // 只挂目标附近一段，断档后面那条不会接着画出来
+    expect(document.querySelectorAll("article")).toHaveLength(70);
+    expect(screen.queryByText("消息 1000")).toBeNull();
   });
 
   it("does not merge or scroll stale results after switching rooms", async () => {
@@ -678,22 +749,180 @@ describe("attention message navigation", () => {
 });
 
 describe("locating an old message", () => {
-  it("fills every page up to the loaded messages instead of stopping after ten", async () => {
-    // 目标在已载入的最早一条之前 5500 条（11 页多）：以前补 10 页就停，中间漏 500 条
+  it("目标再远也只取它前后各一页，只挂几十条，直接定位", async () => {
+    // 以前会从目标一路补到已载入的最早一条，再全部挂上滚过去：离得远时整个页面卡死好几秒
     const history = Array.from({ length: 5500 }, (_, index) => message(index + 1));
-    const loaded = message(10000);
+    const recent = Array.from({ length: 100 }, (_, index) => message(index + 9901));
+    const target = history[999]!;
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const query = new URL(String(input), "http://hive.test").searchParams;
+      const limit = Number(query.get("limit"));
+      const before = query.get("beforeSeq");
+      const rows = [...history, ...recent];
+      return respond(
+        before
+          ? rows.filter((item) => item.seq < Number(before)).slice(-limit)
+          : rows.filter((item) => item.seq > Number(query.get("afterSeq"))).slice(0, limit),
+        10000,
+      );
+    });
+    render(<Harness snapshot={recent} firstSeq={1} />);
+    await act(async () => jump.locateMessage({ messageId: target.id, messageSeq: target.seq }));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(target.id));
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
+      "/api/rooms/other/messages?beforeSeq=1000&limit=50",
+      "/api/rooms/other/messages?afterSeq=999&limit=100",
+    ]);
+    expect([...latestGaps]).toEqual([["main", [1099]]]);
+    expect(latestMessages).toHaveLength(250);
+    expect(document.querySelectorAll("article")).toHaveLength(70);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "instant" });
+
+    // 就在这一段里的另一条：不再请求、不换内容，照常平滑滚过去
+    scrollIntoView.mockClear();
+    act(() => jump.jumpToMessage(history[1009]!.id));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(history[1009]!.id));
+    expect(document.querySelectorAll("article")).toHaveLength(70);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "smooth" });
+
+    // 再跳到更早的地方：换成那一段来看，之前取回的旧段留着，再跳回去不用重新取
+    await act(async () => jump.locateMessage({ messageId: history[499]!.id, messageSeq: 500 }));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(history[499]!.id));
+    expect([...latestGaps]).toEqual([["main", [599, 1099]]]);
+    expect(latestMessages).toHaveLength(400);
+    expect(document.querySelectorAll("article")).toHaveLength(70);
+    await act(async () => jump.locateMessage({ messageId: target.id, messageSeq: target.seq }));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(target.id));
+    expect(document.querySelectorAll("article")).toHaveLength(70);
+    expect(screen.queryByText("消息 500")).toBeNull();
+
+    // 从旧段跳回最近的一条：列表换回最近那段，也是直接定位
+    scrollIntoView.mockClear();
+    act(() => jump.jumpToMessage(recent[90]!.id));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(recent[90]!.id));
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "instant" });
+    expect(screen.queryByText("消息 500")).toBeNull();
+    expect(screen.getByText("消息 10000")).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("直接定位后正文才排好：当场对准，不等下一帧；用户一动就不再跟", async () => {
+    let resize!: ResizeObserverCallback;
+    const observed: Element[] = [];
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize = callback;
+        }
+        observe = (target: Element) => observed.push(target);
+        disconnect = disconnect;
+      },
+    );
+    const nextFrame = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", nextFrame);
+    const history = Array.from({ length: 400 }, (_, index) => message(index + 1));
+    render(<Harness snapshot={history} />);
+    act(() => jump.jumpToMessage(history[99]!.id));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(history[99]!.id));
+    const target = screen.getByText("消息 100");
+    expect(observed).toContain(target);
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue({
+      top: -40,
+      bottom: 1500,
+      height: 1540,
+    } as DOMRect);
+    scrollIntoView.mockClear();
+    nextFrame.mockClear();
+    act(() => resize([], {} as ResizeObserver));
+    expect(scrollIntoView.mock.calls).toEqual([[{ block: "center", behavior: "instant" }]]);
+    expect(nextFrame).not.toHaveBeenCalled();
+    // 在输入框里打字不滚动列表，接着对准
+    disconnect.mockClear();
+    const input = document.body.appendChild(document.createElement("textarea"));
+    fireEvent.keyDown(input, { key: "a" });
+    input.remove();
+    expect(disconnect).not.toHaveBeenCalled();
+    fireEvent.wheel(target);
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it.each(["立即排版", "交接时排版", "主动滚动", "回到最新"])(
+    "附近二跳后正文挤走目标：%s",
+    (mode) => {
+      vi.useFakeTimers();
+      let resize!: ResizeObserverCallback;
+      const observe = vi.fn();
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: ResizeObserverCallback) {
+            resize = callback;
+          }
+          observe = observe;
+          disconnect = vi.fn();
+        },
+      );
+      const history = Array.from({ length: 400 }, (_, index) => message(index + 1));
+      render(<Harness snapshot={history} />);
+      act(() => jump.jumpToMessage(history[193]!.id));
+      const target = screen.getByText("消息 201");
+      const list = target.parentElement!;
+      Object.defineProperty(list, "clientHeight", { value: 600 });
+      let height = 4000;
+      Object.defineProperty(list, "scrollHeight", { get: () => height });
+      list.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+      target.getBoundingClientRect = () => new DOMRect(0, 4200 - height, 800, 70);
+      act(() => jump.jumpToMessage(history[200]!.id));
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "smooth" });
+      scrollIntoView.mockClear();
+      act(() => resize([], {} as ResizeObserver));
+      expect(scrollIntoView).not.toHaveBeenCalled();
+      if (mode === "主动滚动") fireEvent.wheel(list);
+      if (mode === "回到最新") nearBottomRef.current = true;
+      height += 500;
+      if (mode === "立即排版" || mode === "回到最新") act(() => resize([], {} as ResizeObserver));
+      if (mode !== "立即排版") act(() => vi.advanceTimersByTime(2200));
+      if (mode === "主动滚动" || mode === "回到最新") {
+        expect(scrollIntoView).not.toHaveBeenCalled();
+        expect(holdTarget).not.toHaveBeenCalled();
+      } else {
+        expect(observe).toHaveBeenCalledWith(target);
+        expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "instant" });
+      }
+    },
+  );
+
+  it("高亮结束后接着停在目标上；高亮期间自己滚动过就不停", async () => {
+    vi.useFakeTimers();
+    const history = Array.from({ length: 400 }, (_, index) => message(index + 1));
+    render(<Harness snapshot={history} />);
+    const target = history[99]!.id;
+    act(() => jump.jumpToMessage(target));
+    act(() => vi.advanceTimersByTime(2300));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(holdTarget.mock.calls).toEqual([[target]]);
+    act(() => jump.jumpToMessage(target));
+    fireEvent.wheel(screen.getByText("消息 100"));
+    act(() => vi.advanceTimersByTime(2300));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(holdTarget).toHaveBeenCalledTimes(1);
+  });
+
+  it("旧服务端不认 beforeSeq：只往后取一页，不拿它从头给的那页当目标之前的", async () => {
+    const history = Array.from({ length: 900 }, (_, index) => message(index + 1));
     vi.mocked(fetch).mockImplementation(async (input) => {
       const after = Number(new URL(String(input), "http://hive.test").searchParams.get("afterSeq"));
-      return respond([...history, loaded].filter((item) => item.seq > after).slice(0, 500), 10000);
+      return respond(history.slice(after, after + 100), 2000);
     });
-    render(<Harness snapshot={[loaded]} />);
-    await act(async () => jump.locateMessage({ messageId: history[0]!.id, messageSeq: 1 }));
-    await waitFor(() => expect(jump.highlightedMessageId).toBe(history[0]!.id));
-    expect(fetch).toHaveBeenCalledTimes(12);
-    const seqs = latestMessages.map((item) => item.seq);
-    expect(seqs).toHaveLength(5501);
-    expect(seqs.slice(0, 5500)).toEqual(history.map((item) => item.seq));
-    expect(seqs.at(-1)).toBe(10000);
+    render(<Harness snapshot={[message(2000)]} />);
+    await act(async () => jump.locateMessage({ messageId: history[299]!.id, messageSeq: 300 }));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(history[299]!.id));
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
+      "/api/rooms/other/messages?afterSeq=299&limit=100",
+    ]);
+    expect([...latestGaps]).toEqual([["main", [399]]]);
   });
 
   it("jumps to a mention newer than the cached messages of a room switched back to, filling the gap", async () => {
@@ -741,6 +970,91 @@ describe("locating an old message", () => {
     ]);
     expect(setGotoNotice).toHaveBeenCalledWith("这条消息已经不在了，可能被撤回或房间被清空。");
     expect(jump.highlightedMessageId).toBeUndefined();
+  });
+});
+
+describe("reading an old segment", () => {
+  it("先往上翻、再展开过程、接上最近的消息：不折叠正在读的更早话题，回到最新还是原来的条数", () => {
+    const history = Array.from({ length: 540 }, (_, index) =>
+      message(index + 1, [180, 280, 483].includes(index + 1) ? { kind: "topic" } : {}),
+    );
+    const old = history.slice(150, 300);
+    const recent = history.slice(440);
+    const { result, rerender } = renderHook(
+      (props: { messages: ChatMessage[]; gaps?: number[] }) => useMessageWindow(props),
+      { initialProps: { messages: [...old, ...recent], gaps: [300] } },
+    );
+    const shown = () => result.current.timeline.map((entry) => entry.message.seq);
+    const latest = shown();
+    act(() => void result.current.readAround(history[200]!.id));
+    expect(shown()[0]).toBeLessThan(201);
+    act(() => result.current.setVisibleLimit((limit) => limit + 100));
+    const first = shown()[0];
+    act(() => result.current.holdWindow());
+    expect(shown()[0]).toBe(first);
+    for (let count = 0; result.current.loadNewer && count < 10; count += 1)
+      act(() => result.current.loadNewer!());
+    expect(result.current.detachedAt).toBe(300);
+    // 接上了最近的一段
+    rerender({ messages: history.slice(150), gaps: [] });
+    act(() => result.current.extendWindow());
+    act(() => result.current.extendWindow());
+    act(() => result.current.extendWindow());
+    expect(result.current.detachedAt).toBeUndefined();
+    expect(result.current.earlierTopicCount).toBe(0);
+    expect(shown()).toEqual(Array.from({ length: 540 - first! + 1 }, (_, index) => first! + index));
+    act(() => result.current.releaseWindow());
+    expect(shown()).toEqual(latest);
+  });
+
+  it("旧数据没记下提问的位置，子会话又一条都没载入：最近的一页一起取回，中间记下断档", async () => {
+    const sessionId = "session-a";
+    const history = Array.from({ length: 900 }, (_, index) =>
+      message(index + 1, {
+        sessionId,
+        ...(index + 1 === 180 && { id: trigger.id }),
+        ...(index + 1 === 337 && { kind: "question", parentMessageId: trigger.id }),
+      }),
+    );
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const query = new URL(String(input), "http://hive.test").searchParams;
+      const limit = Number(query.get("limit"));
+      const before = query.get("beforeSeq");
+      return respond(
+        before
+          ? history.filter((item) => item.seq < Number(before)).slice(-limit)
+          : history.filter((item) => item.seq > Number(query.get("afterSeq"))).slice(0, limit),
+        900,
+      );
+    });
+    render(<Harness snapshot={[]} sessionId={sessionId} firstSeq={1} />);
+    act(() => jump.locateAttention({ ...invocation, sessionId }, 180));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(history[336]!.id));
+    expect([...latestGaps]).toEqual([[sessionId, [436]]]);
+    expect(latestMessages.at(-1)?.seq).toBe(900);
+    expect(latestMessages).toHaveLength(250);
+  });
+
+  it("等目标附近的消息时它被撤回或清理了：不显示原文，清理掉的写明原因", async () => {
+    const history = Array.from({ length: 900 }, (_, index) => message(index + 1));
+    const target = history[199]!;
+    for (const change of ["recall", "prune"] as const) {
+      const finish = delayNextPage();
+      const view = render(<Harness snapshot={[message(1000)]} />);
+      act(() => void jump.locateMessage({ messageId: target.id, messageSeq: 200 }));
+      if (change === "recall") changes.record({ ...target, content: "", deletedAt: at });
+      else changes.prune([200, 201]);
+      await act(async () => finish(respond(history.slice(199, 299), 1000)));
+      expect(screen.queryByText(target.content)).toBeNull();
+      if (change === "recall") {
+        await waitFor(() => expect(jump.highlightedMessageId).toBe(target.id));
+        expect(latestMessages[0]?.deletedAt).toBe(at);
+      } else {
+        expect(setGotoNotice).toHaveBeenCalledWith("这条消息已经不在了，可能被撤回或房间被清空。");
+        expect(latestMessages).toHaveLength(1);
+      }
+      view.unmount();
+    }
   });
 });
 

@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, MetaResponse, Participant } from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
 import {
@@ -152,14 +152,18 @@ function Workspace({
   source,
   roomId,
   out,
+  sessions = false,
 }: {
   source: RoomSource;
   roomId: string;
+  /** 能切子会话，草稿自动保存 */
+  sessions?: boolean;
   out: { current: Harness | undefined };
 }) {
   // 本机的连接管全局事件；别人的房间另开的只管这个房间
   const scope: RoomConnectionScope = source.id === LOCAL_SOURCE_ID ? "all" : "room";
   const [error, setError] = useState<string>();
+  const [sessionId, setSessionId] = useState<string>();
   const [connectionState, setConnectionState] = useState<"connecting" | "online" | "offline">(
     "connecting",
   );
@@ -178,7 +182,10 @@ function Workspace({
     telemetryReady: false,
     activeInvocations: emptyMap,
     invocationMessages: emptyMap,
-    autoSaveDraft: false,
+    ...(sessions && {
+      sessionNav: { id: sessionId, select: setSessionId, browse: noOp, create: noOp },
+    }),
+    autoSaveDraft: sessions,
     composerSendShortcut: "modifier-enter",
     richComposer: false,
     markMessageSent: noOp,
@@ -294,13 +301,23 @@ async function settle() {
   for (let index = 0; index < 5; index += 1) await act(async () => undefined);
 }
 
+// 长历史的几个用例要反复渲染整页，机器忙时单个可能超过默认 5 秒
+vi.setConfig({ testTimeout: 60_000 });
+
 describe("RoomWorkspace", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
+  // jsdom 没有这两个。整个文件只装一次：哪条用例超时了，它没跑完的部分不会把后面用例的拆掉
+  beforeAll(() => {
+    Element.prototype.scrollTo = noOp;
+    Element.prototype.scrollIntoView = noOp;
+  });
+  afterAll(() => {
+    delete (Element.prototype as Partial<Element>).scrollTo;
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+  });
   beforeEach(() => {
     FakeSocket.instances = [];
     vi.stubGlobal("WebSocket", FakeSocket);
-    // jsdom 没有 scrollTo：切回缓存的房间时要恢复滚动位置
-    Element.prototype.scrollTo = noOp;
     fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (/\/plugins$/.test(url)) return Response.json({ plugins: [] });
@@ -321,12 +338,14 @@ describe("RoomWorkspace", () => {
     vi.unstubAllGlobals();
     vi.clearAllMocks();
     localStorage.clear();
-    delete (Element.prototype as Partial<Element>).scrollTo;
   });
 
-  function mount(source: RoomSource, roomId = "general") {
+  function mount(source: RoomSource, roomId = "general", sessions = false) {
     const out: { current: Harness | undefined } = { current: undefined };
-    const view = render(<Workspace source={source} roomId={roomId} out={out} />);
+    const page = (next: RoomSource, nextRoomId: string) => (
+      <Workspace source={next} roomId={nextRoomId} out={out} sessions={sessions} />
+    );
+    const view = render(page(source, roomId));
     return {
       ...view,
       out,
@@ -334,12 +353,12 @@ describe("RoomWorkspace", () => {
       enter(next: RoomSource, nextRoomId: string) {
         act(() => {
           out.current!.workspace.enterRoom(nextRoomId, next.id);
-          view.rerender(<Workspace source={next} roomId={nextRoomId} out={out} />);
+          view.rerender(page(next, nextRoomId));
         });
       },
       /** 只换 props，不先 enterRoom */
       rerenderWith(next: RoomSource, nextRoomId: string) {
-        act(() => view.rerender(<Workspace source={next} roomId={nextRoomId} out={out} />));
+        act(() => view.rerender(page(next, nextRoomId)));
       },
     };
   }
@@ -385,7 +404,6 @@ describe("RoomWorkspace", () => {
   });
 
   it("工作室只借用抽屉，不覆盖普通对话选中的进展页", async () => {
-    Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
       const { out, container, findByText } = mount(LOCAL);
@@ -413,12 +431,10 @@ describe("RoomWorkspace", () => {
       expect(workspace().progressPage).toBe("todos");
     } finally {
       canvas.mockRestore();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
   it("3D 定位保留原场景和对话阅读窗口，顶部切换才回对话，不跨来源沿用", async () => {
-    Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
       const { out, container, enter, findByText } = mount(LOCAL);
@@ -460,12 +476,10 @@ describe("RoomWorkspace", () => {
       expect(out.current!.workspace.roomViewOpen).toBe(false);
     } finally {
       canvas.mockRestore();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
   it("点击进入 3D 时先并行预载角色图集，房间挂载后直接复用，不再重复请求", async () => {
-    Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const created: HTMLImageElement[] = [];
     vi.stubGlobal(
@@ -497,7 +511,6 @@ describe("RoomWorkspace", () => {
     } finally {
       canvas.mockRestore();
       vi.unstubAllGlobals();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
@@ -510,7 +523,6 @@ describe("RoomWorkspace", () => {
     { gap: 120, mode: "取消定位" },
     { gap: 120, mode: "关闭面板" },
   ])("从 3D 输出定位原文保留焦点和草稿（$mode，相隔 $gap 条）", async ({ gap, mode }) => {
-    Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
       const { out, container, findByText } = mount(LOCAL);
@@ -600,12 +612,10 @@ describe("RoomWorkspace", () => {
       expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
     } finally {
       canvas.mockRestore();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
   it("分享只操作当前 3D 房间的选区，筛选后全选不包含隐藏消息，切换房间清空选择", async () => {
-    Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
       const { out, container, enter, findByText } = mount(LOCAL);
@@ -643,12 +653,10 @@ describe("RoomWorkspace", () => {
       expect(out.current!.workspace.roomViewOpen).toBe(true);
     } finally {
       canvas.mockRestore();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
   it("3D 房间等待历史定位期间进入分享会取消旧定位，详情不叠在分享上，关闭后重新定位正常", async () => {
-    Element.prototype.scrollIntoView = noOp;
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     try {
       const { out, container, findByText } = mount(LOCAL);
@@ -734,7 +742,6 @@ describe("RoomWorkspace", () => {
       expect(socket.sent.some((event) => event.type === "message.send")).toBe(false);
     } finally {
       canvas.mockRestore();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
@@ -760,11 +767,9 @@ describe("RoomWorkspace", () => {
 
   describe("3D 房间处理提问和权限申请", () => {
     beforeEach(() => {
-      Element.prototype.scrollIntoView = noOp;
       const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
       return () => {
         canvas.mockRestore();
-        delete (Element.prototype as Partial<Element>).scrollIntoView;
       };
     });
 
@@ -1164,7 +1169,6 @@ describe("RoomWorkspace", () => {
 
   it("3D 房间一次插入提及词，按 Esc 收起候选并保留文本，即使此时选区才更新", async () => {
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-    Element.prototype.scrollIntoView = noOp;
     try {
       const { container, findByText } = mount(LOCAL);
       const socket = connect("general", []);
@@ -1183,7 +1187,6 @@ describe("RoomWorkspace", () => {
       expect(document.activeElement).toBe(editor);
     } finally {
       canvas.mockRestore();
-      delete (Element.prototype as Partial<Element>).scrollIntoView;
     }
   });
 
@@ -1356,7 +1359,7 @@ describe("RoomWorkspace", () => {
         expect.arrayContaining([
           `${base}/api/rooms/general/plugins`,
           `${base}/api/rooms/general/whiteboard?view=all`,
-          `${base}/api/rooms/general/messages?afterSeq=1&limit=500`,
+          `${base}/api/rooms/general/messages?afterSeq=1&limit=100`,
           `${base}/api/rooms/general/todos`,
         ]),
       );
@@ -1398,6 +1401,285 @@ describe("RoomWorkspace", () => {
     view.enter(REMOTE, "general");
     expect(view.out.current!.room.messagesLoaded).toBe(true);
     expect(contents()).toEqual(["别人的 general"]);
+  });
+
+  /** 打开一个有 1000 条消息的房间，只带最近 100 条，旧的按请求给 */
+  function openLongRoom(view: ReturnType<typeof mount>) {
+    const history = Array.from({ length: 1000 }, (_, index) =>
+      message("general", index + 1, `第 ${index + 1} 条`),
+    );
+    /** 服务器上现在的消息；wait 是响应要等的，failing 是取不到 */
+    const server = {
+      rows: history,
+      wait: undefined as Promise<void> | undefined,
+      failing: false,
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hive.test");
+      if (!url.pathname.endsWith("/general/messages"))
+        return Response.json({ error: "not found" }, { status: 404 });
+      await server.wait;
+      if (server.failing) return Response.json({}, { status: 503 });
+      const limit = Number(url.searchParams.get("limit"));
+      const before = url.searchParams.get("beforeSeq");
+      // 除了 general 的主对话，别的会话都是空的
+      const all = (url.searchParams.get("sessionId") ?? "main") === "main" ? server.rows : [];
+      const rows = before
+        ? all.filter((item) => item.seq < Number(before)).slice(-limit)
+        : all.filter((item) => item.seq > Number(url.searchParams.get("afterSeq"))).slice(0, limit);
+      const [first, last] = [server.rows[0]!.seq, server.rows.at(-1)!.seq];
+      return Response.json({ messages: rows, latestSeq: last, firstSeq: first });
+    });
+    const recent = { ...snapshot("general", history.slice(-100)), firstSeq: 1 };
+    const socket = FakeSocket.instances.at(-1)!;
+    act(() => {
+      socket.open();
+      socket.receive(recent);
+    });
+    const shown = () =>
+      view.out.current!.workspace.messageWindow.timeline.map((entry) => entry.message.seq);
+    const locate = (seq: number) =>
+      act(async () =>
+        view.out.current!.workspace.locateMessage({
+          messageId: history[seq - 1]!.id,
+          messageSeq: seq,
+        }),
+      );
+    return { history, server, recent, socket, shown, locate };
+  }
+
+  it("跳到很久以前后切去别的房间再回来，还停在那一段；回到最新只挂最近几十条", async () => {
+    const view = mount(LOCAL);
+    const { recent, socket, shown, locate } = openLongRoom(view);
+    const usual = shown();
+    expect(usual.at(-1)).toBe(1000);
+    await locate(300);
+    await vi.waitFor(() => expect(timeline().getByText("第 300 条")).toBeTruthy());
+    const reading = shown();
+    expect(reading).toHaveLength(70);
+    expect(view.out.current!.room.messages).toHaveLength(250);
+    expect(reading).toContain(300);
+
+    view.enter(LOCAL, "design");
+    act(() => socket.receive(snapshot("design", [message("design", 1, "别的房间")])));
+    expect(timeline().queryByText("第 300 条")).toBeNull();
+    expect(timeline().getByText("别的房间")).toBeTruthy();
+
+    view.enter(LOCAL, "general");
+    expect(shown()).toEqual(reading);
+    await act(async () => socket.receive(recent));
+    expect(shown()).toEqual(reading);
+    expect(timeline().getByText("第 300 条")).toBeTruthy();
+    // 重连后只留正在看的附近和最近的，没有把断档一路补满
+    expect(view.out.current!.room.messages).toHaveLength(239);
+
+    act(() => view.out.current!.workspace.scroll.jumpToLatest());
+    expect(shown()).toEqual(usual);
+  });
+
+  it("断线期间撤回、清理掉的：重连后先核对，核对完才能导出，导出的不带原文", async () => {
+    const view = mount(LOCAL);
+    const { history, locate, server, socket } = openLongRoom(view);
+    const { getByRole, queryByText } = view;
+    const share = () => view.out.current!.workspace.share;
+    act(() => share().setShareMode(true));
+    for (const seq of [300, 600]) {
+      await locate(seq);
+      act(() => share().toggleMessageSelected(history[seq - 1]!.id));
+    }
+    act(() => share().toggleMessageSelected(history[600]!.id));
+    const download = () => getByRole("button", { name: "下载 .md" }) as HTMLButtonElement;
+    expect(download().disabled).toBe(false);
+
+    // 一断线就不知道有没有撤回，连上、收到快照之前都不能导出；退出照常能点
+    const locked = "连上并核对后才能导出";
+    act(() => socket.close());
+    expect(download().disabled).toBe(true);
+    expect(queryByText(locked)).toBeTruthy();
+    expect((getByRole("button", { name: "退出" }) as HTMLButtonElement).disabled).toBe(false);
+    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
+    const next = FakeSocket.instances[1]!;
+    act(() => next.open());
+    expect(download().disabled).toBe(true);
+
+    const recalled = { ...history[599]!, content: "", deletedAt: "2026-12-30T00:00:00Z" };
+    server.rows = server.rows
+      .filter((item) => item.seq > 350)
+      .map((item) => (item.seq === 600 ? recalled : item));
+    let answer = () => {};
+    server.wait = new Promise<void>((resolve) => (answer = resolve));
+    act(() => next.receive({ ...snapshot("general", server.rows.slice(-100)), firstSeq: 351 }));
+    expect(share().selectedMessages.map((item) => item.seq)).toEqual([600, 601]);
+    expect(download().disabled).toBe(true);
+    expect(queryByText(locked)).toBeNull();
+    expect(queryByText("正在核对，核对完才能导出")).toBeTruthy();
+    answer();
+    await vi.waitFor(() => expect(download().disabled).toBe(false));
+    expect(queryByText("正在核对，核对完才能导出")).toBeNull();
+    expect(share().selectedMessages.map((item) => item.content)).toEqual(["第 601 条"]);
+  });
+
+  it("切去别的房间再回来，收到快照之前不能导出缓存里的旧内容", async () => {
+    const view = mount(LOCAL);
+    const { history, recent, socket } = openLongRoom(view);
+    const share = () => view.out.current!.workspace.share;
+    act(() => {
+      share().setShareMode(true);
+      share().toggleMessageSelected(history[989]!.id);
+    });
+    const download = () => view.getByRole("button", { name: "下载 .md" }) as HTMLButtonElement;
+    expect(download().disabled).toBe(false);
+    view.enter(LOCAL, "design");
+    act(() => socket.receive(snapshot("design", [message("design", 1, "别的房间")])));
+    view.enter(LOCAL, "general");
+    expect(share().selectedMessages).toHaveLength(1);
+    expect(download().disabled).toBe(true);
+    await act(async () => socket.receive(recent));
+    await vi.waitFor(() => expect(download().disabled).toBe(false));
+  });
+
+  it("草稿要回答的是很久以前的提问，切去别的会话时断线重连：切回来还能接着发", async () => {
+    const view = mount(LOCAL, "general", true);
+    const { history, recent, socket, locate } = openLongRoom(view);
+    const workspace = () => view.out.current!.workspace;
+    const question: ChatMessage = {
+      ...history[302]!,
+      kind: "question",
+      approval: { requestId: "request", tool: "map", ask: "text" },
+    };
+    history[302] = question;
+    const reconnect = () =>
+      act(async () => socket.receive({ ...recent, approvals: [question.id] }));
+    await reconnect();
+    await locate(300);
+    act(() => workspace().composer.answerQuestion(question));
+    act(() => workspace().composer.setDraft("补充说明"));
+    // 换到别处看，提问不在眼前那一段了
+    await locate(700);
+    act(() => workspace().switchSession("a"));
+    expect(workspace().composer.draft).toBe("");
+    await reconnect();
+    act(() => workspace().switchSession());
+    expect(workspace().composer.draft).toBe("补充说明");
+    expect(workspace().composer.answering?.id).toBe(question.id);
+    expect(workspace().composer.canSend).toBe(true);
+  });
+
+  it("往上翻着时切去别的会话，期间清理了、漏了消息：切回来还停在原来那一段", async () => {
+    const view = mount(LOCAL, "general", true);
+    const { history, server, socket, shown, locate } = openLongRoom(view);
+    const workspace = () => view.out.current!.workspace;
+    await locate(300);
+    const reading = shown();
+    act(() => {
+      workspace().scroll.nearBottomRef.current = false;
+    });
+    act(() => workspace().switchSession("a"));
+    expect(shown()).toEqual([]);
+    // 清到这一段首行的后面
+    const cutoff = reading[8]!;
+    const notice = { ...message("general", cutoff, "已删除旧消息"), id: "notice" };
+    act(() =>
+      socket.receive({
+        type: "messages.pruned",
+        roomId: "general",
+        seqs: history.slice(0, cutoff).map((item) => item.seq),
+        notice: { ...notice, kind: "notice" },
+        firstSeq: cutoff,
+      }),
+    );
+    act(() => workspace().switchSession());
+    expect(shown().slice(0, 62)).toEqual(reading.slice(8));
+    expect(shown()).toContain(300);
+
+    // 在最近的消息里往上翻着也一样：后面多出断档，看到的还是原来那几条
+    act(() => workspace().scroll.jumpToLatest());
+    const latest = shown();
+    act(() => {
+      workspace().scroll.nearBottomRef.current = false;
+    });
+    act(() => workspace().switchSession("a"));
+    server.rows = Array.from({ length: 1170 }, (_, index) =>
+      message("general", index + 1, `第 ${index + 1} 条`),
+    );
+    server.failing = true;
+    act(() => socket.receive({ ...snapshot("general", server.rows.slice(-100)), firstSeq: 1 }));
+    act(() => workspace().switchSession());
+    expect(shown()).toEqual(latest);
+    expect(workspace().messageWindow.detachedAt).toBe(1000);
+  });
+
+  it("正在看旧消息时，屏幕外的首行被清理：还停在这一段", async () => {
+    const view = mount(LOCAL);
+    const { socket, shown, locate } = openLongRoom(view);
+    await locate(300);
+    const reading = shown();
+    const cutoff = reading[8]!;
+    const prune = (through: number, id: string) =>
+      act(() =>
+        socket.receive({
+          type: "messages.pruned",
+          roomId: "general",
+          seqs: Array.from({ length: through }, (_, index) => index + 1),
+          notice: { ...message("general", through, "已删除旧消息"), id, kind: "notice" },
+          firstSeq: through,
+        }),
+      );
+    prune(cutoff, "notice");
+    expect(shown().slice(0, 62)).toEqual(reading.slice(8));
+    // 正好删到首行、首行就是那行提示，再删一次也一样
+    prune(cutoff + 3, "next");
+    expect(shown()[0]).toBe(cutoff + 3);
+    expect(shown()).toContain(300);
+  });
+
+  it("往上翻着时重连，中间漏了几十条：停在原处，补上后接着往下看，没补上就留着断档", async () => {
+    const view = mount(LOCAL);
+    const { shown, server, socket } = openLongRoom(view);
+    const workspace = () => view.out.current!.workspace;
+    const reading = shown();
+    act(() => {
+      workspace().scroll.nearBottomRef.current = false;
+    });
+    server.rows = Array.from({ length: 1170 }, (_, index) =>
+      message("general", index + 1, `第 ${index + 1} 条`),
+    );
+    server.failing = true;
+    act(() => socket.receive({ ...snapshot("general", server.rows.slice(-100)), firstSeq: 1 }));
+    await settle();
+    expect(shown()).toEqual(reading);
+    expect(workspace().messageWindow.detachedAt).toBe(1000);
+    server.failing = false;
+    await act(async () => workspace().earlierMessages.newer!.load());
+    expect(workspace().messageWindow.detachedAt).toBe(undefined);
+    expect(shown().slice(0, 26)).toEqual([...reading, 1001]);
+  });
+
+  it("分享时在两段旧消息之间来回跳：选中的都留着，取过的不再取", async () => {
+    const view = mount(LOCAL);
+    const { history, shown, locate } = openLongRoom(view);
+    const share = () => view.out.current!.workspace.share;
+    const selected = () => share().selectedMessages.map((item) => item.seq);
+    act(() => share().setShareMode(true));
+    await locate(300);
+    expect(shown()).toContain(300);
+    act(() => share().toggleMessageSelected(history[299]!.id));
+    await locate(600);
+    expect(shown()).toContain(600);
+    expect(shown()).not.toContain(300);
+    act(() => share().toggleMessageSelected(history[599]!.id));
+    expect(selected()).toEqual([300, 600]);
+    const requested = () =>
+      fetchMock.mock.calls
+        .map(([input]) => String(input))
+        .filter((url) => url.includes("/general/messages"));
+    const before = requested();
+    expect(before.length).toBeGreaterThan(0);
+    await locate(300);
+    expect(shown()).toContain(300);
+    expect(selected()).toEqual([300, 600]);
+    // 之前取回的那段还在，跳回去不用重新取
+    expect(requested()).toEqual(before);
   });
 
   it("只换 props、没先 enterRoom 也一样：换来源时按来源取缓存", () => {

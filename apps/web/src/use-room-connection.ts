@@ -10,7 +10,6 @@ import { sortParticipantsByLastSeen } from "@superhive/protocol";
 import type {
   ChatMessage,
   Invocation,
-  MessagesResponse,
   MetaResponse,
   ReadState,
   RoomAttachmentSpace,
@@ -36,8 +35,10 @@ import { announceOpenRoom } from "./desktop-rooms-report";
 import { pageLooking, showMessageNotice } from "./system-notify";
 import { agentProviderLabel } from "./agent-setup";
 import { mergeMessages } from "./timeline";
+import { missesBetween } from "./history-gap";
 import { countsAsNewMessage } from "./read-state";
 import type { RoomData } from "./use-room-data";
+import { useHistoryCheck } from "./use-history-check";
 import type { WhiteboardChange } from "./use-whiteboard-overview";
 
 /** 跨房间的全局事件交给 App 处理：Agent 任务、提及 */
@@ -166,9 +167,14 @@ export function useRoomConnection({
 }) {
   const {
     setParticipants,
+    changes,
     setMessages,
+    applySnapshot,
+    markDisconnected,
+    viewRef,
     resetMessages,
     clearAttachments,
+    removePruned,
     setFirstSeq,
     setPrunedThrough,
     setMessagesLoaded,
@@ -184,6 +190,7 @@ export function useRoomConnection({
     socketRef,
     retryRef,
     latestSeqRef,
+    behindRef,
     participantStatusRef,
     activeRoomIdRef,
     roomEpochRef,
@@ -229,75 +236,24 @@ export function useRoomConnection({
   };
   const messagesLoadedRef = useRef(room.messagesLoaded);
   messagesLoadedRef.current = room.messagesLoaded;
-  const messagesRef = useRef(room.messages);
-  messagesRef.current = room.messages;
-  const messageChangesRef = useRef(new Map<string, number>());
-  const changesEpochRef = useRef(roomEpochRef.current);
-  if (changesEpochRef.current !== roomEpochRef.current) {
-    changesEpochRef.current = roomEpochRef.current;
-    messageChangesRef.current.clear();
-  }
-
-  const catchUp = useCallback(
-    async (
-      roomId: string,
-      afterSeq: number,
-      epoch: number,
-      cachedMessages: typeof room.messages,
-      allSessions: boolean,
-    ) => {
-      if (!meta || !authToken) return;
-      let cursor = afterSeq;
-      const changes = new Map(messageChangesRef.current);
-      const mergeCaughtUp = (incoming: typeof room.messages) => {
-        setMessages((current) => {
-          if (activeRoomIdRef.current !== roomId || roomEpochRef.current !== epoch) return current;
-          return mergeMessages(
-            current,
-            incoming.filter(
-              (message) => changes.get(message.id) === messageChangesRef.current.get(message.id),
-            ),
-          );
-        });
-      };
-      while (activeRoomIdRef.current === roomId && roomEpochRef.current === epoch) {
-        const response = await fetch(
-          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=500${allSessions ? "&sessionId=all" : ""}`,
-          { headers: { Authorization: `Bearer ${authToken}` } },
-        );
-        if (!response.ok) throw new Error(t("增量消息拉取失败 ({0})", { 0: response.status }));
-        const payload = localizeServerPayload((await response.json()) as MessagesResponse);
-        if (activeRoomIdRef.current !== roomId || roomEpochRef.current !== epoch) return;
-        mergeCaughtUp(payload.messages);
-        const next = payload.messages.at(-1)?.seq ?? cursor;
-        latestSeqRef.current = Math.max(latestSeqRef.current, next);
-        if (next <= cursor || next >= payload.latestSeq) break;
-        cursor = next;
-      }
-      if (!cachedMessages.length) return;
-      cursor = Math.max(0, cachedMessages[0]!.seq - 1);
-      while (
-        cursor < afterSeq &&
-        activeRoomIdRef.current === roomId &&
-        roomEpochRef.current === epoch
-      ) {
-        const response = await fetch(
-          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=500${allSessions ? "&sessionId=all" : ""}`,
-          {
-            headers: { Authorization: `Bearer ${authToken}` },
-          },
-        );
-        if (!response.ok) throw new Error(t("增量消息拉取失败 ({0})", { 0: response.status }));
-        const payload = localizeServerPayload((await response.json()) as MessagesResponse);
-        if (activeRoomIdRef.current !== roomId || roomEpochRef.current !== epoch) return;
-        mergeCaughtUp(payload.messages);
-        const next = payload.messages.at(-1)?.seq ?? cursor;
-        if (next <= cursor) return;
-        cursor = next;
-      }
+  /**
+   * 撤回和更新只改已经载入的那条。没载入的塞进来会让列表中间看起来是连着的，翻页也从错的地方接；
+   * 记下来，正在取的旧页到了按它改，之后翻到那里拿到的就是新的
+   */
+  const updateLoaded = useCallback(
+    (message: ChatMessage) => {
+      changes.record(message);
+      setMessages((current) =>
+        current.some((item) => item.id === message.id)
+          ? mergeMessages(current, [message])
+          : current,
+      );
     },
-    [authToken, base, meta],
+    [changes, setMessages],
   );
+
+  const sessionsRef = useRef(false);
+  useHistoryCheck({ room, roomId: currentRoomId, base, authToken, sessionsRef, setError });
 
   useEffect(() => {
     if (!meta || !username || !authToken) return;
@@ -307,12 +263,17 @@ export function useRoomConnection({
     let reconnectPlugins = false;
     let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
     let supportsSwitch = false;
+    // 只有当前连接能 room.switch。切房途中断线，下一条连接直接 join 目标，
+    // 被拒时仍能回到上次真正收到快照的房间。换身份或服务器时随 effect 一起清空。
+    let lastConfirmedRoomId: string | undefined;
+    let returningTo: string | undefined;
     let joinedRoomId: string | undefined;
     let pendingRoomId: string | undefined;
     let switchReconnect = false;
 
     const connect = () => {
       if (cancelled) return;
+      markDisconnected();
       setConnectionState("connecting");
       setLoadingPhase("joining");
       const socket = new WebSocket(
@@ -329,10 +290,8 @@ export function useRoomConnection({
       pendingRoomId = undefined;
       switchSocketRef.current = () => {
         if (socket.readyState !== WebSocket.OPEN || !joinedRoomId || pendingRoomId) return;
-        if (joinedRoomId === activeRoomIdRef.current) {
-          socketRef.current = socket;
-          return;
-        }
+        // 要去的房间没进成，又退回来了：连接还在这个房间，但离开时的撤回、清理、新消息都没收，也要重新取一次快照
+        if (joinedRoomId === activeRoomIdRef.current) socketRef.current = socket;
         if (!supportsSwitch) {
           switchReconnect = true;
           socket.close();
@@ -369,6 +328,7 @@ export function useRoomConnection({
         }
         const event = localizeServerPayload(raw);
         if (event.type === "room.snapshot") {
+          const returned = joinedRoomId === event.self.roomId || returningTo === event.self.roomId;
           joinedRoomId = event.self.roomId;
           pendingRoomId = undefined;
           supportsSwitch = event.features?.includes("room.switch") ?? false;
@@ -376,6 +336,8 @@ export function useRoomConnection({
             switchSocketRef.current?.();
             return;
           }
+          lastConfirmedRoomId = currentRoomId;
+          returningTo = undefined;
           clearTimeout(snapshotTimer);
           callbacksRef.current.onAttachmentSpace?.(event.attachmentSpace);
           socketRef.current = socket;
@@ -388,10 +350,8 @@ export function useRoomConnection({
             (event.invocations ?? []).filter((item) => item.messageRecalled).map((item) => item.id),
           );
           const beforeReconnect = latestSeqRef.current;
+          const behind = behindRef.current ?? beforeReconnect;
           const hadMessages = messagesLoadedRef.current;
-          const cachedMessages = messagesRef.current.filter(
-            (message) => !event.messages.some((incoming) => incoming.id === message.id),
-          );
           participantStatusRef.current = new Map(
             event.participants.map((participant) => [participant.id, participant.status]),
           );
@@ -399,17 +359,14 @@ export function useRoomConnection({
             event.participants.map((participant) => [participant.id, participant.username]),
           );
           setParticipants(sortParticipantsByLastSeen(event.participants));
-          setMessages((current) =>
-            mergeMessages(
-              withoutRemoved(
-                event.firstSeq === undefined
-                  ? current
-                  : current.filter((message) => message.seq >= event.firstSeq!),
-                event.messages,
-              ),
-              event.messages,
-            ),
+          sessionsRef.current = event.features?.includes("room-sessions") === true;
+          if (missesBetween(beforeReconnect, event.messages)) viewRef.current?.holdPlace();
+          applySnapshot(
+            event,
+            hadMessages || beforeReconnect > 0 ? beforeReconnect : undefined,
+            behind,
           );
+          behindRef.current = missesBetween(behind, event.messages) ? behind : undefined;
           setFirstSeq(event.firstSeq);
           setPrunedThrough(event.prunedThrough);
           setMessagesLoaded(true);
@@ -447,21 +404,12 @@ export function useRoomConnection({
           setConnectionState("online");
           // 断线前没确认的消息按原来的 clientMessageId 重发：已经发出去的 Server 只回原消息，不会重复
           pendingRef?.current?.resend(event.self.roomId);
-          setError(undefined);
+          // 没进成别的房间、退回来时，为什么没进成要留着给人看
+          if (!returned) setError(undefined);
           if (handlesGlobal) {
             void callbacksRef.current.refreshRooms().catch(() => undefined);
             globalEventsRef.current.onSnapshot();
           }
-          if (hadMessages || beforeReconnect > 0)
-            void catchUp(
-              currentRoomId,
-              beforeReconnect,
-              roomEpochRef.current,
-              cachedMessages,
-              event.features?.includes("room-sessions") === true,
-            ).catch((reason: unknown) => {
-              if (activeRoomIdRef.current === currentRoomId) setError(String(reason));
-            });
         } else if (event.type === "room.cleared") {
           if (event.message.roomId !== currentRoomId) return;
           roomEpochRef.current += 1;
@@ -484,6 +432,7 @@ export function useRoomConnection({
           setPendingNewMessages(0);
           setRecallCandidateId(undefined);
           latestSeqRef.current = Math.max(latestSeqRef.current, event.message.seq);
+          behindRef.current = undefined;
         } else if (event.type === "attachments.space") {
           if (event.space.roomId === currentRoomId)
             callbacksRef.current.onAttachmentSpace?.(event.space);
@@ -492,18 +441,9 @@ export function useRoomConnection({
           clearAttachments(event.seqs);
           setArtifactsEpoch((current) => current + 1);
         } else if (event.type === "messages.pruned") {
-          // 按保留设置或房主手动删了一批旧消息：从已载入的里去掉；删掉的地方那行提示只在那一段已经载入时放进来，
-          // 没载入的放进来会在中间留出断档（同 message.updated），往上翻到那里时自然拿到
           if (event.roomId !== currentRoomId) return;
-          const removed = new Set(event.seqs);
-          const notice = event.notice;
-          setMessages((current) => {
-            const kept = current.filter((message) => !removed.has(message.seq));
-            const loadedFrom = current[0]?.seq;
-            return notice && loadedFrom !== undefined && loadedFrom <= notice.seq
-              ? mergeMessages(kept, [notice])
-              : kept;
-          });
+          const { notice } = event;
+          removePruned(event.seqs, notice);
           setFirstSeq(event.firstSeq);
           // 一次可能删掉十几万条：不用 Math.max(...seqs) 展开（参数太多会 RangeError）
           let through = notice?.seq ?? 0;
@@ -512,33 +452,17 @@ export function useRoomConnection({
           setArtifactsEpoch((current) => current + 1);
         } else if (event.type === "message.deleted") {
           if (event.message.roomId !== currentRoomId) return;
-          messageChangesRef.current.set(
-            event.message.id,
-            (messageChangesRef.current.get(event.message.id) ?? 0) + 1,
-          );
-          setMessages((current) => mergeMessages(current, [event.message]));
+          updateLoaded(event.message);
           setArtifactsEpoch((current) => current + 1);
           setRecallCandidateId((current) => (current === event.message.id ? undefined : current));
         } else if (event.type === "message.updated") {
-          // 已发出的消息元数据变了（提问被收回）：按 id 覆盖，正文和位置不变。
-          // 只改已经载入的：没载入的旧消息塞进来会在时间线中间留出一段断档，翻到那里时自然拿到新的
+          // 已发出的消息元数据变了（提问被收回）：按 id 覆盖，正文和位置不变
           if (event.message.roomId !== currentRoomId) return;
-          const updated = event.message;
-          messageChangesRef.current.set(
-            updated.id,
-            (messageChangesRef.current.get(updated.id) ?? 0) + 1,
-          );
-          setMessages((current) =>
-            current.some((message) => message.id === updated.id)
-              ? mergeMessages(current, [updated])
-              : current,
-          );
+          updateLoaded(event.message);
         } else if (event.type === "message.created") {
-          if (event.message.roomId !== currentRoomId) return;
-          messageChangesRef.current.set(
-            event.message.id,
-            (messageChangesRef.current.get(event.message.id) ?? 0) + 1,
-          );
+          // 刚退回这个房间、快照还没到：离开时可能漏了几条，先放进来会看不出中间缺了。快照里也有它
+          if (event.message.roomId !== currentRoomId || pendingRoomId) return;
+          changes.record(event.message);
           setMessages((current) => mergeMessages(current, [event.message]));
           if (event.message.attachments?.length) setArtifactsEpoch((current) => current + 1);
           // 新的权限申请：等人批，选项可点
@@ -840,9 +764,11 @@ export function useRoomConnection({
             pendingRef?.current?.fail(event.clientMessageId, event.message)
           )
             return;
+          const fallback = joinedRoomId ?? lastConfirmedRoomId;
+          const switching = pendingRoomId !== undefined && pendingRoomId !== fallback;
           if (
-            joinedRoomId &&
-            joinedRoomId !== currentRoomId &&
+            fallback &&
+            (switching || fallback !== currentRoomId) &&
             [
               "ROOM_NOT_FOUND",
               "ROOM_ARCHIVED",
@@ -854,13 +780,19 @@ export function useRoomConnection({
           ) {
             const failedRoomId = pendingRoomId;
             pendingRoomId = undefined;
-            if (failedRoomId !== currentRoomId) {
-              switchSocketRef.current?.();
-              return;
+            if (failedRoomId === currentRoomId) {
+              clearTimeout(snapshotTimer);
+              returningTo = fallback;
+              callbacksRef.current.switchRoom(fallback);
+              setError(event.message);
             }
-            clearTimeout(snapshotTimer);
-            callbacksRef.current.switchRoom(joinedRoomId);
-            setError(event.message);
+            if (!joinedRoomId) {
+              // 新连接还没加入任何房间，不能发 room.switch。也可能人已经改选了别的房间。
+              switchReconnect = true;
+              socket.close();
+            } else if (failedRoomId !== currentRoomId) {
+              switchSocketRef.current?.();
+            }
             return;
           }
           if (event.code === "SESSION_EXPIRED" || event.code === "SESSION_REVOKED") {
@@ -929,7 +861,9 @@ export function useRoomConnection({
       });
       socket.addEventListener("close", (closeEvent) => {
         clearTimeout(snapshotTimer);
-        if (cancelled || !reconnectAllowed) return;
+        if (cancelled) return;
+        markDisconnected();
+        if (!reconnectAllowed) return;
         callbacksRef.current.onAttachmentSpace?.(undefined);
         pluginChannel(socketRef).disconnect();
         reconnectPlugins = true;
@@ -969,7 +903,7 @@ export function useRoomConnection({
       socketRef.current = undefined;
       switchSocketRef.current = undefined;
     };
-  }, [authToken, base, catchUp, meta, scope, username]);
+  }, [authToken, base, meta, scope, username]);
 
   useEffect(() => {
     switchSocketRef.current?.();
@@ -994,23 +928,5 @@ function isGlobalOnlyEvent(event: ServerEvent): boolean {
     event.type === "mail.flags.changed" ||
     event.type === "read-state.changed" ||
     event.type === "room.activity"
-  );
-}
-
-/**
- * 快照是房间最近的一段，中间不缺：缓存里落在这一段里、快照里却没有的，是离开期间被删了的
- * （按保留设置删的旧消息、清空），不留着
- */
-export function withoutRemoved(cached: ChatMessage[], snapshot: ChatMessage[]): ChatMessage[] {
-  if (!snapshot.length) return cached;
-  const present = new Set(snapshot.map((message) => message.id));
-  let low = Infinity;
-  let high = -Infinity;
-  for (const message of snapshot) {
-    low = Math.min(low, message.seq);
-    high = Math.max(high, message.seq);
-  }
-  return cached.filter(
-    (message) => message.seq < low || message.seq > high || present.has(message.id),
   );
 }

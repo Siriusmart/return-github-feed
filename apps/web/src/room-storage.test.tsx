@@ -12,7 +12,7 @@ import type {
 } from "@superhive/protocol";
 import { DataUsageSettingsGroup, RoomStorageSection } from "./room-storage";
 import { AttachmentQuotaNotice, AttachmentStorageButton } from "./attachment-storage";
-import { withoutRemoved } from "./use-room-connection";
+import { addSnapshot, NO_GAPS } from "./history-gap";
 import { createRoomStorageUpdates, type LocalAgentsState } from "./local-agents";
 
 const storage: RoomStorage = {
@@ -955,8 +955,9 @@ describe("回到缓存过的房间", () => {
 
   it("快照那一段里没有的（离开时被删了）不留着，更早的照旧", () => {
     const cached = [1, 2, 5, 6, 7].map(message);
-    const snapshot = [5, 7, 8].map(message);
-    expect(withoutRemoved(cached, snapshot).map((item) => item.seq)).toEqual([1, 2, 5, 7]);
-    expect(withoutRemoved(cached, [])).toEqual(cached);
+    const after = (messages: ChatMessage[]) =>
+      addSnapshot({ messages: cached, gaps: NO_GAPS, unchecked: [] }, { messages }, 7).history;
+    expect(after([5, 7, 8].map(message)).messages.map((item) => item.seq)).toEqual([1, 2, 5, 7, 8]);
+    expect(after([]).messages).toEqual(cached);
   });
 });

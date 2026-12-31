@@ -4,6 +4,8 @@ import { useRef, useState } from "react";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@superhive/protocol";
+import { addHistoryPages, loadedRun, NO_GAPS, type LoadedHistory } from "./history-gap";
+import { MessageChanges } from "./message-changes";
 import { useEarlierMessages } from "./use-earlier-messages";
 
 const at = "2026-12-02T00:00:00.000Z";
@@ -46,6 +48,7 @@ function setup(
     (props: { roomId: string; hiddenCount: number; earlierTopicCount: number }) => {
       const [messages, setMessagesState] = useState(snapshot);
       const [first, setFirst] = useState(firstSeq);
+      const [changes] = useState(() => new MessageChanges());
       const [visibleLimit, setVisibleLimit] = useState(100);
       const roomEpochRef = useRef(0);
       const earlier = useEarlierMessages({
@@ -54,9 +57,14 @@ function setup(
         authToken: "test",
         messages,
         messagesLoaded: true,
-        setMessages: (next) => {
+        changes,
+        addHistory: (pages) => {
           order.push("merge");
-          setMessagesState(next);
+          setMessagesState(
+            (current) =>
+              addHistoryPages({ messages: current, gaps: NO_GAPS, unchecked: [] }, pages).messages,
+          );
+          return true;
         },
         firstSeq: first,
         setFirstSeq: setFirst,
@@ -191,5 +199,157 @@ describe("useEarlierMessages", () => {
     expect(old.result.current.earlier.moreOnServer).toBe(false);
     act(() => old.result.current.earlier.loadEarlier());
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  describe("跳到很久以前后往下翻", () => {
+    function setupDetached() {
+      const extendWindow = vi.fn();
+      const hook = renderHook(
+        ({ roomId, epoch }: { roomId: string; epoch: number }) => {
+          const [history, setHistory] = useState<LoadedHistory>({
+            messages: [...range(201, 300), ...range(901, 1000)],
+            gaps: new Map([["main", [300]]]),
+            unchecked: [],
+          });
+          const [reading, read] = useState<number | undefined>(250);
+          const [changes] = useState(() => new MessageChanges());
+          const roomEpochRef = useRef(epoch);
+          roomEpochRef.current = epoch;
+          const run = loadedRun(history.messages, history.gaps.get("main"), reading);
+          const earlier = useEarlierMessages({
+            roomId,
+            base: "",
+            authToken: "test",
+            messages: run.messages,
+            messagesLoaded: true,
+            changes,
+            addHistory: (pages, since) => {
+              const fresh = pages.map((page) => ({
+                ...page,
+                messages: changes.apply(page.messages, since),
+              }));
+              setHistory((current) =>
+                addHistoryPages(current, fresh, changes.recordedSince(since)),
+              );
+              return true;
+            },
+            detachedAt: run.end,
+            extendWindow,
+            firstSeq: 1,
+            setFirstSeq: vi.fn(),
+            roomEpochRef,
+            hiddenCount: 0,
+            earlierTopicCount: 0,
+            setVisibleLimit,
+            captureScrollAnchor,
+          });
+          return { earlier, history, changes, read };
+        },
+        { initialProps: { roomId: "build", epoch: 1 } },
+      );
+      return { ...hook, extendWindow };
+    }
+    const setVisibleLimit = vi.fn();
+    /** 每次请求都挂着，按顺序放行 */
+    function holdRequests() {
+      const waiting: ((response: Response) => void)[] = [];
+      vi.mocked(fetch).mockImplementation(
+        () => new Promise((resolve) => void waiting.push(resolve)),
+      );
+      return waiting;
+    }
+
+    it("一页页往后接，失败可从原处重试，接上最近的消息后不再给", async () => {
+      const server = range(1, 1000);
+      let failNext = true;
+      vi.mocked(fetch).mockImplementation(async (input) => {
+        if (failNext) {
+          failNext = false;
+          return new Response("{}", { status: 500 });
+        }
+        const after = Number(
+          new URL(String(input), "http://hive.test").searchParams.get("afterSeq"),
+        );
+        return respond(server.slice(after, after + 100), 1);
+      });
+      const { result, extendWindow } = setupDetached();
+      expect(result.current.earlier.newer?.status).toBe("idle");
+      act(() => {
+        result.current.earlier.newer!.load();
+        result.current.earlier.newer!.load();
+      });
+      expect(result.current.earlier.newer?.status).toBe("loading");
+      await waitFor(() => expect(result.current.earlier.newer?.status).toBe("failed"));
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(result.current.history.messages).toHaveLength(200);
+      act(() => result.current.earlier.newer!.load());
+      await waitFor(() => expect(result.current.history.gaps.get("main")).toEqual([400]));
+      expect(result.current.earlier.newer?.status).toBe("idle");
+      expect(extendWindow).toHaveBeenCalledTimes(1);
+      // 第 801 到 900 条接上后和第 901 条之间已经不缺，再取一页确认
+      for (let count = 0; result.current.earlier.newer && count < 10; count += 1)
+        await act(async () => result.current.earlier.newer!.load());
+      expect(result.current.earlier.newer).toBeUndefined();
+      expect(result.current.history.messages.map((item) => item.seq)).toEqual(
+        range(201, 1000).map((item) => item.seq),
+      );
+    });
+
+    it.each([200, 503])(
+      "等的时候换了房间：迟到的一页（%s）不放进来，回来能从原处重新取",
+      async (status) => {
+        const waiting = holdRequests();
+        const { result, rerender, extendWindow } = setupDetached();
+        act(() => result.current.earlier.newer!.load());
+        rerender({ roomId: "other", epoch: 2 });
+        rerender({ roomId: "build", epoch: 3 });
+        expect(result.current.earlier.newer?.status).toBe("idle");
+        // 回来后又取了一次，前一次才到：不能把后一次的「正在加载」清掉
+        act(() => result.current.earlier.newer!.load());
+        await act(async () =>
+          waiting[0]!(
+            status === 200 ? respond(range(301, 400), 1) : new Response("{}", { status }),
+          ),
+        );
+        expect(result.current.history.messages).toHaveLength(200);
+        expect(extendWindow).not.toHaveBeenCalled();
+        expect(result.current.earlier.newer?.status).toBe("loading");
+        await act(async () => waiting[1]!(respond(range(301, 400), 1)));
+        expect(result.current.history.gaps.get("main")).toEqual([400]);
+        expect(result.current.earlier.newer?.status).toBe("idle");
+      },
+    );
+
+    it("等的时候跳去别处或换了会话：取到的并进原来那段，窗口和位置不动", async () => {
+      const waiting = holdRequests();
+      const { result, extendWindow } = setupDetached();
+      act(() => result.current.earlier.newer!.load());
+      act(() => result.current.earlier.loadEarlier());
+      act(() => result.current.read(950));
+      expect(result.current.earlier.status).toBe("idle");
+      await act(async () => {
+        waiting[0]!(respond(range(301, 400), 1));
+        waiting[1]!(respond(range(101, 200), 1));
+      });
+      expect(result.current.history.messages).toHaveLength(400);
+      expect(result.current.history.gaps.get("main")).toEqual([400]);
+      expect(extendWindow).not.toHaveBeenCalled();
+      expect(setVisibleLimit).not.toHaveBeenCalled();
+      expect(captureScrollAnchor).not.toHaveBeenCalled();
+      act(() => result.current.read(250));
+      expect(result.current.earlier.newer?.status).toBe("idle");
+    });
+
+    it("等的时候有人撤回：晚到的旧页按撤回后的放", async () => {
+      const waiting = holdRequests();
+      const { result } = setupDetached();
+      act(() => result.current.earlier.newer!.load());
+      result.current.changes.record({ ...message(305), content: "", deletedAt: at });
+      await act(async () => waiting[0]!(respond(range(301, 400), 1)));
+      expect(result.current.history.messages.find((item) => item.seq === 305)).toMatchObject({
+        content: "",
+        deletedAt: at,
+      });
+    });
   });
 });
