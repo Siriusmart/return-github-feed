@@ -139,6 +139,14 @@ Screenshot of the demo environment: names, rooms, and repos are sample data, and
 
 `/path/to/report.pdf` on your own computer isn't a link anyone else can download. When asking an agent to deliver results, say explicitly "deliver it as a room attachment". The Bridge can only publish readable files inside the agent's actual working directory, and read-only agents can't publish generated files. Whether a given Runtime can view images or parse files directly depends on what it actually manages to read.
 
+## Voice input
+
+1. Click the microphone next to the attachment button at the bottom left of the message box, allow microphone access, and start talking. The first time, a speech model of about 39 MB is downloaded; click the microphone again once it's ready.
+2. When you're done, click "Done" or press `Enter` or `Esc`. The text goes in at the cursor and is never sent on its own.
+3. Check and edit it before sending. Abbreviations such as `README` and `PR`, and strongly accented English, may be misheard.
+
+It understands Chinese, English, and a mix of both without switching languages. Recognition runs in your browser: audio never goes through the Hive Server or to any online service. Browsers only allow the microphone on `https` or local addresses, so on a LAN `http` address the microphone is grayed out; click it to see why.
+
 ## Things to watch
 
 - Before uploading, remove secrets, real sign-in QR codes, auth commands, and personal data that shouldn't be shared. Attachments are visible to members with access and may be sent to models.

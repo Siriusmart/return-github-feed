@@ -87,6 +87,9 @@ module.exports = {
       // 正式签名开了 hardened runtime 以后，系统问「要控制终端」时用这句说明；主程序还要有 apple-events 权限（mac-sign.cjs）
       NSAppleEventsUsageDescription:
         "SuperHive opens Terminal to run commands you start from the app, such as signing in to an Agent or opening a local Agent's session.",
+      // 输入框的语音输入：系统第一次问要不要给麦克风时用这句说明（签名里的 audio-input 见 mac-sign.cjs）
+      NSMicrophoneUsageDescription:
+        "SuperHive uses the microphone for voice input in the message box. Speech is recognized on this computer, and the audio never leaves it.",
     },
     icon: path.join(desktopDir, "build/icon"),
     // 复制到 Resources/node（Mac）、resources/node（Windows），在 asar 外面、可以直接执行

@@ -63,6 +63,15 @@ describe("forge config", () => {
     );
   });
 
+  it("Mac 上声明麦克风用途：输入框的语音输入要系统授权，签名里也要带 audio-input", () => {
+    expect(loadForgeConfig().packagerConfig.extendInfo?.NSMicrophoneUsageDescription).toMatch(
+      /voice input/,
+    );
+    expect(readFileSync(path.join(desktopDir, "scripts/mac-sign.cjs"), "utf8")).toContain(
+      "com.apple.security.device.audio-input",
+    );
+  });
+
   it("没设签名证书时不开 osxSign / osxNotarize（照旧整体 ad-hoc 签名）", () => {
     if (process.env.SUPERHIVE_MAC_SIGN_IDENTITY) return;
     const { packagerConfig } = loadForgeConfig();

@@ -2,7 +2,7 @@
 import type { Editor } from "@tiptap/core";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import RichComposer from "./rich-composer";
+import RichComposer, { type ComposerHandle } from "./rich-composer";
 
 afterEach(() => {
   cleanup();
@@ -12,6 +12,7 @@ afterEach(() => {
 
 function renderComposer() {
   const onChange = vi.fn<(value: string) => void>();
+  const handle: { current: ComposerHandle | null } = { current: null };
   const view = render(
     <RichComposer
       value=""
@@ -19,7 +20,9 @@ function renderComposer() {
       onMentionContext={() => undefined}
       onKeyDown={() => false}
       onPasteFiles={() => undefined}
-      handleRef={() => undefined}
+      handleRef={(next) => {
+        handle.current = next;
+      }}
       placeholder=""
       expanded={false}
       ariaLabel="消息"
@@ -28,7 +31,7 @@ function renderComposer() {
     />,
   );
   const dom = view.container.querySelector<HTMLElement & { editor?: Editor }>(".ProseMirror")!;
-  return { dom, editor: dom.editor!, onChange };
+  return { dom, editor: dom.editor!, onChange, handle };
 }
 
 /** jsdom 没有 ClipboardEvent / DataTransfer：只给出编辑器用到的几样 */
@@ -71,5 +74,38 @@ describe("RichComposer paste", () => {
     pasteText(dom, "第一行\n第二行 `x`");
     expect(reportError).toHaveBeenCalledWith(failure);
     expect(onChange).toHaveBeenLastCalledWith("第一行\n\n第二行 `x`");
+  });
+});
+
+describe("RichComposer 语音输入", () => {
+  it("说的话插到光标处，连着几句按顺序排，光标跟着走；格式和前后文字不动", () => {
+    const { editor, onChange, handle } = renderComposer();
+    editor.commands.setContent("先看，**再说**", { contentType: "markdown" });
+    editor.commands.setTextSelection(3);
+    vi.spyOn(editor.view, "hasFocus").mockReturnValue(true);
+    // jsdom 不排版，量不出光标在哪：插完把光标滚进来这一步不真做
+    vi.spyOn(editor.view, "coordsAtPos").mockReturnValue({ left: 0, right: 0, top: 0, bottom: 0 });
+    expect(handle.current!.insertSpoken!("README")).toBe(true);
+    handle.current!.insertSpoken!("和日志");
+    expect(onChange).toHaveBeenLastCalledWith("先看 README 和日志，**再说**");
+    expect(editor.state.selection.from).toBe(3 + " README 和日志".length);
+  });
+
+  it("没点过输入框时接在末尾；选中了文字就换掉", () => {
+    const { editor, onChange, handle } = renderComposer();
+    editor.commands.setContent("已有的草稿。", { contentType: "markdown" });
+    editor.commands.setTextSelection(1);
+    handle.current!.insertSpoken!("新的一句");
+    expect(onChange).toHaveBeenLastCalledWith("已有的草稿。新的一句");
+    editor.commands.setTextSelection({ from: 1, to: 4 });
+    handle.current!.insertSpoken!("原来的");
+    expect(onChange).toHaveBeenLastCalledWith("原来的草稿。新的一句");
+  });
+
+  it("输入法正在组字时不插", () => {
+    const { editor, onChange, handle } = renderComposer();
+    vi.spyOn(editor.view, "composing", "get").mockReturnValue(true);
+    expect(handle.current!.insertSpoken!("等一下")).toBe(false);
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

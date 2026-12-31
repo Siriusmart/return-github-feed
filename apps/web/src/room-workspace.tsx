@@ -665,6 +665,7 @@ export function useRoomWorkspace({
     );
   }, [room.pendingApprovals, isOwner, messages, participants, username]);
   const composer = useComposer({
+    active,
     actionableApprovals,
     sessionId,
     currentRoomName: session?.title ? currentRoomName + " / " + session.title : currentRoomName,

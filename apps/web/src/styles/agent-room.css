@@ -105,6 +105,61 @@
   :is(.composer-answering, .composer-uploads, .composer-footer) {
   display: none;
 }
+/* 只有悬浮输入栏要压成一行。停靠时保留底部工具行、附件摘要和回答对象，避免回焦时按键换位。 */
+/* 状态条放在输入框上面：和正常编辑时差不多高，焦点回到输入框时按钮不会挪走，原处也不会换成「发送」。 */
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip)
+  > .composer-input {
+  order: 2;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .voice-strip {
+  margin-block: 8px 2px;
+}
+/* 说话时麦克风按钮要一直看得见：只留它，和状态条并成一行，输入栏不变高。 */
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip.speaking) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip.speaking)
+  > .composer-input {
+  grid-column: 1 / -1;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box
+  > .voice-strip.speaking {
+  order: 1;
+  margin-left: 0;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box
+  > .voice-strip.speaking
+  + .composer-footer {
+  display: flex;
+  padding: 6px 6px 0 12px;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-footer
+  > :not(.composer-mic) {
+  display: none;
+}
+/* 听到的话再长也只占一行，露出最新的那一头，输入栏不跟着长高盖住工位。 */
+.composer[data-studio="editing"][data-floor-focus] .voice-strip-text.partial {
+  flex-direction: row;
+  white-space: nowrap;
+}
+.composer[data-studio="editing"][data-floor-focus] .voice-strip-text.partial > span {
+  margin-right: auto;
+}
 .composer[data-studio] .composer-answering {
   background: var(--studio-panel);
   box-shadow: var(--studio-elevation);
@@ -805,6 +860,21 @@
   .office-station[data-state="speaker"] .office-state {
     color: var(--accent);
   }
+}
+/* 选着工位时输入栏比预留的一行高出多少（说话、出错提示），工位就要让出多少。
+   名单放在末尾，最后几个工位也能滚出来；不占位置，名单短时不会跟着挪。
+   场景本来就能滚够，放在开头只用来量，不撑大场景。 */
+.office-clearance {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  pointer-events: none;
+}
+.agent-room[data-directory="true"] .office-clearance {
+  top: 100%;
+}
+.chat-views.in-room:has(~ .composer[data-floor-focus]) .office-clearance {
+  height: max(0px, calc(var(--studio-composer-height, 0px) - var(--studio-composer-space)));
 }
 .agent-room[data-scenery="error"] {
   .office-house,

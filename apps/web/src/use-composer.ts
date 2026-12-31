@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
+import { flushSync } from "react-dom";
 import { sessionReadKey } from "@superhive/protocol";
 import type { ChatMessage, Invocation, Participant } from "@superhive/protocol";
 import {
@@ -31,6 +32,9 @@ import { buildQuoteBlock, draftQuotes, insertQuote } from "./message-quote";
 import { isFingerTyping } from "./touch-input";
 import { STEERABLE_PROVIDERS, waitingInvocationForQuestion } from "./invocations";
 import type { PendingMessages, PendingPayload } from "./pending-messages";
+import { muteUntilReleased } from "./voice/held-keys";
+import { useVoiceInput } from "./voice/use-voice-input";
+import { insertSpoken } from "./voice/voice-text";
 
 function answerTargetKey(username: string, room: string) {
   return `superhive.answer-target.${username.toLocaleLowerCase()}.${room}`;
@@ -49,6 +53,7 @@ function storedAnswerTargets(username: string): (string | null)[] {
  * 界面在 Composer 组件里
  */
 export function useComposer({
+  active = true,
   username,
   sessionId,
   currentRoomId,
@@ -68,6 +73,8 @@ export function useComposer({
   interceptCommand,
   onSent,
 }: {
+  /** 这块房间正显示着；藏起来时停下语音输入 */
+  active?: boolean;
   username: string;
   currentRoomId: string;
   sessionId?: string | undefined;
@@ -193,6 +200,38 @@ export function useComposer({
       })
       // 桌面端这条路走不通（比如来源校验没过）：退回网页自己的选文件
       .catch(() => fileInputRef.current?.click());
+  }
+  /** 语音输入：定下来的话放到光标处，和自己打的字一样留在草稿里，由人看过再发 */
+  const voice = useVoiceInput({
+    token: authToken,
+    place: `${username}:${draftRoom}`,
+    active,
+    hotwords: () => ({
+      names: [currentRoomName, ...participants.map((participant) => participant.username)],
+      messages: messages.slice(-60).map((message) => message.content),
+    }),
+    insert: (text) => {
+      const target = textareaRef.current;
+      if (target?.insertSpoken) return target.insertSpoken(text);
+      // 编辑器正在换（刚加载完、切换样式）：等它出来再放
+      if (!(target instanceof HTMLTextAreaElement) || composingRef.current) return false;
+      const { value, selectionStart, selectionEnd } = target;
+      // 没点过输入框时光标停在最前面：接在草稿末尾
+      const untouched = document.activeElement !== target && selectionEnd === 0;
+      const next = untouched
+        ? insertSpoken(value, value.length, value.length, text)
+        : insertSpoken(value, selectionStart, selectionEnd, text);
+      // 马上画出来：紧接着的下一句要按新草稿和新光标来插
+      flushSync(() => setDraft(next.value));
+      target.setSelectionRange(next.cursor, next.cursor);
+      return true;
+    },
+  });
+  /** 点了麦克风或状态条上的按钮以后：光标回到输入框，回车、Esc 就能结束；手机上不主动弹键盘 */
+  function focusAfterVoice() {
+    // 可能就是在按钮上按的回车：没松手前的连发都不算
+    muteUntilReleased("Enter", "Escape");
+    if (!isFingerTyping()) textareaRef.current?.focus({ preventScroll: true });
   }
   const recentMentions = useMemo(
     () => recentMentionOrder(messages, username),
@@ -348,6 +387,11 @@ export function useComposer({
     !attachmentsBlocking;
 
   function sendMessage(steer = false) {
+    // 还在说话：只结束语音，最后几个字可能还没出来，由人看过再发
+    if (voice.active) {
+      voice.finish();
+      return;
+    }
     if (!canSend || (answerId && steer)) return;
     const content = draft.trim();
     const socket = socketRef.current;
@@ -464,10 +508,28 @@ export function useComposer({
   /** 输入框的按键：发送、选 @ 成员、翻历史。返回 true 表示已处理，调用方阻止默认行为 */
   function handleComposerKey(event: KeyboardEvent, caret: ComposerKeyInfo): boolean {
     if (event.isComposing || event.keyCode === 229) return false;
-    if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) {
-      sendMessage();
-      return true;
+    if (event.key === "Enter" || event.key === "Escape") {
+      const ends = voice.active && !event.shiftKey;
+      if (ends && event.repeat) return true;
+      // @ 成员的候选开着时先归它
+      const choosing =
+        mentionContext &&
+        (event.key === "Escape" ||
+          (mentionSuggestions[activeMentionIndex] && !event.metaKey && !event.ctrlKey));
+      // 说话时不管回车平时是发送还是换行，都是说完了；要换行用 Shift + 回车
+      if (ends && !choosing) {
+        muteUntilReleased(event.key);
+        if (event.key === "Escape") voice.escape();
+        else voice.finish();
+        return true;
+      }
     }
+    // 按住回车时的连发从来不算发送：头一下可能是给输入法、候选或别的按钮的
+    const send = () => {
+      if (!event.repeat) sendMessage();
+      return true;
+    };
+    if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) return send();
     if (mentionContext && event.key === "ArrowDown") {
       setActiveMentionIndex((index) =>
         mentionSuggestions.length ? (index + 1) % mentionSuggestions.length : 0,
@@ -495,10 +557,8 @@ export function useComposer({
       return true;
     }
     // 代码块里 Enter 是换行，要发送用组合键
-    if (sendShortcut === "enter" && event.key === "Enter" && !event.shiftKey && !caret.inCode) {
-      sendMessage();
-      return true;
-    }
+    if (sendShortcut === "enter" && event.key === "Enter" && !event.shiftKey && !caret.inCode)
+      return send();
     if (event.key === "Escape" && draft && draft === browsingHistoryRef.current) {
       showHistoryEntry("");
       return true;
@@ -638,6 +698,8 @@ export function useComposer({
     steerTargets,
     canSend,
     sendMessage,
+    voice,
+    focusAfterVoice,
     restorePending,
     answerQuestion,
     visibleMention,

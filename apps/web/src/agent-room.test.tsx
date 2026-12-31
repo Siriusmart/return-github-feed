@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ChatMessage, Invocation, Participant, TraceStep } from "@superhive/protocol";
 import AgentRoom from "./agent-room";
 import { drawSeat } from "./agent-room-art";
@@ -360,12 +360,12 @@ type RoomInput = RoomSceneData & {
   messageOpen?: boolean;
   activityHistory?: ActivityHistory;
 };
-function renderRoom(input: RoomInput) {
+function renderRoom(input: RoomInput, container?: HTMLElement) {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     scale: vi.fn(),
   } as unknown as CanvasRenderingContext2D);
   const callbacks = { onMessage: vi.fn(), onTask: vi.fn(), onLocateMessage: vi.fn() };
-  const view = render(<AgentRoom {...input} {...callbacks} />);
+  const view = render(<AgentRoom {...input} {...callbacks} />, container && { container });
   return {
     ...view,
     ...callbacks,
@@ -792,6 +792,293 @@ describe("3D 房间操作与绘制", () => {
     expect(document.activeElement).toBe(seat);
     expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(300);
   });
+
+  it("选着工位时输入栏长高：刚被盖住的让出来，人自己滚走的不拉回来", () => {
+    const observers: { target?: Element; update: () => void }[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private entry: (typeof observers)[number];
+        constructor(update: () => void) {
+          observers.push((this.entry = { update }));
+        }
+        observe(target: Element) {
+          this.entry.target ??= target;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const view = renderRoom(data([job("Bot")]));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const clearance = view.container.querySelector<HTMLElement>(".office-clearance")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 300));
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(10, 440 - area.scrollTop, 140, 44),
+    );
+    let covered = 0;
+    Object.defineProperty(clearance, "offsetHeight", { get: () => covered });
+    const grow = (height: number) => {
+      covered = height;
+      act(() => observers.find((observer) => observer.target === clearance)!.update());
+    };
+    seat.focus();
+    expect(seat.getBoundingClientRect().bottom).toBe(296);
+    grow(46);
+    expect(seat.getBoundingClientRect().bottom).toBe(250);
+    // 又矮回去：原地不动
+    grow(0);
+    expect(seat.getBoundingClientRect().bottom).toBe(250);
+    // 已经滚到别处看别的了
+    for (const top of [0, 700]) {
+      area.scrollTop = top;
+      grow(46);
+      expect(area.scrollTop).toBe(top);
+      grow(0);
+    }
+    // 输入栏已经高着时再选工位，一开始就避开
+    seat.blur();
+    area.scrollTop = 0;
+    grow(66);
+    seat.focus();
+    expect(seat.getBoundingClientRect().bottom).toBe(230);
+  });
+
+  it.each(["键盘", "触屏"])(
+    "用%s选着工位时窗口变小、取景框没变：刚到屏幕外的补回来，人自己滚走的不拉回来",
+    (input) => {
+      const observers: { targets: Element[]; update: () => void }[] = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          private entry: (typeof observers)[number];
+          constructor(update: () => void) {
+            observers.push((this.entry = { targets: [], update }));
+          }
+          observe(target: Element) {
+            this.entry.targets.push(target);
+          }
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+      const root = document.createElement("div");
+      root.id = "root";
+      let height = 400;
+      Object.defineProperties(root, {
+        clientHeight: { get: () => height },
+        clientWidth: { value: 320 },
+      });
+      document.body.append(root);
+      const view = renderRoom(data([job("Bot")]), root);
+      const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+      const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+      Object.defineProperties(area, { clientHeight: { value: 300 }, clientWidth: { value: 320 } });
+      vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 300));
+      vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(10, 440 - area.scrollTop, 140, 44),
+      );
+      const shrink = (to: number) => {
+        height = to;
+        act(() => {
+          for (const observer of observers) if (observer.targets.includes(root)) observer.update();
+        });
+      };
+      if (input === "触屏") mockPointerFocus(seat);
+      seat.focus();
+      area.scrollTop = 200;
+      shrink(270);
+      // 键盘要看得见底部短线；点选的中心还在屏幕里，不动
+      expect(seat.getBoundingClientRect().bottom).toBe(input === "键盘" ? 266 : 284);
+      shrink(200);
+      expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(200);
+      shrink(400);
+      for (const top of [0, 700]) {
+        area.scrollTop = top;
+        shrink(200);
+        expect(area.scrollTop).toBe(top);
+        shrink(400);
+      }
+      root.remove();
+    },
+  );
+
+  /** 放大后选着工位，屏幕、取景框能分开变 */
+  function zoomedRoom(input: string, size: { width: number; height: number }) {
+    const updates = new Set<(entries: ResizeObserverEntry[]) => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private update: (entries: ResizeObserverEntry[]) => void) {
+          updates.add(update);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          updates.delete(this.update);
+        }
+      },
+    );
+    const root = document.createElement("div");
+    root.id = "root";
+    document.body.append(root);
+    onTestFinished(() => root.remove());
+    const page = { width: 640, height: 400, top: 0, reach: 1_000 };
+    const view = renderRoom(data([job("Bot")]), root);
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+    let scrolled = 0;
+    Object.defineProperties(area, {
+      clientWidth: { get: () => page.width },
+      // 取景框最矮 300
+      clientHeight: { get: () => Math.max(300, page.height) },
+      scrollTop: {
+        get: () => scrolled,
+        set: (y: number) => (scrolled = Math.max(0, Math.min(y, page.reach))),
+      },
+    });
+    Object.defineProperties(root, {
+      clientWidth: { get: () => page.width },
+      clientHeight: { get: () => page.height },
+      scrollTop: { get: () => page.top, set: (y: number) => (page.top = y) },
+    });
+    vi.spyOn(area, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, -page.top, page.width, area.clientHeight),
+    );
+    vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+      () =>
+        new DOMRect(
+          300 - area.scrollLeft,
+          200 - area.scrollTop - page.top,
+          size.width,
+          size.height,
+        ),
+    );
+    if (input === "触屏") mockPointerFocus(seat);
+    const resize = (next: Partial<typeof page>) => {
+      Object.assign(page, next);
+      act(() => {
+        for (const update of updates) update([]);
+      });
+    };
+    resize({});
+    seat.focus();
+    const scroll = (x: number, y: number) => {
+      area.scrollLeft = x;
+      area.scrollTop = y;
+      fireEvent.scroll(area);
+    };
+    return { area, seat, page, resize, scroll };
+  }
+
+  it.each(["键盘", "触屏"])(
+    "放大后用%s选着工位，人横着、竖着滚走都不拉回来；又露出来了就接着跟",
+    (input) => {
+      const { area, seat, resize, scroll } = zoomedRoom(input, { width: 60, height: 60 });
+      // 横着滚走，窗口只变矮；竖着滚走，窗口只变窄
+      for (const [x, y, next] of [
+        [500, 0, { height: 220 }],
+        [0, 700, { width: 320 }],
+      ] as const) {
+        scroll(x, y);
+        resize(next);
+        expect([area.scrollLeft, area.scrollTop]).toEqual([x, y]);
+        resize({ width: 640, height: 400 });
+        expect([area.scrollLeft, area.scrollTop]).toEqual([x, y]);
+      }
+      // 自己滚回来，窗口再变小：留在看得见的地方
+      scroll(0, 0);
+      resize({ height: 200 });
+      expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(200);
+      resize({ height: 400 });
+      resize({ width: 320 });
+      expect(seat.getBoundingClientRect().right).toBeLessThanOrEqual(320);
+      // 滚到右边看不见，窗口变宽又露出来，再变窄就跟着
+      resize({ width: 280 });
+      scroll(0, 0);
+      resize({ width: 640 });
+      expect(area.scrollLeft).toBe(0);
+      resize({ width: 280 });
+      expect(seat.getBoundingClientRect().right).toBeLessThanOrEqual(280);
+    },
+  );
+
+  it.each(["键盘", "触屏"])("用%s选着的工位重新露出一截后，只缩屏幕高度也保住焦点", (input) => {
+    const { seat, resize, scroll } = zoomedRoom(input, { width: 60, height: 60 });
+    // 取景框停在最小高度 300，工位顶边在 200。主动滚走时不跟。
+    resize({ height: 180 });
+    for (const visible of [3, 29, 35]) {
+      scroll(0, 0);
+      resize({ height: 170 });
+      expect(seat.getBoundingClientRect().top).toBe(200);
+      scroll(0, 30 + visible);
+      expect(seat.getBoundingClientRect().top).toBe(170 - visible);
+      resize({ height: 125 });
+      const { top, bottom } = seat.getBoundingClientRect();
+      expect((top + bottom) / 2).toBeLessThan(125);
+      if (input === "键盘") expect(bottom).toBeLessThanOrEqual(125);
+      resize({ height: 180 });
+    }
+  });
+
+  it.each([
+    ["场景能滚", 1_000],
+    ["场景滚不动，由外层补上", 0],
+  ])("点选的工位比露出来的一截还高：窗口变矮后中心仍看得见，%s", (_, reach) => {
+    const { seat, page, resize } = zoomedRoom("触屏", { width: 150, height: 190 });
+    page.reach = reach;
+    resize({ height: 180 });
+    const { top, bottom } = seat.getBoundingClientRect();
+    expect((top + bottom) / 2).toBeGreaterThanOrEqual(0);
+    expect((top + bottom) / 2).toBeLessThan(180);
+  });
+
+  it.each([
+    ["场景能滚，在露出来的一截里放好", 1_000, 0, 440, 60, [264, 0]],
+    ["全景滚不动，由外层补上", 0, 0, 230, 60, [0, 54]],
+    ["回头选到屏幕上方的，外层往回滚", 0, 60, 30, 60, [0, 26]],
+    ["比露出来的一截还高，先放进取景框再由外层滚", 1_000, 0, 440, 170, [314, 60]],
+    ["本来就看得见", 1_000, 0, 120, 60, [0, 0]],
+  ] as const)(
+    "矮屏上取景框有一截在屏幕外，键盘选中的工位连短线都看得见：%s",
+    (_, reach, start, top, size, [scene, page]) => {
+      // 屏幕高 240，取景框从 80 到 300
+      const root = document.createElement("div");
+      root.id = "root";
+      document.body.append(root);
+      const room = renderRoom(data([job("Bot")]));
+      root.append(room.container);
+      const area = room.container.querySelector<HTMLElement>(".office-floor")!;
+      const seat = screen.getByRole("button", { name: /查看 Bot 的输出/ });
+      let scrolled = 0;
+      let outer: number = start;
+      Object.defineProperties(area, {
+        clientHeight: { value: 220 },
+        clientWidth: { value: 320 },
+        scrollTop: {
+          get: () => scrolled,
+          set: (y: number) => (scrolled = Math.max(0, Math.min(y, reach))),
+        },
+      });
+      Object.defineProperties(root, {
+        clientHeight: { value: 240 },
+        clientWidth: { value: 320 },
+        scrollTop: { get: () => outer, set: (y: number) => (outer = y) },
+      });
+      vi.spyOn(area, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(0, 80 - outer, 320, 220),
+      );
+      vi.spyOn(seat, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(10, top - scrolled - outer, 60, size),
+      );
+      seat.focus();
+      expect([scrolled, outer]).toEqual([scene, page]);
+      root.remove();
+    },
+  );
 
   it("空房和筛选无匹配时，提示独立于可平移和缩放的楼层", () => {
     const view = renderRoom(data([], [], { participants: [] }));

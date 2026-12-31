@@ -234,6 +234,8 @@ import {
   type SystemProxyReader,
 } from "./network-proxy.js";
 import { ModelCatalog } from "./model-catalog.js";
+import { VoiceModel } from "./voice-model.js";
+import { registerVoiceRoutes } from "./voice-routes.js";
 import { ReleaseNotes } from "./release-notes.js";
 import { WhatsNew } from "./whats-new.js";
 import { hostBypassesProxy, proxiedFetch, type FetchFn, type ProxyTarget } from "./proxy-fetch.js";
@@ -518,6 +520,8 @@ export type BuildAppOptions = {
    * 测试里默认关闭，false 也关闭
    */
   modelCatalog?: ModelCatalog | false;
+  /** 语音输入的识别模型。默认存在数据目录的 voice/、按底栏代理联网；测试里默认关闭，false 也关闭 */
+  voiceModel?: VoiceModel | false;
   /** GitHub Actions 只查询公开运行。测试注入响应，生产环境走底栏代理。 */
   actionsFetch?: FetchFn;
   /**
@@ -2073,6 +2077,21 @@ async function configureApp(
               fetch: proxiedFetch(serverProxy),
               log: (message) => app.log.warn(message),
             })));
+  /* ---------- 语音输入的识别模型：第一次点麦克风时才下载，识别在浏览器里做 ---------- */
+  registerVoiceRoutes(app, {
+    model:
+      options.voiceModel === false
+        ? undefined
+        : (options.voiceModel ??
+          (process.env.VITEST || databasePath === ":memory:"
+            ? undefined
+            : new VoiceModel({
+                dir: path.join(path.dirname(databasePath), "voice"),
+                fetch: proxiedFetch(serverProxy),
+                log: (message) => app.log.warn(message),
+              }))),
+    authorize: (request, reply) => Boolean(guard(request, reply)),
+  });
   /* ---------- 发布说明摘要：更新后的「已更新到 x」卡片、网页版更新弹窗都从这里取 ---------- */
   const releaseNotes =
     options.releaseNotes === false
