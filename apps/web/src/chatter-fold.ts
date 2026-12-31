@@ -1,4 +1,5 @@
 import { isGroupChatter, type ChatMessage } from "@superhive/protocol";
+import { scheduleBatchStartBackwards } from "./schedule-fold";
 import type { TimelineEntry } from "./timeline";
 import {
   canMergeReceiptInto,
@@ -97,6 +98,20 @@ export function windowStart(
         foldable(messages[index - 1]!) &&
         new Date(messages[index - 1]!.createdAt).toDateString() === day
       );
+      rows -= 1;
+      continue;
+    }
+
+    // 同日连续 ≥ 2 轮已结束的常规定时执行折成一行，不挤占首屏正常协作对话
+    const scheduleBatchStart = scheduleBatchStartBackwards(
+      messages,
+      index,
+      end,
+      isHuman,
+      byMessage,
+    );
+    if (scheduleBatchStart !== undefined) {
+      index = scheduleBatchStart;
       rows -= 1;
       continue;
     }

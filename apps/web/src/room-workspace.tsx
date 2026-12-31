@@ -318,6 +318,8 @@ export function useRoomWorkspace({
   const [expandedChatterIds, setExpandedChatterIds] = useState<ReadonlySet<string>>(new Set());
   // 同轮 Agent 过程与紧邻紧凑回执默认收拢；点开或跳转展开的记下其中消息 id
   const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
+  // 连续已结束的常规定时批次默认折成一行；点开或跳转展开的记下其中消息 id
+  const [expandedScheduleIds, setExpandedScheduleIds] = useState<ReadonlySet<string>>(new Set());
   const pendingRef = useRef<PendingMessages | undefined>(undefined);
   /** 访客在这个房间自己那一行（成员列表里的）：期限、能不能看工作区文件以它为准，房主改了马上跟着变 */
   const guestSelfAccess = currentGuest
@@ -766,6 +768,7 @@ export function useRoomWorkspace({
     setOpenMachineIds,
     setExpandedChatterIds,
     setExpandedTurnIds,
+    setExpandedScheduleIds,
     closeMobilePanel,
     setError,
     setGotoNotice,
@@ -1196,6 +1199,8 @@ export function useRoomWorkspace({
     setExpandedChatterIds,
     expandedTurnIds,
     setExpandedTurnIds,
+    expandedScheduleIds,
+    setExpandedScheduleIds,
     pendingRef,
     pendingMessages,
     share,
@@ -1455,6 +1460,8 @@ export function RoomWorkspace({
     setExpandedChatterIds,
     expandedTurnIds,
     setExpandedTurnIds,
+    expandedScheduleIds,
+    setExpandedScheduleIds,
     pendingMessages,
     share,
     workspaceOpen,
@@ -1728,6 +1735,8 @@ export function RoomWorkspace({
                 setExpandedChatterIds={setExpandedChatterIds}
                 expandedTurnIds={expandedTurnIds}
                 setExpandedTurnIds={setExpandedTurnIds}
+                expandedScheduleIds={expandedScheduleIds}
+                setExpandedScheduleIds={setExpandedScheduleIds}
                 openSenderMenu={openSenderMenu}
                 openContextMenu={setContextMenu}
                 locateMessageFromMarkdown={locateMessageFromMarkdown}

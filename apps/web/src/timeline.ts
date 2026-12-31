@@ -31,6 +31,9 @@ export function buildTimeline(messages: ChatMessage[]): TimelineEntry[] {
       message.kind !== "question" &&
       previous.kind !== "mail" &&
       message.kind !== "mail" &&
+      // 定时触发消息由 Hive 代发起人发出，不和前后人类发言或相邻定时触发合成一组
+      previous.kind !== "schedule" &&
+      message.kind !== "schedule" &&
       new Date(message.createdAt).getTime() - new Date(previous.createdAt).getTime() <
         messageGroupWindowMs;
     return { message, newDay, grouped };

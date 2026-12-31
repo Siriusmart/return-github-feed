@@ -15,6 +15,7 @@ import { isUnchecked, type UncheckedRange } from "./history-gap";
 import { Button } from "./button";
 import { Icon } from "./app-icons";
 import { MailNoticeCard, mailCountOf, mailNoticeOf, mailPlainText, mailboxOf } from "./mail-notice";
+import { scheduleTriggerMeta } from "./schedule-fold";
 import type { TimeFormat } from "./app-storage";
 import { useTimeFormat, type TimeOptions } from "./message-time";
 
@@ -260,20 +261,28 @@ export function ShareBar({
             </header>
             {selectedMessages.map((message) => {
               const mail = message.kind === "mail";
+              const schedule = message.kind === "schedule";
+              const scheduleMeta = schedule ? scheduleTriggerMeta(message) : undefined;
               const notice = mail ? mailNoticeOf(message) : undefined;
               const mailbox = mail ? mailboxOf(message) : undefined;
               const count = mail ? mailCountOf(message) : 0;
               return (
                 <div
                   key={message.id}
-                  className={`share-card-message ${message.senderType} ${mail ? "mail-notice" : ""}`}
+                  className={`share-card-message ${message.senderType} ${mail ? "mail-notice" : ""} ${schedule ? "schedule-notice" : ""}`}
                   style={
-                    message.senderType === "human" ? avatarHueStyle(message.senderName) : undefined
+                    message.senderType === "human" && !mail && !schedule
+                      ? avatarHueStyle(message.senderName)
+                      : undefined
                   }
                 >
                   {mail ? (
                     <span className="share-card-avatar mail-notice-avatar">
                       <Icon name="mail" size={16} />
+                    </span>
+                  ) : schedule ? (
+                    <span className="share-card-avatar schedule-notice-avatar">
+                      <Icon name="clock" size={15} />
                     </span>
                   ) : (
                     <span className={`share-card-avatar ${message.senderType}`}>
@@ -291,9 +300,14 @@ export function ShareBar({
                           ? count > 1
                             ? t("{0} 封新邮件", { 0: count })
                             : t("新邮件")
-                          : message.senderName}
+                          : schedule
+                            ? t("定时触发")
+                            : message.senderName}
                       </strong>
                       {mailbox && <span className="share-card-mailbox">{mailbox}</span>}
+                      {scheduleMeta?.agent && (
+                        <span className="share-card-mailbox">@{scheduleMeta.agent}</span>
+                      )}
                       {message.senderType === "agent" && <b>Agent</b>}
                       <time dateTime={message.createdAt}>
                         {formatShareTimestamp(message.createdAt)}
@@ -310,9 +324,16 @@ export function ShareBar({
                         <p className="message-plain">{mailPlainText(message.content)}</p>
                       ) : (
                         <Suspense
-                          fallback={<p className="message-body-fallback">{message.content}</p>}
+                          fallback={
+                            <p className="message-body-fallback">
+                              {scheduleMeta?.structured ? scheduleMeta.task : message.content}
+                            </p>
+                          }
                         >
-                          <MessageMarkdown content={message.content} deferImages={studio} />
+                          <MessageMarkdown
+                            content={scheduleMeta?.structured ? scheduleMeta.task : message.content}
+                            deferImages={studio}
+                          />
                         </Suspense>
                       )}
                     </div>

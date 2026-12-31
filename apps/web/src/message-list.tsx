@@ -73,8 +73,18 @@ import {
 } from "./message-time";
 import { foldExpanded, foldTimeline } from "./chatter-fold";
 import { ChatterFold } from "./chatter-fold-row";
-import { mergeTurnEntries, turnExpanded, type DisplayItem } from "./turn-fold";
+import { mergeTurnEntries, turnExpanded, type MergedEntryItem } from "./turn-fold";
 import { MergedReceiptFold, TurnProcessBar } from "./turn-fold-row";
+import {
+  foldScheduleItems,
+  needsSurfacedScheduleChip,
+  scheduleFoldExpanded,
+  scheduleQuoteExcerpt,
+  scheduleTriggerMeta,
+  scheduleTriggerStatus,
+  type TimelineDisplayItem,
+} from "./schedule-fold";
+import { ScheduleFold, ScheduleTriggerCard } from "./schedule-fold-row";
 import type { PendingMessage } from "./pending-messages";
 import { MessageMarkdown } from "./message-markdown-lazy";
 import { MentionMembers } from "./message-mention";
@@ -234,6 +244,8 @@ export function MessageList({
   setExpandedChatterIds,
   expandedTurnIds,
   setExpandedTurnIds,
+  expandedScheduleIds,
+  setExpandedScheduleIds,
   openSenderMenu,
   openContextMenu,
   locateMessageFromMarkdown,
@@ -294,6 +306,9 @@ export function MessageList({
   /** 展开着的同轮折叠过程或并入的紧凑回执：组里任一条在这里就算展开着（见 turn-fold.ts） */
   expandedTurnIds?: ReadonlySet<string>;
   setExpandedTurnIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  /** 展开着的连续定时批次：批里任一条在这里就算展开着（见 schedule-fold.ts） */
+  expandedScheduleIds?: ReadonlySet<string>;
+  setExpandedScheduleIds?: Dispatch<SetStateAction<ReadonlySet<string>>>;
   openSenderMenu: SenderMenuOpener;
   /** 消息、执行中卡片的右键菜单：和成员右键用同一个菜单组件 */
   openContextMenu: MenuOpener;
@@ -399,6 +414,23 @@ export function MessageList({
     () => new Map(messages.map((message) => [message.id, message])),
     [messages],
   );
+  // 历史定时触发可能超出最近 200 条调用快照：按已加载子消息推断它是已汇报还是异常说明，避免状态标签误判
+  const scheduleOutcomeByTrigger = useMemo(() => {
+    const map = new Map<string, "reply" | "abnormal">();
+    for (const message of messages) {
+      if (message.deletedAt || !message.parentMessageId) continue;
+      if (message.kind === "receipt" || message.kind === "question" || message.approval) {
+        map.set(message.parentMessageId, "abnormal");
+      } else if (
+        message.senderType === "agent" &&
+        !message.kind &&
+        map.get(message.parentMessageId) !== "abnormal"
+      ) {
+        map.set(message.parentMessageId, "reply");
+      }
+    }
+    return map;
+  }, [messages]);
   const detail = covered && jump.studioMessage ? messageById.get(jump.studioMessage.id) : undefined;
   // 外层编辑器或其他弹窗接手时先让出焦点，避免键盘在详情遮罩后操作。
   function handoff<Args extends unknown[], Result>(action: (...args: Args) => Result) {
@@ -423,6 +455,12 @@ export function MessageList({
   );
   const effectiveExpandedTurnIds = expandedTurnIds ?? localExpandedTurnIds;
   const updateExpandedTurnIds = setExpandedTurnIds ?? setLocalExpandedTurnIds;
+  // 未从外部受控时（例如独立单测）在本地维护连续定时批次的展开集合
+  const [localExpandedScheduleIds, setLocalExpandedScheduleIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const effectiveExpandedScheduleIds = expandedScheduleIds ?? localExpandedScheduleIds;
+  const updateExpandedScheduleIds = setExpandedScheduleIds ?? setLocalExpandedScheduleIds;
   // 状态条在摘要和原消息之间换位时，列表会短暂变矮，WebKit 会把 scrollTop
   // 限制在临时底部。手动开合后在绘制前恢复原位，避免再点时误触上方的「停止」。
   // 搜索、提醒和右键定位不经过这里，它们仍滚到指定目标。
@@ -444,12 +482,29 @@ export function MessageList({
       return next;
     });
   };
+  const toggleScheduleFold = (ids: string[], open: boolean) => {
+    const list = messageListRef.current;
+    if (list) turnScroll.current = { list, top: list.scrollTop };
+    if (!open) {
+      scroll.releaseBottomPin();
+      win.holdWindow?.();
+    }
+    updateExpandedScheduleIds((current) => {
+      const next = new Set(current);
+      if (open) {
+        for (const id of ids) next.delete(id);
+      } else if (ids[0]) {
+        next.add(ids[0]);
+      }
+      return next;
+    });
+  };
   useLayoutEffect(() => {
     const saved = turnScroll.current;
     turnScroll.current = null;
     if (saved && saved.list === messageListRef.current && saved.list.scrollTop !== saved.top)
       saved.list.scrollTo({ top: saved.top, behavior: "instant" });
-  }, [effectiveExpandedTurnIds, messageListRef]);
+  }, [effectiveExpandedTurnIds, effectiveExpandedScheduleIds, messageListRef]);
   const setRecapOpen = useCallback((invocationId: string, open: boolean) => {
     setOpenRecapIds((current) => {
       if (current.has(invocationId) === open) return current;
@@ -791,6 +846,7 @@ export function MessageList({
       suppressRecap = false,
       extraInvocations = [],
       onRevealTurnProcess,
+      inScheduleBatch = false,
     }: {
       separated?: boolean;
       withDivider?: boolean;
@@ -799,6 +855,8 @@ export function MessageList({
       suppressRecap?: boolean;
       extraInvocations?: Invocation[];
       onRevealTurnProcess?: (() => void) | undefined;
+      /** 位于已展开的常规定时批次内：历史无调用快照且无回复的触发可直接标「无新动态」 */
+      inScheduleBatch?: boolean;
     } = {},
   ) => {
     const grouped = groupedWithPrevious && !separated;
@@ -814,6 +872,18 @@ export function MessageList({
       ...(invocationsByMessage.get(message.id) ?? []).filter((item) => !inlineIds.has(item.id)),
       ...extraInvocations,
     ];
+    const hideCollapsedScheduleChip =
+      message.kind === "schedule" &&
+      !studio &&
+      !message.deletedAt &&
+      !openMachineIds.has(message.id) &&
+      remaining.every(
+        (item) => !needsSurfacedScheduleChip(item) && !jump.flash.invocationIds.has(item.id),
+      );
+    const scheduleFallbackOutcome =
+      message.kind === "schedule"
+        ? (scheduleOutcomeByTrigger.get(message.id) ?? (inScheduleBatch ? "no_reply" : "none"))
+        : undefined;
     return (
       <Fragment key={message.id}>
         {withDivider && newDay && <DateDivider at={message.createdAt} now={today} />}
@@ -859,7 +929,12 @@ export function MessageList({
             choiceAnswers={choiceAnswers}
             loadedMessageIds={loadedMessageIds}
             processCardOf={processCardOf}
-            invocationRow={renderInvocations(remaining, false, Boolean(message.deletedAt))}
+            invocationRow={
+              hideCollapsedScheduleChip
+                ? false
+                : renderInvocations(remaining, false, Boolean(message.deletedAt))
+            }
+            scheduleFallbackOutcome={scheduleFallbackOutcome}
             questionActivityId={target?.id}
             questionActions={
               target &&
@@ -918,17 +993,15 @@ export function MessageList({
       </Fragment>
     );
   };
-  const displayItems = useMemo(
-    () =>
-      mergeTurnEntries(
-        foldTimeline(timeline),
-        (name) => membersByName.get(name.toLocaleLowerCase())?.type === "human",
-        invocationsByMessage,
-      ),
-    [timeline, membersByName, invocationsByMessage],
-  );
-  const cardsForItem = (item: DisplayItem): LiveCard[] => {
-    if (item.type === "fold") return [];
+  const displayItems = useMemo(() => {
+    const isHuman = (name: string) => membersByName.get(name.toLocaleLowerCase())?.type === "human";
+    return foldScheduleItems(
+      mergeTurnEntries(foldTimeline(timeline), isHuman, invocationsByMessage),
+      { isHuman, byMessage: invocationsByMessage },
+    );
+  }, [timeline, membersByName, invocationsByMessage]);
+  const cardsForItem = (item: TimelineDisplayItem): LiveCard[] => {
+    if (item.type !== "entry") return [];
     const seen = new Set<string>();
     const cards: LiveCard[] = [];
     for (const part of [...item.processEntries, item.entry, ...item.receiptEntries]) {
@@ -939,6 +1012,135 @@ export function MessageList({
       }
     }
     return cards;
+  };
+  const renderMergedEntry = (
+    item: MergedEntryItem,
+    {
+      separated,
+      withDivider = true,
+      atEnd = false,
+      inScheduleBatch = false,
+    }: {
+      separated: boolean;
+      withDivider?: boolean;
+      atEnd?: boolean;
+      inScheduleBatch?: boolean;
+    },
+  ) => {
+    const { entry, processEntries, receiptEntries, newDay } = item;
+    if (processEntries.length === 0 && receiptEntries.length === 0) {
+      return renderEntry(entry, { separated, withDivider, inScheduleBatch });
+    }
+    const host = entry.message;
+    const source = host.deletedAt ? undefined : invocationByReply.get(host.id);
+    const traceSteps = source ? traces.get(source.id) : undefined;
+    const processIds = processEntries.map((step) => step.message.id);
+    const processOpen =
+      processEntries.length > 0 &&
+      (turnExpanded(processIds, effectiveExpandedTurnIds) ||
+        (source !== undefined && openRecapIds.has(source.id)));
+    const receiptIds = receiptEntries.map((receipt) => receipt.message.id);
+    const receiptOpen =
+      receiptEntries.length > 0 && turnExpanded(receiptIds, effectiveExpandedTurnIds);
+    const hoistedCards = cardsForItem(item);
+    const surfacedProcessInvocations =
+      processEntries.length > 0 && !processOpen
+        ? processEntries.flatMap((step) =>
+            (invocationsByMessage.get(step.message.id) ?? []).filter(
+              (inv) => !inlineIds.has(inv.id) && needsSurfacedTurnChip(inv),
+            ),
+          )
+        : [];
+    const surfacedReceiptInvocations =
+      receiptEntries.length > 0 && !receiptOpen
+        ? receiptEntries.flatMap((receipt) =>
+            (invocationsByMessage.get(receipt.message.id) ?? []).filter(
+              (inv) => !inlineIds.has(inv.id) && needsSurfacedTurnChip(inv),
+            ),
+          )
+        : [];
+    const surfacedReceiptRecaps = surfacedReceiptInvocations.filter(
+      (inv) =>
+        !inv.messageRecalled &&
+        !inv.replyMessageId &&
+        !showsLiveCard(inv) &&
+        inv.status !== "queued" &&
+        Boolean(traces.get(inv.id)?.length),
+    );
+    return (
+      <Fragment key={host.id}>
+        {withDivider && newDay && <DateDivider at={host.createdAt} now={today} />}
+        {processEntries.length > 0 && (
+          <TurnProcessBar
+            hostMessageId={host.id}
+            agentName={host.senderName}
+            processEntries={processEntries}
+            invocation={source}
+            traceSteps={traceSteps}
+            replyText={host.content}
+            traceAllowed={traceAllowed}
+            open={processOpen}
+            timeOptions={timeOptions}
+            onToggle={() => {
+              toggleTurnFold(processIds, processOpen);
+              if (source) setRecapOpen(source.id, !processOpen);
+            }}
+          >
+            {processEntries.map((step, position) =>
+              renderEntry(step, {
+                separated: position === 0,
+                withDivider: false,
+                suppressCards: true,
+              }),
+            )}
+          </TurnProcessBar>
+        )}
+        {renderEntry(entry, {
+          separated,
+          withDivider: false,
+          suppressCards: true,
+          suppressRecap: processEntries.length > 0,
+          extraInvocations: surfacedProcessInvocations,
+          inScheduleBatch,
+          onRevealTurnProcess:
+            processEntries.length > 0 && processIds[0]
+              ? () => revealTurnProcess(host.id, processIds[0]!, source?.id)
+              : undefined,
+        })}
+        {receiptEntries.length > 0 && (
+          <MergedReceiptFold
+            hostMessageId={host.id}
+            receiptEntries={receiptEntries}
+            atEnd={atEnd && pendingMessages.length === 0 && hoistedCards.length === 0}
+            open={receiptOpen}
+            onToggle={() => toggleTurnFold(receiptIds, receiptOpen)}
+            surfacedInvocations={
+              (surfacedReceiptInvocations.length > 0 || surfacedReceiptRecaps.length > 0) && (
+                <>
+                  {renderInvocations(surfacedReceiptInvocations)}
+                  {surfacedReceiptRecaps.map((inv) => (
+                    <TraceRecap
+                      key={`recap-${inv.id}`}
+                      invocation={inv}
+                      steps={traces.get(inv.id)!}
+                    />
+                  ))}
+                </>
+              )
+            }
+          >
+            {receiptEntries.map((receipt) =>
+              renderEntry(receipt, {
+                separated: true,
+                withDivider: false,
+                suppressCards: true,
+              }),
+            )}
+          </MergedReceiptFold>
+        )}
+        {hoistedCards.map(renderLiveCard)}
+      </Fragment>
+    );
   };
   return (
     <div
@@ -1043,129 +1245,46 @@ export function MessageList({
             )}
             {displayItems.map((item, index) => {
               const before = displayItems[index - 1];
-              // 上一条消息下面挂着过程卡、并入了回执，或上面是一段群闲聊时，这一条和它隔开了：重新带上头像和名字
+              // 上一条消息下面挂着过程卡、并入了回执，或上面是一段群闲聊/定时批次时，这一条和它隔开了：重新带上头像和名字
               const separated =
                 before?.type === "fold" ||
+                before?.type === "schedule-fold" ||
                 (before?.type === "entry" &&
                   (cardsForItem(before).length > 0 || before.receiptEntries.length > 0)) ||
                 (item.type === "entry" && item.processEntries.length > 0);
               if (item.type === "entry") {
-                const { entry, processEntries, receiptEntries, newDay } = item;
-                if (processEntries.length === 0 && receiptEntries.length === 0) {
-                  return renderEntry(entry, { separated });
-                }
-                const host = entry.message;
-                const source = host.deletedAt ? undefined : invocationByReply.get(host.id);
-                const traceSteps = source ? traces.get(source.id) : undefined;
-                const processIds = processEntries.map((step) => step.message.id);
-                const processOpen =
-                  processEntries.length > 0 &&
-                  (turnExpanded(processIds, effectiveExpandedTurnIds) ||
-                    (source !== undefined && openRecapIds.has(source.id)));
-                const receiptIds = receiptEntries.map((receipt) => receipt.message.id);
-                const receiptOpen =
-                  receiptEntries.length > 0 && turnExpanded(receiptIds, effectiveExpandedTurnIds);
-                const hoistedCards = cardsForItem(item);
-                const surfacedProcessInvocations =
-                  processEntries.length > 0 && !processOpen
-                    ? processEntries.flatMap((step) =>
-                        (invocationsByMessage.get(step.message.id) ?? []).filter(
-                          (inv) => !inlineIds.has(inv.id) && needsSurfacedTurnChip(inv),
-                        ),
-                      )
-                    : [];
-                const surfacedReceiptInvocations =
-                  receiptEntries.length > 0 && !receiptOpen
-                    ? receiptEntries.flatMap((receipt) =>
-                        (invocationsByMessage.get(receipt.message.id) ?? []).filter(
-                          (inv) => !inlineIds.has(inv.id) && needsSurfacedTurnChip(inv),
-                        ),
-                      )
-                    : [];
-                const surfacedReceiptRecaps = surfacedReceiptInvocations.filter(
-                  (inv) =>
-                    !inv.messageRecalled &&
-                    !inv.replyMessageId &&
-                    !showsLiveCard(inv) &&
-                    inv.status !== "queued" &&
-                    Boolean(traces.get(inv.id)?.length),
-                );
+                return renderMergedEntry(item, {
+                  separated,
+                  atEnd: index === displayItems.length - 1,
+                });
+              }
+              if (item.type === "schedule-fold") {
+                const open = scheduleFoldExpanded(item, effectiveExpandedScheduleIds);
+                const first = item.runs[0]!.trigger.entry;
+                const flatItems = item.runs.flatMap((run) => [run.trigger, ...run.replies]);
                 return (
-                  <Fragment key={host.id}>
-                    {newDay && <DateDivider at={host.createdAt} now={today} />}
-                    {processEntries.length > 0 && (
-                      <TurnProcessBar
-                        hostMessageId={host.id}
-                        agentName={host.senderName}
-                        processEntries={processEntries}
-                        invocation={source}
-                        traceSteps={traceSteps}
-                        replyText={host.content}
-                        traceAllowed={traceAllowed}
-                        open={processOpen}
-                        timeOptions={timeOptions}
-                        onToggle={() => {
-                          toggleTurnFold(processIds, processOpen);
-                          if (source) setRecapOpen(source.id, !processOpen);
-                        }}
-                      >
-                        {processEntries.map((step, position) =>
-                          renderEntry(step, {
-                            separated: position === 0,
+                  <Fragment key={`schedule-${item.key}`}>
+                    {item.newDay && <DateDivider at={first.message.createdAt} now={today} />}
+                    <ScheduleFold
+                      runs={item.runs}
+                      open={open}
+                      timeOptions={timeOptions}
+                      onToggle={() => toggleScheduleFold(item.ids, open)}
+                    />
+                    {open && (
+                      <div className="schedule-fold-body">
+                        {flatItems.map((nested, position) =>
+                          renderMergedEntry(nested, {
+                            separated:
+                              position === 0 ||
+                              nested.processEntries.length > 0 ||
+                              flatItems[position - 1]!.receiptEntries.length > 0,
                             withDivider: false,
-                            suppressCards: true,
+                            inScheduleBatch: true,
                           }),
                         )}
-                      </TurnProcessBar>
+                      </div>
                     )}
-                    {renderEntry(entry, {
-                      separated,
-                      withDivider: false,
-                      suppressCards: true,
-                      suppressRecap: processEntries.length > 0,
-                      extraInvocations: surfacedProcessInvocations,
-                      onRevealTurnProcess:
-                        processEntries.length > 0 && processIds[0]
-                          ? () => revealTurnProcess(host.id, processIds[0]!, source?.id)
-                          : undefined,
-                    })}
-                    {receiptEntries.length > 0 && (
-                      <MergedReceiptFold
-                        hostMessageId={host.id}
-                        receiptEntries={receiptEntries}
-                        atEnd={
-                          index === displayItems.length - 1 &&
-                          pendingMessages.length === 0 &&
-                          hoistedCards.length === 0
-                        }
-                        open={receiptOpen}
-                        onToggle={() => toggleTurnFold(receiptIds, receiptOpen)}
-                        surfacedInvocations={
-                          (surfacedReceiptInvocations.length > 0 ||
-                            surfacedReceiptRecaps.length > 0) && (
-                            <>
-                              {renderInvocations(surfacedReceiptInvocations)}
-                              {surfacedReceiptRecaps.map((inv) => (
-                                <TraceRecap
-                                  key={`recap-${inv.id}`}
-                                  invocation={inv}
-                                  steps={traces.get(inv.id)!}
-                                />
-                              ))}
-                            </>
-                          )
-                        }
-                      >
-                        {receiptEntries.map((receipt) =>
-                          renderEntry(receipt, {
-                            separated: true,
-                            withDivider: false,
-                            suppressCards: true,
-                          }),
-                        )}
-                      </MergedReceiptFold>
-                    )}
-                    {hoistedCards.map(renderLiveCard)}
                   </Fragment>
                 );
               }
@@ -1234,6 +1353,7 @@ export function MessageList({
                   previous.senderType === "human" &&
                   previous.kind !== "notice" &&
                   previous.kind !== "mail" &&
+                  previous.kind !== "schedule" &&
                   previous.kind !== "topic" &&
                   previous.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
               const grouped =
@@ -1357,6 +1477,7 @@ function MessageItem({
   loadedMessageIds,
   processCardOf,
   invocationRow,
+  scheduleFallbackOutcome,
   questionActivityId,
   questionActions,
   replyTarget,
@@ -1404,6 +1525,7 @@ function MessageItem({
   loadedMessageIds: ReadonlySet<string>;
   processCardOf: ReadonlyMap<string, string>;
   invocationRow: ReactNode;
+  scheduleFallbackOutcome?: "reply" | "abnormal" | "no_reply" | "none" | undefined;
   questionActivityId: string | undefined;
   questionActions: ReactNode;
   replyTarget: ReplyTarget | undefined;
@@ -1505,16 +1627,29 @@ function MessageItem({
   /** 新邮件提醒：画成邮件卡片（多封的旧提醒拼不出来，照旧显示原文） */
   const mailKind = message.kind === "mail";
   const mailNotice = mailKind ? mailNoticeOf(message) : undefined;
-  // 邮件提醒以房主名义发出，飞书群机器人也可能以 human 身份同步进来。
-  const humanPost = message.senderType === "human" && !mailKind && !message.via?.bot;
+  /** 定时触发消息：画成紧凑可展开系统卡，不按房主本人大段气泡展示 */
+  const scheduleKind = message.kind === "schedule";
+  const scheduleMeta = scheduleKind ? scheduleTriggerMeta(message) : undefined;
+  const scheduleInvocations = scheduleKind ? invocationsByMessage.get(message.id) : undefined;
+  const scheduleAgentOnline = scheduleMeta?.agent
+    ? membersByName.get(scheduleMeta.agent.toLocaleLowerCase())?.status !== "offline"
+    : true;
+  const scheduleStatus = scheduleMeta
+    ? scheduleTriggerStatus(scheduleInvocations, scheduleAgentOnline, scheduleFallbackOutcome)
+    : undefined;
+  const scheduleOpen = openMachineIds.has(message.id);
+  // 邮件提醒、定时触发以房主/发起人名义发出，飞书群机器人也可能以 human 身份同步进来。
+  const humanPost =
+    message.senderType === "human" && !mailKind && !scheduleKind && !message.via?.bot;
   const ownPost = humanPost && self;
-  /** 引用回复：引用 Agent 的话默认顺手 @ 它（访客不能 @ Agent 时不补）；引用新邮件提醒只摘发件人、主题和邮件 id */
+  /** 引用回复：引用 Agent 的话默认顺手 @ 它（访客不能 @ Agent 时不补）；引用新邮件提醒/定时触发只摘关键信息 */
   const quoteThis = (selection?: string) =>
     composer.quoteMessage(
       { ...message, content: bodyContent },
       {
         ...(selection ? { selection } : {}),
         ...(mailNotice && !selection ? { excerpt: mailHandOffLines(mailNotice) } : {}),
+        ...(scheduleMeta && !selection ? { excerpt: scheduleQuoteExcerpt(message) } : {}),
         ...(message.senderType === "agent" && canMentionAgents && !self
           ? { mention: message.senderName }
           : {}),
@@ -1902,7 +2037,7 @@ function MessageItem({
     <article
       className={`message ${message.senderType} ${humanPost ? "with-bubble" : ""} ${
         ownPost ? "own" : ""
-      } ${mailKind ? "mail-notice" : ""} ${grouped ? "grouped" : ""} ${
+      } ${mailKind ? "mail-notice" : ""} ${scheduleKind ? "schedule-notice" : ""} ${grouped ? "grouped" : ""} ${
         shareMode && !message.deletedAt ? "selectable" : ""
       } ${selectedMessageIds.has(message.id) ? "selected" : ""} ${
         message.deletedAt ? "deleted" : ""
@@ -1927,6 +2062,10 @@ function MessageItem({
       ) : mailKind ? (
         <span className="avatar mail-notice-avatar" aria-hidden="true">
           <Icon name="mail" size={16} />
+        </span>
+      ) : scheduleKind ? (
+        <span className="avatar schedule-notice-avatar" aria-hidden="true">
+          <Icon name="clock" size={15} />
         </span>
       ) : (
         <span
@@ -1970,6 +2109,14 @@ function MessageItem({
                   </Tooltip>
                 )}
               </>
+            ) : scheduleKind ? (
+              <Tooltip
+                content={t("由 Hive 按定时计划代 {0} 发出，不改变原定时指令", {
+                  0: scheduleMeta?.requester ?? message.senderName,
+                })}
+              >
+                <strong className="message-sender">{t("定时触发")}</strong>
+              </Tooltip>
             ) : (
               // 名字也能右击，键盘聚焦后按菜单键或 Shift+F10 一样能打开
               <strong
@@ -2050,6 +2197,53 @@ function MessageItem({
               ? t("你撤回了一条消息")
               : t("{0} 撤回了一条消息", { 0: message.senderName })}
           </p>
+        ) : scheduleMeta ? (
+          <ScheduleTriggerCard
+            meta={scheduleMeta}
+            status={scheduleStatus}
+            open={scheduleOpen}
+            collapsible={!studio}
+            shareMode={shareMode}
+            onToggle={() => {
+              if (!scheduleOpen) releaseBottomPin();
+              setOpenMachineIds((current) => {
+                const next = new Set(current);
+                if (next.has(message.id)) next.delete(message.id);
+                else next.add(message.id);
+                return next;
+              });
+            }}
+            onJumpOrigin={
+              scheduleMeta.originSeq !== undefined
+                ? () => {
+                    const originId = scheduleMeta.originMessageId;
+                    if (originId && loadedMessageIds.has(originId)) jumpToMessage(originId);
+                    else
+                      void locateMessage({
+                        messageId: originId,
+                        messageSeq: scheduleMeta.originSeq,
+                      });
+                    flashOrigin({ messageIds: [message.id] });
+                  }
+                : undefined
+            }
+          >
+            <Suspense
+              fallback={
+                <p className="message-body-fallback">
+                  {scheduleMeta.structured ? scheduleMeta.task : bodyContent}
+                </p>
+              }
+            >
+              <MentionMembers.Provider value={membersByName}>
+                <MessageMarkdown
+                  content={scheduleMeta.structured ? scheduleMeta.task : bodyContent}
+                  deferImages={studio}
+                  onLocateMessage={locateMessageFromMarkdown}
+                />
+              </MentionMembers.Provider>
+            </Suspense>
+          </ScheduleTriggerCard>
         ) : isMachine && !studio && !openMachineIds.has(message.id) ? (
           (() => {
             const preview = machinePreview(message);
@@ -2217,23 +2411,24 @@ function MessageItem({
             </Pressable>
           )}
         {invocationRow}
-        {(invocationsByMessage.get(message.id) ?? [])
-          .filter(
-            (invocation) =>
-              !message.deletedAt &&
-              !invocation.messageRecalled &&
-              !invocation.replyMessageId &&
-              !showsLiveCard(invocation) &&
-              invocation.status !== "queued" &&
-              Boolean(traces.get(invocation.id)?.length),
-          )
-          .map((invocation) => (
-            <TraceRecap
-              key={`recap-${invocation.id}`}
-              invocation={invocation}
-              steps={traces.get(invocation.id)!}
-            />
-          ))}
+        {(!scheduleKind || scheduleOpen || studio) &&
+          (invocationsByMessage.get(message.id) ?? [])
+            .filter(
+              (invocation) =>
+                !message.deletedAt &&
+                !invocation.messageRecalled &&
+                !invocation.replyMessageId &&
+                !showsLiveCard(invocation) &&
+                invocation.status !== "queued" &&
+                Boolean(traces.get(invocation.id)?.length),
+            )
+            .map((invocation) => (
+              <TraceRecap
+                key={`recap-${invocation.id}`}
+                invocation={invocation}
+                steps={traces.get(invocation.id)!}
+              />
+            ))}
       </div>
       {message.deletedAt ? null : shareMode ? (
         <span
