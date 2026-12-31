@@ -827,6 +827,110 @@ describe("按保留设置删旧消息", () => {
     expect(t.attachments.roomStats("lab")).toEqual({ count: 0, bytes: 0 });
   });
 
+  it("附件自定义范围支持按天、按小时、按截止时间和清理全部，跨模式和未来时间会被拒绝", async () => {
+    const fixedNow = Date.parse("2026-12-31T10:00:00.000Z");
+    const t = setup({ now: () => fixedNow });
+    const postAt = async (label: string, iso: string) => {
+      const file = await t.upload(label);
+      const { message } = t.database.createMessage(t.rd, {
+        content: label,
+        clientMessageId: file.id,
+        attachments: t.attachments.claim([file.id], { roomId: "lab", uploader: "rd" }),
+        onInsert: (id) => t.attachments.bind([file.id], id),
+      });
+      t.db.prepare("UPDATE messages SET created_at = ? WHERE id = ?").run(iso, message.id);
+      return { file, message };
+    };
+    const threeDaysAgo = await postAt("前天更早", "2026-12-28T09:00:00.000Z");
+    const twoDaysAgo = await postAt("前天", "2026-12-29T08:00:00.000Z");
+    const yesterdayEvening = await postAt("昨晚", "2026-12-30T20:00:00.000Z");
+    const sixHoursAgo = await postAt("6小时前", "2026-12-31T03:00:00.000Z");
+    const justNow = await postAt("此刻", "2026-12-31T10:00:00.000Z");
+    const inUse = await postAt("任务在用", "2026-12-28T08:00:00.000Z");
+    t.database.createInvocation({ message: inUse.message, agent: t.helper, status: "queued" });
+
+    // 自定义 2 天前：包含 threeDaysAgo、twoDaysAgo，跳过 inUse
+    const twoDays = t.pruner.previewAttachments("lab", { days: 2 });
+    expect(twoDays).toMatchObject({ days: 2, attachments: 2, skipped: 1 });
+
+    // 昨天以前（2026-12-30T00:00:00Z 以前）：包含前天及更早，不含昨晚
+    const beforeYesterday = t.pruner.previewAttachments("lab", {
+      before: "2026-12-30T00:00:00.000Z",
+    });
+    expect(beforeYesterday).toMatchObject({
+      before: "2026-12-30T00:00:00.000Z",
+      attachments: 2,
+      skipped: 1,
+    });
+
+    // 今天以前（2026-12-31T00:00:00Z 以前）：包含昨晚（距今仅 14 小时），不含今天 03:00
+    const beforeToday = t.pruner.previewAttachments("lab", {
+      before: "2026-12-31T00:00:00.000Z",
+    });
+    expect(beforeToday).toMatchObject({
+      before: "2026-12-31T00:00:00.000Z",
+      attachments: 3,
+      skipped: 1,
+    });
+    expect("days" in beforeToday).toBe(false);
+    expect("hours" in beforeToday).toBe(false);
+
+    // 跨模式复用 revision 必须拒绝
+    expect(() =>
+      t.pruner.pruneAttachments("lab", {
+        before: twoDays.before,
+        revision: twoDays.revision,
+      }),
+    ).toThrow(/重新预览/);
+    expect(() =>
+      t.pruner.pruneAttachments("lab", {
+        hours: 48,
+        before: twoDays.before,
+        revision: twoDays.revision,
+      }),
+    ).toThrow(/重新预览/);
+
+    // 未来时间超过时钟容差直接拒绝，容差内截断到当前时间；越界参数直接拒绝
+    expect(() =>
+      t.pruner.previewAttachments("lab", { before: "2026-12-31T10:05:00.000Z" }),
+    ).toThrow();
+    expect(() => t.pruner.previewAttachments("lab", { days: -1 })).toThrow();
+    expect(() => t.pruner.previewAttachments("lab", { hours: 0 })).toThrow();
+    expect(() =>
+      t.pruner.pruneAttachments("lab", {
+        days: -1,
+        before: twoDays.before,
+        revision: twoDays.revision,
+      }),
+    ).toThrow();
+    const slightAhead = t.pruner.previewAttachments("lab", {
+      before: "2026-12-31T10:00:30.000Z",
+    });
+    expect(slightAhead.before).toBe("2026-12-31T10:00:00.000Z");
+
+    // 按截止时间清理昨晚及更早的 3 个附件
+    expect(t.pruner.pruneAttachments("lab", beforeToday).count).toBe(3);
+    expect(t.attachments.get(threeDaysAgo.file.id)?.revokedAt).toBeTruthy();
+    expect(t.attachments.get(twoDaysAgo.file.id)?.revokedAt).toBeTruthy();
+    expect(t.attachments.get(yesterdayEvening.file.id)?.revokedAt).toBeTruthy();
+    expect(t.attachments.get(sixHoursAgo.file.id)?.revokedAt).toBeUndefined();
+    expect(t.attachments.get(inUse.file.id)?.revokedAt).toBeUndefined();
+
+    // 按小时清理（6 小时前）：清掉 03:00 的，保留 10:00 的
+    const hoursPreview = t.pruner.previewAttachments("lab", { hours: 6 });
+    expect(hoursPreview).toMatchObject({ hours: 6, attachments: 1, skipped: 1 });
+    expect(t.pruner.pruneAttachments("lab", hoursPreview).count).toBe(1);
+    expect(t.attachments.get(sixHoursAgo.file.id)?.revokedAt).toBeTruthy();
+    expect(t.attachments.get(justNow.file.id)?.revokedAt).toBeUndefined();
+
+    // 全部附件（days: 0）：同毫秒刚发的也能清掉，仍在用的依旧保留
+    const allPreview = t.pruner.previewAttachments("lab", { days: 0 });
+    expect(allPreview).toMatchObject({ days: 0, attachments: 1, skipped: 1 });
+    expect(t.pruner.pruneAttachments("lab", allPreview).count).toBe(1);
+    expect(t.attachments.get(justNow.file.id)?.revokedAt).toBeTruthy();
+    expect(t.attachments.get(inUse.file.id)?.revokedAt).toBeUndefined();
+  });
+
   it("附件记录和没人引用的文件一起删；别的消息还用着的同一个文件留着", async () => {
     const t = setup();
     const shared = await t.upload("同一个文件");

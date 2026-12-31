@@ -181,7 +181,7 @@ Deleting a room is also owner-only (on the local page or an owner device): right
 Messages and attachments are stored on the computer running Hive Server. **Settings → This computer → Storage** shows how much each part takes.
 
 - **Rooms keep 30 days by default.** The owner can switch to Keep forever or another limit in **Message retention** in room settings, or use **Delete old messages…** to preview and delete by hand.
-- **Per-room attachment storage**: each room has its own attachment quota. The owner can click **Manage storage** in room settings or on a quota notice to raise or reset the room's MB limit, or clear attachments older than 7, 30, or 90 days while keeping all message text (the removed files also leave Artifacts).
+- **Per-room attachment storage**: each room has its own attachment quota. The owner can click **Manage storage** in room settings or on a quota notice to raise or reset the room's MB limit, or clear attachments from before today, before yesterday, older than 7, 30, or 90 days, all attachments, or a custom number of days/hours while keeping all message text (the removed files also leave Artifacts).
 - **Rooms that existed before the upgrade get a notice first**: a line in the room says when cleanup starts (7 days after the notice).
 - The latest 100 messages, unfinished tasks and to-dos, and questions waiting for an answer are kept. Attachments are deleted with their messages and disappear from Artifacts.
 

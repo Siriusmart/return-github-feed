@@ -112,7 +112,7 @@ Whether system notifications can pop up depends on how you opened the page:
 | Total attachment size per message | 50 MB                     |
 | Uploads never sent with a message | Cleaned up after 24 hours |
 
-Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload. When a room hits its quota, the owner can click **Manage storage** on the notice or in room settings to adjust that room's attachment limit or clear older attachments (7, 30, or 90 days) without removing message text.
+Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload. When a room hits its quota, the owner can click **Manage storage** on the notice or in room settings to adjust that room's attachment limit or clear older attachments (before today, before yesterday, 7 / 30 / 90 days, all attachments, or custom days/hours) without removing message text.
 
 ### Preview and download
 

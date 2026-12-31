@@ -1348,6 +1348,13 @@
   justify-self: start;
 }
 
+.attachment-storage-custom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(112px, auto);
+  gap: 8px;
+  align-items: center;
+}
+
 .attachment-rolling {
   display: flex;
   align-items: center;
