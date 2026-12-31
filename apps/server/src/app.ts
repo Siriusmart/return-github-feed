@@ -3062,7 +3062,7 @@ async function configureApp(
         return roomStorage(roomId);
       },
       dismissAttachmentNotice: (roomId, id) => attachmentSpace.dismiss(roomId, id),
-      previewAttachments: (roomId, days) => roomPruner.previewAttachments(roomId, days),
+      previewAttachments: (roomId, scope) => roomPruner.previewAttachments(roomId, scope),
       pruneAttachments: (roomId, input) => {
         const count = attachmentSpace.prune(roomId, input);
         return { count, storage: roomStorage(roomId) };

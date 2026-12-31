@@ -56,8 +56,9 @@ import type {
   RoomDeletePreview,
   RoomDeleteResponse,
   RoomAttachmentPreview,
-  RoomAttachmentSpace,
   RoomAttachmentPruneRequest,
+  RoomAttachmentPruneScope,
+  RoomAttachmentSpace,
   RoomPrunePreview,
   RoomPruneResult,
   RoomRetention,
@@ -341,7 +342,7 @@ export type LocalAgentsState = {
   ): Promise<void>;
   previewAttachments(
     roomId: string,
-    days: RoomAttachmentPreview["days"],
+    scope: RoomAttachmentPruneScope,
     expectedCreatedAt: string | undefined,
   ): Promise<RoomAttachmentPreview>;
   pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest): Promise<RoomStorage>;
@@ -1299,14 +1300,14 @@ export function useLocalAgents(
   const previewAttachments = useCallback(
     async (
       roomId: string,
-      days: RoomAttachmentPreview["days"],
+      scope: RoomAttachmentPruneScope,
       expectedCreatedAt: string | undefined,
     ) => {
       const response = await request(
         `/api/local/rooms/${encodeURIComponent(roomId)}/attachments-preview`,
         {
           method: "POST",
-          body: JSON.stringify({ days, expectedCreatedAt }),
+          body: JSON.stringify({ ...scope, expectedCreatedAt }),
         },
       );
       return (await response.json()) as RoomAttachmentPreview;

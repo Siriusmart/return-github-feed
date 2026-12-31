@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   RoomAttachmentPreview,
+  RoomAttachmentPruneScope,
   ChatMessage,
   DataUsage,
   RoomPrunePreview,
@@ -44,16 +45,24 @@ const preview = (messages: number): RoomPrunePreview => ({
 });
 
 const attachmentPreview = (
-  days: RoomAttachmentPreview["days"],
+  scope: number | RoomAttachmentPruneScope,
   attachments: number,
-): RoomAttachmentPreview => ({
-  days,
-  attachments,
-  before: "2026-11-05T00:00:00.000Z",
-  revision: "a".repeat(64),
-  attachmentBytes: attachments * 1024,
-  skipped: 0,
-});
+  extra?: { before?: string; skipped?: number },
+): RoomAttachmentPreview => {
+  const base = {
+    attachments,
+    before:
+      extra?.before ??
+      (typeof scope !== "number" && "before" in scope ? scope.before : "2026-11-05T00:00:00.000Z"),
+    revision: "a".repeat(64),
+    attachmentBytes: attachments * 1024,
+    skipped: extra?.skipped ?? 0,
+  };
+  if (typeof scope === "number") return { days: scope, ...base };
+  if ("days" in scope) return { days: scope.days, ...base };
+  if ("hours" in scope) return { hours: scope.hours, ...base };
+  return base;
+};
 
 function fakeLocal(overrides: Partial<LocalAgentsState> = {}) {
   return {
@@ -180,8 +189,8 @@ describe("房主的附件空间提醒", () => {
       let remaining = 3;
       const local = fakeLocal({
         roomStorage: vi.fn(async () => ({ ...storage, attachmentRolling: false })),
-        previewAttachments: vi.fn(async (_room: string, days: RoomAttachmentPreview["days"]) =>
-          attachmentPreview(days, remaining),
+        previewAttachments: vi.fn(async (_room: string, scope: RoomAttachmentPruneScope) =>
+          attachmentPreview(scope, remaining),
         ),
         pruneAttachments: vi.fn(),
       });
@@ -502,8 +511,8 @@ describe("房间设置里的「消息保留」", () => {
     const roomStorage = vi.fn(async () => storage);
     const local = fakeLocal({
       roomStorage,
-      previewAttachments: vi.fn(async (_room: string, days: RoomAttachmentPreview["days"]) =>
-        days === 30 ? late : attachmentPreview(days, 3),
+      previewAttachments: vi.fn(async (_room: string, scope: RoomAttachmentPruneScope) =>
+        "days" in scope && scope.days === 30 ? late : attachmentPreview(scope, 3),
       ),
       pruneAttachments: vi
         .fn()
@@ -550,9 +559,9 @@ describe("房间设置里的「消息保留」", () => {
         expect(local.previewAttachments).toHaveBeenCalledTimes(3);
       }
     }
-    const { days, before, revision } = attachmentPreview(7, 3);
+    const { before, revision } = attachmentPreview(7, 3);
     expect(local.pruneAttachments).toHaveBeenLastCalledWith("zai", {
-      days,
+      days: 7,
       before,
       revision,
       expectedCreatedAt: createdAt,
@@ -561,6 +570,170 @@ describe("房间设置里的「消息保留」", () => {
     expect(local.pruneRoom).not.toHaveBeenCalled();
     expect(local.setRoomRetention).not.toHaveBeenCalled();
     await user.click(document.querySelector(".app-dialog-scrim")!);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("支持今天以前、昨天以前、全部附件和自定义天/小时清理，非法输入禁点且过期响应不覆盖", async () => {
+    const user = userEvent.setup();
+    let resolveSlow!: (result: RoomAttachmentPreview) => void;
+    const slowDays = new Promise<RoomAttachmentPreview>((done) => {
+      resolveSlow = done;
+    });
+    const previewAttachments = vi.fn(async (_room: string, scope: RoomAttachmentPruneScope) => {
+      if ("days" in scope && scope.days === 3) return slowDays;
+      if ("before" in scope) return attachmentPreview(scope, 4, { skipped: 1 });
+      if ("days" in scope && scope.days === 0) return attachmentPreview(scope, 9);
+      if ("hours" in scope) return attachmentPreview(scope, 2);
+      return attachmentPreview(scope, 5);
+    });
+    const pruneAttachments = vi.fn(async () => ({ ...storage, attachmentBytes: 0 }));
+    const local = fakeLocal({ previewAttachments, pruneAttachments });
+    render(<AttachmentStorageButton local={local} roomId="zai" roomCreatedAt={createdAt} />);
+    const trigger = screen.getByRole("button", { name: "管理空间" });
+    await user.click(trigger);
+    const range = await screen.findByRole("combobox", { name: "清理范围" });
+    await screen.findByText(/5 个附件，可释放/);
+
+    // 1. 今天以前：发送本地今日 00:00 的 ISO 截止时间
+    await user.click(range);
+    await user.click(await screen.findByRole("option", { name: "今天以前" }));
+    await waitFor(() => {
+      const lastScope = previewAttachments.mock.calls.at(-1)?.[1];
+      expect(lastScope && "before" in lastScope).toBe(true);
+    });
+    const todayScope = previewAttachments.mock.calls.at(-1)![1] as { before: string };
+    const todayMidnight = new Date(todayScope.before);
+    expect([
+      todayMidnight.getHours(),
+      todayMidnight.getMinutes(),
+      todayMidnight.getSeconds(),
+    ]).toEqual([0, 0, 0]);
+    expect(await screen.findByText(/今天.*以前：4 个附件，可释放.*另有 1 个仍在使用/)).toBeTruthy();
+    await user.pointer({
+      target: screen.getByRole("button", { name: "清理附件…" }),
+      coords: { clientX: 190, clientY: 240 },
+      keys: "[MouseLeft]",
+    });
+    const todayDialog = await screen.findByRole("alertdialog");
+    expect(todayDialog.textContent).toMatch(/清理 #zai 今天 .* 以前的附件？/);
+    await user.pointer({
+      target: within(todayDialog).getByRole("button", { name: "永久清理附件" }),
+      coords: { clientX: 160, clientY: 180 },
+      keys: "[MouseLeft]",
+    });
+    await waitFor(() => expect(pruneAttachments).toHaveBeenCalledTimes(1));
+    expect(pruneAttachments).toHaveBeenLastCalledWith("zai", {
+      before: todayScope.before,
+      revision: "a".repeat(64),
+      expectedCreatedAt: createdAt,
+    });
+
+    // 2. 昨天以前：发送本地昨日 00:00 的 ISO 截止时间（比今天 00:00 早 1 个自然日）
+    await user.click(range);
+    await user.click(await screen.findByRole("option", { name: "昨天以前" }));
+    await waitFor(() => {
+      const lastScope = previewAttachments.mock.calls.at(-1)?.[1];
+      expect(lastScope && "before" in lastScope && lastScope.before !== todayScope.before).toBe(
+        true,
+      );
+    });
+    const yesterdayScope = previewAttachments.mock.calls.at(-1)![1] as { before: string };
+    const yesterdayMidnight = new Date(yesterdayScope.before);
+    expect([
+      yesterdayMidnight.getHours(),
+      yesterdayMidnight.getMinutes(),
+      yesterdayMidnight.getSeconds(),
+    ]).toEqual([0, 0, 0]);
+    expect(yesterdayMidnight.getTime()).toBeLessThan(todayMidnight.getTime());
+    expect(await screen.findByText(/昨天.*以前：4 个附件，可释放.*另有 1 个仍在使用/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "清理附件…" }));
+    expect((await screen.findByRole("alertdialog")).textContent).toMatch(
+      /清理 #zai 昨天 .* 以前的附件？/,
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+    // 3. 全部附件：发送 days: 0
+    await user.click(range);
+    await user.click(await screen.findByRole("option", { name: "全部附件" }));
+    expect(await screen.findByText(/9 个附件，可释放/)).toBeTruthy();
+    expect(previewAttachments).toHaveBeenLastCalledWith("zai", { days: 0 }, createdAt);
+    await user.click(screen.getByRole("button", { name: "清理附件…" }));
+    expect((await screen.findByRole("alertdialog")).textContent).toContain(
+      "清理 #zai 中的全部附件？",
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+    // 4. 自定义…：默认 3 天前（暂未返回），切到小时前，旧的 3 天前响应晚到不得覆盖
+    await user.click(range);
+    await user.click(await screen.findByRole("option", { name: "自定义…" }));
+    const duration = await screen.findByRole("spinbutton", { name: "自定义时长" });
+    const unit = screen.getByRole("combobox", { name: "时长单位" });
+    expect((duration as HTMLInputElement).value).toBe("3");
+    await user.click(unit);
+    await user.click(await screen.findByRole("option", { name: "小时前" }));
+    resolveSlow(attachmentPreview({ days: 3 }, 99));
+    expect(await screen.findByText(/2 个附件，可释放/)).toBeTruthy();
+    expect(previewAttachments).toHaveBeenLastCalledWith("zai", { hours: 3 }, createdAt);
+
+    // 5. 非法输入（0 和超出 720 小时）：标红提示、按钮禁用、不发请求
+    const callsBeforeInvalid = previewAttachments.mock.calls.length;
+    await user.clear(duration);
+    await user.type(duration, "0");
+    expect(screen.getByRole("alert").textContent).toBe("填 1 到 720 之间的小时数");
+    expect((screen.getByRole("button", { name: "清理附件…" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    await user.clear(duration);
+    await user.type(duration, "721");
+    expect(screen.getByRole("alert").textContent).toBe("填 1 到 720 之间的小时数");
+    await new Promise((done) => setTimeout(done, 260));
+    expect(previewAttachments.mock.calls.length).toBe(callsBeforeInvalid);
+
+    // 6. 填合法小时数 6，确认清理提交 hours: 6
+    await user.clear(duration);
+    await user.type(duration, "6");
+    await waitFor(() =>
+      expect(previewAttachments).toHaveBeenLastCalledWith("zai", { hours: 6 }, createdAt),
+    );
+    await user.pointer({
+      target: screen.getByRole("button", { name: "清理附件…" }),
+      coords: { clientX: 190, clientY: 240 },
+      keys: "[MouseLeft]",
+    });
+    const hourDialog = await screen.findByRole("alertdialog");
+    expect(hourDialog.textContent).toContain("清理 #zai 中 6 小时前的附件？");
+    await user.pointer({
+      target: within(hourDialog).getByRole("button", { name: "永久清理附件" }),
+      coords: { clientX: 160, clientY: 180 },
+      keys: "[MouseLeft]",
+    });
+    await waitFor(() => expect(pruneAttachments).toHaveBeenCalledTimes(2));
+    expect(pruneAttachments).toHaveBeenLastCalledWith("zai", {
+      hours: 6,
+      before: "2026-11-05T00:00:00.000Z",
+      revision: "a".repeat(64),
+      expectedCreatedAt: createdAt,
+    });
+
+    // 7. 切回天前并改为 1 天，确认按 days: 1 预览
+    await user.click(unit);
+    await user.click(await screen.findByRole("option", { name: "天前" }));
+    await user.clear(duration);
+    await user.type(duration, "1");
+    await waitFor(() =>
+      expect(previewAttachments).toHaveBeenLastCalledWith("zai", { days: 1 }, createdAt),
+    );
+
+    // 8. 切回预设 7 天以前，自定义输入框收起
+    await user.click(range);
+    await user.click(await screen.findByRole("option", { name: "7 天以前" }));
+    expect(screen.queryByRole("spinbutton", { name: "自定义时长" })).toBeNull();
+    expect(previewAttachments).toHaveBeenLastCalledWith("zai", { days: 7 }, createdAt);
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(trigger);
   });
 

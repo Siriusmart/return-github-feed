@@ -1198,6 +1198,8 @@ export const RETENTION_GRACE_DAYS = 7;
 export const RETENTION_KEEP_RECENT = 100;
 /** 手动删除「N 天前的消息」能填的范围 */
 export const ROOM_PRUNE_MAX_DAYS = 3650;
+/** 手动清理附件「N 小时前」能填的上限（30 天） */
+export const ROOM_ATTACHMENT_PRUNE_MAX_HOURS = 720;
 
 /** 打开房间设置时看到的房间创建时间：同 ID 的房间重建过，就不看也不改新房间。旧客户端可省略。 */
 export const expectedRoomSchema = z.object({
@@ -1241,24 +1243,61 @@ export const roomAttachmentSpaceSchema = z.object({
 });
 export type RoomAttachmentSpace = z.infer<typeof roomAttachmentSpaceSchema>;
 
-/** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
-export const roomAttachmentPreviewRequestSchema = expectedRoomSchema
-  .extend({
-    days: z.union([z.literal(7), z.literal(30), z.literal(90)]),
-  })
-  .strict();
-export const roomAttachmentPruneRequestSchema = roomAttachmentPreviewRequestSchema.extend({
+const roomAttachmentDaysScopeSchema = z.object({
+  /** 0 表示清理当前时间之前的全部可清理附件（仍保留正文和仍在使用的附件） */
+  days: z.number().int().min(0).max(ROOM_PRUNE_MAX_DAYS),
+});
+const roomAttachmentHoursScopeSchema = z.object({
+  hours: z.number().int().min(1).max(ROOM_ATTACHMENT_PRUNE_MAX_HOURS),
+});
+const roomAttachmentBeforeScopeSchema = z.object({
+  before: z.string().datetime(),
+});
+export const roomAttachmentPruneScopeSchema = z.union([
+  roomAttachmentDaysScopeSchema.strict(),
+  roomAttachmentHoursScopeSchema.strict(),
+  roomAttachmentBeforeScopeSchema.strict(),
+]);
+export type RoomAttachmentPruneScope = z.infer<typeof roomAttachmentPruneScopeSchema>;
+
+const roomAttachmentPruneMetaSchema = z.object({
   before: z.string().datetime(),
   revision: z.string().regex(/^[a-f0-9]{64}$/),
 });
+const roomAttachmentPreviewCountsSchema = z.object({
+  attachments: z.number().int().nonnegative(),
+  attachmentBytes: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+});
+
+/** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
+export const roomAttachmentPreviewRequestSchema = z.union([
+  expectedRoomSchema.merge(roomAttachmentDaysScopeSchema).strict(),
+  expectedRoomSchema.merge(roomAttachmentHoursScopeSchema).strict(),
+  expectedRoomSchema.merge(roomAttachmentBeforeScopeSchema).strict(),
+]);
+export type RoomAttachmentPreviewRequest = z.infer<typeof roomAttachmentPreviewRequestSchema>;
+export const roomAttachmentPruneRequestSchema = z.union([
+  expectedRoomSchema
+    .merge(roomAttachmentDaysScopeSchema)
+    .merge(roomAttachmentPruneMetaSchema)
+    .strict(),
+  expectedRoomSchema
+    .merge(roomAttachmentHoursScopeSchema)
+    .merge(roomAttachmentPruneMetaSchema)
+    .strict(),
+  expectedRoomSchema.merge(roomAttachmentPruneMetaSchema).strict(),
+]);
 export type RoomAttachmentPruneRequest = z.infer<typeof roomAttachmentPruneRequestSchema>;
-export const roomAttachmentPreviewSchema = roomAttachmentPruneRequestSchema
-  .omit({ expectedCreatedAt: true })
-  .extend({
-    attachments: z.number().int().nonnegative(),
-    attachmentBytes: z.number().int().nonnegative(),
-    skipped: z.number().int().nonnegative(),
-  });
+export const roomAttachmentPreviewSchema = z.union([
+  roomAttachmentDaysScopeSchema
+    .merge(roomAttachmentPruneMetaSchema)
+    .merge(roomAttachmentPreviewCountsSchema),
+  roomAttachmentHoursScopeSchema
+    .merge(roomAttachmentPruneMetaSchema)
+    .merge(roomAttachmentPreviewCountsSchema),
+  roomAttachmentPruneMetaSchema.merge(roomAttachmentPreviewCountsSchema),
+]);
 export type RoomAttachmentPreview = z.infer<typeof roomAttachmentPreviewSchema>;
 
 /** 手动删除前的预览和删除：删 days 天前的、范围同保留设置 */

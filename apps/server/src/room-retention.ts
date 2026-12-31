@@ -5,6 +5,8 @@ import {
   DEFAULT_ROOM_RETENTION,
   RETENTION_GRACE_DAYS,
   RETENTION_KEEP_RECENT,
+  ROOM_ATTACHMENT_PRUNE_MAX_HOURS,
+  ROOM_PRUNE_MAX_DAYS,
   sessionReadKey,
   serverText,
   zhText,
@@ -13,6 +15,7 @@ import {
   type Participant,
   type RoomAttachmentPreview,
   type RoomAttachmentPruneRequest,
+  type RoomAttachmentPruneScope,
   type RoomPrunePreview,
   type RoomPruneResult,
   type RoomRetention,
@@ -49,7 +52,10 @@ import { userFsPromises } from "./user-fs.js";
  * 分批删（每批一个事务，批与批之间让出主线程），一次不会把库锁太久。
  */
 
-const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+/** 自定义截止时间允许客户端与服务端时钟最多差 60 秒（如零点前后选「今天以前」时截断到当前时间） */
+const CUSTOM_BEFORE_FUTURE_TOLERANCE_MS = 60_000;
 const BATCH = 500;
 /**
  * 删除一批占主线程多久：真实数据上 500 条一批最长卡 350 毫秒（大头是全文索引按三字切词删旧条目，
@@ -250,7 +256,7 @@ export class RoomPruner {
   /** 只清附件按发送时间算，包含子会话。保留未完任务等还在用的引用；不碰待发、撤回及别的房间。 */
   private attachmentPlan(
     roomId: string,
-    days: RoomAttachmentPreview["days"],
+    scope: RoomAttachmentPruneScope,
     before: string,
     rolling?: { needed: number; keep?: ReadonlySet<string> },
   ) {
@@ -260,12 +266,13 @@ export class RoomPruner {
       throw new HiveError("ROOM_PRUNE_BUSY", serverText("error.room.pruneBusy"));
     const traces = this.protectedTraces(roomId, "attachments");
     const protectedIds = this.protectedIds(roomId);
+    const inclusive = "days" in scope && scope.days === 0;
     const rows = this.db
       .prepare(
         `SELECT m.id, m.seq, m.trace_id, a.id AS attachment, a.size
          FROM attachments a JOIN messages m ON m.id = a.message_id AND m.room_id = a.room_id
         WHERE a.room_id = ? AND a.revoked_at IS NULL AND m.deleted_at IS NULL
-          AND m.created_at < ? AND json_valid(m.meta)
+          AND m.created_at ${inclusive ? "<=" : "<"} ? AND json_valid(m.meta)
         ORDER BY m.created_at, m.seq, a.id`,
       )
       .iterate(roomId, before) as Iterable<{
@@ -276,7 +283,13 @@ export class RoomPruner {
       size: number;
     }>;
     const messages = new Map<string, number>();
-    const revision = createHash("sha256").update(JSON.stringify([roomId, days, before]));
+    const revisionSeed =
+      "days" in scope
+        ? [roomId, scope.days, before]
+        : "hours" in scope
+          ? [roomId, "hours", scope.hours, before]
+          : [roomId, "before", before];
+    const revision = createHash("sha256").update(JSON.stringify(revisionSeed));
     let attachments = 0,
       attachmentBytes = 0,
       skipped = 0;
@@ -294,28 +307,82 @@ export class RoomPruner {
       attachments++;
       attachmentBytes += row.size;
     }
-    const preview: RoomAttachmentPreview = {
-      days,
+    const base = {
       before,
       attachments,
       attachmentBytes,
       skipped,
       revision: revision.digest("hex"),
     };
+    const preview: RoomAttachmentPreview =
+      "days" in scope
+        ? { days: scope.days, ...base }
+        : "hours" in scope
+          ? { hours: scope.hours, ...base }
+          : base;
     return { messages, preview };
   }
 
-  previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview {
-    const before = retentionCutoff(days, (this.deps.now ?? Date.now)());
-    return this.attachmentPlan(roomId, days, before).preview;
+  previewAttachments(
+    roomId: string,
+    input: number | RoomAttachmentPruneScope,
+  ): RoomAttachmentPreview {
+    const scope: RoomAttachmentPruneScope = typeof input === "number" ? { days: input } : input;
+    const now = (this.deps.now ?? Date.now)();
+    if ("days" in scope) {
+      if (!Number.isInteger(scope.days) || scope.days < 0 || scope.days > ROOM_PRUNE_MAX_DAYS)
+        throw new HiveError("ATTACHMENT_RANGE_INVALID", serverText("error.request.invalid"));
+      const before = retentionCutoff(scope.days, now);
+      return this.attachmentPlan(roomId, scope, before).preview;
+    }
+    if ("hours" in scope) {
+      if (
+        !Number.isInteger(scope.hours) ||
+        scope.hours < 1 ||
+        scope.hours > ROOM_ATTACHMENT_PRUNE_MAX_HOURS
+      )
+        throw new HiveError("ATTACHMENT_RANGE_INVALID", serverText("error.request.invalid"));
+      const before = new Date(now - scope.hours * HOUR_MS).toISOString();
+      return this.attachmentPlan(roomId, scope, before).preview;
+    }
+    const parsed = Date.parse(scope.before);
+    if (!Number.isFinite(parsed) || parsed > now + CUSTOM_BEFORE_FUTURE_TOLERANCE_MS)
+      throw new HiveError("ATTACHMENT_RANGE_INVALID", serverText("error.request.invalid"));
+    const before = new Date(Math.min(parsed, now)).toISOString();
+    return this.attachmentPlan(roomId, { before }, before).preview;
   }
 
   /** 在同一事务里核对预览并移除引用。额度立即释放，共享文件仍由 AttachmentStore.sweep 按引用回收。 */
   pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest) {
     return this.db.transaction(() => {
-      const cutoff = retentionCutoff(input.days, (this.deps.now ?? Date.now)());
-      const before = new Date(Math.min(Date.parse(input.before), Date.parse(cutoff))).toISOString();
-      const { messages, preview } = this.attachmentPlan(roomId, input.days, before);
+      const now = (this.deps.now ?? Date.now)();
+      const parsedBefore = Date.parse(input.before);
+      if (!Number.isFinite(parsedBefore))
+        throw new HiveError("ATTACHMENT_RANGE_INVALID", serverText("error.request.invalid"));
+      let cutoffMs: number;
+      if ("days" in input) {
+        if (!Number.isInteger(input.days) || input.days < 0 || input.days > ROOM_PRUNE_MAX_DAYS)
+          throw new HiveError("ATTACHMENT_RANGE_INVALID", serverText("error.request.invalid"));
+        cutoffMs = Date.parse(retentionCutoff(input.days, now));
+      } else if ("hours" in input) {
+        if (
+          !Number.isInteger(input.hours) ||
+          input.hours < 1 ||
+          input.hours > ROOM_ATTACHMENT_PRUNE_MAX_HOURS
+        )
+          throw new HiveError("ATTACHMENT_RANGE_INVALID", serverText("error.request.invalid"));
+        cutoffMs = now - input.hours * HOUR_MS;
+      } else {
+        cutoffMs = now;
+      }
+      const before = new Date(Math.min(parsedBefore, cutoffMs)).toISOString();
+      const scope: RoomAttachmentPruneScope =
+        "days" in input
+          ? { days: input.days }
+          : "hours" in input
+            ? { hours: input.hours }
+            : { before };
+      const { messages, preview } = this.attachmentPlan(roomId, scope, before);
       if (input.revision !== preview.revision || input.before !== before)
         throw new HiveError(
           "ATTACHMENT_PREVIEW_CHANGED",
@@ -333,7 +400,7 @@ export class RoomPruner {
   rollAttachments(roomId: string, needed: number, keep?: ReadonlySet<string>) {
     if (!this.db.inTransaction || needed <= 0 || this.pruning(roomId)) return;
     const before = retentionCutoff(7, (this.deps.now ?? Date.now)());
-    const { messages, preview } = this.attachmentPlan(roomId, 7, before, {
+    const { messages, preview } = this.attachmentPlan(roomId, { days: 7 }, before, {
       needed,
       ...(keep ? { keep } : {}),
     });

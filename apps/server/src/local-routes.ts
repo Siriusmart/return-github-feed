@@ -65,6 +65,7 @@ import {
   roomAttachmentPruneRequestSchema,
   type RoomAttachmentPreview,
   type RoomAttachmentPruneRequest,
+  type RoomAttachmentPruneScope,
   expectedRoomSchema,
   roomPruneRequestSchema,
   updateRoomRetentionRequestSchema,
@@ -171,6 +172,7 @@ const ERROR_STATUS: Record<string, number> = {
   ATTACHMENT_QUOTA_BELOW_USAGE: 409,
   ATTACHMENT_PREVIEW_CHANGED: 409,
   ATTACHMENT_NOTICE_CHANGED: 409,
+  ATTACHMENT_RANGE_INVALID: 400,
   STORAGE_COMPACT_SPACE: 409,
   STORAGE_COMPACT_FAILED: 500,
   NOT_A_MEMBER: 403,
@@ -293,7 +295,7 @@ export type LocalRoomActions = {
     setAttachmentQuota(roomId: string, quotaBytes: number | null): RoomStorage;
     setAttachmentRolling(roomId: string, enabled: boolean): RoomStorage;
     dismissAttachmentNotice(roomId: string, id: string): RoomAttachmentSpace;
-    previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview;
+    previewAttachments(roomId: string, scope: RoomAttachmentPruneScope): RoomAttachmentPreview;
     pruneAttachments(
       roomId: string,
       input: RoomAttachmentPruneRequest,
@@ -2526,7 +2528,13 @@ export function registerLocalAgentRoutes(
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
         rooms.storage.checkRoom(request.params.roomId, body.data.expectedCreatedAt);
-        return rooms.storage.previewAttachments(request.params.roomId, body.data.days);
+        const scope: RoomAttachmentPruneScope =
+          "days" in body.data
+            ? { days: body.data.days }
+            : "hours" in body.data
+              ? { hours: body.data.hours }
+              : { before: body.data.before };
+        return rooms.storage.previewAttachments(request.params.roomId, scope);
       } catch (error) {
         return fail(reply, error);
       }
@@ -2549,14 +2557,34 @@ export function registerLocalAgentRoutes(
         audit(
           request,
           caller,
-          {
-            key: "im.audit.roomAttachmentsPruned",
-            params: {
-              room,
-              age: { key: "im.audit.days", params: { days: body.data.days } },
-              count,
-            },
-          },
+          "days" in body.data
+            ? body.data.days === 0
+              ? { key: "im.audit.roomAttachmentsPrunedAll", params: { room, count } }
+              : {
+                  key: "im.audit.roomAttachmentsPruned",
+                  params: {
+                    room,
+                    age: { key: "im.audit.days", params: { days: body.data.days } },
+                    count,
+                  },
+                }
+            : "hours" in body.data
+              ? {
+                  key: "im.audit.roomAttachmentsPruned",
+                  params: {
+                    room,
+                    age: { key: "im.audit.hours", params: { hours: body.data.hours } },
+                    count,
+                  },
+                }
+              : {
+                  key: "im.audit.roomAttachmentsPrunedBefore",
+                  params: {
+                    room,
+                    before: formatAuditDateTime(body.data.before),
+                    count,
+                  },
+                },
           true,
         );
         return storage;
@@ -2697,4 +2725,10 @@ export function registerLocalAgentRoutes(
   });
   return (request: FastifyRequest, reply: FastifyReply) =>
     !!authorize(request, reply, "owner", true);
+}
+
+function formatAuditDateTime(iso: string): string {
+  const date = new Date(iso);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }

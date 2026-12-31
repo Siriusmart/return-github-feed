@@ -7,7 +7,14 @@ import {
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
-import type { RoomAttachmentPreview, RoomStorage } from "@superhive/protocol";
+import {
+  ROOM_ATTACHMENT_PRUNE_MAX_HOURS,
+  ROOM_PRUNE_MAX_DAYS,
+  type RoomAttachmentPreview,
+  type RoomAttachmentPruneRequest,
+  type RoomAttachmentPruneScope,
+  type RoomStorage,
+} from "@superhive/protocol";
 import { AppDialog } from "./app-dialog";
 import { Button, IconButton } from "./button";
 import { Icon } from "./app-icons";
@@ -17,12 +24,79 @@ import { ControlRow } from "./control-row";
 import { Input } from "./input";
 import { Select } from "./select";
 import { Tooltip } from "./tooltip";
-import { t } from "./i18n";
+import { getLocale, t } from "./i18n";
 import { formatBytes, type QueuedAttachment } from "./attachments";
 import type { LocalAgentsState } from "./local-agents";
+import {
+  daysAgo,
+  messageTimeLabel,
+  messageTimeParts,
+  useTimeOptions,
+  type TimeOptions,
+} from "./message-time";
 import { isRoomChanged, roomChangedError } from "./rooms";
 
 const MB = 1024 * 1024;
+const PRESET_DAYS = [7, 30, 90] as const;
+type CleanPreset = "today" | "yesterday" | "7" | "30" | "90" | "all" | "custom";
+type CustomUnit = "days" | "hours";
+const CUSTOM_DEBOUNCE_MS = 200;
+
+function startOfDayIso(daysBack: number, now: Date): string {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack).toISOString();
+}
+
+function cutoffLabel(iso: string, options: TimeOptions): string {
+  const date = new Date(iso);
+  if (daysAgo(date, options.now) === 0) {
+    const clock = messageTimeParts(iso, options).clock;
+    const today = new Intl.RelativeTimeFormat(options.locale ?? getLocale(), {
+      numeric: "auto",
+    }).format(0, "day");
+    return `${today} ${clock}`;
+  }
+  return messageTimeLabel(iso, { ...options, inSentence: true });
+}
+
+function parsePositiveInt(raw: string, max: number): number | undefined {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 1 && value <= max ? value : undefined;
+}
+
+function prunePayloadOf(
+  preview: RoomAttachmentPreview,
+  expectedCreatedAt: string | undefined,
+): RoomAttachmentPruneRequest {
+  const common = {
+    before: preview.before,
+    revision: preview.revision,
+    ...(expectedCreatedAt !== undefined ? { expectedCreatedAt } : {}),
+  };
+  if ("days" in preview) return { days: preview.days, ...common };
+  if ("hours" in preview) return { hours: preview.hours, ...common };
+  return common;
+}
+
+function confirmTitleOf(
+  roomId: string,
+  preview: RoomAttachmentPreview,
+  timeOptions: TimeOptions,
+): string {
+  if ("days" in preview) {
+    return preview.days === 0
+      ? t("清理 #{0} 中的全部附件？", { 0: roomId })
+      : t("清理 #{0} 中 {1} 天前的附件？", { 0: roomId, 1: preview.days });
+  }
+  if ("hours" in preview) {
+    return t("清理 #{0} 中 {1} 小时前的附件？", { 0: roomId, 1: preview.hours });
+  }
+  return t("清理 #{0} {1} 以前的附件？", {
+    0: roomId,
+    1: cutoffLabel(preview.before, timeOptions),
+  });
+}
 const errorText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 const usage = (used: number, limit: number) =>
   t("已用 {0} / {1}", {
@@ -258,10 +332,16 @@ function AttachmentStorageDialog({
     fail,
     refresh,
   } = useRoomStorage({ local, roomId, roomCreatedAt, onRoomChanged });
+  const timeOptions = useTimeOptions();
   const [limitDraft, setLimitDraft] = useState<string>();
   const text = limitDraft ?? (storage ? String(Math.ceil(storage.attachmentQuotaBytes / MB)) : "");
-  const [days, setDays] = useState<RoomAttachmentPreview["days"]>(fromNotice ? 7 : 30);
-  const [preview, setPreview] = useState<RoomAttachmentPreview>();
+  const [preset, setPreset] = useState<CleanPreset>(fromNotice ? "7" : "30");
+  const [customText, setCustomText] = useState("3");
+  const [customUnit, setCustomUnit] = useState<CustomUnit>("days");
+  const [previewState, setPreviewState] = useState<{
+    key: string;
+    data: RoomAttachmentPreview;
+  }>();
   const [previewError, setPreviewError] = useState<string>();
   const [previewAttempt, setPreviewAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -274,6 +354,7 @@ function AttachmentStorageDialog({
   const dialog = useRef<HTMLDivElement>(null);
   const focusedControl = useRef<HTMLElement | null>(null);
   const saving = useRef(false);
+  const prevCustomText = useRef(customText);
   // 禁用或移除当前按钮前先把焦点留在弹窗里，保证 Esc、Tab 仍由弹窗处理。
   const focusDialog = () => dialog.current?.focus({ preventScroll: true });
 
@@ -288,22 +369,77 @@ function AttachmentStorageDialog({
   });
 
   const supported = storage?.defaultAttachmentQuotaBytes !== undefined;
+  const customMax = customUnit === "days" ? ROOM_PRUNE_MAX_DAYS : ROOM_ATTACHMENT_PRUNE_MAX_HOURS;
+  const customAmount = preset === "custom" ? parsePositiveInt(customText, customMax) : undefined;
+  const customInvalid =
+    preset === "custom" && customAmount === undefined
+      ? customUnit === "days"
+        ? t("填 1 到 {0} 之间的天数", { 0: ROOM_PRUNE_MAX_DAYS })
+        : t("填 1 到 {0} 之间的小时数", { 0: ROOM_ATTACHMENT_PRUNE_MAX_HOURS })
+      : undefined;
+  const dayKey = `${timeOptions.now.getFullYear()}-${timeOptions.now.getMonth() + 1}-${timeOptions.now.getDate()}`;
+  const requestKey =
+    preset === "today"
+      ? `today:${dayKey}`
+      : preset === "yesterday"
+        ? `yesterday:${dayKey}`
+        : preset === "all"
+          ? "all"
+          : preset === "custom"
+            ? customAmount !== undefined
+              ? `custom:${customUnit}:${customAmount}`
+              : undefined
+            : `preset:${preset}`;
+
   useEffect(() => {
-    if (!supported) return;
+    const typedCustom = preset === "custom" && prevCustomText.current !== customText;
+    prevCustomText.current = customText;
+    if (!supported || !requestKey) {
+      setPreviewState(undefined);
+      setPreviewError(undefined);
+      return;
+    }
     let active = true;
-    setPreview(undefined);
+    setPreviewState(undefined);
     setPreviewError(undefined);
-    previewAttachments(roomId, days, roomCreatedAt).then(
-      (result) => active && setPreview(result),
-      (reason) => active && fail(reason, setPreviewError),
-    );
+    const run = () => {
+      const scope: RoomAttachmentPruneScope =
+        preset === "today"
+          ? { before: startOfDayIso(0, timeOptions.now) }
+          : preset === "yesterday"
+            ? { before: startOfDayIso(1, timeOptions.now) }
+            : preset === "all"
+              ? { days: 0 }
+              : preset === "custom"
+                ? customUnit === "days"
+                  ? { days: customAmount! }
+                  : { hours: customAmount! }
+                : { days: Number(preset) };
+      previewAttachments(roomId, scope, roomCreatedAt).then(
+        (result) => active && setPreviewState({ key: requestKey, data: result }),
+        (reason) => active && fail(reason, setPreviewError),
+      );
+    };
+    if (!typedCustom) {
+      run();
+      return () => {
+        active = false;
+      };
+    }
+    const timer = window.setTimeout(run, CUSTOM_DEBOUNCE_MS);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [
     roomId,
     roomCreatedAt,
-    days,
+    preset,
+    customText,
+    customUnit,
+    customAmount,
+    timeOptions.now,
+    requestKey,
     previewAttachments,
     previewAttempt,
     supported,
@@ -363,7 +499,7 @@ function AttachmentStorageDialog({
       saving.current = false;
       setBusy(false);
       if (cleaning) {
-        setPreview(undefined);
+        setPreviewState(undefined);
         setPreviewAttempt((value) => value + 1);
       }
     }
@@ -382,13 +518,11 @@ function AttachmentStorageDialog({
   const canReset = defaultQuota !== undefined && defaultQuota !== storage?.attachmentQuotaBytes;
   const resetBlocked =
     defaultQuota !== undefined && storage && defaultQuota < storage.attachmentBytes;
+  const preview = previewState && previewState.key === requestKey ? previewState.data : undefined;
   const clearHint =
+    customInvalid ??
     previewError ??
-    (!preview || preview.days !== days
-      ? t("正在计算…")
-      : !preview.attachments
-        ? t("没有可清理的附件")
-        : undefined);
+    (!preview ? t("正在计算…") : !preview.attachments ? t("没有可清理的附件") : undefined);
 
   async function changeRolling(enabled: boolean, event: Event) {
     if (busy) return;
@@ -415,9 +549,9 @@ function AttachmentStorageDialog({
 
   async function clear(openingClick: MouseEvent) {
     if (!preview || clearHint || busy) return;
-    const { days, before, revision, attachments, attachmentBytes } = preview;
+    const { attachments, attachmentBytes } = preview;
     const confirmed = await confirmAction({
-      title: t("清理 #{0} 中 {1} 天前的附件？", { 0: roomId, 1: days }),
+      title: confirmTitleOf(roomId, preview, timeOptions),
       message: t("将永久删除 {0} 个附件（{1}），产物里也会移除。所有消息正文保留。", {
         0: attachments.toLocaleString(),
         1: formatBytes(attachmentBytes),
@@ -429,13 +563,7 @@ function AttachmentStorageDialog({
     });
     if (confirmed && dialog.current) {
       await apply(
-        () =>
-          local.pruneAttachments(roomId, {
-            days,
-            before,
-            revision,
-            expectedCreatedAt: roomCreatedAt,
-          }),
+        () => local.pruneAttachments(roomId, prunePayloadOf(preview, roomCreatedAt)),
         t("已清理 {0} 个附件，释放 {1} 额度", {
           0: attachments.toLocaleString(),
           1: formatBytes(attachmentBytes),
@@ -554,16 +682,22 @@ function AttachmentStorageDialog({
           <section>
             <strong>{t("只清旧附件，保留消息正文")}</strong>
             <ControlRow>
-              <Select
+              <Select<CleanPreset>
                 aria-label={t("清理范围")}
-                value={String(days)}
-                options={[7, 30, 90].map((day) => ({
-                  value: String(day),
-                  label: t("{0} 天以前", { 0: day }),
-                }))}
+                value={preset}
+                options={[
+                  { value: "today", label: t("今天以前") },
+                  { value: "yesterday", label: t("昨天以前") },
+                  ...PRESET_DAYS.map((day) => ({
+                    value: String(day) as CleanPreset,
+                    label: t("{0} 天以前", { 0: day }),
+                  })),
+                  { value: "all", label: t("全部附件") },
+                  { value: "custom", label: t("自定义…") },
+                ]}
                 disabled={busy}
                 onChange={(value) => {
-                  setDays(Number(value) as RoomAttachmentPreview["days"]);
+                  setPreset(value);
                   setDone(undefined);
                   setError(undefined);
                 }}
@@ -581,7 +715,43 @@ function AttachmentStorageDialog({
                 </Button>
               </Tooltip>
             </ControlRow>
-            {previewError ? (
+            {preset === "custom" && (
+              <div className="attachment-storage-custom">
+                <Input
+                  type="number"
+                  numeric="tabular"
+                  aria-label={t("自定义时长")}
+                  min={1}
+                  max={customMax}
+                  step={1}
+                  value={customText}
+                  disabled={busy}
+                  invalid={Boolean(customInvalid)}
+                  onChange={(event) => {
+                    setCustomText(event.target.value);
+                    setDone(undefined);
+                    setError(undefined);
+                  }}
+                />
+                <Select<CustomUnit>
+                  aria-label={t("时长单位")}
+                  value={customUnit}
+                  options={[
+                    { value: "days", label: t("天前") },
+                    { value: "hours", label: t("小时前") },
+                  ]}
+                  disabled={busy}
+                  onChange={(value) => {
+                    setCustomUnit(value);
+                    setDone(undefined);
+                    setError(undefined);
+                  }}
+                />
+              </div>
+            )}
+            {customInvalid ? (
+              <small role="alert">{customInvalid}</small>
+            ) : previewError ? (
               <div role="alert">
                 {previewError}{" "}
                 <Button
@@ -596,11 +766,24 @@ function AttachmentStorageDialog({
               </div>
             ) : (
               <small role="status">
-                {clearHint ??
-                  t("{0} 个附件，可释放 {1} 额度", {
-                    0: preview!.attachments.toLocaleString(),
-                    1: formatBytes(preview!.attachmentBytes),
-                  })}
+                {!preview
+                  ? t("正在计算…")
+                  : preset === "today" || preset === "yesterday" || preset === "custom"
+                    ? preview.attachments
+                      ? t("{0} 以前：{1} 个附件，可释放 {2} 额度", {
+                          0: cutoffLabel(preview.before, timeOptions),
+                          1: preview.attachments.toLocaleString(),
+                          2: formatBytes(preview.attachmentBytes),
+                        })
+                      : t("{0} 以前：没有可清理的附件", {
+                          0: cutoffLabel(preview.before, timeOptions),
+                        })
+                    : preview.attachments
+                      ? t("{0} 个附件，可释放 {1} 额度", {
+                          0: preview.attachments.toLocaleString(),
+                          1: formatBytes(preview.attachmentBytes),
+                        })
+                      : t("没有可清理的附件")}
                 {preview?.skipped
                   ? t("。另有 {0} 个仍在使用，已保留", { 0: preview.skipped.toLocaleString() })
                   : ""}

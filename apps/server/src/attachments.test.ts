@@ -492,13 +492,14 @@ describe("附件", () => {
     const old = await sent(40, "保留正文");
     const recent = await sent(10, "本次不删");
     const fresh = await sent(1, "新消息");
+    const justSent = await sent(0.05, "刚发不久");
     const pending = await upload("pending.png", PNG);
-    const preview = (days: number) =>
+    const preview = (payload: number | object) =>
       app.inject({
         method: "POST",
         headers,
         url: "/api/local/rooms/general/attachments-preview",
-        payload: { days },
+        payload: typeof payload === "number" ? { days: payload } : payload,
       });
     const prune = (payload: object, room = "general") =>
       app.inject({
@@ -507,21 +508,41 @@ describe("附件", () => {
         url: `/api/local/rooms/${room}/attachments-prune`,
         payload,
       });
-    expect((await preview(1)).statusCode).toBe(400);
+    for (const invalid of [
+      {},
+      { days: -1 },
+      { days: 3651 },
+      { days: 1.5 },
+      { hours: 0 },
+      { hours: 721 },
+      { days: 1, hours: 1 },
+      { before: "not-a-date" },
+      { before: "2099-01-01T00:00:00.000Z" },
+    ]) {
+      expect((await preview(invalid)).statusCode).toBe(400);
+    }
+    expect((await preview(2)).json().attachments).toBe(3);
     expect((await preview(7)).json().attachments).toBe(3);
     expect((await preview(90)).json().attachments).toBe(1);
+    expect((await preview({ hours: 12 })).json().attachments).toBe(4);
+    expect((await preview({ days: 0 })).json().attachments).toBe(5);
+    expect(
+      (await preview({ before: new Date(Date.now() - 2 * 86400000).toISOString() })).json()
+        .attachments,
+    ).toBe(3);
     const { days, before, revision, attachments, attachmentBytes } = (await preview(30)).json();
     expect([attachments, attachmentBytes]).toEqual([2, PNG.length * 2]);
     const request = { days, before, revision };
     expect((await prune({ days })).statusCode).toBe(400);
     expect((await prune({ ...request, days: 7 })).statusCode).toBe(409);
     expect((await prune({ ...request, before: "2099-01-01T00:00:00.000Z" })).statusCode).toBe(409);
+    expect((await prune({ before, revision })).statusCode).toBe(409);
     expect((await prune(request, "other")).statusCode).toBe(409);
     expect((await download(old.fileId)).status).toBe(200);
     const result = await prune(request);
     expect(result.json()).toMatchObject({
-      attachmentBytes: 3 * PNG.length,
-      attachments: 3,
+      attachmentBytes: 4 * PNG.length,
+      attachments: 4,
       retention: { days: 30 },
     });
     expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
@@ -550,9 +571,55 @@ describe("附件", () => {
       app as unknown as { attachmentStore: import("./attachment-store.js").AttachmentStore }
     ).attachmentStore;
     store.sweep();
-    expect(store.listSent("general").map((a) => a.id)).toEqual([fresh.fileId, recent.fileId]);
+    expect(store.listSent("general").map((a) => a.id)).toEqual([
+      justSent.fileId,
+      fresh.fileId,
+      recent.fileId,
+    ]);
     expect((await download(old.fileId)).status).toBe(404);
     expect((await download(fresh.fileId)).status).toBe(200);
+    expect((await download(shared.body.id, other.headers)).status).toBe(200);
+
+    // 接着用自定义截止时间清 2 天前的（recent），再用自定义小时清 fresh，再用 days: 0 清掉全部（justSent）
+    const customBefore = (
+      await preview({ before: new Date(Date.now() - 2 * 86400000).toISOString() })
+    ).json();
+    expect(customBefore.attachments).toBe(1);
+    expect(
+      (
+        await prune({
+          before: customBefore.before,
+          revision: customBefore.revision,
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
+      roomId: "general",
+      seqs: [recent.message.seq],
+    });
+    const byHours = (await preview({ hours: 12 })).json();
+    expect(byHours.attachments).toBe(1);
+    expect(
+      (
+        await prune({
+          hours: byHours.hours,
+          before: byHours.before,
+          revision: byHours.revision,
+        })
+      ).json(),
+    ).toMatchObject({ attachmentBytes: 2 * PNG.length, attachments: 2 });
+    const clearAll = (await preview({ days: 0 })).json();
+    expect(clearAll.attachments).toBe(1);
+    expect(
+      (
+        await prune({
+          days: 0,
+          before: clearAll.before,
+          revision: clearAll.revision,
+        })
+      ).json(),
+    ).toMatchObject({ attachmentBytes: PNG.length, attachments: 1 });
+    expect((await download(pending.body.id)).status).toBe(200);
     expect((await download(shared.body.id, other.headers)).status).toBe(200);
   });
 

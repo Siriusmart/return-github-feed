@@ -1104,6 +1104,21 @@ export const imTexts = {
         "cleared {count} attachments older than {age} in the room {room}, keeping the messages",
     },
   },
+  "im.audit.roomAttachmentsPrunedAll": {
+    zh: "清理了房间 {room} 里的全部 {count} 个附件，保留消息正文",
+    en: {
+      one: "cleared all attachments ({count}) in the room {room}, keeping the messages",
+      other: "cleared all {count} attachments in the room {room}, keeping the messages",
+    },
+  },
+  "im.audit.roomAttachmentsPrunedBefore": {
+    zh: "清理了房间 {room} 里 {before} 前的 {count} 个附件，保留消息正文",
+    en: {
+      one: "cleared {count} attachment from before {before} in the room {room}, keeping the messages",
+      other:
+        "cleared {count} attachments from before {before} in the room {room}, keeping the messages",
+    },
+  },
   "im.audit.attachmentRollingOn": {
     zh: "开启了房间 {room} 的附件滚动清理（保留最近 7 天）",
     en: "enabled rolling cleanup of attachments older than 7 days in {room}",
@@ -1128,6 +1143,11 @@ export const imTexts = {
     zh: "{days} 天",
     en: { one: "{days} day", other: "{days} days" },
     plural: "days",
+  },
+  "im.audit.hours": {
+    zh: "{hours} 小时",
+    en: { one: "{hours} hour", other: "{hours} hours" },
+    plural: "hours",
   },
   "im.audit.retention.forever": { zh: "永久保留", en: "keep forever" },
   "im.audit.retention.default": { zh: "默认", en: "the default" },
