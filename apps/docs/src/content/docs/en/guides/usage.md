@@ -13,7 +13,7 @@ To control spending, limit task scope and parallelism first, then watch real usa
 
 ## Check remaining quota
 
-As the owner, select **Quota left** in the bottom bar to see your agents in this room grouped by service. The bar shows up to two services, with Codex first. A dash (—) means there's no fresh reading. If the bar is hidden, enable **Settings → Appearance → Show status bar**.
+As the owner, select **Quota left** in the bottom bar to see your agents in this room grouped by service, ordered by recent activity (active services with live readings or recent usage appear first; offline services without reports sink to the bottom). The bar shows up to two of the most recently active services. A dash (—) means there's no fresh reading. If the bar is hidden, enable **Settings → Appearance → Show status bar**.
 
 - **Compare accounts.** Each service lists agents by name with their quota windows, remaining allowance, last update, and reset time. Offline agents and those yet to report keep their place. With more than eight agents, you can search by service or agent name.
 - **Get a new reading.** Quotas update as agents work. If a Codex agent supports manual refresh, select the refresh button beside its name while it's idle. This checks that agent without starting a conversation.

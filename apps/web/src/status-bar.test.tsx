@@ -1673,10 +1673,14 @@ describe("底栏额度", () => {
   });
 
   it("服务和成员在重连、余量变化后位置不动，历史值不进摘要，切房间清掉旧面板", async () => {
-    const a = agent("a", "online", { provider: "codex", quota: [fresh(15, 10080)] });
+    const sameAt = new Date().toISOString();
+    const a = agent("a", "online", {
+      provider: "codex",
+      quota: [{ ...fresh(15, 10080), at: sameAt }],
+    });
     const b = agent("b", "busy", { provider: "codex" });
-    const c = agent("c", "online", { provider: "claude", quota: [fresh(4)] });
-    const d = agent("d", "online", { provider: "bee", quota: [fresh(1)] });
+    const c = agent("c", "online", { provider: "claude", quota: [{ ...fresh(4), at: sameAt }] });
+    const d = agent("d", "online", { provider: "bee", quota: [{ ...fresh(1), at: sameAt }] });
     const bar = renderBar({ participants: [d, c, b, a] });
     const summary = () => trigger().querySelector(".quota-summary")?.textContent;
     expect(summary()).toBe("15%");
@@ -1687,7 +1691,19 @@ describe("底栏额度", () => {
     expect(names()).toEqual(["a", "b", "c", "d"]);
     const { quota, ...plain } = a;
     for (const status of ["offline", "online"] as const) {
-      bar.rerender({ participants: [b, { ...plain, status, lastQuota: quota }, d, c] });
+      bar.rerender({
+        participants: [
+          b,
+          {
+            ...plain,
+            status,
+            lastSeenAt: new Date(Date.now() + 60_000).toISOString(),
+            lastQuota: quota,
+          },
+          d,
+          c,
+        ],
+      });
       expect(summary()).toBe("—");
       expect(names()).toEqual(["a", "b", "c", "d"]);
       expect(within(panel).getByText("上次 15%")).toBeTruthy();
@@ -2104,5 +2120,94 @@ describe("底栏额度", () => {
     expect(within(screen.getByRole("dialog")).getByText("0%")).toBeTruthy();
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("按最近使用排序并联动底部摘要，离线未上报沉底、纯刷新不插队", () => {
+    const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const initial = [
+      agent("rd-claude", "offline", { provider: "claude", lastActiveAt: now }),
+      agent("rd-copilot", "offline", { provider: "copilot", lastActiveAt: now }),
+      agent("Grok", "online", {
+        provider: "grok",
+        lastActiveAt: ago(45),
+        lastModel: { id: "grok-4.7", at: ago(45) },
+        quotaRefresh: "ready",
+      }),
+      agent("Codex", "online", {
+        provider: "codex",
+        lastActiveAt: ago(5),
+        quota: [{ ...fresh(2, 10080), kind: "secondary", at: ago(2) }],
+        quotaRefresh: "ready",
+      }),
+      agent("rd-agy", "busy", {
+        provider: "agy",
+        lastActiveAt: ago(1),
+        quota: [
+          { ...fresh(51), pool: "gemini", at: ago(1) },
+          { ...fresh(80, 10080), kind: "secondary", pool: "gemini", at: ago(1) },
+        ],
+        quotaRefresh: "ready",
+      }),
+    ];
+    const bar = renderBar({ participants: initial });
+    const summaries = () =>
+      [...trigger().querySelectorAll(".quota-summary")].map((el) => el.textContent);
+    // 底栏摘要自动跟随最近使用的两个有有效读数的服务：Antigravity 51% + Codex 2%
+    expect(summaries()).toEqual(["51%", "2%"]);
+    fireEvent.click(trigger());
+    const serviceOrder = () =>
+      [...screen.getByRole("dialog").querySelectorAll(".quota-service")].map((el) =>
+        el.getAttribute("aria-label"),
+      );
+    expect(serviceOrder()).toEqual([
+      "Antigravity",
+      "Codex CLI",
+      "Grok Build",
+      "Claude Code",
+      "Copilot CLI",
+    ]);
+
+    // 手动刷新久未使用的 Grok 后，读数原地更新但不抢占正在使用的服务位置
+    bar.rerender({
+      participants: initial.map((p) => (p.username === "Grok" ? { ...p, quota: [fresh(90)] } : p)),
+    });
+    expect(serviceOrder()).toEqual([
+      "Antigravity",
+      "Codex CLI",
+      "Grok Build",
+      "Claude Code",
+      "Copilot CLI",
+    ]);
+    expect(summaries()).toEqual(["51%", "2%"]);
+
+    // 真正开始使用 Claude Code 后，Claude 升至顶部，底栏摘要切为 Claude 60% + Antigravity 51%
+    bar.rerender({
+      participants: initial.map((p) =>
+        p.username === "rd-claude"
+          ? { ...p, status: "busy", lastActiveAt: ago(0), quota: [fresh(60)] }
+          : p,
+      ),
+    });
+    expect(serviceOrder()).toEqual([
+      "Claude Code",
+      "Antigravity",
+      "Codex CLI",
+      "Grok Build",
+      "Copilot CLI",
+    ]);
+    expect(summaries()).toEqual(["60%", "51%"]);
+
+    // Codex 完全离线且从未上报时，底栏不占空的「—」位置
+    bar.rerender({
+      participants: [
+        agent("rd-agy", "busy", {
+          provider: "agy",
+          lastActiveAt: ago(1),
+          quota: [{ ...fresh(51), pool: "gemini", at: ago(1) }],
+        }),
+        agent("Codex", "offline", { provider: "codex", lastActiveAt: now }),
+      ],
+    });
+    expect(summaries()).toEqual(["51%"]);
   });
 });

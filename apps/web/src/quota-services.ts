@@ -16,6 +16,56 @@ export function urgency(window: QuotaWindow) {
 const order = ["codex", "claude", "copilot", "grok", "agy", "gemini"];
 const index = (provider: string) =>
   order.includes(provider) ? order.indexOf(provider) : order.length;
+
+function parseTime(iso: string | undefined): number {
+  if (!iso) return 0;
+  const time = Date.parse(iso);
+  return Number.isFinite(time) ? time : 0;
+}
+
+/**
+ * 真实使用时间：发消息 / 开始干活（lastActiveAt 不同于 joinedAt，或当前忙碌）或模型/上下文记录。
+ * 重连只改 lastSeenAt、首次加入初始化 lastActiveAt = joinedAt、以及手动点刷新只改 quota.at，
+ * 都不会把久未使用的服务顶到正在使用的服务前面。
+ */
+function agentUsageAt(row: QuotaRow): number {
+  const { agent } = row;
+  const modelAt = parseTime(agent.lastModel?.at);
+  const contextAt = parseTime(agent.context?.at);
+  const activeAt = parseTime(agent.lastActiveAt);
+  const joinedAt = parseTime(agent.joinedAt);
+  const usedActiveAt =
+    activeAt > 0 &&
+    (joinedAt === 0 ||
+      activeAt !== joinedAt ||
+      agent.status === "busy" ||
+      modelAt > 0 ||
+      contextAt > 0)
+      ? activeAt
+      : 0;
+  return Math.max(usedActiveAt, modelAt, contextAt);
+}
+
+function serviceRank(group: QuotaService) {
+  let hasCurrent = false;
+  let hasOnline = false;
+  let hasUsage = false;
+  let usageAt = 0;
+  let reportAt = 0;
+  for (const row of group.agents) {
+    if (row.current.length > 0) hasCurrent = true;
+    if (row.agent.status !== "offline") hasOnline = true;
+    const rowUsageAt = agentUsageAt(row);
+    if (rowUsageAt > usageAt) usageAt = rowUsageAt;
+    if (row.at > reportAt) reportAt = row.at;
+    if (rowUsageAt > 0 || row.windows.length > 0 || row.agent.status === "busy") hasUsage = true;
+  }
+  // 0: 有有效读数，或在线且有使用/上报记录；1: 在线尚无使用记录，或离线但有历史使用/上报记录；2: 完全离线且无任何记录
+  const tier = hasCurrent || (hasOnline && hasUsage) ? 0 : hasOnline || hasUsage ? 1 : 2;
+  // 优先按真实使用时间排，缺省时兼容回落到额度上报时间（不取仅重连即变的 lastSeenAt）。
+  const recentAt = usageAt || reportAt;
+  return { tier, recentAt };
+}
 const multi = new Set(["bee", "picli", "omp", "opencode", "openclaw", "dsh"]);
 const headers = new Set(["bee", "picli"]);
 const subscriptions = new Set(["codex", "claude", "copilot"]);
@@ -99,7 +149,7 @@ export function quotaRows(
       model,
       windows,
       historical,
-      at: Math.max(0, ...windows.map((w) => Date.parse(w.at))),
+      at: Math.max(0, ...windows.map((w) => parseTime(w.at))),
       current,
       lowest: [...current].sort((a, b) => urgency(a) - urgency(b))[0],
       supported:
@@ -111,14 +161,22 @@ export function quotaRows(
   }
   for (const group of groups.values())
     group.agents.sort((a, b) => a.agent.username.localeCompare(b.agent.username));
-  return [...groups.values()].sort(
-    (a, b) => index(a.key) - index(b.key) || a.key.localeCompare(b.key),
-  );
+  const ranks = new Map([...groups.values()].map((group) => [group.key, serviceRank(group)]));
+  return [...groups.values()].sort((a, b) => {
+    const left = ranks.get(a.key)!;
+    const right = ranks.get(b.key)!;
+    return (
+      left.tier - right.tier ||
+      right.recentAt - left.recentAt ||
+      index(a.key) - index(b.key) ||
+      a.key.localeCompare(b.key)
+    );
+  });
 }
 
 /** 仅从一份报告展示全部周期，不能拿另一份去补缺口。时间相同优先提醒余量较低的一份。 */
 export function latestReport(agents: QuotaRow[]) {
-  const freshAt = (row: QuotaRow) => Math.max(0, ...row.current.map((w) => Date.parse(w.at)));
+  const freshAt = (row: QuotaRow) => Math.max(0, ...row.current.map((w) => parseTime(w.at)));
   return agents
     .filter((row) => row.windows.length)
     .sort(
