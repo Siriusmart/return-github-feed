@@ -450,18 +450,26 @@ function timeRange(start: unknown, end: unknown, now?: number): string {
   return `${first}–${sameDay ? last.split(" ").pop() : last}`;
 }
 
-type MentionIds = Pick<FeishuMention, "id" | "userId" | "unionId">;
+// 缺项可补，null 表示同一人该类编号有分歧，不能用来认人。
+type MentionIds = Partial<Record<"id" | "userId" | "unionId", string | null>>;
 
-/** 不同种类的编号各自核对。缺字段可以补齐，同一字段出现两个值就不能认作同一人。 */
-function combineIds(records: Iterable<MentionIds | undefined>): MentionIds | undefined {
+/** 只有已确认同一 open_id 才可隔离有分歧的附加编号。核对不同来源时仍严格比对。 */
+function combineIds(
+  records: Iterable<MentionIds | undefined>,
+  sameOwner = false,
+): MentionIds | undefined {
   const ids: MentionIds = {};
   for (const record of records) {
     if (!record) return undefined;
     for (const field of ["id", "userId", "unionId"] as const) {
-      const value = nonBlank(record[field]).trim();
-      if (!value) continue;
-      if (ids[field] && ids[field] !== value) return undefined;
-      ids[field] = value;
+      const value = record[field] === null ? null : nonBlank(record[field]).trim();
+      if (value === "") continue;
+      if (ids[field] !== undefined && ids[field] !== value) {
+        if (!sameOwner || field === "id") return undefined;
+        ids[field] = null;
+      } else {
+        ids[field] = value;
+      }
     }
   }
   return ids;
@@ -512,7 +520,7 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     const ids = mentionValues(bucket.rows, "id");
     if (ids.size === 1) bucket.openId = [...ids][0]!;
     if (ids.size > 1) bucket.ambiguous = true;
-    bucket.ids = combineIds(bucket.rows);
+    bucket.ids = combineIds(bucket.rows, ids.size === 1);
   }
 
   const ownerOf = (row: FeishuMention) =>
@@ -523,17 +531,24 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     const open = ownerOf(row);
     if (open) index.id.get(open)!.rows.push(row);
   }
-  for (const bucket of index.id.values()) bucket.ids = combineIds(bucket.rows);
+  for (const bucket of index.id.values()) bucket.ids = combineIds(bucket.rows, true);
+  const idsOf = (row: FeishuMention) => {
+    const open = ownerOf(row);
+    if (open) return index.id.get(open)?.ids;
+    const key = index.key.get(str(row.key).trim());
+    return key ? key.ids : row;
+  };
   // 共用的编号不能关联两人。即使缺少 open_id，另一类编号也可能足以区分他们。
   const aliases = new Set([...index.userId.values(), ...index.unionId.values()]);
-  for (const bucket of aliases) {
-    const records = bucket.rows.map((row) => {
-      const open = ownerOf(row);
-      if (open) return index.id.get(open)?.ids;
-      const key = index.key.get(str(row.key).trim());
-      return key ? key.ids : row;
-    });
-    if (!combineIds(records)) bucket.ambiguous = true;
+  for (const field of ["userId", "unionId"] as const) {
+    for (const bucket of index[field].values()) {
+      const ids = combineIds(bucket.rows.map(idsOf));
+      if (!ids || ids[field] === null) {
+        bucket.ambiguous = true;
+        // 同一人出现多个附加编号时不能用其反查，只保留可供其他编号核对的归属。
+        if (ids?.id) bucket.ids = ids;
+      }
+    }
   }
 
   // 只沿尚未确定身份的记录继续查找。遇到明确的人就记为候选并停下，
@@ -567,8 +582,7 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
     }
     const [open] = candidates;
     // 部分记录还要核对同类型编号，避免一方缺 open_id 时继承另一方的身份。
-    const inconsistent =
-      hasPartial && !combineIds(open ? [...rows, index.id.get(open)?.ids] : rows);
+    const inconsistent = hasPartial && !combineIds([...rows].map(idsOf));
     // 只有冲突编号的记录不能按节点显示名猜人。若提及表另有独立编号，
     // 且它明确对应唯一姓名，则这条记录仍可单独使用。
     const unresolved =
@@ -594,13 +608,24 @@ function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
   for (const group of [...people.values(), ...unassigned]) {
     // 没有 open_id 时也要区分已关联的记录和仅仅同名、编号碰巧相同的两个人。
     const person = Symbol();
-    const all = [...group].flatMap((bucket) => bucket.rows);
-    const ids = combineIds(all);
+    const members = [...group];
+    const all = members.flatMap((bucket) => bucket.rows);
+    const ids = combineIds(all, !!members[0]?.openId);
     const omit = all.some(isBot);
     const names = mentionValues(all, "name");
-    for (const bucket of group) {
+    for (const bucket of members) {
       bucket.person = person;
+      // 同一人不同序号可各自带有局部编号。仅核对该序号时保留本行证据，
+      // 不把有分歧的值借给其他序号或用于反查。
+      const local = bucket.ids;
       bucket.ids = ids;
+      if (local && (ids?.userId === null || ids?.unionId === null)) {
+        bucket.ids = {
+          ...ids,
+          ...(ids.userId === null && local.userId && { userId: local.userId }),
+          ...(ids.unionId === null && local.unionId && { unionId: local.unionId }),
+        };
+      }
       bucket.omit = omit;
       const known = names.size > 1 ? mentionValues(bucket.rows, "name") : names;
       if (known.size === 1) bucket.name = [...known][0]!;
@@ -660,15 +685,19 @@ function contentReader(
     const openKey = byOpen.has(open) ? undefined : entries.get(open);
     const explicitOpen = openKey ? "" : open;
     const idKey = entries.get(id);
-    const userKey = byUser.has(user) ? undefined : entries.get(user);
-    const unionKey = byUnion.has(union) ? undefined : entries.get(union);
+    const employee = byUser.get(user);
+    const unified = byUnion.get(union);
+    const userKey = employee ? undefined : entries.get(user);
+    const unionKey = unified ? undefined : entries.get(union);
     const slots = [openKey, idKey, userKey, unionKey].filter(hasBucket);
     const slot = slots[0];
-    const userOpen = !explicitOpen && !userKey && !byUser.has(user) ? byOpen.get(user) : undefined;
-    const typed = [byUser.get(user) ?? userOpen, byUnion.get(union), ...slots].filter(hasBucket);
+    const userOpen = !userKey && !employee ? byOpen.get(user) : undefined;
+    const typed = [employee ?? userOpen, unified, ...slots].filter(hasBucket);
     const bareOpen = byOpen.get(id);
+    // 本行已经列出的编号可以核实序号，即使同一个人另一次提及所带的编号不同。
+    const onSlot = slot?.openId && (slot.ids?.userId === id || slot.ids?.unionId === id);
     const matches =
-      !id || idKey
+      !id || idKey || onSlot
         ? []
         : resolveBareId([bareOpen, byUser.get(id), byUnion.get(id)].filter(hasBucket), typed);
     const direct = explicitOpen
@@ -679,24 +708,35 @@ function contentReader(
     // 还要同时核对节点和提及表，不能只看双方有没有 open_id。
     const owner = explicitOpen || direct?.openId || "";
     const extra = aliases.filter((entry) => !entry.ambiguous && !(owner && entry.openId));
+    // 已用独立编号确认同一人时，分歧编号只作佐证；序号仍须核对本行的实际值。
+    const corroborated = (entry: MentionBucket | undefined) =>
+      !slot &&
+      entry?.ambiguous &&
+      entry.ids?.id &&
+      extra.some((row) => row.openId === entry.ids?.id);
     const nodeIds = {
       id: owner,
-      ...(!userKey && !userOpen && { userId: user }),
-      ...(!unionKey && { unionId: union }),
+      ...(!userKey && !userOpen && !corroborated(employee) && { userId: user }),
+      ...(!unionKey && !corroborated(unified) && { unionId: union }),
     };
     // 序号关联的编号必须和节点一致。user_id 里放的 open_id 及无类型 id
     // 不在 nodeIds 的员工编号、union_id 中，需要按解析出的实际身份核对。
     // 节点明确给出 open_id 时仍可采用本人的姓名，但不能沿冲突记录借名。
-    const conflict = slot
-      ? slot.ambiguous ||
-        slots.some((entry) => !samePerson(slot, entry)) ||
-        !combineIds([
-          nodeIds,
-          slot.ids,
-          ...(userOpen ? [userOpen.ids] : []),
-          ...(matches ?? []).map((entry) => entry.ids),
-        ])
-      : !matches;
+    // 表外 open_id 仍可用唯一的附加编号补名，但不能借用另一个 open_id 或未知编号。
+    const unrelatedId = id && !idKey && id !== explicitOpen && (bareOpen || !matches?.length);
+    const conflict =
+      !matches ||
+      (explicitOpen && !direct && unrelatedId) ||
+      (explicitOpen && aliases.some((entry) => entry.openId && entry.openId !== explicitOpen)) ||
+      (slot &&
+        (slot.ambiguous ||
+          slots.some((entry) => !samePerson(slot, entry)) ||
+          !combineIds([
+            nodeIds,
+            slot.ids,
+            ...(userOpen && !samePerson(slot, userOpen) ? [userOpen.ids] : []),
+            ...matches.filter((entry) => !samePerson(slot, entry)).map((entry) => entry.ids),
+          ])));
     if (!explicitOpen && conflict) {
       return `[${text(locale, "im.content.someone")}]`;
     }
