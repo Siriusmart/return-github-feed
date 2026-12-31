@@ -1399,6 +1399,70 @@ describe("切换主 Agent 的列表", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("鼠标悬停到底部半露的 Agent 项只改高亮、不触发滚动，键盘 ↑↓ 仍正常滚入可见区", () => {
+    openList(roster(16));
+    const list = screen.getByRole("listbox", { name: "切换主 Agent" });
+    const items = screen.getAllByRole("option");
+    const rowHeight = 30;
+    const clientHeight = 195; // 6.5 行：下标 6（180..210）底部半露
+    Object.defineProperties(list, {
+      clientHeight: { value: clientHeight, configurable: true },
+      clientTop: { value: 0, configurable: true },
+    });
+    list.getBoundingClientRect = () =>
+      ({
+        top: 100,
+        bottom: 100 + clientHeight,
+        left: 0,
+        right: 260,
+        width: 260,
+        height: clientHeight,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    items.forEach((option, index) => {
+      Object.defineProperties(option, {
+        offsetTop: { value: index * rowHeight, configurable: true },
+        offsetHeight: { value: rowHeight, configurable: true },
+      });
+      option.getBoundingClientRect = () => {
+        const top = 100 + index * rowHeight - list.scrollTop;
+        return {
+          top,
+          bottom: top + rowHeight,
+          left: 0,
+          right: 260,
+          width: 260,
+          height: rowHeight,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+    });
+    list.scrollTop = 0;
+
+    // 鼠标移到底部半露的第 7 项（下标 6）：只改高亮，scrollTop 保持 0
+    const hover = new MouseEvent("mousemove", { bubbles: true, clientX: 80, clientY: 288 });
+    Object.defineProperties(hover, { movementX: { value: 0 }, movementY: { value: 4 } });
+    fireEvent(items[6]!, hover);
+    expect(items[6]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+
+    // 键盘按 ↓ 到下标 7（210..240）：正常滚动到 240 - 195 = 45
+    const input = screen.getByRole("combobox", { name: "过滤 Agent" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(items[7]!.className).toContain("active");
+    expect(list.scrollTop).toBe(45);
+
+    // 列表滚动后静止指针补发的事件不抢回高亮
+    const stationary = new MouseEvent("mousemove", { bubbles: true, clientX: 80, clientY: 288 });
+    Object.defineProperties(stationary, { movementX: { value: 0 }, movementY: { value: 0 } });
+    fireEvent(items[5]!, stationary);
+    expect(items[7]!.className).toContain("active");
+  });
 });
 
 describe("状态栏 · Agent 运行时", () => {

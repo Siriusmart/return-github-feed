@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SetStateAction,
+} from "react";
 import type { RefObject } from "react";
 import { flushSync } from "react-dom";
 import { sessionReadKey } from "@superhive/protocol";
@@ -134,7 +142,12 @@ export function useComposer({
         : t("提问不可用，未发送")
       : undefined;
   const [mentionContext, setMentionContext] = useState<MentionContext>();
-  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
+  const [activeMentionIndex, setActiveMentionIndexState] = useState(0);
+  const [mentionRevealTick, setMentionRevealTick] = useState(0);
+  const setActiveMentionIndex = useCallback((next: SetStateAction<number>, reveal = true) => {
+    setActiveMentionIndexState(next);
+    if (reveal) setMentionRevealTick((tick) => tick + 1);
+  }, []);
   const composingRef = useRef(false);
   const quoteForMain = useRef<ChatMessage | undefined>(undefined);
   const draftRoom = sessionReadKey(currentRoomId, sessionId);
@@ -263,12 +276,15 @@ export function useComposer({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [mentionContext]);
   const activeMentionId = mentionSuggestions[activeMentionIndex]?.id;
+  const activeMentionIdRef = useRef(activeMentionId);
+  activeMentionIdRef.current = activeMentionId;
+  // 仅在打开、过滤或键盘 ↑↓ 切换时滚动候选列表；鼠标悬停只改高亮、不触发滚动
   useEffect(() => {
-    if (!activeMentionId) return;
+    if (!activeMentionIdRef.current || mentionRevealTick === 0) return;
     document
-      .getElementById(`mention-option-${activeMentionId}`)
+      .getElementById(`mention-option-${activeMentionIdRef.current}`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [activeMentionId]);
+  }, [mentionRevealTick]);
 
   // 引用和待答关系随草稿一起切换。恢复的那一帧仍是旧草稿，不能写进目标会话。
   useLayoutEffect(() => {

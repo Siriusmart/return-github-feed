@@ -117,3 +117,45 @@ export function containsAcrossShadow(
 export function stopActivationKeys(event: ReactKeyboardEvent<HTMLElement>) {
   if (event.key === "Enter" || event.key === " ") event.stopPropagation();
 }
+
+/**
+ * 只滚列表自己，把某一项滚进可见区；不连带滚动外面的弹窗或页面。
+ * 优先按实时几何位置计算（不受列表是否 position: relative 影响），jsdom 无布局时退回 offsetTop。
+ */
+export function revealInList(list: HTMLElement | null, item: HTMLElement | null | undefined): void {
+  if (!list || !item) return;
+  const listRect = list.getBoundingClientRect();
+  const itemRect = item.getBoundingClientRect();
+  let top: number;
+  let height: number;
+  if (listRect.height > 0 && itemRect.height > 0) {
+    top = itemRect.top - (listRect.top + list.clientTop) + list.scrollTop;
+    height = itemRect.height;
+  } else {
+    top = item.offsetTop - (item.offsetParent === list.offsetParent ? list.offsetTop : 0);
+    height = item.offsetHeight;
+  }
+  if (top < list.scrollTop) {
+    list.scrollTop = Math.max(0, top);
+  } else if (top + height > list.scrollTop + list.clientHeight) {
+    list.scrollTop = Math.max(0, Math.min(top, top + height - list.clientHeight));
+  }
+}
+
+export type PointerSpot = { x: number; y: number };
+
+/**
+ * 判断指针是否真的移动了：展开弹层或键盘滚动列表时，静止指针下方会换入新选项、
+ * 浏览器可能补发 mousemove，此时不应抢走键盘高亮。
+ */
+export function didPointerMove(
+  last: { current: PointerSpot | null },
+  event: { clientX: number; clientY: number; movementX?: number; movementY?: number },
+): boolean {
+  const prev = last.current;
+  const moved =
+    Boolean(event.movementX || event.movementY) ||
+    (prev !== null && (event.clientX !== prev.x || event.clientY !== prev.y));
+  last.current = { x: event.clientX, y: event.clientY };
+  return moved;
+}

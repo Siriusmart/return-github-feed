@@ -2103,6 +2103,20 @@ describe("App mention autocomplete", () => {
     fireEvent.mouseEnter(first);
     fireEvent.mouseMove(first);
     expect(last.getAttribute("aria-selected")).toBe("true");
+
+    // 鼠标真的移到其他候选项：改高亮但不触发 scrollIntoView
+    scrolled.mockClear();
+    const moved = new MouseEvent("mousemove", { bubbles: true, clientX: 40, clientY: 120 });
+    Object.defineProperties(moved, { movementX: { value: 2 }, movementY: { value: 4 } });
+    fireEvent(first, moved);
+    expect(first.getAttribute("aria-selected")).toBe("true");
+    expect(scrolled).not.toHaveBeenCalled();
+
+    // 之后键盘再按 ↓：恢复正常滚入可见区
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    const second = screen.getAllByRole("option")[1]!;
+    expect(second.getAttribute("aria-selected")).toBe("true");
+    expect(scrolled.mock.contexts.at(-1)).toBe(second);
   });
 
   it("recalls own sent messages with the arrow keys without touching a draft in progress", async () => {

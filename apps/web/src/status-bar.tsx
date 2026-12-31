@@ -51,6 +51,7 @@ import { Button } from "./button";
 import { Input } from "./input";
 import { suggestLead } from "./lead-agent";
 import { AvatarGlyph } from "./avatar";
+import { didPointerMove, revealInList, type PointerSpot } from "./ui-utils";
 import type { LocalAgentsState, OwnerPasswordStatus } from "./local-agents";
 import {
   StatusAgentClisPopover,
@@ -1411,15 +1412,6 @@ export function filterLeadChoices(
   );
 }
 
-/** 只滚列表自己，把某一项滚进可见区；不像 scrollIntoView 那样连带滚动弹层 */
-function revealInList(list: HTMLElement | null, item: HTMLElement | null | undefined) {
-  if (!list || !item) return;
-  const top = item.offsetTop;
-  const bottom = top + item.offsetHeight;
-  if (top < list.scrollTop) list.scrollTop = top;
-  else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-}
-
 /**
  * 选主 Agent 的列表：每项是运行时图标 + 名字 + 状态（忙、离线写字，在线只一个绿点）。
  * 离线的变灰、不能选：主 Agent 要接没人 @ 的消息，离线的接不了。
@@ -1440,8 +1432,10 @@ function LeadChoices({
   const shown = filterable ? filterLeadChoices(agents, query) : agents;
   const selectable = shown.filter((agent) => agent.status !== "offline");
   const [active, setActive] = useState<string | undefined>(undefined);
+  const [revealTick, setRevealTick] = useState(1);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pointerRef = useRef<PointerSpot | null>(null);
   const baseId = useId();
   const optionId = (name: string) => `${baseId}-${shown.findIndex((a) => a.username === name)}`;
   // 高亮的那项被过滤掉了，就落到第一个能选的（先当前主 Agent）
@@ -1449,6 +1443,8 @@ function LeadChoices({
     active && selectable.some((agent) => agent.username === active)
       ? active
       : (selectable.find((agent) => agent.username === current) ?? selectable[0])?.username;
+  const activeNameRef = useRef(activeName);
+  activeNameRef.current = activeName;
 
   // 展开后：有过滤框时焦点进框，否则落到当前那项（没有就第一个能选的）；都不连带滚动弹层
   useEffect(() => {
@@ -1465,11 +1461,11 @@ function LeadChoices({
     // 只在展开时做一次
   }, []);
 
+  // 仅在打开、过滤或键盘 ↑↓ 切换时把高亮项滚进可见区；鼠标悬停只改高亮，绝不触发滚动
   useEffect(() => {
-    if (!filterable || !activeName) return;
-    revealInList(listRef.current, document.getElementById(optionId(activeName)));
-    // optionId 跟着 shown 变，activeName/query 变了才需要重新滚
-  }, [filterable, activeName, query]);
+    if (!filterable || !activeNameRef.current) return;
+    revealInList(listRef.current, document.getElementById(optionId(activeNameRef.current)));
+  }, [filterable, query, revealTick]);
 
   const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
@@ -1487,6 +1483,7 @@ function LeadChoices({
         ? (index + 1) % selectable.length
         : (index - 1 + selectable.length) % selectable.length;
     setActive(selectable[next]?.username);
+    setRevealTick((tick) => tick + 1);
   };
 
   const statusText = (participant: Participant) =>
@@ -1557,7 +1554,15 @@ function LeadChoices({
               ]
                 .filter(Boolean)
                 .join(" ")}
-              onMouseEnter={filterable && !offline ? () => setActive(agent.username) : undefined}
+              onMouseMove={
+                filterable && !offline
+                  ? (event) => {
+                      if (!didPointerMove(pointerRef, event) || agent.username === activeName)
+                        return;
+                      setActive(agent.username);
+                    }
+                  : undefined
+              }
               // 点当前那项也要回调：调用方据此关掉面板（是不是同一个由调用方判断）
               onClick={offline ? undefined : () => onSwitch(agent.username)}
             >
