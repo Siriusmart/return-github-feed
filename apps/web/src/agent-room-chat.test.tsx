@@ -88,6 +88,7 @@ function chatLayout(list: HTMLElement, heights: Record<string, number>) {
   Object.defineProperties(list, {
     scrollHeight: { get: () => before() },
     scrollTop: {
+      configurable: true,
       get: () => top,
       set: (value: number) => {
         top = Math.max(0, Math.min(value, list.scrollHeight - list.clientHeight));
@@ -108,6 +109,7 @@ function chatLayout(list: HTMLElement, heights: Record<string, number>) {
 }
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   sessionStorage.clear();
@@ -466,6 +468,59 @@ describe("工作室房间对话", () => {
     expect(screen.getByText("↓ 2 条新消息")).toBeTruthy();
     fireEvent.scroll(list);
     expect(list.scrollTop).toBe(end - 60);
+  });
+  it.each([28, 60])("已有 %i 条时滚轮先到、浏览器尚未移动，来信不能抢先写到底部", (count) => {
+    size();
+    const messages = Array.from({ length: count }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    Object.defineProperty(list, "clientHeight", { value: 253 });
+    const key = chatLayout(list, {});
+    const last = list.lastElementChild as HTMLElement;
+    act(() => last.focus());
+    key("End");
+    const top = last.getBoundingClientRect().top;
+    const write = vi.spyOn(list, "scrollTop", "set");
+    vi.useFakeTimers();
+    expect(fireEvent.wheel(list, { deltaY: -54 })).toBe(true);
+    view.rerender(<Room messages={[...messages, msg(count + 1)]} />);
+    view.rerender(<Room messages={[...messages, msg(count + 1), msg(count + 2)]} />);
+    act(() => {
+      vi.advanceTimersByTime(60);
+    });
+    expect(write).not.toHaveBeenCalled();
+    // 此时浏览器才执行默认滚动。窗口满时两条旧消息已被挤走。
+    list.scrollTop -= 54;
+    fireEvent.scroll(list);
+    expect(last.getBoundingClientRect().top).toBe(top + 54);
+    fireEvent.click(screen.getByText("↓ 2 条新消息"));
+    expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
+  });
+  it("滚轮没有实际移动时恢复跟随，缩放和向下滚动不延迟跟随", () => {
+    size();
+    const messages = Array.from({ length: 20 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const key = chatLayout(list, {});
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    key("End");
+    act(() => view.container.querySelector<HTMLElement>(".studio-chat-collapse")!.focus());
+    vi.useFakeTimers();
+    fireEvent.wheel(list, { deltaY: -54 });
+    view.rerender(<Room messages={[...messages, msg(21)]} />);
+    expect(list.scrollTop).toBe(20 * 80 - list.clientHeight);
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+    fireEvent.wheel(list, { deltaY: -54, ctrlKey: true });
+    view.rerender(<Room messages={[...messages, msg(21), msg(22)]} />);
+    expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+    fireEvent.wheel(list, { deltaY: 54 });
+    view.rerender(<Room messages={[...messages, msg(21), msg(22), msg(23)]} />);
+    expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+    expect(view.container.querySelector(".studio-chat-latest")).toBeNull();
   });
   it("短段和长段混排时，拉宽再缩窄按段内位置保留，不能按整篇比例跳段", () => {
     size();

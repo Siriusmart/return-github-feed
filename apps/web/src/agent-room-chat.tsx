@@ -7,6 +7,7 @@ import {
   useState,
   type KeyboardEvent,
   type RefObject,
+  type WheelEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import type { ChatMessage, Participant } from "@superhive/protocol";
@@ -247,6 +248,29 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   const following = useRef(true);
   const layout = useRef<Layout>(undefined);
   const previousLatest = useRef(rows.at(-1)?.seq);
+  // Firefox 的 wheel 可能先于默认滚动。此时写 scrollTop 会取消这次上翻，
+  // 连同来信前的行位置和计数起点一起保留，等浏览器滚动后再对齐。
+  const wheel = useRef<{ timer: number; align?: () => void }>(undefined);
+  function clearWheel() {
+    const pending = wheel.current;
+    if (pending) window.clearTimeout(pending.timer);
+    wheel.current = undefined;
+    return pending?.align;
+  }
+  useLayoutEffect(
+    () => () => {
+      clearWheel();
+    },
+    [],
+  );
+  function onWheel(e: WheelEvent<HTMLDivElement>) {
+    if (e.deltaY >= 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.defaultPrevented) return;
+    if (!following.current || wheel.current || e.currentTarget.scrollTop <= 5) return;
+    // 正常由 scroll 立即接手，繁忙时它可能晚于两次绘制。只给没有产生位移的滚轮留个兜底。
+    wheel.current = {
+      timer: window.setTimeout(() => clearWheel()?.(), 150),
+    };
+  }
   function mark(el: HTMLElement) {
     const { scrollTop } = el;
     const origin = el.getBoundingClientRect().top - scrollTop;
@@ -275,6 +299,8 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   }
   function follow() {
     const el = list.current;
+    clearWheel();
+    previousLatest.current = rows.at(-1)?.seq;
     following.current = true;
     setReading(undefined);
     if (!el) return;
@@ -288,6 +314,9 @@ function useChatScroll(rows: readonly ChatMessage[]) {
     // 尺寸变了随后会重新对齐。跟随时位置没动，就是刚才对齐引起的，都不是人在往上翻。
     if (el.clientWidth !== old.width || el.clientHeight !== old.height) return;
     if (following.current && Math.abs(el.scrollTop - old.scrollTop) < 1) return;
+    if (wheel.current && el.scrollTop >= old.scrollTop - 5) return;
+    const deferred = clearWheel();
+    if (deferred) return deferred();
     settle(el);
   }
   useLayoutEffect(() => {
@@ -365,11 +394,18 @@ function useChatScroll(rows: readonly ChatMessage[]) {
       }
       settle(el);
     }
-    align();
-    // 对齐时为了保留焦点而停止跟随，本批来信也应计数。手动上翻则从本批之后计数。
-    previousLatest.current = rows.at(-1)?.seq;
+    function update() {
+      if (wheel.current && following.current) {
+        wheel.current.align = update;
+        return;
+      }
+      align();
+      // 对齐时才推进计数起点，等待滚轮期间的连续来信也要算上。
+      previousLatest.current = rows.at(-1)?.seq;
+    }
+    update();
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(align);
+    const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
   }, [rows]);
@@ -377,7 +413,7 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   useLayoutEffect(() => {
     if (list.current && !following.current) mark(list.current);
   }, [reading]);
-  return { list, scrolled, settle, follow, reading, previousLatest };
+  return { list, onWheel, scrolled, settle, follow, reading, previousLatest };
 }
 
 function ChatFeed({
@@ -388,7 +424,7 @@ function ChatFeed({
   atlas,
   onLocate,
 }: Omit<Props, "chat" | "messages" | "roomId" | "sessionId"> & { rows: ChatMessage[] }) {
-  const { list, scrolled, settle, follow, reading, previousLatest } = useChatScroll(rows);
+  const { list, onWheel, scrolled, settle, follow, reading, previousLatest } = useChatScroll(rows);
   const [cursor, setCursor] = useState<string>();
   const focused = useRef<HTMLElement | null>(null);
   const opened = useRef<{ id: string; through?: number }>(undefined);
@@ -498,6 +534,7 @@ function ChatFeed({
         hidden={!rows.length}
         className="studio-chat-list"
         ref={list}
+        onWheel={onWheel}
         onScroll={scrolled}
         onKeyDown={navigate}
         onFocus={(e) => {
