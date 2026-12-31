@@ -2,21 +2,36 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Invocation, Participant } from "@superhive/protocol";
+import type { ChatMessage, Invocation, Participant } from "@superhive/protocol";
 import type { SendShortcut } from "./app-storage";
+import { MAX_MESSAGE_LENGTH } from "./collapsible-message";
 import { Composer } from "./composer";
-import { useComposer } from "./use-composer";
+import { useComposer, type ComposerState } from "./use-composer";
 import { useVoiceInput } from "./voice/use-voice-input";
 import type { VoiceState } from "./voice/voice-input";
 
 /** 录音和识别用替身，只看输入框这一头接得对不对 */
 const voice = vi.hoisted(() => {
   const listeners = new Set<() => void>();
-  let state: { phase: string } = { phase: "idle" };
+  let state: VoiceState = { phase: "idle" };
+  let pending = false;
   return {
     active: false,
     turn: 0,
     placed: 0,
+    completed: 0,
+    get hasPending() {
+      return pending;
+    },
+    set hasPending(next: boolean) {
+      pending = next;
+      for (const listener of listeners) listener();
+    },
+    get hasTrailing() {
+      if (state.phase === "finishing") return true;
+      if (state.phase === "listening") return Boolean(state.partial?.trim()) || pending;
+      return pending;
+    },
     get startable() {
       return state.phase === "idle" || state.phase === "notice";
     },
@@ -28,17 +43,27 @@ const voice = vi.hoisted(() => {
     flush: vi.fn(),
     getState: () => state,
     getPhase: () => state.phase,
+    getHasPendingText: () =>
+      pending ||
+      ((state.phase === "listening" || state.phase === "finishing") &&
+        Boolean(state.partial?.trim())),
+    getSlow: () => state.phase === "finishing" && state.slow,
     onLevel: () => () => undefined,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
-    become(next: { phase: string }) {
+    become(next: VoiceState) {
       const before = this.startable;
       state = next;
       if (this.startable !== before) this.turn += 1;
       this.active = ["starting", "listening", "finishing"].includes(next.phase);
       for (const listener of listeners) listener();
+    },
+    completeFinish(next: VoiceState = { phase: "idle" }) {
+      pending = false;
+      this.completed += 1;
+      this.become(next);
     },
   };
 });
@@ -48,6 +73,8 @@ vi.mock("./voice/use-voice-input", () => ({
 }));
 
 const become = (state: VoiceState) => act(() => voice.become(state));
+const completeFinish = (next: VoiceState = { phase: "idle" }) =>
+  act(() => voice.completeFinish(next));
 /** 识别定下来一句 */
 const spoken = (text: string) => {
   let placed = false;
@@ -63,41 +90,62 @@ const coder = { id: "coder", username: "Coder", type: "agent", provider: "codex"
 const work = { status: "running", roomId: "build", agentId: "coder" } as Invocation;
 function Room({
   roomId = "build",
+  sessionId,
   shown = true,
   active = true,
   busy = false,
+  studio = false,
+  connectionState = "online",
   sendShortcut = "enter",
+  messages = [],
+  actionableApprovals,
+  composerRef,
 }: {
   roomId?: string;
+  sessionId?: string;
   shown?: boolean;
   active?: boolean;
   /** 房间里有正在干活的 Agent，可以引导 */
   busy?: boolean;
+  studio?: boolean;
+  connectionState?: "connecting" | "online" | "offline";
   sendShortcut?: SendShortcut;
+  messages?: ChatMessage[];
+  actionableApprovals?: ReadonlySet<string>;
+  composerRef?: { current?: ComposerState };
 }) {
   const composer = useComposer({
     active,
     username: "rd",
     currentRoomId: roomId,
+    sessionId,
     participants: busy ? [coder] : [],
-    messages: [],
+    messages,
     invocations: new Map(busy ? [["task", work]] : []),
+    actionableApprovals,
     autoSaveDraft: false,
     sendShortcut,
     richComposer: false,
     currentLeadAgent: undefined,
     base: "",
     authToken: "t",
-    socketRef: { current: { readyState: WebSocket.OPEN, send } as unknown as WebSocket },
+    socketRef: {
+      current: {
+        readyState: connectionState === "online" ? WebSocket.OPEN : WebSocket.CLOSED,
+        send,
+      } as unknown as WebSocket,
+    },
   });
+  if (composerRef) composerRef.current = composer;
   if (!shown) return null;
   return (
     <Composer
       composer={composer}
+      studio={studio}
       showJumpToBottom={false}
       pendingNewMessages={0}
       jumpToLatest={() => undefined}
-      connectionState="online"
+      connectionState={connectionState}
       sendShortcut={sendShortcut}
       richComposer={false}
       currentRoomId={roomId}
@@ -122,6 +170,8 @@ const press = (key: string, more: KeyboardEventInit = {}) =>
 
 beforeEach(() => {
   send.mockClear();
+  voice.completed = 0;
+  voice.hasPending = false;
   for (const call of [
     voice.finish,
     voice.cancel,
@@ -192,46 +242,69 @@ describe("语音输入接到输入框", () => {
     expect(spoken("等一下")).toBe(true);
   });
 
-  it("说话时回车、Esc 只结束语音，发送按钮不能点；说完再回车才发出去", () => {
+  it("说话时草稿有字即可直接发送；空草稿无尾音时禁发且回车只停麦；Esc 永不发送", () => {
     render(<Room />);
-    type("帮我看一下");
     become({ phase: "listening", partial: "", silent: false });
+    expect(screen.getByText("请说话，可直接发送或点「完成」")).toBeTruthy();
     expect(screen.getByRole("button", { name: "发送" })).toHaveProperty("disabled", true);
     press("Enter");
-    press("Escape");
     expect(voice.finish).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+
+    // 文本已落入草稿且无尾音：发送按钮启用，Esc 仍只结束语音不发送，回车直接停麦发送
+    type("帮我看一下");
+    become({ phase: "listening", partial: "", silent: false });
+    expect(screen.getByRole("button", { name: "发送" })).toHaveProperty("disabled", false);
+    press("Escape");
     expect(voice.escape).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
     expect(input().value).toBe("帮我看一下");
 
-    become({ phase: "idle" });
+    press("Enter");
+    expect(voice.cancel).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0]).content).toBe("帮我看一下");
+    expect(input().value).toBe("");
+  });
+
+  it("按住回车（组合键模式普通回车）结束说话：松手前的连发不会把草稿发出去，松开再按组合键才发", () => {
+    render(<Room sendShortcut="modifier-enter" />);
+    type("帮我看一下");
+    become({ phase: "listening", partial: "", silent: false });
     press("Enter");
     expect(voice.finish).toHaveBeenCalledOnce();
+    become({ phase: "finishing", partial: "", slow: false });
+    press("Enter", { repeat: true });
+    become({ phase: "idle" });
+    for (let i = 0; i < 20; i += 1) press("Enter", { repeat: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(input().value).toBe("帮我看一下");
+    fireEvent.keyUp(input(), { key: "Enter" });
+    press("Enter", { metaKey: true });
     expect(send).toHaveBeenCalledOnce();
   });
 
   it.each([{}, { metaKey: true }, { ctrlKey: true }])(
-    "按住回车（%o）结束说话：松手前的连发不会把草稿发出去，松开再按才发",
+    "说话中按住发送快捷键（%o）直接发送：只发一次，松手前的连发不会误发后续草稿",
     (combo) => {
       render(<Room />);
-      type("帮我看一下");
+      type("第一条");
       become({ phase: "listening", partial: "", silent: false });
       press("Enter", combo);
-      expect(voice.finish).toHaveBeenCalledOnce();
-      become({ phase: "finishing", partial: "", slow: false });
-      press("Enter", { ...combo, repeat: true });
+      expect(send).toHaveBeenCalledOnce();
       become({ phase: "idle" });
+      type("第二条");
       for (let i = 0; i < 20; i += 1) press("Enter", { ...combo, repeat: true });
-      expect(send).not.toHaveBeenCalled();
-      expect(input().value).toBe("帮我看一下");
+      expect(send).toHaveBeenCalledOnce();
+      expect(input().value).toBe("第二条");
       fireEvent.keyUp(input(), { key: "Enter" });
       press("Enter", combo);
-      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledTimes(2);
     },
   );
 
   it("按住回车结束说话，中途按了 Esc、Shift：回车没松手，照样不会发出去", () => {
-    render(<Room />);
+    render(<Room sendShortcut="modifier-enter" />);
     type("帮我看一下");
     become({ phase: "listening", partial: "", silent: false });
     press("Enter");
@@ -243,7 +316,7 @@ describe("语音输入接到输入框", () => {
     press("Enter", { repeat: true, metaKey: true });
     expect(send).not.toHaveBeenCalled();
     expect(input().value).toBe("帮我看一下");
-    press("Enter");
+    press("Enter", { metaKey: true });
     expect(send).toHaveBeenCalledOnce();
   });
 
@@ -252,7 +325,7 @@ describe("语音输入接到输入框", () => {
     fireEvent.keyDown(target, { key: "Enter", ...more });
 
   it("按住回车结束说话，松手前焦点移到发送、麦克风或别处：连发都不算点击", () => {
-    render(<Room />);
+    render(<Room sendShortcut="modifier-enter" />);
     const elsewhere = document.body.appendChild(document.createElement("button"));
     try {
       type("帮我看一下");
@@ -286,12 +359,14 @@ describe("语音输入接到输入框", () => {
     type("帮我看一下");
     become({ phase: "listening", partial: "", silent: false });
     press("Enter", { metaKey: true });
+    expect(send).toHaveBeenCalledOnce();
     become({ phase: "idle" });
+    type("再发一条");
     const button = screen.getByRole("button", { name: "发送" });
     expect(clicks(button, { metaKey: true, repeat: true })).toBe(false);
     expect(clicks(button)).toBe(true);
     press("Enter");
-    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it("没在说话时，按住回车的连发也不会点到输入栏里的按钮；输入框里照样连着换行", () => {
@@ -476,22 +551,34 @@ describe("语音输入接到输入框", () => {
 
   it.each(["发送", "引导"])("按住「%s」，松手前草稿里又进了话：不发出去，看过再点才发", (name) => {
     render(<Room busy />);
-    type("@Coder 帮我看一下");
     const button = () => screen.getByRole<HTMLButtonElement>("button", { name });
     const listening = { phase: "listening", partial: "", silent: false } as const;
+    if (name === "发送") {
+      // 按下时草稿还是空的、按钮是灰的，松手前刚进了话变可用：不算点击
+      for (const way of ["鼠标", "空格"]) {
+        type("");
+        become(listening);
+        expect(button().disabled).toBe(true);
+        const release = hold(way, button());
+        spoken("还没确认");
+        expect(button().disabled).toBe(false);
+        release();
+        expect(send, way).not.toHaveBeenCalled();
+      }
+    }
+    type("@Coder 帮我看一下");
     for (const way of ["鼠标", "空格"]) {
-      // 按下时还在写最后一句，按钮是灰的
-      become({ phase: "finishing", partial: "", slow: false });
-      expect(button().disabled).toBe(true);
-      let release = hold(way, button());
-      spoken("还没确认");
-      become({ phase: "idle" });
+      // 按下时在说话中本来能发，松手前又录了一句：不发出去
+      become(listening);
       expect(button().disabled).toBe(false);
+      let release = hold(way, button());
+      spoken("又一句");
       release();
-      // 按下时能发，松手前又录了一句
+      // 没在说话时按下，松手前又开麦进了话：同样不发
+      become({ phase: "idle" });
       release = hold(way, button());
       become(listening);
-      spoken("又一句");
+      spoken("再来一句");
       become({ phase: "idle" });
       release();
       expect(send, way).not.toHaveBeenCalled();
@@ -588,7 +675,9 @@ describe("语音输入接到输入框", () => {
     render(<Room />);
     type("帮我看一下");
     become({ phase: "notice", notice: "denied" });
-    voice.toggle.mockImplementation(() => voice.become({ phase: "listening" }));
+    voice.toggle.mockImplementation(() =>
+      voice.become({ phase: "listening", partial: "", silent: false }),
+    );
     const retry = screen.getByRole("button", { name: "重试" });
     retry.focus();
     fireEvent.click(retry);
@@ -665,5 +754,384 @@ describe("语音输入接到输入框", () => {
     const before = place();
     view.rerender(<Room roomId="other" />);
     expect(place()).not.toBe(before);
+  });
+
+  it("在 starting 与 listening（无尾音）下直接点发送或引导：立即停麦并发送", () => {
+    render(<Room busy />);
+    type("@Coder 先看日志");
+    become({ phase: "starting" });
+    const sendBtn = screen.getByRole<HTMLButtonElement>("button", { name: "发送" });
+    const steerBtn = screen.getByRole<HTMLButtonElement>("button", { name: "引导" });
+    expect(sendBtn.disabled).toBe(false);
+    expect(steerBtn.disabled).toBe(false);
+
+    fireEvent.click(steerBtn, { detail: 0 });
+    expect(voice.cancel).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0])).toMatchObject({
+      content: "@Coder 先看日志",
+      steer: true,
+    });
+    expect(input().value).toBe("");
+
+    voice.cancel.mockClear();
+    type("普通消息");
+    become({ phase: "listening", partial: "", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    expect(voice.cancel).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(send.mock.calls[1]![0])).toMatchObject({ content: "普通消息" });
+    expect(JSON.parse(send.mock.calls[1]![0]).steer).toBeUndefined();
+  });
+
+  it("仅有识别中尾音（空草稿）或草稿+尾音时点发送/引导：关麦收尾合并尾音后自动发出，期间防重复提交", () => {
+    render(<Room busy />);
+    // 1. 空草稿 + 非空 partial：发送按钮即刻启用
+    become({ phase: "listening", partial: "帮我看一下", silent: false });
+    const sendBtn = screen.getByRole<HTMLButtonElement>("button", { name: "发送" });
+    expect(sendBtn.disabled).toBe(false);
+    fireEvent.click(sendBtn, { detail: 0 });
+    expect(voice.finish).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+
+    become({ phase: "finishing", partial: "帮我看一下", slow: false });
+    expect(sendBtn.disabled).toBe(true);
+    expect(sendBtn.getAttribute("aria-busy")).toBe("true");
+    expect(sendBtn.hasAttribute("data-voice-sending")).toBe(true);
+    expect(screen.getByRole("button", { name: "取消发送" })).toBeTruthy();
+
+    // 等待收尾期间重复点击或按回车都不会重复提交
+    fireEvent.click(sendBtn, { detail: 0 });
+    press("Enter");
+    expect(voice.finish).toHaveBeenCalledOnce();
+
+    spoken("帮我看一下");
+    completeFinish();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0]).content).toBe("帮我看一下");
+    expect(input().value).toBe("");
+
+    // 2. 草稿 + 尾音点「引导」：合并后以 steer: true 发出
+    voice.finish.mockClear();
+    type("@Coder ");
+    become({ phase: "listening", partial: "先别改文件", silent: false });
+    const steerBtn = screen.getByRole<HTMLButtonElement>("button", { name: "引导" });
+    expect(steerBtn.disabled).toBe(false);
+    fireEvent.click(steerBtn, { detail: 0 });
+    expect(voice.finish).toHaveBeenCalledOnce();
+    become({ phase: "finishing", partial: "", slow: false });
+    expect(screen.getByText("正在写完最后一句并引导…")).toBeTruthy();
+    expect(steerBtn.disabled).toBe(true);
+    expect(steerBtn.hasAttribute("data-voice-sending")).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "发送" }).disabled).toBe(true);
+
+    spoken("先别改文件");
+    completeFinish();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(send.mock.calls[1]![0])).toMatchObject({
+      content: "@Coder 先别改文件",
+      steer: true,
+    });
+  });
+
+  it("手动点「完成」进入 finishing 后再点发送：不重复调用 finish，落稿后自动发出", () => {
+    render(<Room />);
+    type("前半句");
+    become({ phase: "finishing", partial: "后半句", slow: false });
+    const sendBtn = screen.getByRole<HTMLButtonElement>("button", { name: "发送" });
+    expect(sendBtn.disabled).toBe(false);
+    fireEvent.click(sendBtn, { detail: 0 });
+    expect(voice.finish).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(sendBtn.disabled).toBe(true);
+
+    spoken("后半句");
+    completeFinish();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0]).content).toBe("前半句后半句");
+  });
+
+  it("尾音收尾结果为空或超出字数上限时不发送", () => {
+    render(<Room />);
+    // 空尾音（噪音误触发）
+    become({ phase: "listening", partial: "嗯", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "", slow: false });
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 尾音并入后超长
+    type("a".repeat(MAX_MESSAGE_LENGTH - 1));
+    become({ phase: "listening", partial: "超长尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "超长尾音", slow: false });
+    spoken("超长尾音");
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+    expect(input().value.length).toBeGreaterThan(MAX_MESSAGE_LENGTH);
+  });
+
+  it("等待尾音自动发送时：按 Esc、点「取消发送」、手动编辑、慢收尾超时或识别失败均取消待发", () => {
+    render(<Room />);
+    // 1. 按钮失焦后在页面上按 Esc 也能取消待发
+    type("草稿一");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "取消发送" })).toBeNull();
+    spoken("尾音");
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+    expect(input().value).toBe("草稿一尾音");
+
+    // 2. 点状态条上的「取消发送」
+    type("草稿二");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    fireEvent.click(screen.getByRole("button", { name: "取消发送" }));
+    expect(document.activeElement).toBe(input());
+    spoken("尾音");
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 3. 手动改草稿
+    type("草稿三");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    type("草稿三手动改过");
+    spoken("尾音");
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 4. 进入 slow 慢收尾状态自动取消待发，之后就算收尾完成也不惊喜误发；此时再点发送则放弃卡住尾音发出现有草稿
+    type("草稿四");
+    become({ phase: "listening", partial: "卡住尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "卡住尾音", slow: false });
+    become({ phase: "finishing", partial: "卡住尾音", slow: true });
+    expect(screen.queryByRole("button", { name: "取消发送" })).toBeNull();
+    expect(screen.getByRole("button", { name: "不等了" })).toBeTruthy();
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    become({ phase: "finishing", partial: "卡住尾音", slow: true });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    expect(voice.abandon).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0]).content).toBe("草稿四");
+
+    // 5. 识别失败（notice: failed）不自动发送
+    send.mockClear();
+    type("草稿五");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    become({ phase: "notice", notice: "failed" });
+    expect(send).not.toHaveBeenCalled();
+    expect(input().value).toBe("草稿五");
+  });
+
+  it("等待尾音自动发送时：切房、切子会话、提问失效/撤回、失活、断线、卸载均立刻取消待发", () => {
+    const question: ChatMessage = {
+      id: "q-1",
+      kind: "question",
+      roomId: "build",
+      seq: 1,
+      senderId: "coder",
+      senderName: "Coder",
+      senderType: "agent",
+      content: "要继续吗",
+      mentions: [],
+      hopCount: 0,
+      traceId: "t",
+      createdAt: "2026-12-31T00:00:00Z",
+      approval: { requestId: "req-1", tool: "test", ask: "text" },
+    };
+    const composerRef: { current?: ComposerState } = {};
+    const approvals = new Set([question.id]);
+
+    // 1. 回答提问期间，提问被收回
+    const view = render(
+      <Room messages={[question]} actionableApprovals={approvals} composerRef={composerRef} />,
+    );
+    act(() => composerRef.current!.answerQuestion(question));
+    type("好的");
+    become({ phase: "listening", partial: "继续吧", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "继续吧", slow: false });
+    view.rerender(
+      <Room
+        messages={[{ ...question, withdrawn: { at: "2026-12-31T00:01:00Z", reason: "已取消" } }]}
+        actionableApprovals={new Set()}
+        composerRef={composerRef}
+      />,
+    );
+    expect(screen.getByText("提问已收回，未发送")).toBeTruthy();
+    spoken("继续吧");
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+    act(() => composerRef.current!.cancelAnswer());
+
+    // 2. 切换房间
+    type("build 房间消息");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    view.rerender(<Room roomId="other" composerRef={composerRef} />);
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 3. 切换子会话
+    view.rerender(<Room roomId="build" sessionId="s1" composerRef={composerRef} />);
+    type("子会话一");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    view.rerender(<Room roomId="build" sessionId="s2" composerRef={composerRef} />);
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 4. 组件失活
+    type("失活测试");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    view.rerender(<Room roomId="build" sessionId="s2" active={false} composerRef={composerRef} />);
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 5. 连接断开
+    view.rerender(
+      <Room
+        roomId="build"
+        sessionId="s2"
+        active
+        connectionState="online"
+        composerRef={composerRef}
+      />,
+    );
+    type("断线测试");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    view.rerender(
+      <Room
+        roomId="build"
+        sessionId="s2"
+        active
+        connectionState="offline"
+        composerRef={composerRef}
+      />,
+    );
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "发送" }).disabled).toBe(true);
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+
+    // 6. Composer 卸载（会话归档/只读）
+    view.rerender(
+      <Room
+        roomId="build"
+        sessionId="s2"
+        active
+        connectionState="online"
+        composerRef={composerRef}
+      />,
+    );
+    type("卸载测试");
+    become({ phase: "listening", partial: "尾音", silent: false });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }), { detail: 0 });
+    become({ phase: "finishing", partial: "尾音", slow: false });
+    view.rerender(
+      <Room
+        roomId="build"
+        sessionId="s2"
+        shown={false}
+        active
+        connectionState="online"
+        composerRef={composerRef}
+      />,
+    );
+    completeFinish();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("快捷键细节：代码块内普通 Enter 换行不发送、@ 候选先选成员、modifier-enter 下 ⌘+Enter 直接发送", () => {
+    const composerRef: { current?: ComposerState } = {};
+    const view = render(<Room busy sendShortcut="enter" composerRef={composerRef} />);
+    type("```ts\nconst x = 1");
+    become({ phase: "listening", partial: "", silent: false });
+
+    // 代码块内普通 Enter 返回 false（交给编辑器换行），不触发发送或停麦
+    const inCodeEnter = new KeyboardEvent("keydown", { key: "Enter" });
+    expect(
+      composerRef.current!.handleComposerKey(inCodeEnter, {
+        selectionStart: 10,
+        selectionEnd: 10,
+        inCode: true,
+      }),
+    ).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    expect(voice.finish).not.toHaveBeenCalled();
+    expect(voice.cancel).not.toHaveBeenCalled();
+
+    // 代码块内 ⌘+Enter 直接停麦发送
+    const inCodeModEnter = new KeyboardEvent("keydown", { key: "Enter", metaKey: true });
+    act(() => {
+      expect(
+        composerRef.current!.handleComposerKey(inCodeModEnter, {
+          selectionStart: 10,
+          selectionEnd: 10,
+          inCode: true,
+        }),
+      ).toBe(true);
+    });
+    expect(send).toHaveBeenCalledOnce();
+
+    // @ 候选面板打开时，Enter 补全成员而非直接发送
+    send.mockClear();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    try {
+      type("@Co");
+      input().setSelectionRange(3, 3);
+      fireEvent.select(input());
+      become({ phase: "listening", partial: "", silent: false });
+      expect(screen.getByRole("listbox")).toBeTruthy();
+      press("Enter");
+      expect(send).not.toHaveBeenCalled();
+      expect(input().value).toBe("@Coder ");
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+
+    // modifier-enter 模式下 ⌘/Ctrl+Enter 直接发送
+    view.rerender(<Room busy sendShortcut="modifier-enter" composerRef={composerRef} />);
+    type("组合键直发");
+    become({ phase: "listening", partial: "", silent: false });
+    press("Enter", { ctrlKey: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0]).content).toBe("组合键直发");
+  });
+
+  it("3D 视图输入框在语音中有字或有尾音时可直接发送，发完后回到紧凑态", () => {
+    render(<Room studio />);
+    const root = document.querySelector(".composer")!;
+    expect(root.getAttribute("data-studio")).toBe("compact");
+
+    become({ phase: "listening", partial: "3D 里直接发", silent: false });
+    expect(root.getAttribute("data-studio")).toBe("editing");
+    const sendBtn = screen.getByRole<HTMLButtonElement>("button", { name: "发送" });
+    expect(sendBtn.disabled).toBe(false);
+
+    fireEvent.click(sendBtn, { detail: 0 });
+    become({ phase: "finishing", partial: "3D 里直接发", slow: false });
+    spoken("3D 里直接发");
+    completeFinish();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0]).content).toBe("3D 里直接发");
+    expect(root.getAttribute("data-studio")).toBe("compact");
   });
 });

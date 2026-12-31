@@ -1,13 +1,5 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type SetStateAction,
-} from "react";
-import type { RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { RefObject, SetStateAction } from "react";
 import { flushSync } from "react-dom";
 import { sessionReadKey } from "@superhive/protocol";
 import type { ChatMessage, Invocation, Participant } from "@superhive/protocol";
@@ -43,6 +35,16 @@ import type { PendingMessages, PendingPayload } from "./pending-messages";
 import { muteUntilReleased } from "./voice/held-keys";
 import { useVoiceInput } from "./voice/use-voice-input";
 import { insertSpoken } from "./voice/voice-text";
+
+type PendingVoiceSend = {
+  steer: boolean;
+  place: string;
+  answerId: string | undefined;
+  baseCompleted: number;
+};
+
+/** 尾音收尾后自动发送的超时兜底（略晚于 voice-input.ts 的 SLOW_MS=4000，确保慢态先取消） */
+const VOICE_SEND_TIMEOUT_MS = 4_500;
 
 function answerTargetKey(username: string, room: string) {
   return `superhive.answer-target.${username.toLocaleLowerCase()}.${room}`;
@@ -107,12 +109,40 @@ export function useComposer({
 }) {
   // 引用回复的原消息：草稿里还留着它的引用块时，发送带上 quotedMessageId
   const [quoting, setQuoting] = useState<{ messageId: string; seq: number; roomId: string }>();
-  const [draft, setDraft] = useState(() => {
+  const [draft, setDraftState] = useState(() => {
     const storedUsername = localStorage.getItem(storedUsernameKey) ?? "";
     return storedUsername && storedBoolean(storedAutoSaveDraftKey, true)
       ? (localStorage.getItem(draftStorageKey(storedUsername, initialRoomId())) ?? "")
       : "";
   });
+  const [pendingVoiceSend, setPendingVoiceSend] = useState<PendingVoiceSend>();
+  const [voiceSendReady, setVoiceSendReady] = useState<PendingVoiceSend>();
+  const pendingVoiceSendRef = useRef<PendingVoiceSend>(undefined);
+  const setVoiceSend = useCallback((next: PendingVoiceSend | undefined) => {
+    pendingVoiceSendRef.current = next;
+    setPendingVoiceSend(next);
+    if (!next) setVoiceSendReady(undefined);
+  }, []);
+  const cancelPendingVoiceSend = useCallback(() => {
+    if (!pendingVoiceSendRef.current) return;
+    setVoiceSend(undefined);
+  }, [setVoiceSend]);
+  const onlineRef = useRef(true);
+  const setConnectionOnline = useCallback(
+    (online: boolean) => {
+      onlineRef.current = online;
+      if (!online) cancelPendingVoiceSend();
+    },
+    [cancelPendingVoiceSend],
+  );
+  const insertingVoiceRef = useRef(false);
+  const setDraft = useCallback(
+    (next: SetStateAction<string>) => {
+      if (!insertingVoiceRef.current) cancelPendingVoiceSend();
+      setDraftState(next);
+    },
+    [cancelPendingVoiceSend],
+  );
   // 只保存目标 ID，回答是否有效要看当前房间的最新状态。恢复草稿时不能丢掉回答关系。
   const [answerId, setAnswerId] = useState(() => {
     const storedUsername = localStorage.getItem(storedUsernameKey);
@@ -142,6 +172,8 @@ export function useComposer({
         : t("提问不可用，未发送")
       : undefined;
   const [mentionContext, setMentionContext] = useState<MentionContext>();
+  const mentionContextRef = useRef<MentionContext>(undefined);
+  mentionContextRef.current = mentionContext;
   const [activeMentionIndex, setActiveMentionIndexState] = useState(0);
   const [mentionRevealTick, setMentionRevealTick] = useState(0);
   const setActiveMentionIndex = useCallback((next: SetStateAction<number>, reveal = true) => {
@@ -214,7 +246,7 @@ export function useComposer({
       // 桌面端这条路走不通（比如来源校验没过）：退回网页自己的选文件
       .catch(() => fileInputRef.current?.click());
   }
-  /** 语音输入：定下来的话放到光标处，和自己打的字一样留在草稿里，由人看过再发 */
+  /** 语音输入：定下来的话放到光标处，可直接发送也可停麦后再编辑 */
   const voice = useVoiceInput({
     token: authToken,
     place: `${username}:${draftRoom}`,
@@ -225,7 +257,14 @@ export function useComposer({
     }),
     insert: (text) => {
       const target = textareaRef.current;
-      if (target?.insertSpoken) return target.insertSpoken(text);
+      if (target?.insertSpoken) {
+        insertingVoiceRef.current = true;
+        try {
+          return target.insertSpoken(text);
+        } finally {
+          insertingVoiceRef.current = false;
+        }
+      }
       // 编辑器正在换（刚加载完、切换样式）：等它出来再放
       if (!(target instanceof HTMLTextAreaElement) || composingRef.current) return false;
       const { value, selectionStart, selectionEnd } = target;
@@ -235,7 +274,12 @@ export function useComposer({
         ? insertSpoken(value, value.length, value.length, text)
         : insertSpoken(value, selectionStart, selectionEnd, text);
       // 马上画出来：紧接着的下一句要按新草稿和新光标来插
-      flushSync(() => setDraft(next.value));
+      insertingVoiceRef.current = true;
+      try {
+        flushSync(() => setDraftState(next.value));
+      } finally {
+        insertingVoiceRef.current = false;
+      }
       target.setSelectionRange(next.cursor, next.cursor);
       return true;
     },
@@ -290,6 +334,7 @@ export function useComposer({
   useLayoutEffect(() => {
     const next = `${username}:${draftRoom}`;
     if (draftContext === next) return;
+    setVoiceSend(undefined);
     if (autoSaveDraft && (quoting || answerId))
       references.current.set(draftContext, { answerId, quoting });
     else references.current.delete(draftContext);
@@ -308,11 +353,11 @@ export function useComposer({
         senderName: source.senderName,
         content: source.content,
       });
-      setDraft(insertQuote(restored, block).value);
+      setDraftState(insertQuote(restored, block).value);
       setQuoting({ messageId: source.id, seq: source.seq, roomId: source.roomId });
       window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     } else {
-      setDraft(restored);
+      setDraftState(restored);
       setQuoting(saved?.quoting);
     }
     setMentionContext(undefined);
@@ -333,6 +378,7 @@ export function useComposer({
     quoting,
     sessionId,
     currentRoomId,
+    setVoiceSend,
   ]);
 
   useEffect(() => {
@@ -396,31 +442,48 @@ export function useComposer({
       )
       .map((participant) => participant.username);
   })();
+  const canSendWithVoiceText = !answerNotice && !draftTooLong && !attachmentsBlocking;
   const canSend =
-    !answerNotice &&
-    (Boolean(draft.trim()) || (!answerId && attachmentQueue.readyIds.length > 0)) &&
-    !draftTooLong &&
-    !attachmentsBlocking;
+    canSendWithVoiceText &&
+    (Boolean(draft.trim()) || (!answerId && attachmentQueue.readyIds.length > 0));
 
-  function sendMessage(steer = false) {
-    // 还在说话：只结束语音，最后几个字可能还没出来，由人看过再发
-    if (voice.active) {
-      voice.finish();
-      return;
+  const canDeliverVoice = () =>
+    onlineRef.current &&
+    (socketRef.current ? socketRef.current.readyState === WebSocket.OPEN : Boolean(pending));
+
+  const canTriggerVoiceSend = (steer = false) => {
+    if (pendingVoiceSendRef.current) return false;
+    if (!canSendWithVoiceText || (answerId && steer)) return false;
+    const state = voice.getState();
+    if (state.phase === "finishing" && state.slow) return canSend && canDeliverVoice();
+    if (!canSend && !voice.getHasPendingText()) return false;
+    if (
+      !voice.hasTrailing &&
+      !answerId &&
+      attachmentQueue.readyIds.length === 0 &&
+      !steer &&
+      Boolean(interceptCommand) &&
+      draft.trim().startsWith("/")
+    ) {
+      return true;
     }
-    if (!canSend || (answerId && steer)) return;
+    return canDeliverVoice();
+  };
+
+  function deliverMessage(steer = false): boolean {
+    if (!canSend || (answerId && steer)) return false;
     const content = draft.trim();
     const socket = socketRef.current;
     const attachmentIds = attachmentQueue.readyIds;
     // 带附件的不算命令；插件命令不经过 Server，断线时也能用
     if (!answerId && attachmentIds.length === 0 && !steer && interceptCommand?.(content)) {
-      setDraft("");
+      setDraftState("");
       setComposerPreview(false);
       setComposerExpanded(false);
       setMentionContext(undefined);
-      return;
+      return true;
     }
-    if (!pending && socket?.readyState !== WebSocket.OPEN) return;
+    if (!pending && socket?.readyState !== WebSocket.OPEN) return false;
     // 回答提问时带上回复关系：服务端据此把答案交回提问的 Agent，不必再 @ 它
     const quoted =
       quoting && quoting.roomId === currentRoomId && draftQuotes(content, quoting.seq)
@@ -448,7 +511,7 @@ export function useComposer({
     else socket?.send(JSON.stringify(payload));
     attachmentQueue.clear();
     setAttachmentNotice(undefined);
-    setDraft("");
+    setDraftState("");
     setComposerPreview(false);
     // 发完长内容自动收回，免得输入框一直占着半屏
     setComposerExpanded(false);
@@ -456,7 +519,170 @@ export function useComposer({
     setAnswerId(undefined);
     setQuoting(undefined);
     onSent?.();
+    return true;
   }
+
+  function sendMessage(steer = false) {
+    if (pendingVoiceSendRef.current) return;
+    if (voice.active) {
+      const state = voice.getState();
+      // 收尾超时卡住时，草稿里已有可发内容就放弃卡住的尾音并立刻发出
+      if (state.phase === "finishing" && state.slow) {
+        if (!canSend || (answerId && steer) || !canDeliverVoice()) return;
+        voice.abandon();
+        deliverMessage(steer);
+        return;
+      }
+      // 文本已落入草稿且无识别中尾音：立即停麦并发送，同时阻断迟到回调串入新草稿
+      if (!voice.hasTrailing) {
+        if (!canSend || (answerId && steer)) return;
+        if (!canDeliverVoice()) {
+          const content = draft.trim();
+          if (
+            !answerId &&
+            attachmentQueue.readyIds.length === 0 &&
+            !steer &&
+            interceptCommand?.(content)
+          ) {
+            voice.cancel();
+            setDraftState("");
+            setComposerPreview(false);
+            setComposerExpanded(false);
+            setMentionContext(undefined);
+          }
+          return;
+        }
+        voice.cancel();
+        deliverMessage(steer);
+        return;
+      }
+      // 存在识别中尾音或正在 finish() 收尾：立即关麦，待尾音并入草稿后自动发出
+      if (!canTriggerVoiceSend(steer)) return;
+      setVoiceSend({
+        steer,
+        place: `${username}:${draftRoom}`,
+        answerId,
+        baseCompleted: voice.completed,
+      });
+      if (state.phase === "listening") voice.finish();
+      return;
+    }
+    deliverMessage(steer);
+  }
+
+  // 组件失活、提问失效/更换、超长或附件阻塞时立即取消待发，绝不误发
+  useLayoutEffect(() => {
+    if (!active) setVoiceSend(undefined);
+  }, [active, setVoiceSend]);
+
+  useLayoutEffect(() => {
+    const request = pendingVoiceSendRef.current;
+    if (!request) return;
+    if (
+      composerPreview ||
+      request.answerId !== answerId ||
+      (request.answerId !== undefined &&
+        (answering?.id !== request.answerId || Boolean(answerNotice))) ||
+      !canSendWithVoiceText
+    ) {
+      setVoiceSend(undefined);
+    }
+  }, [composerPreview, answerId, answering, answerNotice, canSendWithVoiceText, setVoiceSend]);
+
+  // 等待尾音自动发送期间，无论焦点在哪，按 Esc 都立即取消待发
+  useEffect(() => {
+    if (!pendingVoiceSend) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || mentionContextRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      muteUntilReleased("Escape");
+      cancelPendingVoiceSend();
+      if (voice.active) voice.escape();
+      if (!isFingerTyping()) textareaRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [pendingVoiceSend, cancelPendingVoiceSend, voice]);
+
+  // 仅在等待尾音自动发送期间订阅语音收尾完成或超时取消，平时不额外触发重画
+  useEffect(() => {
+    if (!pendingVoiceSend) return;
+    const check = () => {
+      const request = pendingVoiceSendRef.current;
+      if (!request || request !== pendingVoiceSend) return;
+      const state = voice.getState();
+      if (state.phase === "finishing") {
+        if (state.slow) setVoiceSend(undefined);
+        return;
+      }
+      if (state.phase === "listening") return;
+      if (
+        voice.completed > request.baseCompleted &&
+        !(state.phase === "notice" && state.notice === "failed")
+      ) {
+        setVoiceSendReady(request);
+      } else {
+        setVoiceSend(undefined);
+      }
+    };
+    check();
+    const unsubscribe = voice.subscribe(check);
+    const timeout = window.setTimeout(() => {
+      if (pendingVoiceSendRef.current === pendingVoiceSend) setVoiceSend(undefined);
+    }, VOICE_SEND_TIMEOUT_MS);
+    return () => {
+      unsubscribe();
+      window.clearTimeout(timeout);
+    };
+  }, [pendingVoiceSend, voice, setVoiceSend]);
+
+  const deliverRef = useRef({
+    active,
+    place: `${username}:${draftRoom}`,
+    answerId,
+    answering,
+    answerNotice,
+    canSend,
+    canDeliverVoice,
+    deliverMessage,
+  });
+  deliverRef.current = {
+    active,
+    place: `${username}:${draftRoom}`,
+    answerId,
+    answering,
+    answerNotice,
+    canSend,
+    canDeliverVoice,
+    deliverMessage,
+  };
+
+  useEffect(() => {
+    if (!voiceSendReady) return;
+    const request = pendingVoiceSendRef.current;
+    if (!request || request !== voiceSendReady) {
+      setVoiceSendReady(undefined);
+      return;
+    }
+    setVoiceSend(undefined);
+    const current = deliverRef.current;
+    if (
+      !current.active ||
+      request.place !== current.place ||
+      request.answerId !== current.answerId ||
+      (request.answerId !== undefined &&
+        (current.answering?.id !== request.answerId || Boolean(current.answerNotice))) ||
+      !current.canDeliverVoice() ||
+      !current.canSend ||
+      (current.answerId && request.steer)
+    ) {
+      return;
+    }
+    if (current.deliverMessage(request.steer) && voice.getState().phase === "notice") {
+      voice.cancel();
+    }
+  }, [voiceSendReady, setVoiceSend, voice]);
 
   /**
    * 没发出去的消息放回输入框改一改：正文接在现有草稿前面，附件、引用和回答关系一并还原。
@@ -524,19 +750,34 @@ export function useComposer({
   /** 输入框的按键：发送、选 @ 成员、翻历史。返回 true 表示已处理，调用方阻止默认行为 */
   function handleComposerKey(event: KeyboardEvent, caret: ComposerKeyInfo): boolean {
     if (event.isComposing || event.keyCode === 229) return false;
-    if (event.key === "Enter" || event.key === "Escape") {
-      const ends = voice.active && !event.shiftKey;
-      if (ends && event.repeat) return true;
-      // @ 成员的候选开着时先归它
-      const choosing =
-        mentionContext &&
-        (event.key === "Escape" ||
-          (mentionSuggestions[activeMentionIndex] && !event.metaKey && !event.ctrlKey));
-      // 说话时不管回车平时是发送还是换行，都是说完了；要换行用 Shift + 回车
-      if (ends && !choosing) {
-        muteUntilReleased(event.key);
-        if (event.key === "Escape") voice.escape();
+    // @ 成员的候选开着时先归它
+    const choosing = Boolean(
+      mentionContext &&
+      (event.key === "Escape" ||
+        (mentionSuggestions[activeMentionIndex] && !event.metaKey && !event.ctrlKey)),
+    );
+    if (event.key === "Escape" && !choosing && (pendingVoiceSendRef.current || voice.active)) {
+      if (event.repeat) return true;
+      muteUntilReleased("Escape");
+      cancelPendingVoiceSend();
+      if (voice.active) voice.escape();
+      return true;
+    }
+    if (event.key === "Enter" && !event.shiftKey && !choosing && voice.active) {
+      if (event.repeat) return true;
+      const isModifierSend = event.metaKey || event.ctrlKey;
+      const isPlainSend = sendShortcut === "enter" && !caret.inCode;
+      if (isModifierSend || isPlainSend) {
+        muteUntilReleased("Enter");
+        if (pendingVoiceSendRef.current) return true;
+        if (canTriggerVoiceSend(false)) sendMessage(false);
         else voice.finish();
+        return true;
+      }
+      // modifier-enter 模式下非代码块的普通 Enter：仍按原约定只收尾、不发送
+      if (sendShortcut === "modifier-enter" && !caret.inCode) {
+        muteUntilReleased("Enter");
+        if (!pendingVoiceSendRef.current) voice.finish();
         return true;
       }
     }
@@ -713,6 +954,11 @@ export function useComposer({
     draftTooLong,
     steerTargets,
     canSend,
+    canSendWithVoiceText,
+    voiceSending: Boolean(pendingVoiceSend),
+    voiceSendingSteer: Boolean(pendingVoiceSend?.steer),
+    cancelPendingVoiceSend,
+    setConnectionOnline,
     sendMessage,
     voice,
     focusAfterVoice,
