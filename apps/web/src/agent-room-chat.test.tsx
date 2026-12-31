@@ -283,7 +283,7 @@ describe("工作室房间对话", () => {
     pointer("pointermove", 560, 260);
     expect(now()).toEqual(["560px", "420px"]);
     pointer("pointermove", 5000, -5000);
-    expect(now()).toEqual(["740px", "638px"]);
+    expect(now()).toEqual(["1112px", "638px"]);
     pointer("pointermove", -5000, 5000);
     expect(now()).toEqual(["360px", "240px"]);
     pointer("pointerup", 0, 0);

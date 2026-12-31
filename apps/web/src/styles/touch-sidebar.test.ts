@@ -156,6 +156,19 @@ describe("工作区最小尺寸", () => {
     expect(
       rule(css, ".composer[data-studio] .composer-answering:has(> .btn-icon) > strong"),
     ).toContain("overflow-wrap: anywhere;");
+    // 停靠时取景框只扣右侧工具条、不再耦合 --dock-w，底层房间铺满并带独立平移画布
+    expect(file).toContain("margin: 10px var(--bar-space) 10px 10px;");
+    expect(file).toContain("max(360px, 100% - 88px)");
+    expect(file).not.toContain("--fit-insets");
+    expect(file).not.toContain("--fit-width");
+    const canvas = rule(lines(room), ".office-canvas");
+    expect(canvas).toContain("padding: var(--pan-pad-y, 0px) var(--pan-pad-x, 0px);");
+    expect(
+      rule(
+        lines(room),
+        '.agent-room:is([data-directory="true"], [data-scenery="error"]) .office-canvas',
+      ),
+    ).toContain("display: contents;");
     // 收起后按一行草稿的高度占位，写短句时房间和提醒都不动。
     const folded = rule(css, '.agent-room[data-dock="folded"] .office-dock');
     expect(folded).toContain("height: 158px;");

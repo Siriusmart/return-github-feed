@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useRoomZoom } from "./agent-room-gestures";
+import { roomFrame, useRoomPan, useRoomZoom } from "./agent-room-gestures";
 
 afterEach(() => {
   cleanup();
@@ -256,5 +256,145 @@ describe("3D 房间镜头", () => {
     gesture("gestureend", 7);
     fireEvent.wheel(area, { ctrlKey: true, deltaY: 40 });
     expect(result.current.zoom).toBeLessThan(2.5);
+  });
+  it("停靠全景下 roomFrame 仍以取景框为准，平移后标记 moved，复位和切房间都清零", () => {
+    const { area, room, result, rerender, reset } = setup();
+    room.dataset.dock = "open";
+    const frame = document.createElement("div");
+    frame.className = "office-viewfinder";
+    Object.defineProperty(frame, "clientWidth", { value: 900 });
+    room.prepend(frame);
+    expect(roomFrame(area)).toBe(frame);
+    expect([result.current.autoFit, result.current.moved, result.current.panned]).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    act(() => result.current.markPanned());
+    expect([result.current.autoFit, result.current.moved, result.current.panned]).toEqual([
+      false,
+      true,
+      true,
+    ]);
+    reset.mockClear();
+    act(() => result.current.resetZoom());
+    expect([result.current.autoFit, result.current.moved, result.current.panned]).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    expect(reset).toHaveBeenCalledTimes(1);
+    act(() => result.current.changeZoom(1));
+    expect(result.current.moved).toBe(true);
+    reset.mockClear();
+    act(() => result.current.resetZoom());
+    expect([result.current.zoom, result.current.moved]).toEqual([0, false]);
+    expect(reset).toHaveBeenCalledTimes(1);
+    // 切换查询时重置平移与缩放
+    act(() => result.current.markPanned());
+    rerender({ query: "bot", fallback: false, min: 0 });
+    expect([result.current.panned, result.current.autoFit]).toEqual([false, true]);
+  });
+  it("全景档可直接拖拽平移，从工位起手超过阈值才拖并吞掉误点，Esc 还原、失焦/外松不卡住", () => {
+    const clicked = vi.fn();
+    const panned = vi.fn();
+    const cancelled = vi.fn();
+    const floor = document.createElement("div");
+    floor.className = "office-floor";
+    const desk = document.createElement("button");
+    desk.type = "button";
+    desk.className = "office-screen";
+    desk.textContent = "Bot";
+    desk.addEventListener("click", clicked);
+    floor.append(desk);
+    document.body.append(floor);
+    floor.scrollLeft = 300;
+    floor.scrollTop = 200;
+    const ref = { current: floor };
+    const { result, rerender } = renderHook(
+      ({ pannable }) => useRoomPan(ref, pannable, false, panned, cancelled),
+      { initialProps: { pannable: true } },
+    );
+    const pointer = (
+      target: Element | Window,
+      type: string,
+      clientX: number,
+      clientY: number,
+      extra: { button?: number; buttons?: number; pointerId?: number; pointerType?: string } = {},
+    ) => {
+      const event = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX,
+        clientY,
+        button: extra.button ?? 0,
+        buttons: extra.buttons ?? 1,
+      });
+      const decorated = Object.assign(event, {
+        pointerId: extra.pointerId ?? 1,
+        pointerType: extra.pointerType ?? "mouse",
+      });
+      if (type === "pointerdown") {
+        Object.defineProperty(decorated, "currentTarget", { value: floor });
+        Object.defineProperty(decorated, "target", { value: target });
+        act(() =>
+          result.current.onPointerDown(
+            decorated as unknown as Parameters<typeof result.current.onPointerDown>[0],
+          ),
+        );
+      } else {
+        fireEvent(target, decorated);
+      }
+    };
+    // 小于 5px 抖动不算拖拽，正常触发工位点击
+    pointer(desk, "pointerdown", 100, 100);
+    pointer(window, "pointermove", 102, 103);
+    pointer(window, "pointerup", 102, 103);
+    fireEvent.click(desk);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    expect(panned).not.toHaveBeenCalled();
+    expect(floor.scrollLeft).toBe(300);
+
+    // 从工位上拖动超过阈值：进入平移，松手后吞掉本次误点击
+    pointer(desk, "pointerdown", 100, 100);
+    pointer(window, "pointermove", 160, 140);
+    expect(result.current.panning).toBe(true);
+    expect(document.body.classList.contains("panning-room")).toBe(true);
+    expect(panned).toHaveBeenCalledTimes(1);
+    expect([floor.scrollLeft, floor.scrollTop]).toEqual([240, 160]);
+    pointer(window, "pointerup", 160, 140);
+    expect(result.current.panning).toBe(false);
+    expect(document.body.classList.contains("panning-room")).toBe(false);
+    // 松手紧跟的 click 被吞掉，下一次正常点击不受影响
+    fireEvent.click(desk);
+    expect(clicked).toHaveBeenCalledTimes(1);
+    pointer(desk, "pointerdown", 160, 140);
+    pointer(window, "pointerup", 160, 140);
+    fireEvent.click(desk);
+    expect(clicked).toHaveBeenCalledTimes(2);
+
+    // 拖拽中途按 Esc 还原拖拽前位置并通知取消
+    pointer(floor, "pointerdown", 200, 200);
+    pointer(window, "pointermove", 280, 260);
+    expect([floor.scrollLeft, floor.scrollTop]).toEqual([160, 100]);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect([floor.scrollLeft, floor.scrollTop]).toEqual([240, 160]);
+    expect(document.body.classList.contains("panning-room")).toBe(false);
+    expect(cancelled).toHaveBeenCalledWith(floor, false);
+
+    // 窗口外松手回来 buttons=0 立即结束，不再跟着移动
+    pointer(floor, "pointerdown", 200, 200);
+    pointer(window, "pointermove", 240, 220);
+    expect(document.body.classList.contains("panning-room")).toBe(true);
+    pointer(window, "pointermove", 320, 300, { buttons: 0 });
+    expect(document.body.classList.contains("panning-room")).toBe(false);
+    expect([floor.scrollLeft, floor.scrollTop]).toEqual([200, 140]);
+
+    // 中键拖拽同样可用；切不可平移时立即清理拖拽态
+    pointer(floor, "pointerdown", 100, 100, { button: 1, buttons: 4 });
+    pointer(window, "pointermove", 70, 80, { buttons: 4 });
+    expect([floor.scrollLeft, floor.scrollTop]).toEqual([230, 160]);
+    rerender({ pannable: false });
+    expect(document.body.classList.contains("panning-room")).toBe(false);
   });
 });
