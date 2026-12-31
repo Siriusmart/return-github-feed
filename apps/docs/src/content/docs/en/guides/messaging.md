@@ -137,7 +137,9 @@ Screenshot of the demo environment: names, rooms, and repos are sample data, and
 
 Screenshot of the demo environment: names, rooms, and repos are sample data, and the image follows the docs' light/dark theme. "Show in chat" jumps back to the message that posted the file.
 
-`/path/to/report.pdf` on your own computer isn't a link anyone else can download. When asking an agent to deliver results, say explicitly "deliver it as a room attachment". The Bridge can only publish readable files inside the agent's actual working directory, and read-only agents can't publish generated files. Whether a given Runtime can view images or parse files directly depends on what it actually manages to read.
+By default, agents should summarize verification results in the reply and attach only the deliverables you need and relevant screenshots. They should keep internal test archives, JSON results, and logs local unless you request them. If an archive exceeds the size limit, agents should not split and resend it on their own. To get the full test records or a ZIP of the source code, ask for them as room attachments.
+
+`/path/to/report.pdf` on your own computer isn't a link anyone else can download. The Bridge can only publish readable files inside the agent's actual working directory, and read-only agents can't publish generated files. Whether a given Runtime can view images or parse files directly depends on what it actually manages to read.
 
 ## Voice input
 

@@ -70,6 +70,18 @@ describe("skills/superhive/SKILL.md", () => {
     expect(AGENT_INSTRUCTIONS).toContain("不要让在用网页或客户端的人去终端敲命令");
   });
 
+  it("房间规则区分用户要的附件和内部验证材料，保留按需交付压缩包", () => {
+    const rule = skillRules()
+      .split("\n")
+      .find((line) => line.includes("<hive-attachments>"));
+    expect(rule).toContain("默认只附用户需要的成果和必要的界面截图");
+    expect(rule).toContain("不主动发送内部验证包、测试 JSON 或日志");
+    expect(rule).toContain("超限也不自行拆包补发");
+    expect(rule).toContain("用户明确要求或压缩包本身就是交付物时");
+    expect(rule).toContain("发送 ZIP、源码包");
+    expect(rule).toContain("只读权限的 Agent 不能发布文件");
+  });
+
   it("代码改动交给谁 review 写清楚：人直接派的交房间主 Agent，不能只写「等 review」", () => {
     // 人直接派的活没有上游委派方，只写「等 review」就一直没人接（rd #12151）
     expect(AGENT_INSTRUCTIONS).toContain("合入交 review 方，不能只在回复里写「等 review」");

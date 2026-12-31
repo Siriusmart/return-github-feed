@@ -402,6 +402,26 @@ describe("buildDeveloperInstructions", () => {
     expect(rule).toContain("遇阻仍立即提问");
   });
 
+  it.each([false, true])("接旧服务端也说明附件交付范围（compactTools=%s）", (compactTools) => {
+    const rules = buildDeveloperInstructions({
+      agentName: "worker",
+      persona: "",
+      access: "workspace",
+      compactTools,
+      serverRules: "",
+    });
+    const rule = rules.split("\n").find((line) => line.includes("<hive-attachments>"));
+    expect(rule).toContain("默认只附用户需要的成果和必要的界面截图");
+    expect(rule).toContain("不主动发送内部验证包、测试 JSON 或日志");
+    expect(rule).toContain("超限也不自行拆包补发");
+    expect(rule).toContain("用户明确要求或压缩包本身就是交付物时");
+    expect(rule).toContain("发送 ZIP、源码包");
+    expect(rule).toContain("最终回复末尾");
+    expect(rule).toContain("</hive-attachments>");
+    expect(rule).toContain("hive_message_send");
+    expect(rule).toContain("只读权限的 Agent 不能发布文件");
+  });
+
   describe("代码改动交给谁 review", () => {
     const base = { agentName: "agent-a", persona: "协作 Agent", serverRules: "server rules" };
     const turn = (leadAgent?: string) =>
