@@ -1,13 +1,14 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
   AttachmentPublisher,
   describeBrokenDirective,
   describeFailures,
   parseAttachmentDirective,
 } from "./attachment-publisher.js";
+import { MAX_ATTACHMENT_BYTES } from "./hive-protocol.js";
 
 describe("parseAttachmentDirective", () => {
   it("accepts Windows line endings and file:// URLs", () => {
@@ -148,6 +149,7 @@ describe("parseAttachmentDirective", () => {
 describe("AttachmentPublisher", () => {
   function setup(access: "read-only" | "workspace" | "full" = "workspace") {
     const base = mkdtempSync(path.join(tmpdir(), "att-pub-"));
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
     const cwd = path.join(base, "ws");
     mkdirSync(path.join(cwd, "out"), { recursive: true });
     writeFileSync(path.join(cwd, "out", "pic.png"), "png-bytes");
@@ -197,6 +199,31 @@ describe("AttachmentPublisher", () => {
       "不是普通文件",
     ]);
     expect(describeFailures(result.failures)).toContain("secret.txt — 只能发布工作目录内的文件");
+  });
+
+  it("按声明交付源码 ZIP，正文提到的测试记录不随附", async () => {
+    const { publisher, uploads, cwd } = setup();
+    // 空 ZIP 的中央目录结束记录，不依赖系统压缩工具。
+    const zip = Buffer.alloc(22);
+    zip.writeUInt32LE(0x06054b50);
+    writeFileSync(path.join(cwd, "source.zip"), zip);
+    writeFileSync(path.join(cwd, "checks.json"), "{}");
+    const reply = parseAttachmentDirective(
+      "源码已打包，checks.json 中的测试全部通过。\n<hive-attachments>\nsource.zip\n</hive-attachments>",
+    );
+    expect(await publisher.publish(reply.paths)).toEqual({ attachmentIds: ["id-1"], failures: [] });
+    expect(uploads.map((upload) => upload.name)).toEqual(["source.zip"]);
+  });
+
+  it("验证包超限时只报告失败，不拆包上传", async () => {
+    const { publisher, uploads, cwd } = setup();
+    const file = path.join(cwd, "review.zip");
+    writeFileSync(file, "");
+    truncateSync(file, MAX_ATTACHMENT_BYTES + 1);
+    const result = await publisher.publish(["review.zip"]);
+    expect(result.attachmentIds).toEqual([]);
+    expect(describeFailures(result.failures)).toContain("review.zip — 超过 20 MB");
+    expect(uploads).toEqual([]);
   });
 
   it("只读档一律不发布", async () => {
