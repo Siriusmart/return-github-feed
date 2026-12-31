@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 import type {
   AgentContextStatus,
   ImConnection,
+  LocalPlugin,
   MetaResponse,
   NetworkProxyMode,
   NetworkProxyState,
@@ -154,6 +155,54 @@ export function imUpgradeTooltip(upgrades: readonly ImConnection[]): string {
 
 export function connectionLabel(state: ConnectionState): string {
   return state === "online" ? t("已连接") : state === "connecting" ? t("连接中…") : t("已断开");
+}
+
+export type PluginsSummary = {
+  total: number;
+  enabled: number;
+  needsApproval: number;
+  invalid: number;
+  /** 待批准和不能加载的合计数，大于 0 时状态栏标黄并显示角标 */
+  attention: number;
+};
+
+/** 汇总本机插件状态：待批准或不能加载时标提醒 */
+export function pluginsSummary(plugins: readonly Pick<LocalPlugin, "state">[]): PluginsSummary {
+  let enabled = 0;
+  let needsApproval = 0;
+  let invalid = 0;
+  for (const plugin of plugins) {
+    if (plugin.state === "enabled") enabled += 1;
+    else if (plugin.state === "needs-approval") needsApproval += 1;
+    else if (plugin.state === "invalid") invalid += 1;
+  }
+  return {
+    total: plugins.length,
+    enabled,
+    needsApproval,
+    invalid,
+    attention: needsApproval + invalid,
+  };
+}
+
+/** 状态栏「插件」项的悬停提示：待批准/异常时写清数量，正常时写已启用数或管理说明 */
+export function pluginsTooltip(summary: PluginsSummary): string {
+  if (summary.needsApproval > 0 && summary.invalid > 0) {
+    return t("{0} 个插件待批准、{1} 个不能加载：点开查看", {
+      0: summary.needsApproval,
+      1: summary.invalid,
+    });
+  }
+  if (summary.needsApproval > 0) {
+    return t("{0} 个插件待批准：点开查看", { 0: summary.needsApproval });
+  }
+  if (summary.invalid > 0) {
+    return t("{0} 个插件不能加载：点开查看", { 0: summary.invalid });
+  }
+  if (summary.enabled > 0) {
+    return t("已启用 {0} 个插件：点开管理", { 0: summary.enabled });
+  }
+  return t("安装、批准和管理插件");
 }
 
 function proxyModeLabel(mode: NetworkProxyMode): string {
@@ -505,6 +554,8 @@ export type StatusBarProps = {
   /** 打开「MCP 与技能」大面板；带名字时定位到那个出了问题的 MCP */
   openRuntimeHub: (focusMcp?: string) => void;
   runtimeHubOpen?: boolean;
+  /** 收到 plugins.changed 时加一，用来刷新状态栏的插件计数和待批准角标 */
+  pluginsVersion?: number | undefined;
   openProxySettings: () => void;
   /** 设置弹窗关上时重新拉一遍代理设置（在设置页里改过也能同步过来） */
   settingsOpen: boolean;
@@ -570,6 +621,7 @@ export function StatusBar(props: StatusBarProps) {
     openSettings,
     openRuntimeHub,
     runtimeHubOpen,
+    pluginsVersion = 0,
     openProxySettings,
     settingsOpen,
   } = props;
@@ -721,6 +773,32 @@ export function StatusBar(props: StatusBarProps) {
     };
   }, [runtimeOwner, runtimeOverview, runtimeHubOpen, settingsOpen]);
   const [keepAwakeError, setKeepAwakeError] = useState<string>();
+
+  // 插件：与「设置 → 插件」同一权限（本机房主和已配对的房主设备，--no-local-agents 时也可用）；
+  // 收到 plugins.changed 或设置弹窗关上时刷新，旧版 Server 或服务端关闭插件（404）时自动隐藏
+  const pluginsOwner = Boolean((local.ownerAccess ?? local.enabled) && local.plugins);
+  const [pluginCounts, setPluginCounts] = useState<PluginsSummary>();
+  const { plugins: listLocalPlugins } = local;
+  useEffect(() => {
+    if (!pluginsOwner || !listLocalPlugins) {
+      setPluginCounts(undefined);
+      return;
+    }
+    if (settingsOpen) return;
+    let cancelled = false;
+    listLocalPlugins().then(
+      (result) => {
+        if (!cancelled) setPluginCounts(pluginsSummary(result.plugins));
+      },
+      (reason: unknown) => {
+        if (cancelled) return;
+        if ((reason as { status?: number } | null)?.status === 404) setPluginCounts(undefined);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [pluginsOwner, listLocalPlugins, settingsOpen, pluginsVersion]);
 
   // 房主密码：本机和房主设备能设。没设时状态栏给个入口（手机、iPad 从别的地址打开只能扫码或贴令牌）；
   // 设置弹窗关上时重新查，刚设好就收起
@@ -1141,6 +1219,18 @@ export function StatusBar(props: StatusBarProps) {
                 : t("给这台电脑上的各个 CLI 装 MCP、管理技能")
             }
             onClick={() => openRuntimeHub(runtimeCounts.problems[0])}
+          />
+        )}
+        {pluginsOwner && pluginCounts && (
+          <StatusItem
+            className="status-plugins"
+            align="end"
+            icon={<Icon name="blocks" size={13} />}
+            tone={pluginCounts.attention ? "warning" : undefined}
+            label={t("插件 {0}", { 0: pluginCounts.total })}
+            badge={pluginCounts.attention}
+            tooltip={pluginsTooltip(pluginCounts)}
+            onClick={() => openSettings("plugins")}
           />
         )}
         {keepAwake && (

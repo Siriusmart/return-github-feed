@@ -13,6 +13,7 @@ export type IconName =
   | "at"
   | "activity"
   | "bell"
+  | "blocks"
   | "board"
   | "check"
   | "chevron-left"
@@ -122,6 +123,13 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       <>
         <circle cx="11" cy="11" r="6.5" />
         <path d="m20 20-4.4-4.4" />
+      </>
+    ),
+    // 插件：三块相连的模块加右上角一块独立模块（比拼图小缺口在 13px 下更利落）
+    blocks: (
+      <>
+        <rect x="14" y="3" width="7" height="7" rx="1.2" />
+        <path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" />
       </>
     ),
     board: (

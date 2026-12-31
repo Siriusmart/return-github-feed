@@ -645,11 +645,13 @@ export function PluginsSettingsPanel({
   return (
     <section id="settings-panel-plugins" role="tabpanel" aria-label={t("插件")}>
       <div className="settings-panel-heading">
-        <h3>{t("插件")}</h3>
-        <p>
-          {t("插件可以添加侧栏面板、共享记录、斜杠命令和本机工具。批准后生效，随时可以撤销。")}{" "}
-          <DocsLink to="plugins">{t("插件开发")}</DocsLink>
-        </p>
+        <div className="plugin-panel-heading-row">
+          <h3>{t("插件")}</h3>
+          <DocsLink to="plugins" className="plugin-docs-link">
+            {t("插件开发文档")}
+          </DocsLink>
+        </div>
+        <p>{t("插件可以添加侧栏面板、共享记录、斜杠命令和本机工具。批准后生效，随时可以撤销。")}</p>
       </div>
       {loadError !== undefined && (
         <p className="settings-note error" role="alert">

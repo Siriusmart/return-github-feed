@@ -15,6 +15,7 @@ import {
   pluginPanelKey,
   type LocalPluginsApi,
 } from "./plugins";
+import { docsHref } from "./docs-link";
 
 const summary: PluginSummary = {
   id: "dice",
@@ -1234,5 +1235,36 @@ describe("从插件管理页导入和打开", () => {
     expect(openPlugin).toHaveBeenCalledWith("dice");
     expect(screen.getByText(/批准后在所有房间/)).toBeTruthy();
     expect(api.grantPlugin).not.toHaveBeenCalled();
+  });
+
+  it("插件开发文档入口独立放在标题行右侧并强化样式，服务不支持插件时仍可见", async () => {
+    const api = settingsApi([localPlugin({ state: "enabled" })]);
+    const { container } = render(<PluginsSettingsPanel api={api} />);
+    const link = await screen.findByRole("link", { name: /插件开发文档/ });
+    expect(link.classList.contains("docs-link")).toBe(true);
+    expect(link.classList.contains("plugin-docs-link")).toBe(true);
+    expect(link.getAttribute("href")).toBe(docsHref("plugins"));
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noreferrer");
+    const headingRow = container.querySelector(".plugin-panel-heading-row");
+    expect(headingRow?.contains(link)).toBe(true);
+    expect(headingRow?.querySelector("h3")?.textContent).toBe("插件");
+    // 不再混在说明段落里
+    const intro = container.querySelector(".settings-panel-heading > p");
+    expect(intro?.contains(link)).toBe(false);
+    cleanup();
+
+    // 404 时同样保留文档入口
+    const disabledApi: LocalPluginsApi = {
+      ...settingsApi([]),
+      plugins: vi.fn(async () => {
+        throw Object.assign(new Error("Not Found"), { status: 404 });
+      }),
+    };
+    render(<PluginsSettingsPanel api={disabledApi} />);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("link", { name: /插件开发文档/ }).getAttribute("href")).toBe(
+      docsHref("plugins"),
+    );
   });
 });
