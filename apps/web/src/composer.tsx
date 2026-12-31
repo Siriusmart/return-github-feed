@@ -20,7 +20,13 @@ import { TextArea } from "./input";
 import { startPressSeries } from "./press-series";
 import { Pressable } from "./pressable";
 import { uncoverEntry } from "./studio-cover";
-import { VoiceButton, VoiceStrip, useVoicePhase } from "./voice/voice-ui";
+import {
+  VoiceButton,
+  VoiceStrip,
+  useVoiceHasPendingText,
+  useVoicePhase,
+  useVoiceSlow,
+} from "./voice/voice-ui";
 import { useSteadyPress } from "./voice/use-steady-press";
 
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
@@ -158,6 +164,11 @@ export function Composer({
     draftTooLong,
     steerTargets,
     canSend,
+    canSendWithVoiceText,
+    voiceSending,
+    voiceSendingSteer,
+    cancelPendingVoiceSend,
+    setConnectionOnline,
     sendMessage,
     visibleMention,
     updateMentionContext,
@@ -167,16 +178,34 @@ export function Composer({
     focusAfterVoice,
   } = composer;
   const voicePhase = useVoicePhase(voice);
-  // 输入框没了（会话在别处被归档、房间只能看了）就停下：麦克风按钮都不见了，不能还在录
-  useLayoutEffect(() => () => voice.cancel(), [voice]);
+  const voiceHasPendingText = useVoiceHasPendingText(voice);
+  const voiceSlow = useVoiceSlow(voice);
+  // 输入框没了（会话在别处被归档、房间只能看了）就停下并取消待发：麦克风按钮都不见了，不能还在录或误发
+  useLayoutEffect(
+    () => () => {
+      cancelPendingVoiceSend();
+      voice.cancel();
+    },
+    [voice, cancelPendingVoiceSend],
+  );
+  useLayoutEffect(() => {
+    setConnectionOnline(connectionState === "online");
+  }, [connectionState, setConnectionOnline]);
   // 按着的时候听出来的话又进了草稿，松手不能发出去；按着的时候麦克风开了、停了，松手也不算
   const steadyPress = useSteadyPress((button) => {
     if (button.matches(".composer-mic")) return voice.turn;
     return button.matches(".composer-send, .composer-steer") ? voice.placed : undefined;
   });
-  // 说话时先别发：最后几个字可能还没出来
   const speaking =
     voicePhase === "starting" || voicePhase === "listening" || voicePhase === "finishing";
+  const canSendNow =
+    connectionState === "online" &&
+    !voiceSending &&
+    (speaking
+      ? voiceSlow
+        ? canSend
+        : canSend || (voiceHasPendingText && canSendWithVoiceText)
+      : canSend);
   const studioRef = useStudioComposer(studio);
   const mentionMenuRef = useMentionPosition(mentionContext, studio);
   const composerPlaceholder =
@@ -555,7 +584,13 @@ export function Composer({
             plainComposerInput
           )}
         </div>
-        <VoiceStrip voice={voice} onAction={focusAfterVoice} />
+        <VoiceStrip
+          voice={voice}
+          sending={voiceSending}
+          sendingSteer={voiceSendingSteer}
+          onCancelSend={cancelPendingVoiceSend}
+          onAction={focusAfterVoice}
+        />
         <div className={`composer-footer${fingerTyping ? " finger-typing" : ""}`}>
           <Tooltip content={t("添加图片或文件（也可以粘贴截图、拖入文件）")}>
             <Pressable
@@ -686,30 +721,49 @@ export function Composer({
             )}
             {steerTargets.length > 0 && (
               <Tooltip
-                content={t("{0} 正在执行任务：发出后直接用来引导它当前的任务，不排队", {
-                  0: steerTargets.map((name) => `@${name}`).join(t("、")),
-                })}
+                content={
+                  voiceSendingSteer
+                    ? t("正在收尾并引导…")
+                    : voiceSending
+                      ? t("正在收尾并发送…")
+                      : t("{0} 正在执行任务：发出后直接用来引导它当前的任务，不排队", {
+                          0: steerTargets.map((name) => `@${name}`).join(t("、")),
+                        })
+                }
               >
                 <Pressable
                   className="composer-steer"
                   onClick={() => sendMessage(true)}
-                  disabled={!canSend || speaking || connectionState !== "online"}
+                  disabled={!canSendNow}
+                  aria-busy={voiceSendingSteer || undefined}
+                  data-voice-sending={voiceSendingSteer ? "" : undefined}
                 >
                   {t("引导")}
                 </Pressable>
               </Tooltip>
             )}
             <Tooltip
-              content={answerNotice ?? (speaking ? t("说完再发送") : t("发送"))}
+              content={
+                answerNotice ??
+                (voiceSending
+                  ? voiceSendingSteer
+                    ? t("正在收尾并引导…")
+                    : t("正在收尾并发送…")
+                  : speaking && canSendNow
+                    ? t("结束语音并发送")
+                    : t("发送"))
+              }
               shortcut={sendShortcut === "modifier-enter" ? ["Mod", "Enter"] : ["Enter"]}
             >
               <Pressable
                 className="composer-send"
                 aria-label={t("发送")}
                 onClick={() => sendMessage()}
-                disabled={!canSend || speaking || connectionState !== "online"}
+                disabled={!canSendNow}
+                aria-busy={(voiceSending && !voiceSendingSteer) || undefined}
+                data-voice-sending={voiceSending && !voiceSendingSteer ? "" : undefined}
               >
-                <Icon name="arrow-up" size={18} />
+                <Icon name={voiceSending && !voiceSendingSteer ? "clock" : "arrow-up"} size={18} />
               </Pressable>
             </Tooltip>
           </div>

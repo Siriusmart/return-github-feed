@@ -142,8 +142,8 @@ Screenshot of the demo environment: names, rooms, and repos are sample data, and
 ## Voice input
 
 1. Click the microphone next to the attachment button at the bottom left of the message box, allow microphone access, and start talking. The first time, a speech model of about 39 MB is downloaded; click the microphone again once it's ready.
-2. When you're done, click "Done" or press `Enter` or `Esc`. The text goes in at the cursor and is never sent on its own.
-3. Check and edit it before sending. Abbreviations such as `README` and `PR`, and strongly accented English, may be misheard.
+2. When you're done, click "Send" (or press the send shortcut) to stop the mic and send right away, or click "Done" / press `Esc` to stop and keep editing.
+3. Review before sending when editing. Abbreviations such as `README` and `PR`, and strongly accented English, may be misheard.
 
 It understands Chinese, English, and a mix of both without switching languages. Recognition runs in your browser: audio never goes through the Hive Server or to any online service. Browsers only allow the microphone on `https` or local addresses, so on a LAN `http` address the microphone is grayed out; click it to see why.
 

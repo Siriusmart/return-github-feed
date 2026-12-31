@@ -14,6 +14,16 @@ export function useVoicePhase(voice: VoiceInput): VoiceState["phase"] {
   return useSyncExternalStore(voice.subscribe, voice.getPhase);
 }
 
+/** 只在「是否存在未落稿的识别中文字或待插入队列」翻转时重画 */
+export function useVoiceHasPendingText(voice: VoiceInput): boolean {
+  return useSyncExternalStore(voice.subscribe, voice.getHasPendingText);
+}
+
+/** 只在收尾进入超时慢态时重画 */
+export function useVoiceSlow(voice: VoiceInput): boolean {
+  return useSyncExternalStore(voice.subscribe, voice.getSlow);
+}
+
 /** 不是出错，只是告诉人一声 */
 const CALM = new Set<VoiceNotice>(["ready", "limit", "quiet"]);
 /** 再点一次可能就好了的 */
@@ -133,7 +143,20 @@ function keepFocus(event: MouseEvent) {
 const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(0);
 
 /** 输入框里、工具条上面的一条：下载进度、正在听到的话、出错的原因 */
-export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: () => void }) {
+export function VoiceStrip({
+  voice,
+  sending = false,
+  sendingSteer = false,
+  onCancelSend,
+  onAction,
+}: {
+  voice: VoiceInput;
+  /** 已触发直接发送/引导，正在等尾音落稿后自动发出 */
+  sending?: boolean;
+  sendingSteer?: boolean;
+  onCancelSend?: () => void;
+  onAction: () => void;
+}) {
   const state = useSyncExternalStore(voice.subscribe, voice.getState);
   // 点完这些按钮多半就没了，焦点要交回输入框，不然接着按回车、Esc 没反应
   const act = (action: (event: MouseEvent) => void) => (event: MouseEvent) => {
@@ -199,14 +222,19 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
     );
   }
   const partial = state.phase === "starting" ? "" : state.partial;
+  const finishingToSend = state.phase === "finishing" && sending && !state.slow;
   const hint =
     state.phase === "starting"
       ? t("正在打开麦克风…")
       : state.phase === "finishing"
-        ? t("正在写完最后一句…")
+        ? finishingToSend
+          ? sendingSteer
+            ? t("正在写完最后一句并引导…")
+            : t("正在写完最后一句并发送…")
+          : t("正在写完最后一句…")
         : state.silent
           ? t("一直没有声音，检查一下麦克风有没有静音、选对了没有")
-          : t("请说话，说完点「完成」");
+          : t("请说话，可直接发送或点「完成」");
   return (
     <div className="voice-strip speaking" onMouseDown={keepFocus}>
       <VoiceLevel voice={voice} />
@@ -225,9 +253,16 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
           {t("完成")}
         </Button>
       )}
+      {finishingToSend && onCancelSend && (
+        <Tooltip content={t("停止自动发送，保留草稿继续编辑")}>
+          <Button key="cancel-send" size="sm" variant="ghost" onClick={act(onCancelSend)}>
+            {t("取消发送")}
+          </Button>
+        </Tooltip>
+      )}
       {state.phase === "finishing" && state.slow && (
         <Tooltip content={t("没写完的几句不要了")}>
-          <Button size="sm" variant="ghost" onClick={act(() => voice.abandon())}>
+          <Button key="abandon" size="sm" variant="ghost" onClick={act(() => voice.abandon())}>
             {t("不等了")}
           </Button>
         </Tooltip>

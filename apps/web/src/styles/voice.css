@@ -36,9 +36,17 @@
   color: var(--danger);
 }
 
-/* 说话时回车是结束语音，不是发送：先把「↵ 发送」的提示收起来 */
-.voice-strip.speaking + .composer-footer > .composer-hint {
-  visibility: hidden;
+/* 尾音收尾后自动发送期间：保持主色与等待光标，区别于空草稿的灰态禁用 */
+.composer-send[data-voice-sending]:disabled {
+  background: var(--button-primary-bg);
+  color: var(--button-primary-text);
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.composer-steer[data-voice-sending]:disabled {
+  opacity: 0.75;
+  cursor: progress;
 }
 
 .voice-strip > svg {

@@ -62,7 +62,7 @@ export type VoiceDeps = {
 };
 
 /**
- * 一次语音输入的全过程。定下来的话一句句放进草稿，从不自己发送。
+ * 一次语音输入的全过程。定下来的话一句句放进草稿，由用户选择直接发送或停麦编辑。
  *
  * 状态放在 React 外面、由用到的组件各自订阅：说话时每秒变好几次，不该带着整个房间一起重画。
  */
@@ -71,6 +71,8 @@ export class VoiceInput {
   turn = 0;
   /** 往草稿里放过几句。按着「发送」的时候又放了，松手就不发 */
   placed = 0;
+  /** 正常收尾完成次数（仅 onFinished 且全部 #pending 落稿后递增；cancel/abandon/failed 不递增） */
+  completed = 0;
   #state: VoiceState = IDLE;
   readonly #listeners = new Set<() => void>();
   readonly #levelListeners = new Set<(level: number) => void>();
@@ -87,6 +89,8 @@ export class VoiceInput {
   #after: VoiceNotice | undefined;
   /** 识别那边已经结束，只等 #pending 里的话都进草稿 */
   #settled = false;
+  /** 本次收尾是否来自识别正常结束（区别于 cancel/abandon/failed） */
+  #ok = false;
 
   constructor(private readonly deps: VoiceDeps) {}
 
@@ -96,6 +100,16 @@ export class VoiceInput {
   };
   readonly getState = () => this.#state;
   readonly getPhase = () => this.#state.phase;
+  /** 是否存在尚未落入草稿的识别中文字或待插入队列（只返布尔值，避免 partial 每变一字都重画输入框） */
+  readonly getHasPendingText = (): boolean => {
+    if (this.#pending.length > 0) return true;
+    const state = this.#state;
+    return (
+      (state.phase === "listening" || state.phase === "finishing") && Boolean(state.partial.trim())
+    );
+  };
+  /** 收尾是否已进入超时慢态 */
+  readonly getSlow = (): boolean => this.#state.phase === "finishing" && this.#state.slow;
 
   /** 音量（0–1），给音量条用；每秒二十多次，不走 React */
   readonly onLevel = (listener: (level: number) => void) => {
@@ -103,10 +117,25 @@ export class VoiceInput {
     return () => void this.#levelListeners.delete(listener);
   };
 
-  /** 正在录音，或者说过的话还没全进草稿：这时回车只结束说话，不发送 */
+  /** 正在录音，或者说过的话还没全进草稿 */
   get active(): boolean {
     const { phase } = this.#state;
     return phase === "starting" || phase === "listening" || phase === "finishing";
+  }
+
+  /** 是否有待插入草稿的已识别句子 */
+  get hasPending(): boolean {
+    return this.#pending.length > 0;
+  }
+
+  /** 是否有未落稿的尾音或正在 finish() 收尾；为 false 时可直接 cancel 后立即发送 */
+  get hasTrailing(): boolean {
+    const state = this.#state;
+    if (state.phase === "finishing") return true;
+    if (state.phase === "listening") {
+      return Boolean(state.partial.trim()) || this.#pending.length > 0;
+    }
+    return this.#pending.length > 0;
   }
 
   /** 这时点麦克风会开始录（或者开始下载）；不然点它就是停下、取消 */
@@ -143,7 +172,7 @@ export class VoiceInput {
     this.cancel();
   }
 
-  /** 不要了：切了房间、输入框没了、关掉提示。已经放进草稿的留着。模型在下载的，Hive 会接着下完 */
+  /** 不要了：切了房间、输入框没了、关掉提示，或直接发送时立即停麦。已经放进草稿的留着。模型在下载的，Hive 会接着下完 */
   cancel(): void {
     this.#run += 1;
     this.#closeMic();
@@ -152,12 +181,14 @@ export class VoiceInput {
     clearTimeout(this.#retry);
     this.#pending = [];
     this.#settled = false;
+    this.#ok = false;
     this.#set(IDLE);
   }
 
   /** 输入法组完字了：等着的话马上放进去，不用等下一次重试 */
   readonly flush = (): void => {
     clearTimeout(this.#retry);
+    const hadPending = this.#pending.length > 0;
     while (this.#pending.length) {
       if (!this.deps.insert(this.#pending[0]!)) {
         this.#retry = setTimeout(this.flush, RETRY_INSERT_MS);
@@ -167,6 +198,7 @@ export class VoiceInput {
       this.#pending.shift();
     }
     if (this.#settled) this.#done();
+    else if (hadPending) this.#notify();
   };
 
   async #start(): Promise<void> {
@@ -176,6 +208,7 @@ export class VoiceInput {
     const current = () => run === this.#run;
     this.#after = undefined;
     this.#settled = false;
+    this.#ok = false;
     this.#set({ phase: "starting" });
     let job: EngineJob;
     let startedAt = Date.now();
@@ -198,10 +231,14 @@ export class VoiceInput {
             this.#set({ ...state, partial });
         },
         onFinished: () => {
-          if (current()) this.#stop(this.#after);
+          if (!current()) return;
+          this.#ok = true;
+          this.#stop(this.#after);
         },
         onFailed: () => {
-          if (current()) this.#stop("failed");
+          if (!current()) return;
+          this.#ok = false;
+          this.#stop("failed");
         },
       });
       this.#job = job;
@@ -307,6 +344,9 @@ export class VoiceInput {
   #done(): void {
     clearTimeout(this.#slow);
     this.#settled = false;
+    const ok = this.#ok;
+    this.#ok = false;
+    if (ok) this.completed += 1;
     this.#set(this.#after ? { phase: "notice", notice: this.#after } : IDLE);
   }
 
@@ -314,6 +354,10 @@ export class VoiceInput {
     const before = this.startable;
     this.#state = state;
     if (this.startable !== before) this.turn += 1;
+    this.#notify();
+  }
+
+  #notify(): void {
     for (const listener of this.#listeners) listener();
   }
 }

@@ -395,4 +395,94 @@ describe("语音输入", () => {
     run.speak(1);
     expect(level).toHaveBeenCalledTimes(25);
   });
+
+  it("精确区分是否有未落稿尾音/待插入队列，且仅正常收尾落稿后递增 completed", async () => {
+    let composing = false;
+    const inserted: string[] = [];
+    const run = setup({
+      insert: (text) => {
+        if (composing) return false;
+        inserted.push(text);
+        return true;
+      },
+    });
+    expect(run.voice.completed).toBe(0);
+    expect(run.voice.hasTrailing).toBe(false);
+    expect(run.voice.getHasPendingText()).toBe(false);
+    expect(run.voice.getSlow()).toBe(false);
+
+    await run.listen();
+    expect(run.voice.hasTrailing).toBe(false);
+    expect(run.voice.getHasPendingText()).toBe(false);
+
+    // 仅有 partial 时标为存在尾音
+    run.engine.onHeard("", "正在说");
+    expect(run.voice.hasTrailing).toBe(true);
+    expect(run.voice.getHasPendingText()).toBe(true);
+
+    // 定稿落入草稿且 partial 清空后，无尾音可直接 cancel 发送
+    run.engine.onHeard("正在说话。", "");
+    expect(inserted).toEqual(["正在说话。"]);
+    expect(run.voice.hasTrailing).toBe(false);
+    expect(run.voice.getHasPendingText()).toBe(false);
+
+    // 输入法组字期间 #pending 非空：hasPending/hasTrailing/getHasPendingText 均为 true
+    composing = true;
+    const redraw = vi.fn();
+    const unsub = run.voice.subscribe(redraw);
+    run.engine.onHeard("待落稿", "");
+    expect(run.voice.hasPending).toBe(true);
+    expect(run.voice.hasTrailing).toBe(true);
+    expect(run.voice.getHasPendingText()).toBe(true);
+
+    // 组字结束 flush 后通知订阅者翻转布尔值
+    redraw.mockClear();
+    composing = false;
+    run.voice.flush();
+    expect(run.voice.hasPending).toBe(false);
+    expect(run.voice.hasTrailing).toBe(false);
+    expect(run.voice.getHasPendingText()).toBe(false);
+    expect(redraw).toHaveBeenCalled();
+    unsub();
+
+    // 正常 finish + onFinished（含输入法阻塞）只在全部落稿后递增 completed
+    composing = true;
+    run.voice.finish();
+    expect(run.voice.hasTrailing).toBe(true);
+    run.engine.onHeard("尾音", "");
+    run.engine.onFinished();
+    expect(run.voice.completed).toBe(0);
+    composing = false;
+    run.voice.flush();
+    expect(run.voice.completed).toBe(1);
+    expect(run.voice.getState()).toEqual({ phase: "idle" });
+
+    // cancel、abandon、failed 都不递增 completed，且 cancel 清空 #pending、阻断迟到回调
+    await run.listen();
+    composing = true;
+    run.engine.onHeard("未插入", "尾音");
+    run.voice.cancel();
+    expect(run.voice.completed).toBe(1);
+    expect(run.voice.hasPending).toBe(false);
+    composing = false;
+    run.voice.flush();
+    run.engine.onHeard("迟到", "");
+    run.engine.onFinished();
+    expect(inserted).toEqual(["正在说话。", "待落稿", "尾音"]);
+    expect(run.voice.completed).toBe(1);
+
+    await run.listen();
+    run.voice.finish();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(run.voice.getSlow()).toBe(true);
+    run.voice.abandon();
+    expect(run.voice.getSlow()).toBe(false);
+    expect(run.voice.completed).toBe(1);
+
+    await run.listen();
+    run.voice.finish();
+    run.engine.onFailed("boom");
+    expect(run.voice.completed).toBe(1);
+    expect(run.voice.getState()).toEqual({ phase: "notice", notice: "failed" });
+  });
 });
