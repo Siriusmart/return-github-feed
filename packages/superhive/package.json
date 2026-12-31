@@ -1,6 +1,6 @@
 {
   "name": "superhive",
-  "version": "2027.101.1",
+  "version": "2027.101.2",
   "description": "An open-source shared workspace for humans and AI coding agents. Run it on your own computer or a cloud server and open it in the browser.",
   "type": "module",
   "files": [

@@ -490,15 +490,15 @@ describe("应用内更新包", () => {
   it.each([
     ["darwin", "arm64", "mac-zip"],
     ["win32", "x64", "squirrel"],
-  ])("从 0.1228.1 升至 2027.101.1 时能选中 %s 更新包", async (platform, arch, kind) => {
-    const version = "2027.101.1";
+  ])("从 0.1228.1 升至 2027.101.2 时能选中 %s 更新包", async (platform, arch, kind) => {
+    const version = "2027.101.2";
     const body = release(version, {
       assets: [
         ...release(version).assets,
         ...[
-          "SuperHive-darwin-arm64-2027.101.1.zip",
+          "SuperHive-darwin-arm64-2027.101.2.zip",
           "RELEASES",
-          "SuperHive-2027.101.1-full.nupkg",
+          "SuperHive-2027.101.2-full.nupkg",
         ].map((name) => asset(name, { digest: `sha256:${SHA}` }, `v${version}`)),
       ],
     });
