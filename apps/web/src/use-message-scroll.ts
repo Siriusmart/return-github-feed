@@ -344,8 +344,6 @@ export function useMessageScroll({
     enteredRef.current = historyThrough;
     /** 到这条为止的都不是新来的 */
     const known = Math.max(lastSeqRef.current, historyThrough);
-    messageCountRef.current = messages.length;
-    lastSeqRef.current = Math.max(known, messages.at(-1)?.seq ?? 0);
     const restored = roomScrollRestoreRef.current;
     if (restored) {
       const list = messageListRef.current;
@@ -373,17 +371,21 @@ export function useMessageScroll({
         placeRef.current = restored.rows;
       }
       setShowJumpToBottom(list.scrollHeight - list.scrollTop - list.clientHeight > 320);
-      return;
     }
     const last = messages.at(-1);
+    messageCountRef.current = messages.length;
+    lastSeqRef.current = Math.max(known, last?.seq ?? 0);
     if (!last) return;
+    // 切回来时快照可能已到，但断线期间的消息还没补完。即便末条是提示，也要
+    // 从收齐的位置开始数，随后补进前面的消息才不会漏掉。恢复位置时不自动贴底。
+    if (restored && (restored.nearBottom || last.seq <= known)) return;
     // 「N 条新消息」点掉了、或者看到了底：下次重新数
     if (!pendingNewMessages && newSinceRef.current?.ids.size) newSinceRef.current = undefined;
     // 末尾没变（往上加载了更早的、跳转补拉了旧消息、某条被撤回）：不贴底、不算新消息。
     // 不然往上翻时最后一条是自己发的，加载一页就会被拉回底部，或冒出「↓ 100 条新消息」
     const arrived = previousCount === 0 || last.seq > known;
     const own = last.senderName.toLocaleLowerCase() === username.toLocaleLowerCase();
-    if (arrived && (nearBottomRef.current || own)) {
+    if (!restored && arrived && (nearBottomRef.current || own)) {
       newSinceRef.current = undefined;
       setPendingNewMessages(0);
       if (loadNewer) {

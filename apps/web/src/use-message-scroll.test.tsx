@@ -139,6 +139,48 @@ describe("正在看跳转去的旧消息", () => {
     content.remove();
   });
 
+  it.each(["notice", "message"])(
+    "切回旧位置时快照末条是 %s，补回更早的来信仍从收齐处数",
+    (kind) => {
+      const { result, rerender } = renderHook((props: Props) => useMessageScroll(props), {
+        initialProps: {
+          messages: [message(201)],
+          username: "rd",
+          timeline: [],
+          historyThrough: 540,
+        } as Props,
+      });
+      const list = document.createElement("div");
+      const content = document.createElement("div");
+      list.append(content);
+      list.scrollTo = vi.fn();
+      document.body.append(list);
+      result.current.messageListRef.current = list;
+      act(() => result.current.setScrollContentElement(content));
+      const rows = [
+        message(201),
+        kind === "notice" ? { ...message(710), kind: "notice" as const } : message(710),
+      ];
+      const show = () => {
+        rerender({ messages: [...rows], username: "rd", timeline: [], historyThrough: 540 });
+        return result.current.pendingNewMessages;
+      };
+      act(() =>
+        result.current.restoreRoomScroll(
+          { scrollTop: 130, nearBottom: false, visibleLimit: 25 },
+          540,
+        ),
+      );
+      const tail = kind === "notice" ? 0 : 1;
+      expect(show()).toBe(tail);
+      rows.splice(1, 0, ...Array.from({ length: 70 }, (_, i) => message(541 + i)));
+      expect(show()).toBe(70 + tail);
+      rows.push(message(711));
+      expect(show()).toBe(71 + tail);
+      list.remove();
+    },
+  );
+
   it("断线漏掉的分几批补上：后补的在前面也算新消息，去掉过的、补过的不重复算；看过就重新数", () => {
     const range = (from: number, to: number) =>
       Array.from({ length: to - from + 1 }, (_, index) => message(from + index));

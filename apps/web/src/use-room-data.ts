@@ -191,6 +191,7 @@ export function useRoomData({
         messages: ChatMessage[];
         latestSeq: number;
         firstSeq?: number | undefined;
+        prunedThrough?: number | undefined;
       },
       through: number | undefined,
       behind?: number,

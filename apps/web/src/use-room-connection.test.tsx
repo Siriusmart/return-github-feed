@@ -625,6 +625,63 @@ describe("single connection room navigation", () => {
     },
   );
 
+  it.each(["断线", "超时", "已点回原房"])(
+    "切房中途%s，重连加入目标被拒也要重新核对原房",
+    async (mode) => {
+      const { result, socket } = start();
+      const room = () => result.current.room;
+      act(() => result.current.switchRoom("taken"));
+      if (mode !== "超时") act(() => socket.close());
+      await act(() => vi.advanceTimersByTimeAsync(mode === "超时" ? 10_500 : 500));
+      const joining = FakeSocket.instances[1]!;
+      act(() => joining.open());
+      expect(joining.sent[0]).toMatchObject({ type: "participant.join", roomId: "taken" });
+      if (mode === "已点回原房") act(() => result.current.switchRoom("general"));
+      act(() => joining.receive({ type: "error", code: "USERNAME_TAKEN", message: "占用" }));
+      expect(result.current.currentRoomId).toBe("general");
+      expect(room().checks).toBeUndefined();
+      expect(room().socketRef.current).toBeUndefined();
+      const back = FakeSocket.instances[2]!;
+      act(() => back.open());
+      expect(back.sent[0]).toMatchObject({ type: "participant.join", roomId: "general" });
+      expect(room().checks).toBeUndefined();
+      const recalled = { ...message("general", 1), content: "", deletedAt: "now" };
+      vi.mocked(fetch).mockImplementation(
+        async (input) =>
+          new Response(
+            JSON.stringify({
+              messages: [recalled, message("general", 2)].slice(
+                String(input).includes("afterSeq=0") ? 0 : 1,
+              ),
+              latestSeq: 2,
+            }),
+          ),
+      );
+      act(() => back.receive(snapshot("general", [message("general", 2)])));
+      expect(room().unchecked).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.state).toBe("online");
+      expect(result.current.error).toBe(mode === "已点回原房" ? undefined : "占用");
+      expect(room().socketRef.current).toBe(back);
+      expect(room().messages[0]).toEqual(recalled);
+      expect(room().unchecked).toEqual([]);
+      act(() => back.receive({ type: "message.created", message: message("general", 3) }));
+      expect(room().messages.map((item) => item.seq)).toEqual([1, 2, 3]);
+    },
+  );
+
+  it("原房重连也同名时停下，不反复尝试", async () => {
+    const { result, socket } = start();
+    act(() => socket.close());
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    const joining = FakeSocket.instances[1]!;
+    act(() => joining.open());
+    act(() => joining.receive({ type: "error", code: "USERNAME_TAKEN", message: "占用" }));
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(result.current.state).toBe("offline");
+    expect(FakeSocket.instances).toHaveLength(2);
+  });
+
   it("还没等到被拒就自己点回来了：照样重新取快照，不当成这个房间也进不去；一直没等到就重连", async () => {
     const { result, socket } = start();
     act(() => result.current.switchRoom("taken"));

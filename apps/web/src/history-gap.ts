@@ -257,7 +257,15 @@ export type HistoryCheck = UncheckedRange & { count?: number };
  */
 export function addSnapshot(
   history: LoadedHistory,
-  { messages: rows, firstSeq = 0 }: { messages: ChatMessage[]; firstSeq?: number | undefined },
+  {
+    messages: rows,
+    firstSeq = 0,
+    prunedThrough,
+  }: {
+    messages: ChatMessage[];
+    firstSeq?: number | undefined;
+    prunedThrough?: number | undefined;
+  },
   through: number | undefined,
   inUse?: readonly UsedRange[],
   behind = through ?? 0,
@@ -305,6 +313,14 @@ export function addSnapshot(
     .map((check) => ({ check, urgency: urgency(check) }))
     .sort((a, b) => (a.urgency === b.urgency ? 0 : a.urgency - b.urgency))
     .map(({ check }) => check);
+  // 清理提示复用了最后一条被删消息的序号。快照已经确认原文不在了，不能用它
+  // 续上阅读窗口。先列好核对范围，仍要取回提示；更早的消息可能受保护，不能一并删。
+  if (prunedThrough !== undefined) {
+    next = withMessages(
+      next,
+      next.messages.filter((message) => message.seq !== prunedThrough || message.kind === "notice"),
+    );
+  }
   return {
     history: next,
     checks: [{ key: ALL_SESSIONS, from: behind + 1, to: Infinity }, ...checks],

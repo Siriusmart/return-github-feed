@@ -198,6 +198,40 @@ describe("重连后的快照", () => {
   const checksOf = ({ checks }: ReturnType<typeof addSnapshot>) =>
     checks.map(({ key, from, to, count }) => [key, from, to, count]);
 
+  it.each([undefined, "side"])(
+    "断线时清理到原窗口末条：快照一到，旧内容就不能当作还在（%s）",
+    (sessionId) => {
+      const key = sessionId ?? "main";
+      const history = loaded([...range(151, 300, sessionId), ...range(941, 1040)], [[key, [300]]]);
+      const result = addSnapshot(
+        history,
+        { messages: range(941, 1040), firstSeq: 251, prunedThrough: 251 },
+        1040,
+        [{ from: 182, to: 251, sessionId }],
+      );
+      expect(result.history.messages.some((row) => row.seq <= 251)).toBe(false);
+      expect(checksOf(result)).toContainEqual([key, 251, 300, 50]);
+      const notice = { ...message(251), id: "notice", kind: "notice" as const };
+      const verified = addHistoryPages(result.history, [
+        page(251, 300, {
+          sessionId,
+          messages: [...(sessionId ? [] : [notice]), ...range(252, 300, sessionId)],
+        }),
+      ]);
+      expect(verified.messages[0]?.id).toBe(sessionId ? "side252" : "notice");
+      expect(verified.unchecked).toEqual([]);
+    },
+  );
+
+  it("清理提示前仍可能有受保护的消息，只排除提示占用的序号", () => {
+    const result = addSnapshot(
+      jumped,
+      { messages: recent.messages, firstSeq: 22, prunedThrough: 25 },
+      100,
+    );
+    expect(seqs(result.history.messages).slice(0, 4)).toEqual([22, 23, 24, 26]);
+  });
+
   it("和断线前接得上：快照那一段以快照为准，更早的逐段核对，用不着的旧段不留", () => {
     const history = loaded([...twice.messages, message(94, "a")], [["main", [30, 60]]]);
     const rows = [...range(96, 97), ...range(99, 105)];

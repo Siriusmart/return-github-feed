@@ -263,6 +263,10 @@ export function useRoomConnection({
     let reconnectPlugins = false;
     let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
     let supportsSwitch = false;
+    // 只有当前连接能 room.switch。切房途中断线，下一条连接直接 join 目标，
+    // 被拒时仍能回到上次真正收到快照的房间。换身份或服务器时随 effect 一起清空。
+    let lastConfirmedRoomId: string | undefined;
+    let returningTo: string | undefined;
     let joinedRoomId: string | undefined;
     let pendingRoomId: string | undefined;
     let switchReconnect = false;
@@ -324,7 +328,7 @@ export function useRoomConnection({
         }
         const event = localizeServerPayload(raw);
         if (event.type === "room.snapshot") {
-          const returned = joinedRoomId === event.self.roomId;
+          const returned = joinedRoomId === event.self.roomId || returningTo === event.self.roomId;
           joinedRoomId = event.self.roomId;
           pendingRoomId = undefined;
           supportsSwitch = event.features?.includes("room.switch") ?? false;
@@ -332,6 +336,8 @@ export function useRoomConnection({
             switchSocketRef.current?.();
             return;
           }
+          lastConfirmedRoomId = currentRoomId;
+          returningTo = undefined;
           clearTimeout(snapshotTimer);
           callbacksRef.current.onAttachmentSpace?.(event.attachmentSpace);
           socketRef.current = socket;
@@ -758,10 +764,11 @@ export function useRoomConnection({
             pendingRef?.current?.fail(event.clientMessageId, event.message)
           )
             return;
-          const switching = pendingRoomId !== undefined && pendingRoomId !== joinedRoomId;
+          const fallback = joinedRoomId ?? lastConfirmedRoomId;
+          const switching = pendingRoomId !== undefined && pendingRoomId !== fallback;
           if (
-            joinedRoomId &&
-            (switching || joinedRoomId !== currentRoomId) &&
+            fallback &&
+            (switching || fallback !== currentRoomId) &&
             [
               "ROOM_NOT_FOUND",
               "ROOM_ARCHIVED",
@@ -773,13 +780,19 @@ export function useRoomConnection({
           ) {
             const failedRoomId = pendingRoomId;
             pendingRoomId = undefined;
-            if (failedRoomId !== currentRoomId) {
-              switchSocketRef.current?.();
-              return;
+            if (failedRoomId === currentRoomId) {
+              clearTimeout(snapshotTimer);
+              returningTo = fallback;
+              callbacksRef.current.switchRoom(fallback);
+              setError(event.message);
             }
-            clearTimeout(snapshotTimer);
-            callbacksRef.current.switchRoom(joinedRoomId);
-            setError(event.message);
+            if (!joinedRoomId) {
+              // 新连接还没加入任何房间，不能发 room.switch。也可能人已经改选了别的房间。
+              switchReconnect = true;
+              socket.close();
+            } else if (failedRoomId !== currentRoomId) {
+              switchSocketRef.current?.();
+            }
             return;
           }
           if (event.code === "SESSION_EXPIRED" || event.code === "SESSION_REVOKED") {

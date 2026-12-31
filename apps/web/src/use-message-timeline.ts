@@ -758,10 +758,12 @@ export function useMessageJump({
     const instant = instantJumpRef.current;
     const settling = Boolean(anchor) || instant;
     const behavior = instant ? "instant" : "auto";
-    const align = () => {
+    const align = (reflow = false) => {
       if (!target || !list || !root?.contains(target)) return;
+      // 「回到最新」在列表外，不会触发下面的滚动输入监听。
+      if (reflow && scroll.nearBottomRef.current) return;
       if (anchor) anchor.scrollIntoView({ block: "center", behavior });
-      else revealMessage(list, target, behavior, true);
+      else revealMessage(list, target, reflow ? "instant" : behavior, true);
     };
     let observer: ResizeObserver | undefined;
     let frame = 0;
@@ -780,22 +782,23 @@ export function useMessageJump({
       if (anchor) align();
       if (typeof ResizeObserver !== "undefined") {
         let height = list.clientHeight;
+        let contentHeight = list.scrollHeight;
         observer = new ResizeObserver(() => {
-          // 定位时「回到最新」可能刚出现，挤掉一行正文。普通消息只在列表
-          // 变矮时复查，避免初次观察或内容更新打断平滑滚动。
+          // 初次观察不打断平滑滚动。Markdown、图片改变正文高度时，普通跳转
+          // 也要在绘制前检查目标是否被挤出视口。
           const previous = height;
           height = list.clientHeight;
-          if (!settling && (!height || height >= previous)) return;
+          const reflow = contentHeight !== list.scrollHeight;
+          contentHeight = list.scrollHeight;
+          if (!settling && (!height || (!reflow && height >= previous))) return;
           cancelAnimationFrame(frame);
           // 直接定位的在绘制前就对准：机器忙时下一帧可能要等上一秒，先停在偏的位置再跳一下
-          if (instant) align();
-          else frame = requestAnimationFrame(align);
+          if (instant || (!anchor && reflow)) align(true);
+          else frame = requestAnimationFrame(() => align());
         });
         observer.observe(list);
-        if (settling) {
-          observer.observe(target);
-          if (target.parentElement) observer.observe(target.parentElement);
-        }
+        observer.observe(target);
+        if (target.parentElement) observer.observe(target.parentElement);
       }
       list.addEventListener("wheel", stopForUserInput, { passive: true });
       list.addEventListener("touchstart", stopForUserInput, { passive: true });
@@ -803,7 +806,11 @@ export function useMessageJump({
       document.addEventListener("keydown", stopForUserInput);
     }
     const timer = window.setTimeout(() => {
-      if (!moved) holdTarget(highlightedMessageId);
+      if (!moved && !scroll.nearBottomRef.current) {
+        // 最后一帧的重排可能还没触发观察回调，先对准再记下位置。
+        if (!anchor) align(true);
+        holdTarget(highlightedMessageId);
+      }
       setHighlightedMessageId(undefined);
     }, 2200);
     return () => {

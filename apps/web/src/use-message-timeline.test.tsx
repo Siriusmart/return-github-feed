@@ -63,6 +63,7 @@ let latestGaps: HistoryGaps;
 let changes = new MessageChanges();
 const scrollIntoView = vi.fn();
 const holdTarget = vi.fn();
+const nearBottomRef = { current: false };
 
 function Harness({
   snapshot,
@@ -106,6 +107,7 @@ function Harness({
   currentRoomIdRef.current = roomId;
   const scroll = {
     messageListRef,
+    nearBottomRef,
     bottomAnimationRef: useRef(0),
     detachAnimationCancelRef: useRef(undefined),
     releaseBottomPin: vi.fn(),
@@ -176,6 +178,7 @@ function Harness({
 }
 
 beforeEach(() => {
+  nearBottomRef.current = false;
   changes = new MessageChanges();
   vi.stubGlobal("fetch", vi.fn());
   vi.stubGlobal("cancelAnimationFrame", vi.fn());
@@ -844,6 +847,52 @@ describe("locating an old message", () => {
     fireEvent.wheel(target);
     expect(disconnect).toHaveBeenCalled();
   });
+
+  it.each(["立即排版", "交接时排版", "主动滚动", "回到最新"])(
+    "附近二跳后正文挤走目标：%s",
+    (mode) => {
+      vi.useFakeTimers();
+      let resize!: ResizeObserverCallback;
+      const observe = vi.fn();
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: ResizeObserverCallback) {
+            resize = callback;
+          }
+          observe = observe;
+          disconnect = vi.fn();
+        },
+      );
+      const history = Array.from({ length: 400 }, (_, index) => message(index + 1));
+      render(<Harness snapshot={history} />);
+      act(() => jump.jumpToMessage(history[193]!.id));
+      const target = screen.getByText("消息 201");
+      const list = target.parentElement!;
+      Object.defineProperty(list, "clientHeight", { value: 600 });
+      let height = 4000;
+      Object.defineProperty(list, "scrollHeight", { get: () => height });
+      list.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+      target.getBoundingClientRect = () => new DOMRect(0, 4200 - height, 800, 70);
+      act(() => jump.jumpToMessage(history[200]!.id));
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "smooth" });
+      scrollIntoView.mockClear();
+      act(() => resize([], {} as ResizeObserver));
+      expect(scrollIntoView).not.toHaveBeenCalled();
+      if (mode === "主动滚动") fireEvent.wheel(list);
+      if (mode === "回到最新") nearBottomRef.current = true;
+      height += 500;
+      if (mode === "立即排版" || mode === "回到最新") act(() => resize([], {} as ResizeObserver));
+      if (mode !== "立即排版") act(() => vi.advanceTimersByTime(2200));
+      if (mode === "主动滚动" || mode === "回到最新") {
+        expect(scrollIntoView).not.toHaveBeenCalled();
+        expect(holdTarget).not.toHaveBeenCalled();
+      } else {
+        expect(observe).toHaveBeenCalledWith(target);
+        expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "instant" });
+      }
+    },
+  );
 
   it("高亮结束后接着停在目标上；高亮期间自己滚动过就不停", async () => {
     vi.useFakeTimers();
