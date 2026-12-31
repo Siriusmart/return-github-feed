@@ -70,7 +70,7 @@ function toggleVoice(voice: VoiceInput, event: MouseEvent) {
   voice.toggle();
 }
 
-/** 附件旁边的麦克风：点一下开始说，再点一下结束 */
+/** 发送按钮旁边的麦克风：点一下开始说，再点一下结束 */
 export function VoiceButton({
   voice,
   phase,
@@ -104,7 +104,7 @@ export function VoiceButton({
     >
       <Pressable
         ref={button}
-        className={`composer-attach composer-mic${blocked ? " unavailable" : ""}`}
+        className={`composer-mic${blocked ? " unavailable" : ""}`}
         aria-label={recording ? t("结束语音输入") : t("语音输入")}
         aria-pressed={recording}
         // 收尾多半只要一两秒，等它把话写完；等久了状态条上可以选不等

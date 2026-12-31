@@ -566,7 +566,6 @@ export function Composer({
               <PaperclipIcon />
             </Pressable>
           </Tooltip>
-          <VoiceButton voice={voice} phase={voicePhase} onAction={focusAfterVoice} />
           <input
             ref={fileInputRef}
             type="file"
@@ -699,6 +698,7 @@ export function Composer({
                 </Pressable>
               </Tooltip>
             )}
+            <VoiceButton voice={voice} phase={voicePhase} onAction={focusAfterVoice} />
             <Tooltip
               content={answerNotice ?? (speaking ? t("说完再发送") : t("发送"))}
               shortcut={sendShortcut === "modifier-enter" ? ["Mod", "Enter"] : ["Enter"]}

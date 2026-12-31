@@ -140,6 +140,29 @@ afterEach(() => {
 });
 
 describe("语音输入接到输入框", () => {
+  it("麦克风按钮放在右侧发送按钮旁边（引导右侧、发送左侧），不放在左侧附件旁", () => {
+    const view = render(<Room busy />);
+    type("@Coder 看一下");
+    const actions = document.querySelector(".composer-actions")!;
+    const attach = document.querySelector(".composer-attach")!;
+    const steer = screen.getByRole("button", { name: "引导" });
+    const voiceButton = screen.getByRole("button", { name: "语音输入" });
+    const sendButton = screen.getByRole("button", { name: "发送" });
+
+    expect(voiceButton.classList.contains("composer-mic")).toBe(true);
+    expect(voiceButton.classList.contains("composer-attach")).toBe(false);
+    expect(actions.contains(attach)).toBe(false);
+    expect(actions.contains(voiceButton)).toBe(true);
+    expect(actions.contains(sendButton)).toBe(true);
+
+    const buttons = [...actions.querySelectorAll("button")];
+    expect(buttons).toEqual([steer, voiceButton, sendButton]);
+
+    // 切换房间时麦克风随 .composer-actions 重建，避免旧房间按下、新房间松开误开录
+    view.rerender(<Room roomId="other" busy />);
+    expect(document.querySelector(".composer-mic")).not.toBe(voiceButton);
+  });
+
   it("说的话插到光标处，紧接着的下一句接着往后排；光标跟着走", () => {
     render(<Room />);
     type("先看 ，再说");

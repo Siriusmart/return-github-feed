@@ -123,7 +123,7 @@
   ~ .composer[data-studio="editing"][data-floor-focus]
   .composer-box:has(> .voice-strip.speaking) {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 .chat-views.in-room:not(:has(> .agent-room[data-dock]))
   ~ .composer[data-studio="editing"][data-floor-focus]
@@ -135,8 +135,7 @@
   ~ .composer[data-studio="editing"][data-floor-focus]
   .composer-box
   > .voice-strip.speaking {
-  order: 1;
-  margin-left: 0;
+  margin-right: 0;
 }
 .chat-views.in-room:not(:has(> .agent-room[data-dock]))
   ~ .composer[data-studio="editing"][data-floor-focus]
@@ -144,11 +143,15 @@
   > .voice-strip.speaking
   + .composer-footer {
   display: flex;
-  padding: 6px 6px 0 12px;
+  padding: 8px 12px 2px 6px;
 }
 .chat-views.in-room:not(:has(> .agent-room[data-dock]))
   ~ .composer[data-studio="editing"][data-floor-focus]
   .composer-footer
+  > :not(.composer-actions),
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-actions
   > :not(.composer-mic) {
   display: none;
 }
@@ -213,6 +216,9 @@
 }
 .composer[data-studio="compact"] .composer-expand > span {
   display: none;
+}
+.composer[data-studio="compact"] .composer-actions {
+  gap: 4px;
 }
 .composer[data-studio] .composer-actions {
   margin-left: auto;

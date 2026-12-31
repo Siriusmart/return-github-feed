@@ -90,10 +90,17 @@ describe("工作区最小尺寸", () => {
     const css = lines(room);
     const focused = '.composer[data-studio="editing"][data-floor-focus]';
     const floating = `.chat-views.in-room:not(:has(> .agent-room[data-dock])) ~ ${focused}`;
-    // 停靠时工具行保留，不能连同附件和回答对象一起隐藏。
-    const micOnly = ".composer-footer > :not(.composer-mic)";
-    expect(rule(css, `${floating} ${micOnly}`)).toContain("display: none;");
-    expect(css).not.toContain(`\n${focused} ${micOnly} {`);
+    // 停靠时工具行保留，不能连同附件和回答对象一起隐藏；悬浮说话时只留右侧麦克风。
+    const hideOtherFooter = ".composer-footer > :not(.composer-actions)";
+    const hideOtherActions = ".composer-actions > :not(.composer-mic)";
+    expect(rule(css, `${floating} ${hideOtherFooter}, ${floating} ${hideOtherActions}`)).toContain(
+      "display: none;",
+    );
+    expect(css).not.toContain(`\n${focused} ${hideOtherFooter}`);
+    expect(css).not.toContain(`\n${focused} ${hideOtherActions}`);
+    expect(rule(css, `${floating} .composer-box:has(> .voice-strip.speaking)`)).toContain(
+      "grid-template-columns: minmax(0, 1fr) auto;",
+    );
     expect(rule(css, `${focused} .voice-strip-text.partial`)).toContain("white-space: nowrap;");
     expect(css).toMatch(
       /\[data-floor-focus\]\s+\.composer-box:has\(> \.voice-strip\)\s+> \.composer-input \{\s+order: 2;/,
