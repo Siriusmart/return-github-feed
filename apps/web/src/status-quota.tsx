@@ -83,7 +83,10 @@ export function quotaSummary(rows: Rows) {
         latest,
       };
     })
-    .filter(({ key, lowest, active, latest }) => lowest || (key === "codex" && (active || latest)))
+    .filter(
+      ({ key, lowest, active, latest }) =>
+        lowest || (key === "codex" && (active || (latest && !latest.historical))),
+    )
     .slice(0, 2);
   const count = t("{0} 个服务", { 0: rows.length });
   const hasValue = visible.some((row) => row.lowest);

@@ -498,7 +498,24 @@ describe("彻底删除房间", () => {
           id: string;
         }
       ).id,
+      keptMember: (
+        db.prepare("SELECT id FROM participants WHERE room_id = 'keep' LIMIT 1").get() as {
+          id: string;
+        }
+      ).id,
     };
+    for (const [participantId, roomId] of [
+      [ids.member, "scratch"],
+      [ids.keptMember, "keep"],
+    ] as const) {
+      insert(
+        `INSERT INTO participant_quotas(participant_id, room_id, provider, quota, updated_at)
+         VALUES(?, ?, 'codex', '[]', ?)`,
+        participantId,
+        roomId,
+        now,
+      );
+    }
     insert(
       `INSERT INTO whiteboard_entries(id, room_id, key, slot, summary, author_id, author_name, created_at, updated_at, archived_at)
        VALUES(?, 'scratch', 'old', 'ready', 'old', ?, 'worker', ?, ?, ?)`,
@@ -811,6 +828,7 @@ describe("彻底删除房间", () => {
         "managed_worktree_preferences",
         "managed_worktree_session_focus",
         "messages",
+        "participant_quotas",
         "participants",
         "read_positions",
         "room_deletions",
@@ -835,6 +853,9 @@ describe("彻底删除房间", () => {
       ]),
     );
     expect(after.prepare("SELECT room_id FROM github_grants").all()).toEqual([{ room_id: "keep" }]);
+    expect(after.prepare("SELECT room_id FROM participant_quotas").all()).toEqual([
+      { room_id: "keep" },
+    ]);
     expect(left).toEqual({
       ...Object.fromEntries(tables.map((name) => [name, 0])),
       // 删除日志只剩这一条；已批准的规则对所有 Agent 生效，不属于这个房间

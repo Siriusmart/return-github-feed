@@ -2735,7 +2735,7 @@
   "这台 Server 没有开放插件（旧版本，或设置了 HIVE_PLUGINS=0）。": "This server doesn't offer plugins (it's an older version, or HIVE_PLUGINS=0 is set).",
   "插件可以添加侧栏面板、共享记录、斜杠命令和本机工具。批准后生效，随时可以撤销。": "Plugins can add panels, shared records, slash commands and local tools. Approve or revoke access at any time.",
   "插件开发文档": "Plugin development docs",
-  "插件 {0}": "Plugins {0}",
+  "插件 {count}": "Plugins {count}",
   "{0} 个插件待批准、{1} 个不能加载：点开查看": "{0} {0|plugin|plugins} pending approval, {1} failed to load: click to view",
   "{0} 个插件待批准：点开查看": "{0} {0|plugin|plugins} pending approval: click to view",
   "{0} 个插件不能加载：点开查看": "{0} {0|plugin|plugins} failed to load: click to view",

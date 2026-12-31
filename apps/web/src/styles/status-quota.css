@@ -197,11 +197,7 @@
 .quota-entry {
   padding-top: 6px;
 }
-.quota-entry + .quota-source .quota-agent {
-  font-size: inherit;
-  color: inherit;
-}
-.quota-entry {
+.quota-entry + .quota-entry {
   margin-top: 8px;
   border-top: 1px solid var(--border-light);
 }

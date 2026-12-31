@@ -10,6 +10,7 @@ import type {
   Participant,
 } from "@superhive/protocol";
 import type { AgentCliWithAgents, LocalAgentsState, OwnerPasswordStatus } from "./local-agents";
+import { setLocalePreference } from "./i18n";
 import { JOB_POLL_MS } from "./agent-clis";
 import { quotaRows } from "./quota-services";
 import {
@@ -566,6 +567,20 @@ describe("StatusBar", () => {
     expect(props.openSettings).toHaveBeenCalledWith("plugins");
     expect(props.openRuntimeHub).not.toHaveBeenCalled();
     cleanup();
+    // 英文模式下独立键「插件 {count}」译为 "Plugins 2"，不被技能面板的「插件 {0}」覆盖
+    setLocalePreference("en");
+    try {
+      renderBar({
+        local: fakeLocal({ mode: "local", ownerAccess: true, runtimeOverview, plugins }),
+      });
+      const enItem = await screen.findByRole("button", {
+        name: "2 plugins enabled: click to manage",
+      });
+      expect(enItem.textContent).toContain("Plugins 2");
+    } finally {
+      setLocalePreference("system");
+      cleanup();
+    }
 
     // 房主设备模式：同样显示
     const remotePlugins = vi.fn(async () => ({ dir: "/plugins", mcpProviders: [], plugins: [] }));
@@ -2464,7 +2479,7 @@ describe("底栏额度", () => {
     ]);
     expect(summaries()).toEqual(["60%", "51%"]);
 
-    // Codex 完全离线且从未上报时，底栏不占空的「—」位置
+    // Codex 完全离线且从未上报或仅有持久化历史读数时，底栏不占空的「—」位置
     bar.rerender({
       participants: [
         agent("rd-agy", "busy", {
@@ -2473,6 +2488,21 @@ describe("底栏额度", () => {
           quota: [{ ...fresh(51), pool: "gemini", at: ago(1) }],
         }),
         agent("Codex", "offline", { provider: "codex", lastActiveAt: now }),
+      ],
+    });
+    expect(summaries()).toEqual(["51%"]);
+    bar.rerender({
+      participants: [
+        agent("rd-agy", "busy", {
+          provider: "agy",
+          lastActiveAt: ago(1),
+          quota: [{ ...fresh(51), pool: "gemini", at: ago(1) }],
+        }),
+        agent("Codex", "offline", {
+          provider: "codex",
+          lastActiveAt: ago(120),
+          lastQuota: [{ ...fresh(20, 10080), kind: "secondary", at: ago(120) }],
+        }),
       ],
     });
     expect(summaries()).toEqual(["51%"]);

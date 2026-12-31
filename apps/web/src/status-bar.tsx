@@ -1228,7 +1228,7 @@ export function StatusBar(props: StatusBarProps) {
             align="end"
             icon={<Icon name="blocks" size={13} />}
             tone={pluginCounts.attention ? "warning" : undefined}
-            label={t("插件 {0}", { 0: pluginCounts.total })}
+            label={t("插件 {count}", { count: pluginCounts.total })}
             badge={pluginCounts.attention}
             tooltip={pluginsTooltip(pluginCounts)}
             onClick={() => openSettings("plugins")}

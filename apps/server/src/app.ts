@@ -3020,6 +3020,7 @@ async function configureApp(
         for (const member of members) {
           if (member.type !== "agent") continue;
           bumpOfflineQuotaSeq(member.id);
+          offlineQuotas.delete(member.id);
           offlineQuotaRefresh.delete(member.id);
           if (!member.hidden && !onlineAgent(member.roomId, member.username)) notifyQuota(member);
           for (const connection of onlineByName.get(participantKey(member.roomId, name)) ?? []) {
