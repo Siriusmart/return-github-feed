@@ -18,7 +18,14 @@ import { createPortal } from "react-dom";
 import type { ChatMessage, Invocation, TraceStep } from "@superhive/protocol";
 import { plainPreview } from "./activity";
 import { indexSceneMessages, roomScene, type RoomSceneData, type Seat } from "./agent-room-state";
-import { roomFrame, screenOf, useRoomZoom, visibleFrame } from "./agent-room-gestures";
+import {
+  panPadding,
+  roomFrame,
+  screenOf,
+  useRoomPan,
+  useRoomZoom,
+  visibleFrame,
+} from "./agent-room-gestures";
 import { drawSeat, drawTable } from "./agent-room-art";
 import { automaticLook, deskLogo, LOOK_COUNT } from "./agent-room-looks";
 import { ProviderLogo } from "./provider-logos";
@@ -60,7 +67,6 @@ import {
 } from "./agent-room-extras";
 import { StudioChat, useStudioChat } from "./agent-room-chat";
 import { StudioTracker } from "./agent-room-tracker";
-import { dockedView } from "./agent-room-dock";
 import chatStyles from "./styles/agent-room-chat.css?inline";
 import dockStyles from "./styles/agent-room-dock.css?inline";
 import panelStyles from "./styles/agent-room-panel.css?inline";
@@ -903,11 +909,31 @@ function Output({
 
 // 初次进入、退出放大、全景档再次复位共用同一个取景位置。矮屏可以向上滚动看窗景。
 function fitOverview(area: HTMLElement) {
-  area.scrollLeft = (area.scrollWidth - area.clientWidth) / 2;
+  const frame = roomFrame(area);
+  const level = area.querySelector<HTMLElement>(".office-level");
+  const levelRect = level?.getBoundingClientRect();
+  const frameRect = frame.getBoundingClientRect();
+  if (levelRect && levelRect.width > 0 && frameRect.width > 0) {
+    const targetLeft = frameRect.left + (frameRect.width - levelRect.width) / 2;
+    area.scrollLeft = Math.max(0, area.scrollLeft + levelRect.left - targetLeft);
+  } else {
+    area.scrollLeft = Math.max(0, (area.scrollWidth - area.clientWidth) / 2);
+  }
+  // 单层画面在取景框内放得下时，直接按首层画面在取景框中垂直居中（兼顾空房、有平移留白与多层大厅首层）。
+  if (
+    levelRect &&
+    levelRect.height > 0 &&
+    frameRect.height > 0 &&
+    levelRect.height <= frameRect.height + 2
+  ) {
+    const targetTop = frameRect.top + (frameRect.height - levelRect.height) / 2;
+    area.scrollTop = Math.max(0, area.scrollTop + levelRect.top - targetTop);
+    return;
+  }
   const first = area.querySelector<HTMLElement>(".office-station .office-art");
   const height = area.clientHeight;
   if (!first?.offsetHeight) {
-    area.scrollTop = 0;
+    area.scrollTop = Math.max(0, (area.scrollHeight - height) / 2);
     return;
   }
   // 工作室的首席可能在圆桌侧面。按实际可见的名牌和整组工位居中，不把下方的名单算进来。
@@ -1019,7 +1045,7 @@ function scrolledAway(area: HTMLElement, desk: ReturnType<typeof deskPosition>) 
   );
 }
 
-// 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
+// 视口、工位跨度或显示选项变化时才重算全景，不随任务进度或悬浮对话尺寸重置。
 function useCamera(
   inlineNames: boolean,
   span: number,
@@ -1027,22 +1053,31 @@ function useCamera(
   large: boolean,
   dense: boolean,
   fallback: boolean,
-  dock: { on: boolean; scope: string; speech: boolean; scrolls: boolean },
+  dock: { on: boolean; scope: string },
 ) {
   const floor = useRef<HTMLDivElement>(null);
   const canvasAgent = useRef<string | undefined>(undefined);
   const [layout, setLayout] = useState<"wide" | "compact" | "short">("wide");
   const [minZoom, setMinZoom] = useState(0);
-  const { zoom, autoFit, changeZoom, resetZoom } = useRoomZoom(
-    floor,
-    fitOverview,
-    query,
-    large,
-    fallback,
-    minZoom,
+  const [finePointer, setFinePointer] = useState(
+    () => window.matchMedia?.("(any-pointer: fine)").matches ?? false,
   );
+  const { on: docked, scope } = dock;
+  const {
+    zoom,
+    panned,
+    autoFit,
+    moved,
+    changeZoom,
+    resetZoom,
+    markPanned,
+    restorePanned,
+    recordScroll,
+    isExpectedScroll,
+  } = useRoomZoom(floor, fitOverview, query, large, fallback, minZoom, scope);
+  const autoFitRef = useRef(autoFit);
+  autoFitRef.current = autoFit;
   const [cramped, setCramped] = useState(false);
-  const trackerFloor = useRef(0);
   const [showLabels, setLabels] = useState(true);
   const labels = fallback || showLabels;
   // 矮屏全景里的密集工位只有二十多像素高。展开姓名时用名单，避免盖住后一排屏幕。
@@ -1051,27 +1086,36 @@ function useCamera(
     (zoom === 0 &&
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
-  const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  const { on: docked, scope, speech, scrolls } = dock;
+  const pannable = !directory && !fallback && (docked || (finePointer && layout !== "short"));
+  const canPanRef = useRef(pannable || zoom !== 0);
+  canPanRef.current = pannable || zoom !== 0;
+  const { panning, onPointerDown: startPan } = useRoomPan(
+    floor,
+    pannable || zoom !== 0,
+    panned,
+    markPanned,
+    restorePanned,
+  );
   const desk = useRef<ReturnType<typeof deskPosition>>(undefined);
   const lastZoom = useRef(zoom);
   function focusFloor(area: HTMLElement) {
     revealFloorControl(area, "focus");
     desk.current = zoom > 0 ? deskPosition(area) : undefined;
   }
-  // 进展列往下最多排到对话窗口。长稿会把窗口顶高，所以量窗口本身，放不下两行就换成右上角的提醒。
+  // 进展列往下最多排到对话窗口。长稿或用户拉高窗口后放不下两行，就换成右上角的提醒。
   // 换回来要多空出 8px。窗口上沿逐像素变化时会来回差不到 1px，没有余量就会反复切换。
   const crowd = useCallback(() => {
     const room = floor.current?.parentElement;
     const chat = room?.querySelector(".office-dock > .studio-chat")?.getBoundingClientRect();
     if (!room || !chat?.height) return setCramped(false);
-    const free = Math.min(trackerFloor.current, chat.top - room.getBoundingClientRect().top);
+    const free = chat.top - room.getBoundingClientRect().top;
     setCramped((was) => free < (was ? 176 : 168));
   }, []);
   const uncover = useCallback(() => uncoverEntry(floor.current?.closest(".chat-main")), []);
   useLayoutEffect(() => {
     const chat = floor.current?.parentElement?.querySelector(".office-dock > .studio-chat");
     if (!docked || !chat || typeof ResizeObserver === "undefined") return;
+    crowd();
     const observer = new ResizeObserver(() => {
       crowd();
       uncover();
@@ -1089,7 +1133,6 @@ function useCamera(
     const stage = area.closest(".chat-views") ?? area.parentElement;
     const outer = area.closest("#root");
     if (!frame || !stage) return;
-    const panel = docked ? (area.parentElement?.querySelector(".office-dock") ?? null) : null;
     let screen = screenOf(area);
     /** 选着的入口现在露着没有，露一点也算 */
     const shown = () => {
@@ -1098,9 +1141,12 @@ function useCamera(
       const { x, y } = visibleFrame(area);
       return rect.right > x.start && rect.left < x.end && rect.bottom > y.start && rect.top < y.end;
     };
-    const scrolled = () => {
+    const scrolled = (event: Event) => {
       // 窗口正在变时，滚动位置是浏览器跟着挪的，不是人滚的
       if (JSON.stringify(screen) === JSON.stringify(screenOf(area))) away.current = !shown();
+      if (event.currentTarget === area && !isExpectedScroll(area) && canPanRef.current) {
+        markPanned();
+      }
     };
     const arrive = () => {
       away.current = false;
@@ -1137,78 +1183,83 @@ function useCamera(
         frame.height !== screen.frame.height ||
         lost("x", left, right) ||
         lost("y", top, bottom)
-      )
+      ) {
         revealFloorControl(area, "restore", canvasAgent.current);
+        recordScroll(area);
+      }
     };
     const fit = () => {
+      const house = area.querySelector<HTMLElement>(".office-house");
+      const beforeHouse = !autoFitRef.current ? house?.getBoundingClientRect() : undefined;
+      const beforeCenter =
+        beforeHouse && beforeHouse.width > 0 && beforeHouse.height > 0
+          ? {
+              x: beforeHouse.left + beforeHouse.width / 2,
+              y: beforeHouse.top + beforeHouse.height / 2,
+            }
+          : undefined;
       const bounds = stage.getBoundingClientRect();
       const inner = frame.getBoundingClientRect();
       const edges = [
-        inner.top - bounds.top,
-        bounds.right - inner.right,
-        bounds.bottom - inner.bottom,
-        inner.left - bounds.left,
+        Math.max(0, inner.top - bounds.top),
+        Math.max(0, bounds.right - inner.right),
+        Math.max(0, bounds.bottom - inner.bottom),
+        Math.max(0, inner.left - bounds.left),
       ];
-      area.style.setProperty("--frame-insets", edges.map((n) => Math.max(0, n) + "px").join(" "));
+      area.style.setProperty("--frame-insets", edges.map((n) => n + "px").join(" "));
+      area.style.setProperty("--frame-top", edges[0] + "px");
+      area.style.setProperty("--frame-right", edges[1] + "px");
+      area.style.setProperty("--frame-bottom", edges[2] + "px");
+      area.style.setProperty("--frame-left", edges[3] + "px");
+      const frameWidth = frame.clientWidth || Math.max(0, bounds.width - edges[1]! - edges[3]!);
+      const frameHeight = frame.clientHeight || Math.max(0, bounds.height - edges[0]! - edges[2]!);
+      if (frameWidth > 0) area.style.setProperty("--frame-width", frameWidth + "px");
+      else area.style.removeProperty("--frame-width");
+      if (frameHeight > 0) area.style.setProperty("--frame-height", frameHeight + "px");
+      else area.style.removeProperty("--frame-height");
       area.style.setProperty("--stage-width", bounds.width + "px");
       area.style.setProperty("--stage-height", bounds.height + "px");
-      let across = frame.clientWidth;
-      if (panel) {
-        // 取景框在窗口右侧，放大和键盘定位用它。全景可以更大，只要窗口不压住工位。
-        const box = panel.getBoundingClientRect();
-        const right = inner.right - bounds.left;
-        const view = dockedView({
-          width: right,
-          height: frame.clientHeight,
-          dock: { right: box.right - bounds.left + 10, top: box.top - inner.top - 10 },
-          large,
-          speech,
-          scrolls,
-        });
-        // 名单逐行排在画面下方，要整列让开窗口。
-        const left = directory ? inner.left - bounds.left : view.left;
-        const [top, side, bottom] = edges.map((n) => Math.max(0, n) + "px");
-        area.style.setProperty("--fit-insets", `${top} ${side} ${bottom} ${left}px`);
-        const size = Math.min(view.size, (right - left) * 0.99);
-        area.style.setProperty("--fit-width", size + "px");
-        // 左上角那列进展排到房间左墙为止，再往右会盖住工位。左边太窄时排在房间上方。
-        const wall = Math.round(left + (right - left - size) / 2);
-        const beside = wall >= 224;
-        trackerFloor.current = beside
-          ? bounds.height
-          : directory || scrolls
-            ? 0
-            : Math.round(view.top);
-        const room = area.parentElement?.style;
-        room?.setProperty("--tracker-width", (beside ? Math.min(wall - 24, 340) : 340) + "px");
-        room?.setProperty("--tracker-floor", trackerFloor.current + "px");
-        crowd();
-        // 圆桌的发言条在画面下方居中。会被窗口盖住时，改从窗口右边开始排。
-        const clear = box.right - bounds.left + 10;
-        area.style.setProperty("--speech-stage", clear + "px");
-        area.style.setProperty("--speech-left", Math.max(0, clear - left) + "px");
-        area.style.setProperty("--speech-room", Math.max(0, wall + size - clear) + "px");
-        across = right - left;
-      }
-      const short = frame.clientHeight < 225;
+      const across = frameWidth;
+      const short = frameHeight < 225;
       const compact = across < (large ? 640 : 500);
+      const fine = Boolean(pointer?.matches);
+      setFinePointer(fine);
+      const nextPannable = !directory && !fallback && (docked || (fine && !short));
+      const pad = panPadding(frameWidth, frameHeight, nextPannable);
+      area.style.setProperty("--pan-pad-x", pad.x + "px");
+      area.style.setProperty("--pan-pad-y", pad.y + "px");
       // 桌面全景两侧都留出缩放空间。小画幅和纯触屏保留原下限，避免缩小工位点击区。
-      setMinZoom(pointer?.matches && !short && across >= 640 ? -1 : 0);
+      setMinZoom(fine && !short && across >= 640 ? -1 : 0);
       setLayout(short ? "short" : compact ? "compact" : "wide");
+      if (docked) crowd();
       // 缩放切换名单时会重新订阅，初次回调不能用先前的焦点覆盖手势落点。
-      if (autoFit) {
+      if (autoFitRef.current) {
         fitOverview(area);
+        recordScroll(area);
         screen = screenOf(area);
         revealFloorControl(area, "restore", canvasAgent.current);
+        recordScroll(area);
         desk.current = undefined;
       } else {
+        if (beforeCenter && house) {
+          const afterHouse = house.getBoundingClientRect();
+          if (afterHouse.width > 0 && afterHouse.height > 0) {
+            const dx = afterHouse.left + afterHouse.width / 2 - beforeCenter.x;
+            const dy = afterHouse.top + afterHouse.height / 2 - beforeCenter.y;
+            if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+              area.scrollLeft += dx;
+              area.scrollTop += dy;
+              recordScroll(area);
+            }
+          }
+        }
         const { width, height } = screen.frame;
         follow();
         // 工位数量改变也会重新订阅。保留重排前的位置，供下一个布局效果判断是否要补滚。
         if (desk.current && (width !== screen.frame.width || height !== screen.frame.height))
           desk.current = deskPosition(area);
       }
-      if (panel) uncover();
+      if (docked) uncover();
     };
     fit();
     const observe = (update: () => void, ...targets: (Element | null)[]) => {
@@ -1218,7 +1269,7 @@ function useCamera(
       return observer;
     };
     const observers = [
-      observe(fit, frame, stage, panel),
+      observe(fit, frame, stage),
       // 矮到最小高度以下时，取景框不再跟着变，只有外层变小
       observe(follow, area.querySelector(".office-clearance"), outer),
     ];
@@ -1236,14 +1287,14 @@ function useCamera(
     large,
     directory,
     fallback,
-    autoFit,
     span,
     labels,
     docked,
-    speech,
-    scrolls,
     crowd,
     uncover,
+    markPanned,
+    recordScroll,
+    isExpectedScroll,
   ]);
   // 有人开工、离开或缩放后工位会挪位，选中的那个可能刚好挪到窗口后面。
   useLayoutEffect(() => {
@@ -1261,6 +1312,7 @@ function useCamera(
       !scrolledAway(area, before)
     ) {
       revealFloorControl(area, "restore", canvasAgent.current);
+      recordScroll(area);
     }
     desk.current = after;
     lastZoom.current = zoom;
@@ -1272,13 +1324,16 @@ function useCamera(
     canvasAgent,
     zoom,
     minZoom,
+    moved,
+    pannable,
+    panning,
+    startPan,
     changeZoom,
     resetZoom,
     directory,
     cramped,
     labels,
     setLabels,
-    drag,
   };
 }
 
@@ -1396,13 +1451,16 @@ export default function AgentRoom(props: RoomProps) {
     canvasAgent,
     zoom,
     minZoom,
+    moved,
+    pannable,
+    panning,
+    startPan,
     changeZoom,
     resetZoom,
     directory,
     cramped,
     labels,
     setLabels,
-    drag,
   } = useCamera(
     visibleTables.length
       ? visibleTables.length === 1 && !filtered.length && visibleTables[0]!.seats.length <= 3
@@ -1412,12 +1470,7 @@ export default function AgentRoom(props: RoomProps) {
     large,
     dense,
     failed && !scene,
-    {
-      on: docked,
-      scope: chatScope,
-      speech: levels.some((level) => level.meetings.some((table) => table.speech)),
-      scrolls: levels.length > 1,
-    },
+    { on: docked, scope: chatScope },
   );
   // 左上角的进展已经包含各种提醒。对话收起或窗口太高时没有这一列，提醒改用右上角的按钮。
   const tracking = docked && chat.open && !cramped;
@@ -1665,6 +1718,8 @@ export default function AgentRoom(props: RoomProps) {
       key="fit"
       ref={overviewButton}
       size={docked ? "md" : "sm"}
+      className="office-reset"
+      data-moved={moved || undefined}
       label={t("房间全景")}
       onClick={resetZoom}
     >
@@ -1707,6 +1762,8 @@ export default function AgentRoom(props: RoomProps) {
       data-labels={labels}
       data-zoom={zoom}
       data-zoomed={zoom > 0 ? "" : undefined}
+      data-pannable={pannable || undefined}
+      data-panning={panning || undefined}
       data-dock={docked ? (chat.open ? "open" : "folded") : undefined}
       data-scenery={scene ? "ready" : failed ? "error" : "loading"}
     >
@@ -1860,91 +1917,74 @@ export default function AgentRoom(props: RoomProps) {
           hold.current = null;
         }}
         onFocus={(event) => focusFloor(event.currentTarget)}
-        onPointerDown={(event) => {
-          if (
-            !zoom ||
-            event.pointerType !== "mouse" ||
-            event.button !== 0 ||
-            (event.target as Element).closest("button")
-          )
-            return;
-          const el = event.currentTarget;
-          el.setPointerCapture(event.pointerId);
-          drag.current = { x: event.clientX + el.scrollLeft, y: event.clientY + el.scrollTop };
-        }}
-        onPointerMove={(event) => {
-          const el = event.currentTarget;
-          if (!drag.current || !el.hasPointerCapture(event.pointerId)) return;
-          el.scrollLeft = drag.current.x - event.clientX;
-          el.scrollTop = drag.current.y - event.clientY;
-        }}
-        onLostPointerCapture={() => {
-          drag.current = undefined;
-        }}
+        onPointerDown={startPan}
       >
-        <div
-          className="office-levels"
-          style={{ "--studio-span": span || undefined, "--room-zoom": zoom } as CSSProperties}
-        >
-          {levels.map((level, index) => (
-            <div className="office-level" key={index}>
-              <div className="office-layout">
-                <div
-                  className="office-house"
-                  aria-hidden="true"
-                  style={{ backgroundImage: scene ? 'url("' + scene.room.src + '")' : undefined }}
-                />
-                {!large && scene && (
-                  <div className="office-objects">
-                    <RoomObjects
-                      open={showActivity}
-                      board={props.onBoard}
-                      count={completed.length + badges.size}
-                    />
-                  </div>
+        <div className="office-canvas">
+          <div
+            className="office-levels"
+            style={{ "--studio-span": span || undefined, "--room-zoom": zoom } as CSSProperties}
+          >
+            {levels.map((level, index) => (
+              <div className="office-level" key={index}>
+                <div className="office-layout">
+                  <div
+                    className="office-house"
+                    aria-hidden="true"
+                    style={{ backgroundImage: scene ? 'url("' + scene.room.src + '")' : undefined }}
+                  />
+                  {!large && scene && (
+                    <div className="office-objects">
+                      <RoomObjects
+                        open={showActivity}
+                        board={props.onBoard}
+                        count={completed.length + badges.size}
+                      />
+                    </div>
+                  )}
+                  {level.coffee && tableArt(level.coffee)}
+                  {level.meetings.map(({ table, stations }) => (
+                    <div className="office-meeting" key={stations[0]!.seat.agent.id}>
+                      {stations.map(station)}
+                      {tableArt(table)}
+                      <span
+                        className="office-table-note"
+                        style={{
+                          width: table[2] / 10 + "cqw",
+                          left: table[0] / 10 + "cqw",
+                          top: (table[1] - table[2] * 0.45) / 10 + "cqw",
+                        }}
+                      >
+                        <span className="office-discussion">
+                          <span>{t("讨论中 · {0} 人", { 0: stations.length })}</span>
+                          <span>{t("讨论中")}</span>
+                          <Icon name="message" size={10} />
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                  {level.stations.map(station)}
+                </div>
+                {level.meetings.map(
+                  ({ speech }) =>
+                    speech && (
+                      <Button
+                        key={speech.id}
+                        size="sm"
+                        className="office-speech"
+                        onClick={() => onMessage(speech)}
+                      >
+                        <Icon name="message" size={14} />
+                        <span>
+                          <b>{speech.senderName}</b>{" "}
+                          {plainPreview(visibleText(speech)).slice(0, 160)}
+                        </span>
+                      </Button>
+                    ),
                 )}
-                {level.coffee && tableArt(level.coffee)}
-                {level.meetings.map(({ table, stations }) => (
-                  <div className="office-meeting" key={stations[0]!.seat.agent.id}>
-                    {stations.map(station)}
-                    {tableArt(table)}
-                    <span
-                      className="office-table-note"
-                      style={{
-                        width: table[2] / 10 + "cqw",
-                        left: table[0] / 10 + "cqw",
-                        top: (table[1] - table[2] * 0.45) / 10 + "cqw",
-                      }}
-                    >
-                      <span className="office-discussion">
-                        <span>{t("讨论中 · {0} 人", { 0: stations.length })}</span>
-                        <span>{t("讨论中")}</span>
-                        <Icon name="message" size={10} />
-                      </span>
-                    </span>
-                  </div>
-                ))}
-                {level.stations.map(station)}
               </div>
-              {level.meetings.map(
-                ({ speech }) =>
-                  speech && (
-                    <Button
-                      key={speech.id}
-                      size="sm"
-                      className="office-speech"
-                      onClick={() => onMessage(speech)}
-                    >
-                      <Icon name="message" size={14} />
-                      <span>
-                        <b>{speech.senderName}</b> {plainPreview(visibleText(speech)).slice(0, 160)}
-                      </span>
-                    </Button>
-                  ),
-              )}
-            </div>
-          ))}
-          <div className="office-clearance" aria-hidden="true" />
+            ))}
+            <div className="office-clearance" aria-hidden="true" />
+          </div>
         </div>
       </div>
       {!docked && replay}

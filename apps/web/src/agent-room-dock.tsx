@@ -9,66 +9,12 @@ import { t } from "./i18n";
 import { Tooltip } from "./tooltip";
 
 /**
- * 对话窗口能拖到的范围。右侧始终给房间和工具条留出位置，上方留出筛选和提醒那一行。
- * 最矮时仍放得下标题、一条发言和一行草稿。样式表里的 --dock-w / --dock-h 用同一组数。
+ * 悬浮对话窗口能拖到的范围。右侧只为浮在最右的工具条和间距留位，允许窗口盖住底层的 3D 房间；
+ * 上方留出筛选和提醒那一行。最矮时仍放得下标题、一条发言和一行草稿。样式表里的 --dock-w / --dock-h 用同一组数。
  */
-export const DOCK_LIMITS = { minWidth: 360, minHeight: 240, besideWidth: 460, aboveHeight: 62 };
+export const DOCK_LIMITS = { minWidth: 360, minHeight: 240, besideWidth: 88, aboveHeight: 62 };
 const sizeKey = "superhive.studio.chat.size";
 const STEP = 24;
-
-// 左下角的窗口可以压住地板和空墙，但不能盖住工位和电视。
-// 每一项是该高度以内最靠左的入口：[左边缘, 底边]，按 1000 宽的原画坐标。
-const studioEdge = [
-  [125, 440],
-  [143, 491],
-  [190, 520],
-  [355, 565],
-] as const;
-const hallEdge = [
-  [108, 470],
-  [190, 545],
-  [254, 625],
-] as const;
-
-type DockedRoom = {
-  /** 去掉右侧工具条后，房间能用的宽和高 */
-  width: number;
-  height: number;
-  /** 对话窗口的右边缘和上边缘，已含间距 */
-  dock: { right: number; top: number };
-  large: boolean;
-  /** 圆桌下方有发言条 */
-  speech?: boolean;
-  /** 多层大厅会上下滚动，窗口两侧的工位都可能滚到它的高度 */
-  scrolls?: boolean;
-};
-
-/**
- * 全景取多大、放在哪。先按高度取最大，再右移到窗口不压工位。右边放不下就缩小一点重试。
- * left 是画面居中范围的左边缘，top 是房间上方空出来的高度。
- */
-export function dockedView({ width, height, dock, large, speech, scrolls }: DockedRoom) {
-  const ratio = large ? 0.85 : 0.72;
-  // 画面下方名牌、发言条占的高度
-  const caption = speech ? 50 : 14;
-  const largest = Math.min(width * 0.99, Math.max(640, (height - caption) / ratio));
-  const beside = width - dock.right;
-  const above = (size: number) => (height - caption - size * ratio) / 2;
-  for (let size = largest; size > beside; size -= 2) {
-    const top = above(size);
-    let x = (width - size) / 2;
-    for (const [left, bottom] of large ? hallEdge : studioEdge) {
-      if (scrolls || top < 0 || top + (bottom * size) / 1000 > dock.top)
-        x = Math.max(x, dock.right - (left * size) / 1000);
-    }
-    // 发言条比工位低，窗口再矮也会碰到。至少在窗口右边给它留出一句话的宽度。
-    if (speech) x = Math.max(x, dock.right + 240 - size);
-    if (x + size <= width)
-      return { size: Math.floor(size), left: Math.ceil(2 * x + size - width), top };
-  }
-  const size = Math.floor(Math.min(largest, beside * 0.99));
-  return { size, left: Math.ceil(dock.right), top: above(size) };
-}
 
 type Size = { width?: number; height?: number };
 function savedSize(): Size {

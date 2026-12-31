@@ -1,9 +1,9 @@
-/* 房间够大时的四周布局：左下角对话窗口（输入框是它的最后一行）、左上角进展、右侧一条工具。
-   对话收起后，进展换成右上角的提醒。房间铺满剩下的地方。大小和位置由 agent-room-dock.tsx 的 dockedView 算，窗口不会压住工位。 */
+/* 房间够大时的四周布局：左下角悬浮对话窗口（输入框是它的最后一行）、左上角进展、右侧一条工具。
+   对话窗口悬浮在 3D 房间上方，调宽调高和收起都不挤压底层 3D 房间；底层房间可自由拖拽平移和缩放。 */
 .chat-panel[data-studio] .chat-main {
   --dock-gap: 14px;
   --bar-space: 62px;
-  --dock-w: min(max(360px, var(--dock-width, clamp(400px, 36%, 680px))), max(360px, 100% - 460px));
+  --dock-w: min(max(360px, var(--dock-width, clamp(400px, 36%, 680px))), max(360px, 100% - 88px));
   --dock-h: min(max(240px, var(--dock-height, clamp(300px, 46%, 460px))), 100% - 62px);
   /* 标题和前文留多高。写一行时正好不超出占位框，写长了且房间够高才多留几行，方便对着回复。 */
   --dock-read: clamp(124px, var(--studio-composer-height, 0px) + 8px, min(20cqh, 184px));
@@ -33,7 +33,7 @@
 }
 /* 长稿和附件向上撑高窗口，占位框不变，房间不跟着动。键盘走到被盖住的入口时，由 composer.tsx 暂时收起长稿。 */
 .office-dock > .studio-chat {
-  --dock-tint: 80%;
+  --dock-tint: 86%;
   position: absolute;
   inset: auto 0 0;
   height: max(100%, var(--studio-composer-height, 0px) + var(--dock-read));
@@ -47,7 +47,7 @@
   height: calc(var(--studio-composer-height, 0px) + 42px);
 }
 :root:not([data-theme="dark"]) .office-dock > .studio-chat {
-  --dock-tint: 86%;
+  --dock-tint: 90%;
 }
 /* 放大后窗口背后是工位和名牌，底色压实一些才好读。 */
 .agent-room[data-zoomed] .office-dock > .studio-chat.studio-chat {
@@ -236,16 +236,43 @@ body.resizing-dock {
   user-select: none;
 }
 
-/* 取景框是窗口右侧、工具条左侧的区域。放大后的滚动范围和键盘定位都以它为准。 */
+/* 取景框只扣除右侧悬浮工具条，不再受左下角对话窗口宽高影响；底层房间始终铺满舞台并可自由平移。 */
 .agent-room[data-dock] {
   > .office-viewfinder {
-    margin: 10px var(--bar-space) 10px calc(var(--dock-w) + var(--dock-gap) + 10px);
+    margin: 10px var(--bar-space) 10px 10px;
+  }
+  .office-floor {
+    margin: 0;
+    padding: 0;
+    scroll-padding: var(--frame-insets, 10px var(--bar-space) 10px 10px);
+  }
+  .office-canvas {
+    padding: calc(var(--pan-pad-y, 0px) + var(--frame-top, 10px))
+      calc(var(--pan-pad-x, 0px) + var(--frame-right, var(--bar-space)))
+      calc(var(--pan-pad-y, 0px) + var(--frame-bottom, 10px))
+      calc(var(--pan-pad-x, 0px) + var(--frame-left, 10px));
   }
   .office-levels {
-    --zoom-overview: var(--fit-width, 99cqw);
+    --view-w: var(--frame-width, calc(100cqw - var(--bar-space) - 10px));
+    --view-h: var(--frame-height, calc(100cqh - 20px));
+    --zoom-overview: min(
+      calc(var(--view-w) * 0.99),
+      max(
+        calc(var(--view-w) * 0.66),
+        635px,
+        calc((var(--view-h) - var(--caption-height)) / var(--room-ratio))
+      ),
+      var(--studio-limit, calc(var(--view-w) * 0.99))
+    );
+  }
+  &[data-hall="false"][data-directory="false"] .office-levels {
+    --studio-limit: max(
+      min(calc(var(--view-w) * 0.99), 640px),
+      calc((var(--view-h) - 24px) / var(--studio-span, 0.01))
+    );
   }
   > :is(.office-empty, .office-retry) {
-    margin-left: calc(var(--dock-w) + var(--dock-gap));
+    margin-left: 10px;
     margin-right: var(--bar-space);
   }
   > .office-tools {
@@ -267,16 +294,6 @@ body.resizing-dock {
     max-width: 320px;
     box-shadow: var(--studio-elevation);
   }
-  .office-speech {
-    left: var(--speech-left, 5cqw);
-    max-width: min(74%, var(--speech-room, 90cqw));
-  }
-  &[data-zoomed] .office-speech {
-    left: var(--speech-stage, 5cqw);
-  }
-}
-.agent-room[data-dock]:not([data-zoomed]) .office-floor {
-  margin: var(--fit-insets, 0px);
 }
 .agent-room[data-dock] .office-bar {
   --text: var(--studio-ink);
@@ -310,27 +327,44 @@ body.resizing-dock {
   }
 }
 
-/* 左上角一列进展，平时直接浮在背景上。放大后房间会铺到下面，再垫一层底色。 */
+/* 左上角一列进展始终作为轻半透浮层独立停靠，底下平移或缩放 3D 房间时仍清晰可读。 */
 .office-tracker {
+  --tracker-tint: 86%;
   position: absolute;
   z-index: 1;
   --tracker-top: 10px;
   top: var(--tracker-top);
   left: var(--dock-gap);
-  width: var(--tracker-width, 300px);
+  width: min(300px, calc(100% - var(--bar-space) - var(--dock-gap) - 12px));
   box-sizing: border-box;
   /* 长稿顶上来时跟着变矮，放不下两行时由 agent-room.tsx 换成右上角的提醒。 */
-  max-height: calc(
-    min(100% - var(--dock-now) - 2 * var(--dock-gap), var(--tracker-floor, 100%)) -
-      var(--tracker-top)
-  );
+  max-height: calc(100% - var(--dock-now) - 2 * var(--dock-gap) - var(--tracker-top));
+  padding: 5px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
-  pointer-events: none;
+  pointer-events: auto;
   border-radius: 16px;
-  /* 人多时可以往下滚，底边渐隐提示后面还有。 */
-  mask-image: linear-gradient(to top, transparent, #000 16px);
+  background: color-mix(in srgb, var(--studio-panel) var(--tracker-tint), transparent);
+  box-shadow:
+    inset 0 0 0 1px var(--studio-rim),
+    var(--studio-elevation);
+}
+:root:not([data-theme="dark"]) .office-tracker {
+  --tracker-tint: 90%;
+}
+.office-tracker:is(:hover, :focus-within) {
+  --tracker-tint: 100%;
+}
+@media (any-hover: none) and (pointer: coarse) {
+  .office-tracker {
+    --tracker-tint: 100% !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .office-tracker {
+    --tracker-tint: 100% !important;
+  }
 }
 /* 和 agent-room-tracker.tsx 的 FADE 一致。 */
 .office-tracker::after {
@@ -342,10 +376,7 @@ body.resizing-dock {
   --tracker-top: 48px;
 }
 .agent-room[data-zoomed] .office-tracker {
-  padding: 5px;
-  background: color-mix(in srgb, var(--studio-panel) 94%, transparent);
-  box-shadow: inset 0 0 0 1px var(--studio-rim);
-  mask-image: none;
+  --tracker-tint: 94%;
 }
 .office-tracker-row {
   scroll-margin-block: 2px 16px;

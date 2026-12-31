@@ -323,6 +323,16 @@
   scroll-padding: var(--frame-insets);
   overscroll-behavior: none;
 }
+/* 单独一层包住房间并留出平移余量，避免给滚动容器自身加 padding 影响 cqw/cqh。 */
+.office-canvas {
+  margin: auto;
+  flex: none;
+  display: flex;
+  padding: var(--pan-pad-y, 0px) var(--pan-pad-x, 0px);
+}
+.agent-room:is([data-directory="true"], [data-scenery="error"]) .office-canvas {
+  display: contents;
+}
 /* 只在空白范围内补偿居中偏移。窗口缩窄时自动收回，避免把边缘推到滚动区外。 */
 .office-levels {
   --space-x: max(0px, 50cqw - 50%);
@@ -406,11 +416,25 @@
 :root[data-theme="dark"] .office-house::after {
   filter: brightness(0.72) saturate(0.85) drop-shadow(-1px 2px 2px #25112f88);
 }
+.agent-room[data-pannable="true"] .office-floor,
 .agent-room:not([data-zoom="0"]) .office-house {
   cursor: grab;
 }
-.agent-room:not([data-zoom="0"]) .office-house:active {
+.agent-room:not([data-zoom="0"]) .office-house:active,
+body.panning-room .agent-room .office-floor,
+body.panning-room
+  .agent-room
+  .office-floor
+  :is(.office-house, .office-screen, .office-tag, .office-object, .office-speech) {
   cursor: grabbing;
+}
+body.panning-room {
+  user-select: none;
+}
+.office-reset[data-moved] {
+  --text: var(--studio-gold);
+  --text-secondary: var(--studio-gold);
+  --bg-hover: color-mix(in srgb, var(--studio-gold) 14%, transparent);
 }
 .office-station,
 .office-coffee {

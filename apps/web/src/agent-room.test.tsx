@@ -1626,6 +1626,91 @@ describe("3D 房间操作与绘制", () => {
     expect([168.6, 167.8, 168, 167.2].map((n) => grow(n)[0])).toEqual([true, false, false, false]);
     expect(grow(176)).toEqual([true, false]);
   });
+  it("悬浮对话调宽、调高和收起都不挤压或重算底层 3D 房间，全景可直接拖拽平移并一键复位", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.matches(".office-viewfinder") ? 1368 : 1440;
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.matches(".office-viewfinder") ? 840 : 860;
+    });
+    let dockWidth = 460;
+    let dockHeight = 360;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.matches(".office-dock") || this.matches(".studio-chat"))
+        return new DOMRect(14, 846 - dockHeight, dockWidth, dockHeight);
+      if (this.matches(".office-viewfinder")) return new DOMRect(10, 10, 1368, 840);
+      if (this.matches(".office-level")) return new DOMRect(120, 20, 1140, 820);
+      return new DOMRect(0, 0, 1440, 860);
+    });
+    const chatCallbacks: (() => void)[] = [];
+    const dockCallbacks: (() => void)[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(el: Element) {
+          if (el.matches(".studio-chat")) chatCallbacks.push(this.notify);
+          if (el.matches(".office-dock")) dockCallbacks.push(this.notify);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const view = renderRoom(workingRoom(2));
+    const room = view.container.querySelector<HTMLElement>(".agent-room")!;
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    const resetBtn = screen.getByRole("button", { name: "房间全景" });
+    // 只由 DockGrips 自己量尺寸更新无障碍属性，不再触发 3D 房间重算
+    expect(room.dataset.pannable).toBe("true");
+    expect(area.style.getPropertyValue("--pan-pad-x")).toBe("1168px");
+    expect(area.style.getPropertyValue("--pan-pad-y")).toBe("660px");
+    expect(area.style.getPropertyValue("--fit-width")).toBe("");
+    expect(area.style.getPropertyValue("--fit-insets")).toBe("");
+    expect(resetBtn.dataset.moved).toBeUndefined();
+
+    // 在全景档（zoom=0）拖拽平移 3D 房间
+    area.scrollLeft = 900;
+    area.scrollTop = 500;
+    const pointer = (target: Element | Window, type: string, clientX: number, clientY: number) =>
+      fireEvent(
+        target,
+        Object.assign(
+          new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, buttons: 1 }),
+          { pointerId: 1, pointerType: "mouse" },
+        ),
+      );
+    pointer(area, "pointerdown", 600, 400);
+    pointer(window, "pointermove", 780, 320);
+    pointer(window, "pointerup", 780, 320);
+    expect([area.scrollLeft, area.scrollTop]).toEqual([720, 580]);
+    expect(resetBtn.dataset.moved).toBe("true");
+
+    // 调宽、调高和收起悬浮对话窗口，底层房间平移位置和参数完全不变
+    dockWidth = 860;
+    dockHeight = 520;
+    act(() => {
+      dockCallbacks.forEach((cb) => cb());
+      chatCallbacks.forEach((cb) => cb());
+    });
+    expect([area.scrollLeft, area.scrollTop]).toEqual([720, 580]);
+    expect(area.style.getPropertyValue("--pan-pad-x")).toBe("1168px");
+    expect(area.style.getPropertyValue("--pan-pad-y")).toBe("660px");
+    expect(area.style.getPropertyValue("--frame-width")).toBe("1368px");
+    fireEvent.click(screen.getByRole("button", { name: "收起房间对话" }));
+    expect(room.dataset.dock).toBe("folded");
+    expect([area.scrollLeft, area.scrollTop]).toEqual([720, 580]);
+
+    // 点击「房间全景」复位，回到居中状态并清掉已移动标记
+    fireEvent.click(resetBtn);
+    expect(resetBtn.dataset.moved).toBeUndefined();
+    expect(area.scrollLeft).not.toBe(720);
+  });
   it("键盘选好工位后，工位或对话窗口挪动而被挡住时收稿，鼠标点的不收", () => {
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
