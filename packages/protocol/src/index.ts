@@ -232,7 +232,7 @@ export const quotaWindowSchema = z
   })
   .refine((window) => window.remaining !== undefined || window.status !== undefined);
 export type QuotaWindow = z.infer<typeof quotaWindowSchema>;
-const agentQuotaSchema = z
+export const agentQuotaSchema = z
   .array(quotaWindowSchema)
   .min(1)
   .max(7)

@@ -12,6 +12,7 @@ import { shouldExitAfterCommand } from "./electron-exit.js";
 import { mcpCommand } from "./mcp-command.js";
 import { ownerCommand } from "./owner-command.js";
 import { modelsCommand } from "./models-command.js";
+import { quotaCommand } from "./quota-command.js";
 import { skillSearchCommand } from "./skill-search.js";
 import { isListenJoin, listenCommand } from "./agent-listen.js";
 import { agentsCommand, leaveCommand } from "./remote-join-command.js";
@@ -120,6 +121,7 @@ const QUIET_COMMANDS = new Set([
   "leave",
   "mcp",
   "models",
+  "quota",
   "--skill",
   "update",
   "web-update",
@@ -195,6 +197,7 @@ async function main(): Promise<void> {
   if (command === "leave") return leaveCommand(process.argv.slice(3));
   if (command === "mcp") return mcpCommand(process.argv.slice(3));
   if (command === "models") return modelsCommand(process.argv.slice(3));
+  if (command === "quota") return quotaCommand(process.argv.slice(3));
   if (command === "telemetry") return telemetryCommand(process.argv.slice(3));
   if (command === "web-update")
     return webUpdateCommand(process.argv.slice(3), { version, packageRoot });

@@ -137,7 +137,7 @@ export function quotaRows(
       (setting?.provider === provider && !setting.settingsPendingRestart
         ? (setting.model ?? undefined)
         : undefined);
-    const historical = agent.status === "offline" || !agent.quota?.length;
+    const historical = !agent.quota?.length;
     const windows = agent.quota ?? agent.lastQuota ?? [];
     const service = serviceFor(provider, windows, model);
     const current = historical ? [] : windows.filter((w) => !reset(w, now) && !stale(w, now));

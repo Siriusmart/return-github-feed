@@ -8,7 +8,7 @@ describe("shouldExitAfterCommand", () => {
   });
 
   it("exits after one-shot commands under Electron but keeps a running join", () => {
-    for (const command of ["mcp", "models", "--version", "--help", undefined]) {
+    for (const command of ["mcp", "models", "quota", "--version", "--help", undefined]) {
       expect(shouldExitAfterCommand({ command, failed: false, electron: true })).toBe(true);
     }
     expect(shouldExitAfterCommand({ command: "join", failed: false, electron: true })).toBe(false);

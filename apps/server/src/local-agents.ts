@@ -23,6 +23,7 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 import {
+  agentQuotaSchema,
   localAgentAccessSchema,
   maskProxyUrl,
   isAgentOutdated,
@@ -33,6 +34,7 @@ import {
   supportsReasoningEffort,
   type ClaudeCacheTtl,
   type ClaudeCompactWindow,
+  type QuotaWindow,
 } from "@superhive/protocol";
 import type {
   AgentAvatar,
@@ -205,6 +207,8 @@ export type LocalAgentSupervisorOptions = {
   checkBeeMcp?: () => Promise<string>;
   /** 列出运行时能用的模型（测试注入）；默认运行 `hive models --provider X --json` */
   listModels?: ModelLister;
+  /** 离线直接查本机支持供应商的剩余额度（测试注入）；默认运行 `hive quota --provider X --json` */
+  readQuota?: OfflineQuotaReader;
   /** 读 CLI 配置里不指定强度时用的档位（测试注入）；默认读本机各 CLI 的配置文件 */
   readCliEffort?: typeof readCliEffort;
   probe?: ProviderProbe;
@@ -308,6 +312,13 @@ export type ModelLister = (
   provider: LocalAgentProvider,
   context: { cwd?: string; profileId?: string },
 ) => Promise<LocalAgentModelsResponse>;
+export type OfflineQuotaProvider = "agy" | "codex" | "grok";
+export type OfflineQuotaReader = (
+  provider: OfflineQuotaProvider,
+  context: { cwd?: string; profileId?: string },
+) => Promise<QuotaWindow[] | undefined>;
+export const OFFLINE_QUOTA_PROVIDERS: ReadonlySet<string> = new Set(["agy", "codex", "grok"]);
+const OFFLINE_QUOTA_TIMEOUT_MS = 25_000;
 /** 模型列表缓存：起 Codex app-server、跑 opencode models 都要几秒 */
 const MODELS_CACHE_MS = 10 * 60_000;
 /** 库里存各运行时默认模型的设置项（见 LocalAgentSupervisor.defaultModels） */
@@ -870,6 +881,8 @@ export class LocalAgentSupervisor {
   private readonly runMcpSignIn: McpSignInChecker;
   private readonly runBeeMcpStatus: () => Promise<string>;
   private readonly listModels: ModelLister;
+  private readonly readQuota: OfflineQuotaReader;
+  private readonly offlineQuotaInFlight = new Map<string, Promise<QuotaWindow[] | undefined>>();
   private codexModelsVersion = 0;
   /** 按 provider 缓存；Claude 再按工作目录分（项目配置可能换了接口和密钥） */
   private readonly modelsCache = new Map<
@@ -1063,6 +1076,59 @@ export class LocalAgentSupervisor {
             ? { presetReason: parsed.presetReason }
             : {}),
         };
+      });
+    this.readQuota =
+      options.readQuota ??
+      (async (provider, context) => {
+        const args = [
+          ...options.cli.args,
+          "quota",
+          cliOption("provider", provider),
+          ...(context.cwd ? [cliOption("cwd", context.cwd)] : []),
+          "--json",
+        ];
+        let proxy: ProxyEnvPatch | undefined;
+        try {
+          proxy = options.proxyEnv?.();
+        } catch {
+          proxy = undefined;
+        }
+        const profile =
+          provider === "agy" &&
+          context.profileId &&
+          context.profileId !== "cli" &&
+          this.options.runtimeProfiles
+            ? this.profileEnv(provider, context.profileId, context.cwd)
+            : undefined;
+        if (provider === "agy" && context.profileId && context.profileId !== "cli") {
+          args.push(
+            cliOption(
+              "google-profile",
+              this.launchStamp({ provider, profileId: context.profileId }),
+            ),
+          );
+        }
+        const env = applyProxyEnv(
+          applyProxyEnv(await this.commandEnv(), proxy),
+          profile,
+        ) as NodeJS.ProcessEnv;
+        const stdout = await new Promise<string>((resolve, reject) =>
+          execFile(
+            options.cli.command,
+            args,
+            {
+              timeout: OFFLINE_QUOTA_TIMEOUT_MS,
+              maxBuffer: 2 * 1024 * 1024,
+              windowsHide: true,
+              env,
+            },
+            (error, out, stderr) =>
+              error ? reject(Object.assign(error, { stderr })) : resolve(out),
+          ),
+        );
+        const line = stdout.trim().split("\n").at(-1) ?? "";
+        const parsed = JSON.parse(line) as { quota?: unknown };
+        return Array.isArray(parsed.quota) ? (parsed.quota as QuotaWindow[]) : undefined;
       });
   }
 
@@ -1312,11 +1378,13 @@ export class LocalAgentSupervisor {
       this.options.database.setLocalAgentHiveTools(id, settings.hiveTools);
       runtime.config.hiveTools = settings.hiveTools;
     }
+    let profileChanged = false;
     if (settings.profileId !== undefined) {
       const before = this.resolvedProfile(runtime.config.profileId);
       this.options.database.setLocalAgentProfile(id, settings.profileId);
       runtime.config.profileId = settings.profileId;
       this.resetProfileModel(runtime, before);
+      profileChanged = before !== this.resolvedProfile(settings.profileId);
     }
     // 显式同时选择新来源和模型时，使用指定的新模型。
     if (settings.model !== undefined) {
@@ -1356,6 +1424,9 @@ export class LocalAgentSupervisor {
     if (accessChange) this.applyAccess(runtime, accessChange);
     if (settings.profileId !== undefined || settings.hiveTools !== undefined)
       this.applyProfile(runtime);
+    if (profileChanged && !runtime.child) {
+      this.options.onProfileChanged?.(runtime.config.name);
+    }
     return this.view(runtime);
   }
 
@@ -2499,6 +2570,59 @@ export class LocalAgentSupervisor {
     if (!runtime) return undefined;
     const { provider, model, cwd, access } = runtime.config;
     return { provider, model, cwd, access };
+  }
+
+  private quotaConfig(id: string, provider: string): LocalAgentConfig | undefined {
+    const runtime = this.runtimes.get(id);
+    const config = runtime?.config ?? this.options.database.getLocalAgent(id);
+    if (!config || config.provider !== provider) return undefined;
+    if (this.removingNames.has(config.name.toLocaleLowerCase())) return undefined;
+    return config;
+  }
+
+  /** 判断已核实的本机离线 Agent 是否允许由 Server 按其配置直接查询额度（沙箱由调用方硬关闭）。 */
+  canReadOfflineQuota(managedAgentId: string, provider: string): boolean {
+    if (!OFFLINE_QUOTA_PROVIDERS.has(provider)) return false;
+    const config = this.quotaConfig(managedAgentId, provider);
+    if (!config) return false;
+    if (provider === "agy") {
+      const profile = this.resolvedProfile(config.profileId);
+      if (profile !== "cli" && profile !== "official") return false;
+    }
+    return true;
+  }
+
+  /** 本机 Server 按配置脱机直查剩余额度，同配置并发请求自动去重。 */
+  async readOfflineQuota(
+    managedAgentId: string,
+    provider: string,
+  ): Promise<QuotaWindow[] | undefined> {
+    if (!this.canReadOfflineQuota(managedAgentId, provider)) return undefined;
+    const config = this.quotaConfig(managedAgentId, provider);
+    if (!config) return undefined;
+    const cwd = checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined;
+    const profileId = provider === "agy" ? this.resolvedProfile(config.profileId) : undefined;
+    const stamp =
+      provider === "agy" && profileId && profileId !== "cli"
+        ? this.launchStamp({ provider: "agy", profileId })
+        : undefined;
+    const key = JSON.stringify([provider, cwd ?? "", stamp ?? ""]);
+    const running = this.offlineQuotaInFlight.get(key);
+    if (running) return running;
+    const promise = this.readQuota(provider as OfflineQuotaProvider, {
+      ...(cwd ? { cwd } : {}),
+      ...(profileId ? { profileId } : {}),
+    })
+      .then((raw) => {
+        const parsed = agentQuotaSchema.safeParse(raw);
+        return parsed.success ? parsed.data : undefined;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.offlineQuotaInFlight.get(key) === promise) this.offlineQuotaInFlight.delete(key);
+      });
+    this.offlineQuotaInFlight.set(key, promise);
+    return promise;
   }
 
   /** 自动更新开关：本机 Agent 落后于当前代码时，在空闲后自动重启（默认开） */

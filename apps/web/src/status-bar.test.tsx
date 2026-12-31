@@ -2274,4 +2274,100 @@ describe("底栏额度", () => {
     });
     expect(summaries()).toEqual(["51%"]);
   });
+
+  it("单 Agent 服务统一走折叠服务卡，支持收起态直刷与展开查看模型和用量明细", async () => {
+    const grok = agent("Grok", "online", {
+      provider: "grok",
+      quotaRefresh: "ready",
+      lastModel: { id: "grok-4.7", at: now },
+    });
+    const refreshQuota = vi.fn();
+    const bar = renderBar({ participants: [grok], refreshQuota });
+    fireEvent.click(trigger());
+    const dialog = within(screen.getByRole("dialog"));
+    const card = dialog.getByRole("region", { name: "Grok Build" });
+    expect(card.querySelector("details")?.open).toBe(false);
+    expect(within(card).getByText("Grok")).toBeTruthy();
+    expect(within(card).getByText("在线")).toBeTruthy();
+    expect(within(card).getByText("尚未查询")).toBeTruthy();
+    // 收起态不平铺模型和用量记录行，保持与多 Agent 服务卡一致
+    expect(within(card).queryByText("已有用量记录")).toBeNull();
+    const cardBtn = () => within(card).getByRole("button", { name: "刷新 Grok Build 的额度" });
+    expect(cardBtn().closest("summary")).toBeNull();
+    expect(cardBtn().closest(".quota-fold-wrap")).toBeTruthy();
+    expect(cardBtn().classList.contains("btn-sm")).toBe(true);
+    fireEvent.click(cardBtn());
+    expect(refreshQuota).toHaveBeenCalledExactlyOnceWith(grok.id);
+    expect(card.querySelector("details")?.open).toBe(false);
+    // 刷新中按钮保持在服务卡标题行位置且显示居中加载动画
+    bar.rerender({ participants: [{ ...grok, quotaRefresh: "loading" }], refreshQuota });
+    expect(cardBtn().getAttribute("aria-busy")).toBe("true");
+    expect(cardBtn().querySelector(".btn-spinner")).toBeTruthy();
+    bar.rerender({ participants: [grok], refreshQuota });
+    // 展开后隐藏组级按钮，展示 Agent 详情与上次模型
+    await expand(card);
+    expect(within(card).queryByRole("button", { name: "刷新 Grok Build 的额度" })).toBeNull();
+    expect(within(card).getByText("已有用量记录")).toBeTruthy();
+    expect(within(card).getByText("上次模型 grok-4.7")).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "刷新 Grok 的额度" })).toBeTruthy();
+    bar.rerender({
+      participants: [{ ...grok, quota: [fresh(84, 10080)], quotaRefresh: "ready" }],
+      refreshQuota,
+    });
+    expect(within(card).getByText("84%")).toBeTruthy();
+  });
+
+  it("离线 Agent 具备服务端直查能力时保留刷新入口，刷新后按实时读数展示且持久化历史仍标上次", async () => {
+    const agyOff = agent("rd-agy-off", "offline", {
+      provider: "agy",
+      quotaRefresh: "ready",
+      lastQuota: [{ ...fresh(50), pool: "gemini" }],
+    });
+    const agyOff2 = agent("rd-agy-off2", "offline", { provider: "agy", quotaRefresh: "ready" });
+    const claudeOff = agent("rd-claude-off", "offline", {
+      provider: "claude",
+      lastQuota: [fresh(33)],
+    });
+    const refreshQuota = vi.fn();
+    const bar = renderBar({ participants: [agyOff, agyOff2, claudeOff], refreshQuota });
+    // 仅持久化历史值不进底栏摘要
+    expect(trigger().textContent).not.toContain("50%");
+    expect(trigger().textContent).not.toContain("33%");
+    fireEvent.click(trigger());
+    const dialog = within(screen.getByRole("dialog"));
+    const agyCard = dialog.getByRole("region", { name: "Antigravity" });
+    const claudeCard = dialog.getByRole("region", { name: "Claude Code" });
+    expect(within(agyCard).getByText("上次 50%")).toBeTruthy();
+    expect(within(claudeCard).getByText("上次 33%")).toBeTruthy();
+    expect(within(claudeCard).queryByRole("button", { name: /刷新/ })).toBeNull();
+    // 离线 Antigravity 卡片可直接点击刷新，优先选中当前报告来源的离线 Agent
+    const agyBtn = within(agyCard).getByRole("button", { name: "刷新 Antigravity 的额度" });
+    expect(agyBtn.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(agyBtn);
+    expect(refreshQuota).toHaveBeenCalledExactlyOnceWith(agyOff.id);
+    // 展开后离线 Agent 行内也保留刷新按钮
+    await expand(agyCard);
+    expect(within(agyCard).getByRole("button", { name: "刷新 rd-agy-off 的额度" })).toBeTruthy();
+    // 服务端离线直查返回最新 quota 后，即使 Agent 仍离线也按实时条展示并进入底栏摘要
+    bar.rerender({
+      participants: [
+        {
+          ...agyOff,
+          lastQuota: undefined,
+          quota: [
+            { ...fresh(86), pool: "gemini" },
+            { ...fresh(72, 10080), kind: "secondary", pool: "claude-gpt" },
+          ],
+          quotaRefresh: "ready",
+        },
+        agyOff2,
+        claudeOff,
+      ],
+      refreshQuota,
+    });
+    expect(trigger().textContent).toContain("72%");
+    expect(within(agyCard).getByText("86%")).toBeTruthy();
+    expect(within(agyCard).getByText("72%")).toBeTruthy();
+    expect(within(agyCard).queryByText("上次 86%")).toBeNull();
+  });
 });
