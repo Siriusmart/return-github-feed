@@ -619,9 +619,9 @@ export function Composer({
               </Tooltip>
             </span>
           )}
-          {/* 收稿时附件和回答横幅都收起来了，发送仍会带上，写在按钮旁边让人按之前看得到。 */}
+          {/* 收稿时仍要看得到发送会带上的附件和回答对象。 */}
           {studio && (answering || attachmentQueue.items.length > 0) && (
-            <span className="composer-brief">
+            <span className="composer-brief" data-answering={answering ? "" : undefined}>
               {attachmentQueue.items.length > 0 && (
                 <span>{t("{0} 个附件", { 0: attachmentQueue.items.length })}</span>
               )}

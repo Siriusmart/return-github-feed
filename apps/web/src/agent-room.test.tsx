@@ -730,6 +730,41 @@ describe("3D 房间操作与绘制", () => {
     expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(300);
   });
 
+  it("三档放大时四人变五人再回来，键盘工位跟着重排，自己横竖滚走都不抢回", () => {
+    const view = renderRoom(workingRoom(4));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    Object.defineProperties(area, { clientHeight: { value: 400 }, clientWidth: { value: 600 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 400));
+    for (let n = 0; n < 3; n++) fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    const desk = area.querySelector<HTMLElement>(".office-screen")!;
+    vi.spyOn(desk, "getBoundingClientRect").mockImplementation(() => {
+      const four = area.querySelectorAll(".office-screen").length === 4;
+      return new DOMRect(
+        (four ? 110 : 920) - area.scrollLeft,
+        (four ? 120 : 610) - area.scrollTop,
+        80,
+        80,
+      );
+    });
+    act(() => desk.focus());
+    for (const n of [5, 4]) {
+      view.update(workingRoom(n));
+      expect(document.activeElement).toBe(desk);
+      const box = desk.getBoundingClientRect();
+      expect(box.left).toBeGreaterThanOrEqual(4);
+      expect(box.top).toBeGreaterThanOrEqual(4);
+      expect(box.right).toBeLessThanOrEqual(596);
+      expect(box.bottom).toBeLessThanOrEqual(396);
+    }
+    area.scrollLeft = 1150;
+    area.scrollTop = 0;
+    view.update(workingRoom(5));
+    expect([area.scrollLeft, area.scrollTop]).toEqual([1150, 0]);
+    area.scrollLeft = 400;
+    area.scrollTop = 900;
+    view.update(workingRoom(4));
+    expect([area.scrollLeft, area.scrollTop]).toEqual([400, 900]);
+  });
   it.each(["键盘", "触屏"])("改变窗口大小后，仍将%s选中的工位留在视口里", (input) => {
     let resize!: () => void;
     vi.stubGlobal(

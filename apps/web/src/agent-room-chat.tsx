@@ -212,12 +212,32 @@ function measureRow(list: HTMLElement, row: Element) {
   };
 }
 
+type Position = { node: Element; top: number; height: number };
 type Layout = {
   width: number;
   height: number;
   scrollTop: number;
-  rows: { node: Element; top: number; height: number }[];
+  latest: boolean;
+  rows: Position[];
+  block?: Position;
 };
+
+// 宽度改变前记住正在读的段落。短段可能一直只有一行，长段却会从十行变成三行，
+// 不能拿整篇的高度推算。只查跨过列表上沿的那条，按段落起点二分，避开逐段量高。
+function readingBlock(row: Element, origin: number, from: number) {
+  const blocks = row.querySelectorAll(".studio-chat-text :is([data-block], br, .studio-chat-file)");
+  let lo = 0;
+  let hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (blocks[mid]!.getBoundingClientRect().top - origin <= from) lo = mid + 1;
+    else hi = mid;
+  }
+  const node = blocks[lo - 1];
+  if (!node) return;
+  const { top, height } = node.getBoundingClientRect();
+  return { node, top: top - origin, height };
+}
 
 // 每次排好后记下各行的位置。再有变化时，用当时的滚动位置推出刚才看到的是哪几行、露出多少。
 // 滚动事件晚一帧才到，不能靠它记，拖快了会把已经挤出去的样子当成人自己滚的。
@@ -230,20 +250,25 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   function mark(el: HTMLElement) {
     const { scrollTop } = el;
     const origin = el.getBoundingClientRect().top - scrollTop;
-    layout.current = {
+    const next: Layout = {
       width: el.clientWidth,
       height: el.clientHeight,
       scrollTop,
+      latest: !!el.nextElementSibling?.matches(".studio-chat-latest"),
       rows: Array.from(el.children, (node) => {
         const { top, height } = node.getBoundingClientRect();
         return { node, top: top - origin, height };
       }),
     };
+    if (!following.current) {
+      const row = next.rows.find(({ top, height }) => top < scrollTop && top + height > scrollTop);
+      if (row) next.block = readingBlock(row.node, origin, scrollTop);
+    }
+    layout.current = next;
   }
   // 停在末尾就继续跟随，离开末尾就从这里开始数新消息。
-  function settle(el: HTMLElement) {
+  function settle(el: HTMLElement, through = previousLatest.current) {
     const end = el.scrollHeight - el.clientHeight - el.scrollTop <= 5;
-    const through = previousLatest.current;
     following.current = end;
     setReading((prev) => (end ? undefined : (prev ?? through)));
     mark(el);
@@ -272,7 +297,14 @@ function useChatScroll(rows: readonly ChatMessage[]) {
       if (!el) return;
       const old = layout.current;
       const focused = document.activeElement;
-      if (following.current || !old) {
+      // 第一次上翻的 scroll 事件可能比来信晚。先看实际位置，排除浏览器在内容
+      // 变短或窗口变高时自动收到底部的情况。
+      const clamped =
+        old &&
+        el.scrollTop < old.scrollTop &&
+        el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+      const movedUp = old && !clamped && el.scrollTop < old.scrollTop - 5;
+      if (!old || (following.current && !movedUp)) {
         el.scrollTop = el.scrollHeight;
         // 连续来信不能把仍可用回车打开的焦点行推到视口上方。
         if (focused?.parentElement === el && focused.nextElementSibling) {
@@ -291,9 +323,6 @@ function useChatScroll(rows: readonly ChatMessage[]) {
         mark(el);
         return;
       }
-      // 列表变高或内容变短时，浏览器会先把滚动位置收到最底，那不是人滚的。
-      const clamped =
-        el.scrollTop < old.scrollTop && el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
       const from = clamped ? old.scrollTop : el.scrollTop;
       // 满 60 条时首条会被挤出，也可能被撤回。按顺序由下一条可见的接替。
       const seen = old.rows.filter(
@@ -301,15 +330,32 @@ function useChatScroll(rows: readonly ChatMessage[]) {
       );
       const anchor = seen.find(({ node }) => node.parentElement === el);
       if (anchor) {
-        const { top, height } = anchor.node.getBoundingClientRect();
-        const offset = anchor.top - from;
-        // 已经滚过一截的长文，换行变了就按比例留在原来读到的地方。
-        const kept = offset < 0 && anchor.height ? (offset * height) / anchor.height : offset;
+        const block = old.block;
+        const point =
+          block && anchor.node.contains(block.node) && Math.abs(from - old.scrollTop) < 1
+            ? block
+            : anchor;
+        const { top, height } = point.node.getBoundingClientRect();
+        const offset = point.top - from;
+        // 段间的空白不会跟着文字换行一起缩放。
+        const inside = Math.min(-offset, point.height);
+        const kept = inside > 0 ? offset + inside * (1 - height / point.height) : offset;
         el.scrollTop += top - el.getBoundingClientRect().top - kept;
-      } else el.scrollTop = 0;
+      } else {
+        // 唯一可见的长文撤回时，从紧邻的下一条继续。后面没有消息就留在末尾。
+        const next = old.rows.find(
+          ({ node, top }) => top >= from + old.height && node.parentElement === el,
+        );
+        if (next) el.scrollTop += measureRow(el, next.node).start;
+        else el.scrollTop = el.scrollHeight;
+      }
       // 调整窗口时，原来看得见的选中行不能因此少露，按回车仍会打开它。来信不挪正在读的位置。
       const row = seen.find(({ node }) => node === focused);
-      if (row && (el.clientWidth !== old.width || el.clientHeight !== old.height)) {
+      const latestAppeared = !old.latest && el.nextElementSibling?.matches(".studio-chat-latest");
+      if (
+        row &&
+        (el.clientWidth !== old.width || (!latestAppeared && el.clientHeight !== old.height))
+      ) {
         const spot = measureRow(el, row.node);
         const inset = (el.clientHeight - spot.height) / 2;
         const start = row.top - from - inset;
@@ -331,7 +377,7 @@ function useChatScroll(rows: readonly ChatMessage[]) {
   useLayoutEffect(() => {
     if (list.current && !following.current) mark(list.current);
   }, [reading]);
-  return { list, scrolled, settle, follow, reading };
+  return { list, scrolled, settle, follow, reading, previousLatest };
 }
 
 function ChatFeed({
@@ -342,9 +388,10 @@ function ChatFeed({
   atlas,
   onLocate,
 }: Omit<Props, "chat" | "messages" | "roomId" | "sessionId"> & { rows: ChatMessage[] }) {
-  const { list, scrolled, settle, follow, reading } = useChatScroll(rows);
+  const { list, scrolled, settle, follow, reading, previousLatest } = useChatScroll(rows);
   const [cursor, setCursor] = useState<string>();
   const focused = useRef<HTMLElement | null>(null);
+  const opened = useRef<{ id: string; through?: number }>(undefined);
   const options = useTimeOptions();
   const locale = getLocale();
   const items = useMemo(
@@ -388,18 +435,22 @@ function ChatFeed({
       lookup.current?.abort();
       const controller = new AbortController();
       lookup.current = controller;
+      opened.current = { id: m.id, through: previousLatest.current };
       setError("");
       onLocate(
         { messageId: m.id, messageSeq: m.seq },
         {
           signal: controller.signal,
           onError: (reason) => {
-            if (!controller.signal.aborted) setError(reason);
+            if (!controller.signal.aborted) {
+              opened.current = undefined;
+              setError(reason);
+            }
           },
         },
       );
     },
-    [onLocate],
+    [onLocate, previousLatest],
   );
   function focus(index: number, key: string) {
     const el = list.current;
@@ -452,6 +503,17 @@ function ChatFeed({
         onFocus={(e) => {
           focused.current = e.target;
           setCursor(e.target.dataset.messageId);
+          // 详情弹窗用 preventScroll 还焦点。期间来信可能已把原行推出视口，
+          // 只在回到这条消息时补滚列表，保留打开时的未读起点。
+          const origin = opened.current;
+          opened.current = undefined;
+          if (origin && origin.id === e.target.dataset.messageId) {
+            const delta = keepShown(measureRow(e.currentTarget, e.target), 1);
+            if (delta) {
+              e.currentTarget.scrollTop += delta;
+              settle(e.currentTarget, origin.through);
+            }
+          }
         }}
         onBlur={(e) => {
           if (e.target.isConnected) focused.current = null;

@@ -976,6 +976,36 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   area.scrollTop += offset(top - view.top, rect.bottom - view.top, frame.clientHeight);
 }
 
+// 记住放大时所选工位在场地里的位置。人自己平移后，按最新滚动量判断它在重排前
+// 是否还露在取景框里，不等可能迟一帧的滚动事件，也不追着已经滚走的工位跑。
+function deskPosition(area: HTMLElement) {
+  const control = area.ownerDocument.activeElement;
+  const station = control?.closest(".office-station");
+  if (!control || !station || !area.contains(station)) return;
+  const frame = roomFrame(area).getBoundingClientRect();
+  const box = control.getBoundingClientRect();
+  return {
+    control,
+    left: box.left - frame.left + area.scrollLeft,
+    right: box.right - frame.left + area.scrollLeft,
+    top: box.top - frame.top + area.scrollTop,
+    bottom: box.bottom - frame.top + area.scrollTop,
+    width: frame.width,
+    height: frame.height,
+  };
+}
+
+function scrolledAway(area: HTMLElement, desk: ReturnType<typeof deskPosition>) {
+  return (
+    desk &&
+    desk.control === area.ownerDocument.activeElement &&
+    (desk.right <= area.scrollLeft ||
+      desk.left >= area.scrollLeft + desk.width ||
+      desk.bottom <= area.scrollTop ||
+      desk.top >= area.scrollTop + desk.height)
+  );
+}
+
 // 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
 function useCamera(
   inlineNames: boolean,
@@ -1010,6 +1040,12 @@ function useCamera(
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
   const { on: docked, scope, speech, scrolls } = dock;
+  const desk = useRef<ReturnType<typeof deskPosition>>(undefined);
+  const lastZoom = useRef(zoom);
+  function focusFloor(area: HTMLElement) {
+    revealFloorControl(area, "focus");
+    desk.current = zoom > 0 ? deskPosition(area) : undefined;
+  }
   // 进展列往下最多排到对话窗口。长稿会把窗口顶高，所以量窗口本身，放不下两行就换成右上角的提醒。
   // 换回来要多空出 8px。窗口上沿逐像素变化时会来回差不到 1px，没有余量就会反复切换。
   const crowd = useCallback(() => {
@@ -1098,7 +1134,9 @@ function useCamera(
       if (autoFit) fitOverview(area);
       // 缩放切换名单时会重新订阅，初次回调不能用先前的焦点覆盖手势落点。
       if (autoFit || width !== frame.clientWidth || height !== frame.clientHeight) {
-        revealFloorControl(area, "restore", canvasAgent.current);
+        if (autoFit || !scrolledAway(area, desk.current))
+          revealFloorControl(area, "restore", canvasAgent.current);
+        desk.current = autoFit ? undefined : deskPosition(area);
         width = frame.clientWidth;
         height = frame.clientHeight;
       }
@@ -1130,10 +1168,28 @@ function useCamera(
   ]);
   // 有人开工、离开或缩放后工位会挪位，选中的那个可能刚好挪到窗口后面。
   useLayoutEffect(() => {
+    const area = floor.current;
+    const before = desk.current;
+    const after = area && zoom > 0 ? deskPosition(area) : undefined;
+    // 捏合、滚轮缩放以手势的落点为准。同一档下位置确实改变了才补滚。
+    if (
+      area &&
+      before &&
+      after &&
+      lastZoom.current === zoom &&
+      before.control === after.control &&
+      (Math.abs(before.left - after.left) > 1 || Math.abs(before.top - after.top) > 1) &&
+      !scrolledAway(area, before)
+    ) {
+      revealFloorControl(area, "restore", canvasAgent.current);
+    }
+    desk.current = after;
+    lastZoom.current = zoom;
     if (docked) uncover();
   });
   return {
     floor,
+    focusFloor,
     canvasAgent,
     zoom,
     minZoom,
@@ -1257,6 +1313,7 @@ export default function AgentRoom(props: RoomProps) {
   const { scene, failed, retry } = useScenery(lighting.dark, large, props.initialActors);
   const {
     floor,
+    focusFloor,
     canvasAgent,
     zoom,
     minZoom,
@@ -1723,7 +1780,7 @@ export default function AgentRoom(props: RoomProps) {
         onPointerCancelCapture={() => {
           hold.current = null;
         }}
-        onFocus={(event) => revealFloorControl(event.currentTarget, "focus")}
+        onFocus={(event) => focusFloor(event.currentTarget)}
         onPointerDown={(event) => {
           if (
             !zoom ||

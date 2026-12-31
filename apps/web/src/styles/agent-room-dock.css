@@ -157,7 +157,12 @@
   .composer-footer {
   display: flex;
 }
-/* 附件和回答横幅收起时，在「发送」左边写明会带上什么。只占按钮之间的空位，按钮不动。 */
+/* 回答对象的名字可能比整行还长，给问题摘要和取消按钮留位。 */
+.composer[data-studio] .composer-answering:has(> .btn-icon) > strong {
+  max-width: calc(100% - 92px);
+  overflow-wrap: anywhere;
+}
+/* 只有附件时只占按钮之间的空位。回答时在工具行上方换行，不挤动「发送」。 */
 .composer-brief {
   display: none;
 }
@@ -173,11 +178,16 @@
   line-height: 16px;
   text-align: right;
 }
-.composer-brief > span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.chat-views.in-room:has(> .agent-room[data-dock])
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-brief[data-answering] {
+  order: -1;
+  flex-basis: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.composer-brief > span + span {
+  margin-inline-start: 8px;
 }
 /* 把手画在窗口边上，悬停或键盘选中才显出来。 */
 .office-dock-grip {

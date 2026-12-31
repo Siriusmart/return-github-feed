@@ -432,7 +432,10 @@ describe("工作室房间对话", () => {
     const view = render(<Room messages={messages} />);
     const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
     const latest = () => screen.queryByRole("button", { name: "回到最新消息" });
-    Object.defineProperty(list, "clientHeight", { get: () => (latest() ? 196 : 240) });
+    // 每次量行高都会读这里。只检查按钮是否挂载，避免在布局模拟中重复计算全页的无障碍名称。
+    Object.defineProperty(list, "clientHeight", {
+      get: () => (list.nextElementSibling?.matches(".studio-chat-latest") ? 196 : 240),
+    });
     const key = chatLayout(list, {});
     view.rerender(<Room messages={[...messages]} />);
     const end = 20 * 80 - 240;
@@ -447,6 +450,81 @@ describe("工作室房间对话", () => {
       act(() => align());
       expect(list.scrollTop).toBe(end - up);
     }
+  });
+  it("首次上翻还没收到滚动事件就来信，保留刚滚到的位置并计入本批消息", () => {
+    size();
+    const messages = Array.from({ length: 20 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const key = chatLayout(list, {});
+    act(() => (list.lastElementChild as HTMLElement).focus());
+    key("End");
+    const end = list.scrollTop;
+    list.scrollTop -= 60;
+    view.rerender(<Room messages={[...messages, msg(21), msg(22)]} />);
+    expect(list.scrollTop).toBe(end - 60);
+    expect(screen.getByText("↓ 2 条新消息")).toBeTruthy();
+    fireEvent.scroll(list);
+    expect(list.scrollTop).toBe(end - 60);
+  });
+  it("短段和长段混排时，拉宽再缩窄按段内位置保留，不能按整篇比例跳段", () => {
+    size();
+    const content = Array.from({ length: 48 }, (_, i) => "简明记录。".repeat(i < 24 ? 1 : 4)).join(
+      "\n\n",
+    );
+    const messages = Array.from({ length: 40 }, (_, i) => msg(i + 1, i === 9 ? { content } : {}));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    let width = 360;
+    Object.defineProperty(list, "clientWidth", { get: () => width });
+    Object.defineProperty(list, "clientHeight", { value: 120 });
+    const heights = { m10: 2400 };
+    chatLayout(list, heights);
+    const row = list.children[9]!;
+    const blocks = row.querySelectorAll('[data-block="paragraph"]');
+    expect(blocks).toHaveLength(48);
+    blocks.forEach((block, i) => {
+      vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => {
+        const tall = width === 360 ? 80 : 20;
+        const top =
+          row.getBoundingClientRect().top + Math.min(i, 24) * 20 + Math.max(0, i - 24) * tall;
+        return new DOMRect(0, top, width, i < 24 ? 20 : tall);
+      });
+    });
+    const drag = (to: number) => {
+      width = to;
+      heights.m10 = width === 360 ? 2400 : 960;
+      view.rerender(<Room messages={[...messages]} />);
+    };
+    drag(360);
+    fireEvent.scroll(list, { target: { scrollTop: 9 * 80 + 19 * 20 + 5 } });
+    drag(980);
+    expect(blocks[19]!.getBoundingClientRect().top).toBe(-5);
+    drag(360);
+    fireEvent.scroll(list, { target: { scrollTop: 9 * 80 + 24 * 20 + 7 * 80 + 40 } });
+    drag(980);
+    expect(blocks[31]!.getBoundingClientRect().top).toBe(-10);
+    drag(360);
+    expect(blocks[31]!.getBoundingClientRect().top).toBe(-40);
+  });
+  it("详情期间连续来信，关闭还焦点时只滚动列表，把原文露出来", () => {
+    size();
+    const messages = Array.from({ length: 60 }, (_, i) => msg(i + 1));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    const key = chatLayout(list, {});
+    const last = list.lastElementChild as HTMLElement;
+    act(() => last.focus());
+    key("End");
+    fireEvent.click(last);
+    act(() => last.blur());
+    const batch = Array.from({ length: 12 }, (_, i) => msg(61 + i));
+    view.rerender(<Room messages={[...messages, ...batch]} />);
+    act(() => last.focus({ preventScroll: true }));
+    expect(document.activeElement).toBe(last);
+    expect(last.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+    expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(list.clientHeight);
+    expect(screen.getByText("↓ 12 条新消息")).toBeTruthy();
   });
   it("长文读到一半时改窗口宽度，换行变了仍停在读到的地方，下面的选中行不会被顶出去", () => {
     size(1200, 700);
@@ -568,6 +646,19 @@ describe("工作室房间对话", () => {
     expect(second.getBoundingClientRect().top).toBe(withdraw ? y : 0);
     if (!withdraw)
       expect(view.container.querySelector(".studio-chat-latest")?.textContent).toContain("1");
+  });
+  it("中段唯一可见的长文被撤回，接着读下一条，即使窗口头部补入历史消息", () => {
+    size();
+    const messages = Array.from({ length: 61 }, (_, i) => msg(i));
+    const view = render(<Room messages={messages} />);
+    const list = view.container.querySelector<HTMLElement>(".studio-chat-list")!;
+    chatLayout(list, { m10: 1680 });
+    fireEvent.scroll(list, { target: { scrollTop: 9 * 80 + 560 } });
+    view.rerender(
+      <Room messages={messages.map((m) => (m.seq === 10 ? { ...m, deletedAt: stamp } : m))} />,
+    );
+    expect(list.firstElementChild?.getAttribute("data-message-id")).toBe("m0");
+    expect(list.querySelector('[data-message-id="m11"]')!.getBoundingClientRect().top).toBe(0);
   });
   it("唯一可见的长文被挤出时从剩余消息顶部继续读", () => {
     size();
