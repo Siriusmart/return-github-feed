@@ -46,7 +46,9 @@ export function startPressSeries(event: PointerEvent, again = () => true) {
     window.addEventListener(type, listener as EventListener, true);
 }
 
-function stop() {
+/** 键盘或读屏明确开始了新操作，下一次指针按下不再接着上一次算 */
+export function endPressSeries() {
+  if (!series) return;
   series = undefined;
   for (const [type, listener] of Object.entries(LISTENERS))
     window.removeEventListener(type, listener as EventListener, true);
@@ -58,7 +60,7 @@ function press(event: PointerEvent) {
   const target = pressable(event.target as Element);
   const itself = target === series.control;
   const far = Math.hypot(x - series.x, y - series.y) > NEAR_PX;
-  if (at - series.at > GAP_MS || (far && !itself)) return stop();
+  if (at - series.at > GAP_MS || (far && !itself)) return endPressSeries();
   const since = series.stray?.target === target ? series.stray.since : at;
   series.at = at;
   series.stray = undefined;
@@ -67,10 +69,10 @@ function press(event: PointerEvent) {
   const was = series.around.get(spot(x - series.x, y - series.y));
   if (itself ? series.again() : was === target) {
     // 点了旁边另一个按钮，就是在做别的事了
-    if (another) stop();
+    if (another) endPressSeries();
     return;
   }
-  if (another && at - since >= INSIST_MS) return stop();
+  if (another && at - since >= INSIST_MS) return endPressSeries();
   series.stray = { target, since };
   // 不在这里拦默认行为：拦了就没有 mousedown，焦点还是会被抢走
   event.stopImmediatePropagation();

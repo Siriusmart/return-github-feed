@@ -971,6 +971,24 @@ describe("3D 房间操作与绘制", () => {
     },
   );
 
+  it.each(["键盘", "触屏"])("用%s选着的工位重新露出一截后，只缩屏幕高度也保住焦点", (input) => {
+    const { seat, resize, scroll } = zoomedRoom(input, { width: 60, height: 60 });
+    // 取景框停在最小高度 300，工位顶边在 200。主动滚走时不跟。
+    resize({ height: 180 });
+    for (const visible of [3, 29, 35]) {
+      scroll(0, 0);
+      resize({ height: 170 });
+      expect(seat.getBoundingClientRect().top).toBe(200);
+      scroll(0, 30 + visible);
+      expect(seat.getBoundingClientRect().top).toBe(170 - visible);
+      resize({ height: 125 });
+      const { top, bottom } = seat.getBoundingClientRect();
+      expect((top + bottom) / 2).toBeLessThan(125);
+      if (input === "键盘") expect(bottom).toBeLessThanOrEqual(125);
+      resize({ height: 180 });
+    }
+  });
+
   it.each([
     ["场景能滚", 1_000],
     ["场景滚不动，由外层补上", 0],

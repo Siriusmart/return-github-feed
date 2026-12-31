@@ -34,8 +34,11 @@ export function useSteadyPress(stampOf: (button: HTMLButtonElement) => number | 
       if (event.key !== " ") return;
       const press = space.current;
       space.current = undefined;
-      // 拦下松开，浏览器就不会当成点了一下
-      if (press && !steady(press, press.button)) event.preventDefault();
+      // Tab 换焦后，连发的空格会让浏览器在松手时点击新按钮。
+      // 只认同一按钮上的首次按下；从别处按住再移进来也不算。
+      const button = buttonOf(event.target);
+      if (button && (press || stampOf(button) !== undefined) && !steady(press, button))
+        event.preventDefault();
     },
     onClick(event: MouseEvent) {
       const button = buttonOf(event.target);

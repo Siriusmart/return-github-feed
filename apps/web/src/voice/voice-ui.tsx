@@ -3,6 +3,7 @@ import { Icon } from "../app-icons";
 import { Button, IconButton } from "../button";
 import { desktopBridge } from "../desktop-bridge";
 import { t } from "../i18n";
+import { endPressSeries, isDirectClick } from "../press-series";
 import { Pressable } from "../pressable";
 import { Tooltip } from "../tooltip";
 import { voiceBlocked } from "./use-voice-input";
@@ -63,6 +64,12 @@ function noticeText(notice: VoiceNotice): string {
   }
 }
 
+function toggleVoice(voice: VoiceInput, event: MouseEvent) {
+  // 键盘重新开录后，「完成」回到上轮的原位。第一次点它就要能停。
+  if (voice.startable && isDirectClick(event.nativeEvent)) endPressSeries();
+  voice.toggle();
+}
+
 /** 附件旁边的麦克风：点一下开始说，再点一下结束 */
 export function VoiceButton({
   voice,
@@ -104,8 +111,8 @@ export function VoiceButton({
         disabled={phase === "finishing"}
         // 不抢输入框的焦点：手机上键盘开着就开着
         onMouseDown={(event) => event.preventDefault()}
-        onClick={() => {
-          voice.toggle();
+        onClick={(event) => {
+          toggleVoice(voice, event);
           onAction();
         }}
       >
@@ -129,8 +136,8 @@ const megabytes = (bytes: number) => (bytes / 1_000_000).toFixed(0);
 export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: () => void }) {
   const state = useSyncExternalStore(voice.subscribe, voice.getState);
   // 点完这些按钮多半就没了，焦点要交回输入框，不然接着按回车、Esc 没反应
-  const act = (action: () => void) => () => {
-    action();
+  const act = (action: (event: MouseEvent) => void) => (event: MouseEvent) => {
+    action(event);
     onAction();
   };
   if (state.phase === "idle") return null;
@@ -144,7 +151,12 @@ export function VoiceStrip({ voice, onAction }: { voice: VoiceInput; onAction: (
         </span>
         {RETRYABLE.has(state.notice) && (
           // 和「完成」用不同的 key：换成另一个按钮，连点「重试」不会接着点到「完成」
-          <Button key="retry" size="sm" variant="ghost" onClick={act(() => voice.toggle())}>
+          <Button
+            key="retry"
+            size="sm"
+            variant="ghost"
+            onClick={act((event) => toggleVoice(voice, event))}
+          >
             {t("重试")}
           </Button>
         )}

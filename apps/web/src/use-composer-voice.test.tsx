@@ -343,6 +343,58 @@ describe("语音输入接到输入框", () => {
   };
   const mic = () => document.querySelector(".composer-mic")!;
 
+  it.each([
+    ["展开输入框", "发送"],
+    ["添加附件", "语音输入"],
+    ["完成", "发送"],
+  ])("在「%s」按住空格，录音中断后换到「%s」连发再松开：不执行新动作", (from, to) => {
+    render(<Room />);
+    type("等我确认。");
+    become({ phase: "listening", partial: "", silent: false });
+    fireEvent.keyDown(screen.getByRole("button", { name: from }), { key: " " });
+    spoken("保留草稿。");
+    become({ phase: "notice", notice: "interrupted" });
+    const target = screen.getByRole("button", { name: to });
+    fireEvent.keyDown(target, { key: " ", repeat: true });
+    expect(fireEvent.keyUp(target, { key: " " })).toBe(false);
+    expect(input().value).toBe("等我确认。保留草稿。");
+    // 重新按一下才算
+    hold("空格", target)();
+    expect(to === "发送" ? send : voice.toggle).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["发送", "引导", true],
+    ["引导", "发送", true],
+    ["引导", "发送", false],
+  ] as const)("空格从「%s」移到「%s」时不能串用，任务仍在执行 %s", (from, to, busy) => {
+    const view = render(<Room busy />);
+    type("@Coder 等一下");
+    fireEvent.keyDown(screen.getByRole("button", { name: from }), { key: " " });
+    view.rerender(<Room busy={busy} />);
+    const target = screen.getByRole("button", { name: to });
+    fireEvent.keyDown(target, { key: " ", repeat: true });
+    expect(fireEvent.keyUp(target, { key: " " })).toBe(false);
+    hold("空格", target)();
+    expect(send).toHaveBeenCalledOnce();
+    expect(Boolean(JSON.parse(send.mock.calls[0]![0]).steer)).toBe(to === "引导");
+  });
+
+  it.each(["语音输入", "重试"])("点完「完成」用键盘按「%s」重新录音，原处再点一次就停", (name) => {
+    render(<Room />);
+    const listening = { phase: "listening", partial: "", silent: false } as const;
+    become(listening);
+    const done = () => screen.getByRole("button", { name: "完成" });
+    tap(done(), 100_000);
+    expect(voice.finish).toHaveBeenCalledOnce();
+    become(name === "重试" ? { phase: "notice", notice: "failed" } : { phase: "idle" });
+    fireEvent.click(screen.getByRole("button", { name }), { detail: 0 });
+    expect(voice.toggle).toHaveBeenCalledOnce();
+    become(listening);
+    tap(done(), 100_350);
+    expect(voice.finish).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["鼠标", "空格"])("用%s按住麦克风，松手前停了、开了、换了一次录音：都不算", (way) => {
     render(<Room />);
     // 按下是要开始录，松手前没变，照常

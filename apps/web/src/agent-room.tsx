@@ -1052,10 +1052,17 @@ function useCamera(
       if (!focused) return;
       const now = visibleFrame(area, undefined, screen);
       const { left, right, top, bottom } = focused.rect;
-      // 键盘选中的要看得见底部短线，点选的看得见中心就行
+      // 人滚回一截就恢复跟随。这时短线、甚至中心可能本来就在外面，
+      // 窗口再缩小时也要认出刚丢了中心、或最后一截也看不见的情况。
       const lost = (axis: "x" | "y", start: number, end: number) => {
-        const edge = focused.keyboard ? end : (start + end) / 2;
-        return edge <= before[axis].end + 1 && edge > now[axis].end;
+        const was = before[axis].end;
+        const limit = now[axis].end;
+        const center = (start + end) / 2;
+        return (
+          (start < was && start >= limit) ||
+          (center < was && center >= limit) ||
+          (focused.keyboard && end <= was + 1 && end > limit)
+        );
       };
       if (
         frame.width !== screen.frame.width ||
