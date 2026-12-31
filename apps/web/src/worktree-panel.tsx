@@ -1,10 +1,23 @@
-import { useCallback, useRef, useState } from "react";
-import type { WorktreeDiscardPreview, WorktreeStatus } from "@superhive/protocol";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  WorktreeDiscardPreview,
+  WorktreeLeftoversPreview,
+  WorktreeStatus,
+} from "@superhive/protocol";
 import type { LocalAgentsState } from "./local-agents";
 import { useWorktreeCleanup, WorktreeAutoCleanup } from "./worktree-auto-cleanup";
 import { SheetPanel } from "./sheet-panel";
-import { BranchGlyph, worktreeOperationLabel } from "./worktree-switcher";
+import { BranchGlyph } from "./worktree-switcher";
+import { ManualWorktrees } from "./worktree-manual";
+import {
+  CheckoutStatus,
+  DiscardReview,
+  LeftoverReview,
+  useSensitiveConfirm,
+} from "./worktree-review";
+import { formatRelativeTime } from "./whiteboard";
 import { t } from "./i18n";
+import { worktreeErrorText } from "./worktree-error";
 import { DocsLink } from "./docs-link";
 import { Button, IconButton } from "./button";
 import { Checkbox } from "./checkbox";
@@ -19,6 +32,10 @@ type WorktreeApi = Pick<
   | "repairWorktree"
   | "worktreeDiscardPreview"
   | "discardWorktree"
+  | "worktreeLeftovers"
+  | "manualWorktrees"
+  | "manualWorktreePreview"
+  | "removeManualWorktree"
   | "canManage"
 >;
 
@@ -30,6 +47,8 @@ function sameCheckout(previous: WorktreeStatus | undefined, current: WorktreeSta
     previous.worktree.branch === current.worktree.branch &&
     previous.headCommit === current.headCommit &&
     previous.legacyCheckout === current.legacyCheckout &&
+    // 别的窗口或 Agent 又选过「保留分支」，这边还没看到，不能照旧连分支一起删。
+    previous.worktree.keepBranch === current.worktree.keepBranch &&
     // 丢弃失败过一次，之前打开的确认框就作废，要重新核对提交。
     previous.worktree.discardRevision === current.worktree.discardRevision
   );
@@ -48,19 +67,52 @@ function dependencyLabel(state: NonNullable<WorktreeStatus["dependencies"]>["sta
   }
 }
 
+/** 能选中清理：干净的直接清，只留有忽略文件的要先看过文件清单 */
+const cleanable = (item: WorktreeStatus | undefined) => Boolean(item?.removable || item?.clearable);
+
+type Remote = Awaited<ReturnType<WorktreeApi["worktrees"]>>["remote"];
+type CleanupResult = Awaited<ReturnType<WorktreeApi["cleanupWorktrees"]>>["results"][number];
+
+function branchWarning(
+  result: Pick<CleanupResult, "branchDeleted" | "branchError" | "branchErrorText">,
+  requestedBranch?: string,
+) {
+  const reason = worktreeErrorText(result.branchErrorText, result.branchError);
+  if (reason?.trim()) return reason;
+  if (requestedBranch && result.branchDeleted !== true)
+    return t("无法确认分支 {0} 是否已删除。", { 0: requestedBranch });
+  // 分支已删但恢复失败时，Git 的错误输出可能为空。
+  if (result.branchDeleted === true && (reason !== undefined || result.branchErrorText))
+    return t("服务器发出了分支警告，但未提供详情。");
+}
+
+function remoteNote(remote: NonNullable<Remote>): string {
+  if (remote.failed)
+    return t("刚才没连上远端，先按本机上次取到的 {0} 判断是否合入。", { 0: remote.name });
+  if (remote.checkedAt)
+    return t("按 {0} 判断是否合入，最近更新：{1}。", {
+      0: remote.name,
+      1: formatRelativeTime(remote.checkedAt, Date.now()),
+    });
+  return t("按 {0} 判断是否合入。别处刚合入的，点右上角「刷新」取最新。", { 0: remote.name });
+}
+
 /**
  * 「任务目录」面板：从顶栏「⎇ 分支」下拉底部打开，只给本机房主、房间有仓库时用。
- * 列 Hive 登记的任务目录，清理、修复换过的分支、丢弃没合入的、这个房间的自动清理开关都在这里。
+ * 列 Hive 登记的任务目录，清理、修复换过的分支、丢弃没合入的、这个房间的自动清理开关都在这里；
+ * 仓库里不是 Hive 建的工作树单独列在最下面。
  */
 export function WorktreePanel({
   roomId,
   roomCreatedAt,
+  roomWorkspace,
   roomName,
   api,
   onClose,
 }: {
   roomId: string;
   roomCreatedAt?: string;
+  roomWorkspace?: string;
   roomName?: string;
   api: WorktreeApi;
   onClose: () => void;
@@ -76,10 +128,20 @@ export function WorktreePanel({
     item: WorktreeStatus;
     preview: WorktreeDiscardPreview;
   }>();
+  /** 选中项里留有文件的那些，打开确认框时取到的清单 */
+  const [leftovers, setLeftovers] = useState(new Map<string, WorktreeLeftoversPreview>());
+  const sensitive = useSensitiveConfirm();
+  const [remote, setRemote] = useState<Remote>();
+  const [manualVersion, setManualVersion] = useState(0);
+  const confirmation = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (confirmCleanup) confirmation.current?.scrollIntoView?.({ block: "nearest" });
+  }, [confirmCleanup]);
   const listed = useRef(new Map<string, WorktreeStatus>());
   const applyInventory = useCallback((inventory: Awaited<ReturnType<WorktreeApi["worktrees"]>>) => {
     const next = inventory.worktrees ?? [];
     setRows(next);
+    setRemote(inventory.remote);
     setBatch(
       !inventory.autoCleanup && next.some((item) => item.removable) ? inventory.cleanupBatch : null,
     );
@@ -88,7 +150,7 @@ export function WorktreePanel({
     listed.current = updated;
     setSelected((current) =>
       current.filter(
-        (id) => updated.get(id)?.removable && sameCheckout(previous.get(id), updated.get(id)),
+        (id) => cleanable(updated.get(id)) && sameCheckout(previous.get(id), updated.get(id)),
       ),
     );
     setDiscarding((current) => {
@@ -105,8 +167,47 @@ export function WorktreePanel({
     busy || !cleanup.listReady || !api.canManage || cleanup.automatic === undefined;
   const eligible = rows.filter((item) => item.removable);
   const picked = rows.filter(
-    (item) => selected.includes(item.worktree.id) && item.removable && item.headCommit,
+    (item) => selected.includes(item.worktree.id) && cleanable(item) && item.headCommit,
   );
+  const reviews = picked.flatMap((item) => {
+    const preview = item.removable ? undefined : leftovers.get(item.worktree.id);
+    return preview ? [{ item, preview }] : [];
+  });
+  const unreviewed = picked.some((item) => !item.removable && !leftovers.has(item.worktree.id));
+  const needsConfirm = sensitive.pending(
+    reviews.map(({ item, preview }) => ({ ...preview, path: item.worktree.path })),
+  );
+  const discardingList = discarding && {
+    ...discarding.preview,
+    path: discarding.item.worktree.path,
+  };
+  /** 留有文件的先取清单，再打开确认框 */
+  const reviewCleanup = async (items: WorktreeStatus[]) => {
+    setBusy(true);
+    setResult(undefined);
+    setError(undefined);
+    try {
+      const next = new Map<string, WorktreeLeftoversPreview>();
+      for (const item of items)
+        if (!item.removable)
+          next.set(item.worktree.id, await api.worktreeLeftovers(roomId, item.worktree.id));
+      // 取清单时可能又刷新过，变了的要重新选
+      const current = items.filter((item) =>
+        sameCheckout(item, listed.current.get(item.worktree.id)),
+      );
+      setDiscarding(undefined);
+      setLeftovers(next);
+      sensitive.reset();
+      // 上次选过保留、没清成的，这次默认还是保留
+      setKeepBranch(current.some((item) => item.worktree.keepBranch));
+      setSelected(current.map((item) => item.worktree.id));
+      setConfirmCleanup(current.length > 0);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
   const clean = async () => {
     refreshVersion.current++;
     setBusy(true);
@@ -117,17 +218,25 @@ export function WorktreePanel({
           id: item.worktree.id,
           headCommit: item.headCommit!,
           ...(item.legacyCheckout ? { legacyCheckout: item.legacyCheckout } : {}),
+          ...(!item.removable && leftovers.has(item.worktree.id)
+            ? { leftovers: leftovers.get(item.worktree.id)!.leftovers.confirmation }
+            : {}),
+          ...(item.worktree.keepBranch ? { keepBranch: item.worktree.keepBranch } : {}),
         })),
         deleteBranch: !keepBranch,
       });
       const removed = response.results.filter((item) => item.removed).length;
-      setResult(
-        t("已清理 {0} 个目录，保留 {1} 个。", { 0: removed, 1: response.results.length - removed }),
+      const branches = new Map(picked.map(({ worktree }) => [worktree.id, worktree.branch]));
+      const summary = t("已清理 {0} 个目录，保留 {1} 个。", {
+        0: removed,
+        1: response.results.length - removed,
+      });
+      const problems = response.results.map(
+        (item) =>
+          item.error ||
+          branchWarning(item, item.removed && !keepBranch ? branches.get(item.id) : undefined),
       );
-      const problems = response.results.flatMap((item) =>
-        item.error || item.branchError ? [item.error ?? item.branchError!] : [],
-      );
-      if (problems.length) setResult((current) => `${current}\n${problems.join("\n")}`);
+      setResult([summary, ...problems].filter(Boolean).join("\n"));
       setSelected([]);
       setConfirmCleanup(false);
       await refresh();
@@ -162,7 +271,11 @@ export function WorktreePanel({
     try {
       const preview = await api.worktreeDiscardPreview(roomId, item.worktree.id);
       const current = listed.current.get(item.worktree.id);
-      if (current?.discardable && sameCheckout(item, current)) setDiscarding({ item, preview });
+      if (current?.discardable && sameCheckout(item, current)) {
+        sensitive.reset();
+        setConfirmCleanup(false);
+        setDiscarding({ item, preview });
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -179,15 +292,13 @@ export function WorktreePanel({
       const response = item.legacyCheckout
         ? await api.discardWorktree(roomId, item.worktree.id, preview, item.legacyCheckout)
         : await api.discardWorktree(roomId, item.worktree.id, preview);
-      setResult(
-        [
-          t("已丢弃并删除 {0}，丢掉 {1} 个提交。", {
-            0: item.worktree.branch,
-            1: response.discarded.length,
-          }),
-          ...(response.branchError ? [response.branchError] : []),
-        ].join("\n"),
-      );
+      // 分支没删时，discarded 也会带回预览过的提交清单。
+      const { branch, path } = item.worktree;
+      const summary =
+        response.branchDeleted === true
+          ? t("已丢弃并删除 {0}，丢掉 {1} 个提交。", { 0: branch, 1: response.discarded.length })
+          : t("已删除任务目录 {0}。", { 0: path });
+      setResult([summary, branchWarning(response, branch)].filter(Boolean).join("\n"));
       setDiscarding(undefined);
       await refresh();
     } catch (reason) {
@@ -210,7 +321,14 @@ export function WorktreePanel({
       closeLabel={t("关闭任务目录面板")}
       onClose={onClose}
       actions={
-        <IconButton label={t("刷新")} disabled={busy} onClick={() => void refresh(true)}>
+        <IconButton
+          label={t("刷新")}
+          disabled={busy}
+          onClick={() => {
+            // 先等主清单：它会顺带取一次远端主分支，手工目录再按最新的判断
+            void refresh(true).then(() => setManualVersion((version) => version + 1));
+          }}
+        >
           <svg
             width="15"
             height="15"
@@ -230,7 +348,7 @@ export function WorktreePanel({
       <section className="worktree-panel">
         <p className="worktree-intro">
           {t("一条开发任务一个目录；合入后安全回收，不删除聊天记录。")}{" "}
-          <DocsLink to="worktrees">{t("任务目录指南")}</DocsLink>
+          {remote && remoteNote(remote)} <DocsLink to="worktrees">{t("任务目录指南")}</DocsLink>
         </p>
         <WorktreeAutoCleanup state={cleanup} disabled={working || !api.canManage} />
         {batch && !cleanup.automatic && (
@@ -259,9 +377,7 @@ export function WorktreePanel({
         )}
         {loading && <p role="status">{t("正在核对任务目录…")}</p>}
         {!loading && rows.length === 0 && !error && (
-          <p className="worktree-empty">
-            {t("还没有 Hive 登记的任务目录。手工建立的目录不会被接管或删除。")}
-          </p>
+          <p className="worktree-empty">{t("还没有 Hive 登记的任务目录。")}</p>
         )}
         <div className="worktree-rows">
           {rows.map((item) => (
@@ -270,7 +386,7 @@ export function WorktreePanel({
                 <Checkbox
                   aria-label={`${t("选择目录")} ${item.worktree.branch}`}
                   checked={selected.includes(item.worktree.id)}
-                  disabled={!item.removable || actionsDisabled}
+                  disabled={!cleanable(item) || actionsDisabled || confirmCleanup}
                   onChange={(event) =>
                     setSelected((current) =>
                       event.target.checked
@@ -288,22 +404,13 @@ export function WorktreePanel({
                   </small>
                   <code className="worktree-path">{item.worktree.path}</code>
                   <div className="worktree-statuses">
-                    {/* 换了分支时没法判断登记的分支合没合入，不显示 */}
-                    {!item.branchSwitched && (
-                      <span className={item.merged ? "passed" : ""}>
-                        {item.merged ? t("已合入") : t("尚未合入")}
+                    {/* 换了分支时没法判断登记的分支合没合入，只说有没有未提交的文件 */}
+                    {item.branchSwitched ? (
+                      <span>
+                        {item.dirty || item.untracked ? t("有未提交文件") : t("工作区干净")}
                       </span>
-                    )}
-                    {item.operation && (
-                      <Tooltip content={t("做完或放弃以后才能清理")}>
-                        <span className="warning">{worktreeOperationLabel(item.operation)}</span>
-                      </Tooltip>
-                    )}
-                    <span>
-                      {item.dirty || item.untracked ? t("有未提交文件") : t("工作区干净")}
-                    </span>
-                    {item.ignored && (
-                      <span className="warning">{t("有忽略文件，需先自行处理")}</span>
+                    ) : (
+                      !item.error && <CheckoutStatus item={item} />
                     )}
                     {item.dependencies && item.dependencies.state !== "skipped" && (
                       <Tooltip content={item.dependencies.message}>
@@ -320,12 +427,26 @@ export function WorktreePanel({
                   )}
                   {item.ignoredFiles && item.ignoredFiles.length > 0 && (
                     <small className="worktree-ignored">
-                      {t("挡住清理的忽略文件：{0}", { 0: item.ignoredFiles.join(t("、")) })}
+                      {t("留下的文件：{0}", { 0: item.ignoredFiles.join(t("、")) })}
                     </small>
                   )}
-                  {item.error && !item.branchSwitched && <small role="alert">{item.error}</small>}
+                  {item.error && !item.branchSwitched && (
+                    <small role="alert">{worktreeErrorText(item.errorText, item.error)}</small>
+                  )}
                 </div>
               </label>
+              {item.clearable && api.canManage && (
+                <div className="worktree-toolbar worktree-discard">
+                  <Button
+                    size="sm"
+                    disabled={actionsDisabled || confirmCleanup}
+                    onClick={() => void reviewCleanup([item])}
+                  >
+                    {t("查看文件并清理")}
+                  </Button>
+                  <small>{t("代码已经合入，只剩没提交的本地文件。看过清单再一起删。")}</small>
+                </div>
+              )}
               {item.discardable && api.canManage && (
                 <div className="worktree-toolbar worktree-discard">
                   <Button
@@ -337,9 +458,7 @@ export function WorktreePanel({
                     {t("丢弃并删除")}
                   </Button>
                   <small>
-                    {t(
-                      "还没合入：变基或解过冲突后合入的，git 认不出来，确认内容已进主分支再丢弃。",
-                    )}
+                    {t("没认出已合入。点开会逐行核对，列出主分支上找不到的改动，再决定删不删。")}
                   </small>
                 </div>
               )}
@@ -348,22 +467,16 @@ export function WorktreePanel({
                   <strong>{t("确认丢弃 {0}？", { 0: item.worktree.branch })}</strong>
                   <p>
                     {t(
-                      "下面这些提交不在主分支上，会随目录和分支一起删掉，找不回来。删除前会重新核对：有改动、任务占用或分支又有新提交就不删。",
+                      "未合入主分支的提交一旦丢弃，可能无法恢复。删除前会重新核对，若文件有改动、目录被任务占用或分支有新提交，就停止删除。移除目录后，Hive 会尝试删除本地分支。请核对删除结果。",
                     )}
                   </p>
-                  <ul className="worktree-discard-commits">
-                    {discarding.preview.commits.map((commit) => (
-                      <li key={commit.hash}>
-                        <code>{commit.hash.slice(0, 7)}</code> {commit.subject}
-                      </li>
-                    ))}
-                  </ul>
-                  {discarding.preview.total > discarding.preview.commits.length && (
-                    <small>
-                      {t("还有 {0} 个提交没列出。", {
-                        0: discarding.preview.total - discarding.preview.commits.length,
-                      })}
-                    </small>
+                  <DiscardReview preview={discarding.preview} />
+                  {discarding.preview.leftovers && (
+                    <LeftoverReview
+                      leftovers={discarding.preview.leftovers}
+                      confirmed={sensitive.isConfirmed(discardingList!)}
+                      onConfirm={(checked) => sensitive.confirm(discardingList!, checked)}
+                    />
                   )}
                   <div className="dialog-actions">
                     <Button size="sm" disabled={busy} onClick={() => setDiscarding(undefined)}>
@@ -372,7 +485,9 @@ export function WorktreePanel({
                     <Button
                       variant="danger"
                       size="sm"
-                      disabled={actionsDisabled}
+                      disabled={
+                        actionsDisabled || sensitive.pending(discardingList ? [discardingList] : [])
+                      }
                       onClick={() => void discard()}
                     >
                       {t("确认丢弃并删除")}
@@ -431,27 +546,42 @@ export function WorktreePanel({
           <div className="worktree-toolbar">
             <Button
               size="sm"
-              disabled={!eligible.length || actionsDisabled}
+              disabled={!eligible.length || actionsDisabled || confirmCleanup}
               onClick={() => setSelected(eligible.map((item) => item.worktree.id))}
             >
               {t("选择可清理项（{0}）", { 0: eligible.length })}
             </Button>
             <Button
               size="sm"
-              disabled={!picked.length || actionsDisabled}
-              onClick={() => setConfirmCleanup(true)}
+              disabled={!picked.length || actionsDisabled || confirmCleanup}
+              onClick={() => void reviewCleanup(picked)}
             >
               {t("清理选中（{0}）", { 0: picked.length })}
             </Button>
           </div>
         )}
         {confirmCleanup && (
-          <div className="worktree-confirmation" role="alert">
+          <div className="worktree-confirmation" role="alert" ref={confirmation}>
             <strong>{t("确认移除这些目录？")}</strong>
             <p>{t("删除前重新核对文件、合入证据和任务占用；检查不通过就保留，不强删。")}</p>
-            {picked.map((item) => (
-              <code key={item.worktree.id}>{item.worktree.path}</code>
-            ))}
+            {picked
+              .filter((item) => item.removable)
+              .map((item) => (
+                <code key={item.worktree.id}>{item.worktree.path}</code>
+              ))}
+            {reviews.map(({ item, preview }) => {
+              const list = { ...preview, path: item.worktree.path };
+              return (
+                <div className="worktree-manual-preview" key={item.worktree.id}>
+                  <code>{list.path}</code>
+                  <LeftoverReview
+                    leftovers={preview.leftovers}
+                    confirmed={sensitive.isConfirmed(list)}
+                    onConfirm={(checked) => sensitive.confirm(list, checked)}
+                  />
+                </div>
+              );
+            })}
             <label>
               <Checkbox
                 checked={keepBranch}
@@ -459,7 +589,11 @@ export function WorktreePanel({
               />
               {t("保留分支")}
             </label>
-            <p>{t("不保留时也只用安全删除；squash 后 Git 拒绝删分支就保留并告知。")}</p>
+            <p>
+              {t(
+                "勾选「保留分支」可只清理目录。不勾选时，Hive 还会尝试删除对应的本地分支。请核对清理结果。",
+              )}
+            </p>
             <div className="dialog-actions">
               <Button size="sm" disabled={busy} onClick={() => setConfirmCleanup(false)}>
                 {t("取消")}
@@ -467,13 +601,24 @@ export function WorktreePanel({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={actionsDisabled || !picked.length}
+                disabled={actionsDisabled || !picked.length || unreviewed || needsConfirm}
                 onClick={() => void clean()}
               >
                 {t("确认清理")}
               </Button>
             </div>
           </div>
+        )}
+        {roomCreatedAt && roomWorkspace && (
+          <ManualWorktrees
+            key={JSON.stringify([roomId, roomCreatedAt, roomWorkspace])}
+            roomId={roomId}
+            roomCreatedAt={roomCreatedAt}
+            workspace={roomWorkspace}
+            api={api}
+            version={manualVersion}
+            disabled={actionsDisabled}
+          />
         )}
         {error && (
           <p role="alert" className="room-dialog-error">

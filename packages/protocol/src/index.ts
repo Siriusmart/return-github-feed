@@ -1085,6 +1085,16 @@ export {
   repairWorktreeRequestSchema,
   worktreeDiscardPreviewSchema,
   discardWorktreeRequestSchema,
+  worktreeLeftoversPreviewSchema,
+  cleanupWorktreesRequestSchema,
+  manualWorktreeSchema,
+  manualWorktreeListRequestSchema,
+  manualWorktreeContextSchema,
+  manualWorktreeListSchema,
+  manualWorktreePreviewRequestSchema,
+  manualWorktreePreviewSchema,
+  manualWorktreePathSchema,
+  removeManualWorktreeRequestSchema,
   worktreeDependenciesSchema,
 } from "./worktree.js";
 export type {
@@ -1094,6 +1104,15 @@ export type {
   WorktreeStatus,
   RepairWorktreeRequest,
   WorktreeDiscardPreview,
+  WorktreeLeftovers,
+  WorktreeLeftoversPreview,
+  WorktreeUnmatched,
+  CleanupWorktreesRequest,
+  ManualWorktree,
+  ManualWorktreeListRequest,
+  ManualWorktreeContext,
+  ManualWorktreeList,
+  ManualWorktreePreview,
   WorktreeDependencies,
 } from "./worktree.js";
 

@@ -91,7 +91,13 @@ import type {
   RuntimeProfiles,
   SwitchRuntimeProfileRequest,
   UpdateRuntimeProfileRequest,
+  ManualWorktreeContext,
+  ManualWorktreeList,
+  ManualWorktreeListRequest,
+  ManualWorktreePreview,
+  WireServerText,
   WorktreeDiscardPreview,
+  WorktreeLeftoversPreview,
   WorktreeStatus,
   AgentAvatar,
 } from "@superhive/protocol";
@@ -126,7 +132,13 @@ export type RemoteJoinRequest = {
 };
 
 type WorktreeCleanupInput = {
-  items: Array<{ id: string; headCommit: string; legacyCheckout?: string }>;
+  items: Array<{
+    id: string;
+    headCommit: string;
+    legacyCheckout?: string;
+    leftovers?: string;
+    keepBranch?: string;
+  }>;
   deleteBranch: boolean;
 };
 
@@ -138,6 +150,8 @@ export type LocalAgentsState = {
     worktrees: WorktreeStatus[];
     autoCleanup: boolean;
     roomCreatedAt?: string;
+    /** 判断合入时看的远端主分支；checkedAt 是 Hive 上次取到最新的时间，failed 表示最近一次没连上 */
+    remote?: { name: string; checkedAt?: string; failed?: true };
     cleanupBatch?: { id: string; count: number } | null;
   }>;
   cleanupWorktrees(
@@ -149,6 +163,7 @@ export type LocalAgentsState = {
       removed: boolean;
       branchDeleted?: boolean;
       branchError?: string;
+      branchErrorText?: WireServerText;
       error?: string;
     }>;
   }>;
@@ -166,9 +181,32 @@ export type LocalAgentsState = {
   discardWorktree(
     roomId: string,
     id: string,
-    preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+    preview: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation" | "leftovers">,
     legacyCheckout?: string,
-  ): Promise<{ branchDeleted: boolean; branchError?: string; discarded: string[] }>;
+  ): Promise<{
+    branchDeleted: boolean;
+    branchError?: string;
+    branchErrorText?: WireServerText;
+    discarded: string[];
+  }>;
+  /** 已合入但留有忽略文件的任务目录：会一起删掉的文件清单 */
+  worktreeLeftovers(roomId: string, id: string): Promise<WorktreeLeftoversPreview>;
+  /** 仓库里不是 Hive 建的工作树 */
+  manualWorktrees(roomId: string, input: ManualWorktreeListRequest): Promise<ManualWorktreeList>;
+  manualWorktreePreview(
+    roomId: string,
+    path: string,
+    context: ManualWorktreeContext,
+  ): Promise<ManualWorktreePreview>;
+  removeManualWorktree(
+    roomId: string,
+    preview: Pick<ManualWorktreePreview, "path" | "confirmation">,
+  ): Promise<{
+    branchDeleted: boolean;
+    branchError?: string;
+    branchErrorText?: WireServerText;
+    branch?: string;
+  }>;
   /** undefined：还在确认；false：不是本机或房主设备，或服务端已关闭 */
   enabled: boolean | undefined;
   reason?: string | undefined;
@@ -866,12 +904,66 @@ export function useLocalAgents(
     async (
       roomId: string,
       id: string,
-      { headCommit, confirmation }: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation">,
+      {
+        headCommit,
+        confirmation,
+        leftovers,
+      }: Pick<WorktreeDiscardPreview, "headCommit" | "confirmation" | "leftovers">,
       legacyCheckout?: string,
     ) => {
       const response = await request(
         `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/discard`,
-        { method: "POST", body: JSON.stringify({ headCommit, confirmation, legacyCheckout }) },
+        {
+          method: "POST",
+          body: JSON.stringify({
+            headCommit,
+            confirmation,
+            legacyCheckout,
+            leftovers: leftovers?.confirmation,
+          }),
+        },
+      );
+      return response.json();
+    },
+    [request],
+  );
+  const worktreeLeftovers = useCallback(
+    async (roomId: string, id: string) => {
+      const response = await request(
+        `/api/local/worktrees/${encodeURIComponent(roomId)}/items/${encodeURIComponent(id)}/leftovers`,
+      );
+      return response.json();
+    },
+    [request],
+  );
+  const manualWorktrees = useCallback(
+    async (roomId: string, input: ManualWorktreeListRequest) => {
+      const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}/manual`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+      return response.json();
+    },
+    [request],
+  );
+  const manualWorktreePreview = useCallback(
+    async (roomId: string, path: string, context: ManualWorktreeContext) => {
+      const response = await request(
+        `/api/local/worktrees/${encodeURIComponent(roomId)}/manual/preview`,
+        { method: "POST", body: JSON.stringify({ path, context }) },
+      );
+      return response.json();
+    },
+    [request],
+  );
+  const removeManualWorktree = useCallback(
+    async (
+      roomId: string,
+      { path, confirmation }: Pick<ManualWorktreePreview, "path" | "confirmation">,
+    ) => {
+      const response = await request(
+        `/api/local/worktrees/${encodeURIComponent(roomId)}/manual/remove`,
+        { method: "POST", body: JSON.stringify({ path, confirmation }) },
       );
       return response.json();
     },
@@ -2273,6 +2365,10 @@ export function useLocalAgents(
     repairWorktree,
     worktreeDiscardPreview,
     discardWorktree,
+    worktreeLeftovers,
+    manualWorktrees,
+    manualWorktreePreview,
+    removeManualWorktree,
     enabled,
     reason: session && !session.enabled ? session.reason : undefined,
     mode,

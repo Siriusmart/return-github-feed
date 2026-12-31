@@ -119,6 +119,10 @@ export const imTexts = {
       other: "Discarded the unmerged worktree {branch} ({count} commits)",
     },
   },
+  "im.worktree.manualAudit": {
+    zh: "删除不是 Hive 建的 worktree：{path}",
+    en: "Removed a worktree Hive didn't create: {path}",
+  },
   "im.worktree.repairAudit": {
     zh: "修复被换了分支的 worktree：{action}",
     en: "Fixed a worktree whose branch was switched: {action}",

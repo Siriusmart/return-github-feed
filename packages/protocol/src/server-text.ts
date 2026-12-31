@@ -264,9 +264,89 @@ export const serverTexts = {
     zh: "工作区不能清理：有改动、未跟踪/忽略文件、尚未合入或仍有任务占用。{path}",
     en: "Cannot remove this worktree: changes, untracked/ignored files, unmerged work or active tasks remain. {path}",
   },
+  "error.worktree.shallowBoundary": {
+    zh: "已保留 {path}。Git 读取浅克隆历史需要经过这个工作树或它的登记目录，或者无法核实这条路径。请先检查仓库的 shallow 文件，再刷新列表。",
+    en: "Kept {path}. Git needs this worktree or its registration directory to read the shallow history, or the path could not be verified. Check the repository’s shallow file and refresh the list.",
+  },
+  "error.worktree.branchShallowBoundary": {
+    zh: "目录已清理，分支 {branch} 已保留。删除分支可能导致 Git 无法读取浅克隆历史。",
+    en: "The checkout was removed. Branch {branch} was kept because deleting it could prevent Git from reading the shallow history.",
+  },
   "error.worktree.submodules": {
     zh: "没有清理：目录里有初始化过的子模块，Git 不允许直接移除。子模块里可能有还没推送的提交，Hive 不会强制删除，请先自己核对。{path}",
     en: "Not removed: this directory contains initialized submodules, and Git refuses to remove it. They may hold commits that were never pushed, so Hive does not force the removal. Please check them yourself first. {path}",
+  },
+  "error.worktree.leftoversChanged": {
+    zh: "没有删除：你看过清单之后，目录里的残留文件有变化。请刷新后重新核对清单再确认。",
+    en: "Nothing was removed: the leftover files changed after you reviewed the list. Refresh, review the list again and confirm.",
+  },
+  "error.worktree.leftoverRepository": {
+    zh: "不能一起删：{path} 是另一个 Git 仓库，里面可能有还没推送的提交。请先自己核对、移走它。",
+    en: "Can't remove this together: {path} is another Git repository and may hold commits that were never pushed. Please check it and move it away first.",
+  },
+  "error.worktree.leftoverTooMany": {
+    zh: "不能一起删：{path} 里的文件太多，没法逐个核对。请先自己清掉它。",
+    en: "Can't remove this together: {path} contains too many files to check one by one. Please clear it yourself first.",
+  },
+  "error.worktree.leftoverChanging": {
+    zh: "没有列出清单：核对的时候 {path} 又变了，可能还在打包、安装或者有程序在写。请等它停下来，再重新打开。",
+    en: "No list this time: {path} changed while it was being checked. A build, an install or another program may still be writing there. Wait for it to finish, then open this again.",
+  },
+  "error.worktree.removalStopped": {
+    zh: "删到一半停下了：核对之后 {path} 又有变化，已留下。之前删掉的只有依赖、构建产物、截图和你确认过的文件；这个目录还要用的话，重新安装依赖、构建一遍就行。请先看一眼它，再重新核对、清理。",
+    en: "Stopped part-way: {path} appeared or changed after the check, so it was kept. Only dependencies, build output, screenshots and files you confirmed had been removed by then; reinstall and rebuild if you still need this directory. Look at it first, then review and clean up again.",
+  },
+  "error.worktree.removalInterrupted": {
+    zh: "清理停下了，目录和分支都还在：清理途中这个目录又被用上了，或者它、主分支、清理设置有变化。里面的依赖和构建产物可能已经删掉，要用时重新安装、构建。{path}",
+    en: "Cleanup stopped, and the directory and its branch are still there: it came into use, or it, the main branch or the cleanup settings changed meanwhile. Its dependencies and build output may already be gone; reinstall and rebuild if you need them. {path}",
+  },
+  "error.worktree.manualGone": {
+    zh: "找不到这个工作树，可能已经删掉了，或者已经由 Hive 登记。请刷新列表。{path}",
+    en: "This worktree wasn't found. It may have been removed, or Hive may have registered it. Refresh the list. {path}",
+  },
+  "error.worktree.manualContextChanged": {
+    zh: "无法核对原房间、工作区或仓库，已停用手工目录操作。请刷新整个页面，核对工作区后从顶栏分支菜单重新打开「管理任务目录」。如果当前工作区是关联工作树，且 Git 未明确指定主目录，请在使用仓库主目录的房间里打开。",
+    en: "The original room, workspace or repository could not be verified. Manual worktree actions are disabled. Reload the page, check the workspace and reopen Manage task directories from the branch menu in the header. If this is a linked worktree and Git has no explicit main checkout path, open the panel in a room that uses the main checkout.",
+  },
+  "error.worktree.onProtectedBranch": {
+    zh: "这个目录停在主分支 {branch}（或主分支的别名）上，不会清理。要清理，先在目录里切回任务分支。",
+    en: "This directory is on the main branch {branch} or an alias of it, so it won't be cleaned up. Switch it back to a task branch first.",
+  },
+  "error.worktree.registerProtected": {
+    zh: "{branch} 是主分支或它的别名，不能登记成任务分支：任务分支合入后会跟着目录一起删。请换一条分支。",
+    en: "{branch} is the main branch or an alias of it and can't be registered as a task branch, because task branches are deleted with their directory after merging. Use another branch.",
+  },
+  "error.worktree.branchProtected": {
+    zh: "目录已清理。{branch} 是主分支，或者有别名指着它，已保留。",
+    en: "The checkout was removed. {branch} is the main branch or has an alias pointing at it, so it was kept.",
+  },
+  "error.worktree.manualUnsafe": {
+    zh: "{path} 未删除。这个目录里有没提交的改动或文件、被 Git 锁住，或者正用作房间或 Agent 的工作目录。",
+    en: "{path} was not removed. It has uncommitted changes or files, is locked by Git, or is the working directory of a room or an agent.",
+  },
+  "error.worktree.manualChanged": {
+    zh: "{path} 未删除。你看过清单之后，这个目录、它的分支或主分支有变化。请刷新后重新核对再确认。",
+    en: "{path} was not removed. This directory, its branch or the main branch changed after you reviewed it. Refresh the list and review this directory again before confirming.",
+  },
+  "error.worktree.branchDeleteFailed": {
+    zh: "目录已清理，Hive 未能删除分支 {branch}。{reason}",
+    en: "The directory was removed, but Hive couldn't delete branch {branch}. {reason}",
+  },
+  "error.worktree.branchStateUnknown": {
+    zh: "目录已清理，但无法确认分支 {branch} 是否已删除。请核对分支状态。",
+    en: "The directory was removed. Hive couldn't confirm whether branch {branch} was deleted. Check its status.",
+  },
+  "worktree.manualRemoved": {
+    zh: "{by} 删除了不是 Hive 建的工作树 {path}（分支 {branch}，最后提交 {commit}）",
+    en: "{by} removed the worktree {path}, which Hive didn't create (branch {branch}, last commit {commit})",
+  },
+  "worktree.removed": {
+    zh: "已清理任务目录 {path}，分支 {branch} 一起删了（最后提交 {commit}），残留文件 {files} 个",
+    en: "Cleaned up task workspace {path} together with branch {branch} (last commit {commit}); leftover files: {files}",
+  },
+  "worktree.removedKeptBranch": {
+    zh: "已清理任务目录 {path}，分支 {branch} 保留（最后提交 {commit}），残留文件 {files} 个",
+    en: "Cleaned up task workspace {path} and kept branch {branch} (last commit {commit}); leftover files: {files}",
   },
   "error.worktree.targetBusy": {
     zh: "没有清理：主分支 {branch} 正被别的 Git 操作占用，或刚刚有变化，目录和分支都没动。通常稍后就好；如果一直这样，多半是主仓库里留下了没清掉的 Git 锁文件。{path}",
@@ -1115,9 +1195,13 @@ export const serverTexts = {
     zh: "当前 Agent 尚未启用安全目录交接，请升级并重启本机 Agent 后再创建 worktree；不会扩大现有会话的写权限。",
     en: "This agent has not enabled safe workspace handoff. Upgrade and restart the local agent before creating a worktree; the existing session's write permissions are not expanded.",
   },
+  "error.worktree.branchKept": {
+    zh: "目录已清理。清理它时选过「保留分支」，所以分支 {branch} 还在。",
+    en: "The checkout was removed. Branch {branch} is still there because “Keep branch” was chosen for this checkout.",
+  },
   "error.worktree.branchRetained": {
-    zh: "目录已清理，但 Git 安全删除未通过，分支 {branch} 已保留；没有强制删除。",
-    en: "The checkout was removed, but Git's safe branch deletion did not pass. Branch {branch} was retained; no force deletion was attempted.",
+    zh: "目录已清理，但分支 {branch} 没删掉，已保留：它刚有新提交、正被别的目录使用，或者 Git 正忙。",
+    en: "The checkout was removed, but branch {branch} was kept: it just got new commits, is checked out elsewhere, or Git is busy.",
   },
 
   /* ---------- 操作名（嵌进错误提示里） ---------- */

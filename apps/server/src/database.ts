@@ -1959,6 +1959,7 @@ export class HiveDatabase {
     const todos = run("DELETE FROM room_todos WHERE room_id = ?");
     run("DELETE FROM agent_usage WHERE room_id = ?");
     run("DELETE FROM managed_worktree_preferences WHERE room_id = ?");
+    this.deleteSetting(`manual-worktree-workspace:${roomId}`);
     run(
       "DELETE FROM read_positions WHERE room_id = ? OR substr(room_id,1,?) = ? OR substr(reader, 1, ?) = ?",
       roomId.length + 1,
@@ -2070,6 +2071,11 @@ export class HiveDatabase {
     }));
   }
 
+  /** 手工目录预览后，工作区从 A 换到 B 又换回 A 也得重新确认。只在实际换路径时换一版。 */
+  manualWorkspaceRevision(roomId: string) {
+    return this.getSetting(`manual-worktree-workspace:${roomId}`);
+  }
+
   updateRoom(
     id: string,
     patch: {
@@ -2089,8 +2095,11 @@ export class HiveDatabase {
     if (patch.name !== undefined) {
       this.db.prepare("UPDATE rooms SET name = ? WHERE id = ?").run(patch.name, id);
     }
-    if (patch.workspace !== undefined) {
-      this.db.prepare("UPDATE rooms SET workspace = ? WHERE id = ?").run(patch.workspace, id);
+    if (patch.workspace !== undefined && patch.workspace !== (room.workspace ?? null)) {
+      this.db.transaction(() => {
+        this.db.prepare("UPDATE rooms SET workspace = ? WHERE id = ?").run(patch.workspace, id);
+        this.setSetting(`manual-worktree-workspace:${id}`, randomUUID());
+      })();
     }
     if (patch.leadAgent !== undefined) {
       this.db.prepare("UPDATE rooms SET lead_agent = ? WHERE id = ?").run(patch.leadAgent, id);
