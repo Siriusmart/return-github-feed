@@ -183,6 +183,7 @@
   .composer-brief[data-answering] {
   order: -1;
   flex-basis: 100%;
+  line-height: 20px;
   text-align: left;
   overflow-wrap: anywhere;
 }
