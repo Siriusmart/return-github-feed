@@ -73,6 +73,19 @@ describe("机器人菜单的选项", () => {
       expect(buildBotMenu({ ...input, ...patch }).choices.has(key)).toBe(false);
   });
 
+  it("有子会话时保留快捷切房和查看全部，首项进入本房间的会话", () => {
+    const rooms = [room("general"), ...Array.from({ length: 5 }, (_, i) => room("r" + i))];
+    for (const locale of ["en", "zh-CN"] as const) {
+      const { items, choices } = buildBotMenu({ ...input, locale, rooms, sessions: true });
+      expect(items[0]?.name).toBe(locale === "en" ? "Switch session" : "切换会话");
+      const buttons = items[0]!.children!;
+      expect(buttons).toHaveLength(5);
+      expect(buttons[0]!.command).toBe("session");
+      expect(buttons.at(-1)!.command).toBe("room");
+      expect(choices.get(buttons[1]!.command!)).toEqual({ kind: "room", roomId: "general" });
+    }
+  });
+
   it("默认房间不再可用时，不展示该房间的成员或清空选择的按钮", () => {
     const { items, choices } = buildBotMenu({ ...input, rooms: [room("other")] });
     expect(items[1]!.children).toMatchObject([{ name: "查看全部房间", command: "room" }]);

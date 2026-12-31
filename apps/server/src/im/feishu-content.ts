@@ -10,11 +10,22 @@ import type { ImInboundFile, ImUnsupportedKind } from "./types.js";
  * 这里只有纯函数，不调接口。
  */
 
-export type FeishuMention = { key: string; name: string; id?: string };
+export type FeishuMention = {
+  key: string;
+  name?: string;
+  /** 提及表里的 open_id。同一人的节点也可能只写 user_id。 */
+  id?: string;
+  userId?: string;
+  unionId?: string;
+  /** 入站消息提到当前机器人时，移除这个提及，节点上的人名也不回填。 */
+  omit?: boolean;
+};
 
 export type FeishuContent = {
   text: string;
   files: ImInboundFile[];
+  /** 排版可能生成卡片标题、图片说明或代码围栏，单靠这些文字不能确认引用有效。 */
+  placeholderOnly?: boolean;
   unsupportedKind?: ImUnsupportedKind;
   /** 合并转发：子消息要另外拉 */
   mergeForward?: boolean;
@@ -30,7 +41,9 @@ export type FeishuContent = {
 
 export type FeishuContentOptions = {
   locale: ImLocale;
-  /** 子消息、上下文里的消息：@_user_1 这类占位换成 @名字（收到的这条本身由调用方处理） */
+  /** 原卡和富文本可能直接写机器人的 open_id，不经过提及表。 */
+  botOpenId?: string | undefined;
+  /** @_user_1 这类占位换成 @名字，未传时原样保留序号 */
   mentions?: FeishuMention[];
   /** 图片、文件也在文字里写个占位（上下文、转发记录里要知道它在哪） */
   placeholders?: boolean;
@@ -45,6 +58,20 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+/** 只在读取原始节点值时记下材料，不能把拼接时加的分隔符算作正文。 */
+type ReadValue = (value: unknown, separate?: boolean) => string;
+type ReadMention = (node: Node, separate?: boolean) => string;
+
+const NAME_CONTINUATION = /^[\p{L}\p{N}_.-]/u;
+
+function nonBlank(value: unknown): string {
+  return typeof value === "string" && /[^\s\p{Cf}]/u.test(value) ? value : "";
+}
+
+function imageKey(node: Node): string {
+  return nonBlank(node?.img_key) || nonBlank(node?.image_key);
+}
+
 function text(locale: ImLocale, key: ImTextKey, params?: ImTextParams): string {
   return imText(locale, key, params);
 }
@@ -52,13 +79,34 @@ function text(locale: ImLocale, key: ImTextKey, params?: ImTextParams): string {
 /** 新版卡片在简化结构里只剩这句（不同语言的客户端文案不同） */
 const UPGRADE_PLACEHOLDER = /升级至最新版本|請升級至最新版本|upgrade to the latest version/i;
 
-/** 卡片 Markdown 里的标签：<font>、<text_tag> 只留字，<at> 换成 @名字，<br> 换行，其余去掉 */
-function cardMarkdown(value: string): string {
-  return value
-    .replace(/<at\b[^>]*\bid=["']?all["']?[^>]*>\s*<\/at>/gi, "@all")
-    .replace(/<at\b[^>]*>([^<]*)<\/at>/gi, (_match, name: string) => (name ? `@${name}` : ""))
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/?[a-z_]+\b[^>]*>/gi, "")
+/** 先去除同一行的样式，再分出独立的提及。不能让标签中的名字先被记成有效正文。 */
+function markdownNodes(value: string, rawCard = false): Node[] {
+  const styles = rawCard ? /<\/?(?!at\b)[a-z_]+\b[^>]*>/gi : /<\/?(?:font|text_tag)\b[^>]*>/gi;
+  const visible = value.replace(/<br\s*\/?>/gi, "\n").replace(styles, "");
+  const nodes: Node[] = [];
+  let start = 0;
+  for (const tag of visible.matchAll(/<at\b([^>]*?)(?:\/>|>([^<]*)<\/at\s*>)/gi)) {
+    // 属性顺序不代表身份优先级。保留同一标签给出的全部标识，与结构化 at 共用解析。
+    const ids: Node = {};
+    for (const attr of tag[1]!.matchAll(
+      /(?:^|\s)(id|user_id|open_id|union_id)\s*=\s*["']?([^\s"'/>]+)/gi,
+    )) {
+      ids[attr[1]!.toLowerCase()] = attr[2];
+    }
+    if (tag.index > start) nodes.push({ tag: "text", text: visible.slice(start, tag.index) });
+    nodes.push({
+      tag: "at",
+      ...ids,
+      user_name: nonBlank(tag[2]) || (Object.values(ids).includes("all") ? "all" : ""),
+    });
+    start = tag.index + tag[0].length;
+  }
+  if (start < visible.length) nodes.push({ tag: "text", text: visible.slice(start) });
+  return nodes;
+}
+
+function cardMarkdown(value: string, read: ReadValue, mention: ReadMention): string {
+  return renderLine(markdownNodes(value, true), read, mention)
     .replace(/[ \t]+\n/g, "\n")
     .trim();
 }
@@ -71,12 +119,16 @@ function cardImages(locale: ImLocale, count: number): string {
 }
 
 /** 表格单元格：字符串、数字原样，选项 / 人员之类取里面的字 */
-function cellText(value: unknown): string {
-  if (typeof value === "string" || typeof value === "number") return String(value);
-  if (Array.isArray(value)) return value.map(cellText).filter(Boolean).join("、");
+function cellText(value: unknown, read: ReadValue): string {
+  if (typeof value === "string" || typeof value === "number") return read(String(value));
+  if (Array.isArray(value))
+    return value
+      .map((item) => cellText(item, read))
+      .filter(Boolean)
+      .join("、");
   if (value && typeof value === "object") {
     const node = value as Node;
-    return str(node.text) || str(node.content) || str(node.name);
+    return read(str(node.text) || str(node.content) || str(node.name));
   }
   return "";
 }
@@ -133,6 +185,14 @@ const CARD_SKIP_KEYS = new Set([
  * 别的机器人可能把带票的链接写进表格、正文，卡片被转发、引用时都不能抄进房间
  */
 export function rawCardText(card: unknown, locale: ImLocale): string {
+  return renderRawCard(card, locale, contentReader(undefined, locale));
+}
+
+function renderRawCard(
+  card: unknown,
+  locale: ImLocale,
+  { read, mention }: ReturnType<typeof contentReader>,
+): string {
   const lines: string[] = [];
   /** 图片占位：几张图各占一行，不和别的行一起去重 */
   const images = new Set<number>();
@@ -157,12 +217,18 @@ export function rawCardText(card: unknown, locale: ImLocale): string {
     const node = value as Node;
     const tag = str(node.tag);
     if (CARD_SKIP_TAGS.has(tag)) return;
+    if (tag === "at") {
+      lines.push(mention(node));
+      return;
+    }
     if (tag === "img" || tag === "image") {
+      read(imageKey(node));
       pushImages(1);
       return;
     }
     // 多图组合（一行两张、三张、四宫格……）
     if (tag === "img_combination") {
+      if (Array.isArray(node.img_list)) node.img_list.some((image) => read(imageKey(image)));
       pushImages(Array.isArray(node.img_list) ? Math.max(1, node.img_list.length) : 1);
       return;
     }
@@ -170,15 +236,17 @@ export function rawCardText(card: unknown, locale: ImLocale): string {
     if (tag === "table") {
       const columns = (Array.isArray(node.columns) ? node.columns : []) as Node[];
       const rows = (Array.isArray(node.rows) ? node.rows : []) as Node[];
-      const names = columns.map((column) => str(column.name));
-      lines.push(columns.map((column) => str(column.display_name) || str(column.name)).join(" | "));
+      const names = columns.map((column) => str(column?.name));
+      lines.push(
+        columns.map((column) => read(str(column?.display_name) || str(column?.name))).join(" | "),
+      );
       for (const row of rows.slice(0, 30)) {
-        lines.push(names.map((name) => cellText(row[name])).join(" | "));
+        lines.push(names.map((name) => cellText(row?.[name], read)).join(" | "));
       }
       return;
     }
     if ((tag === "markdown" || tag === "lark_md" || tag === "plain_text") && "content" in node) {
-      const content = cardMarkdown(str(pickI18n(node, "content")));
+      const content = cardMarkdown(str(pickI18n(node, "content")), read, mention);
       if (content) lines.push(content);
       return;
     }
@@ -189,7 +257,8 @@ export function rawCardText(card: unknown, locale: ImLocale): string {
         continue;
       }
       if (typeof child === "string") {
-        if ((key === "content" || key === "text") && child.trim()) lines.push(cardMarkdown(child));
+        if ((key === "content" || key === "text") && child.trim())
+          lines.push(cardMarkdown(child, read, mention));
         continue;
       }
       walk(child, depth + 1);
@@ -201,7 +270,7 @@ export function rawCardText(card: unknown, locale: ImLocale): string {
   if (root.type === "template") {
     const data = root.data as { template_variable?: Record<string, unknown> } | undefined;
     for (const value of Object.values(data?.template_variable ?? {})) {
-      if (typeof value === "string" && value.trim()) lines.push(cardMarkdown(value));
+      if (typeof value === "string" && value.trim()) lines.push(cardMarkdown(value, read, mention));
       else walk(value, 1);
     }
     return stripSecretUrls(lines.join("\n").trim());
@@ -224,24 +293,77 @@ export function rawCardText(card: unknown, locale: ImLocale): string {
     .trim();
 }
 
-/** 卡片的简化结构（收消息事件、默认的查询接口给的）：title + 按行排的 elements */
-function simpleCardText(content: Node, locale: ImLocale): string {
-  const rows = Array.isArray(content.elements) ? (content.elements as unknown[]) : [];
-  const renderNode = (node: Node): string => {
-    const tag = str(node.tag);
-    if (tag === "text" || tag === "a") return str(node.text);
-    if (tag === "at") return `@${str(node.user_name)}`;
-    if (tag === "img") return cardImages(locale, 1);
-    if (tag === "note" && Array.isArray(node.elements)) {
-      return (node.elements as Node[]).map(renderNode).join("");
+/** 同一行的文字可以跨样式分段。序号要拼回去再识别，独立提及、链接、换行则保留边界。 */
+function renderLine(
+  row: Node[],
+  read: ReadValue,
+  mention: ReadMention,
+  other?: (node: Node, separate: boolean) => string,
+  separateEnd = false,
+): string {
+  const runs: Node[] = [];
+  const append = (node: Node) => {
+    if (!node) return;
+    const last = runs.at(-1);
+    if (last?.tag === "text" && node.tag === "text") {
+      runs[runs.length - 1] = { tag: "text", text: str(last.text) + str(node.text) };
+    } else {
+      runs.push(node);
     }
-    if (tag === "code_block") return `\n\`\`\`\n${str(node.text)}\n\`\`\`\n`;
+  };
+  for (const node of row) {
+    if (node?.tag === "md") markdownNodes(str(node.text) || str(node.content)).forEach(append);
+    else append(node);
+  }
+  let line = "";
+  let gap = false;
+  for (const [index, node] of runs.entries()) {
+    const next = runs[index + 1];
+    const separate = next
+      ? next.tag !== "text" || !str(next.text) || NAME_CONTINUATION.test(str(next.text))
+      : separateEnd;
+    let part: string;
+    if (node.tag === "text") part = read(node.text, separate);
+    else if (node.tag === "at") part = mention(node, separate);
+    else part = other?.(node, separate) ?? "";
+    // 图片、视频等单独收作附件，仍要保留它们在行内隔开的文字边界。
+    // 不能把「@writer [图] code」拼成另一个名字，也不为纯图片行生成正文。
+    if (!part) {
+      gap ||= node.tag !== "text";
+      continue;
+    }
+    if (gap && /\S$/u.test(line) && /^\S/u.test(part)) line += " ";
+    line += part;
+    gap = false;
+  }
+  return line;
+}
+
+/** 卡片的简化结构（收消息事件、默认的查询接口给的）：title + 按行排的 elements */
+function simpleCardText(
+  content: Node,
+  locale: ImLocale,
+  read: ReadValue,
+  mention: ReadMention,
+): string {
+  const rows = Array.isArray(content.elements) ? (content.elements as unknown[]) : [];
+  const renderNode = (node: Node, separate: boolean): string => {
+    const tag = str(node.tag);
+    if (tag === "a") return read(node.text, separate);
+    if (tag === "img") {
+      read(imageKey(node));
+      return cardImages(locale, 1);
+    }
+    if (tag === "note" && Array.isArray(node.elements)) {
+      return renderLine(node.elements, read, mention, renderNode, separate);
+    }
+    if (tag === "code_block") return `\n\`\`\`\n${read(node.text)}\n\`\`\`\n`;
     return "";
   };
   const lines = rows.map((row) =>
-    (Array.isArray(row) ? (row as Node[]) : [row as Node]).map(renderNode).join("").trim(),
+    renderLine(Array.isArray(row) ? row : [row as Node], read, mention, renderNode).trim(),
   );
-  return stripSecretUrls([str(content.title), ...lines].filter(Boolean).join("\n").trim());
+  return stripSecretUrls([read(content.title), ...lines].filter(Boolean).join("\n").trim());
 }
 
 type PostNode = {
@@ -259,6 +381,8 @@ type PostNode = {
 function postContent(
   content: unknown,
   options: FeishuContentOptions,
+  read: ReadValue,
+  mention: ReadMention,
 ): { text: string; files: ImInboundFile[] } {
   const body = content as {
     title?: string;
@@ -269,37 +393,37 @@ function postContent(
     { title?: string; content?: PostNode[][] } | undefined;
   const files: ImInboundFile[] = [];
   const at = options.fileMessageId ? { messageId: options.fileMessageId } : {};
-  const lines = (post?.content ?? []).map((row) =>
-    (Array.isArray(row) ? row : [])
-      .map((node) => {
-        switch (node.tag) {
-          case "text":
-            return node.text ?? "";
-          case "a":
-            return node.href && node.text && node.text !== node.href
-              ? `[${node.text}](${node.href})`
-              : (node.href ?? node.text ?? "");
-          case "at":
-            // 序号占位（@_user_1）留给调用方按 mentions 换；没有序号时用名字
-            return node.user_id?.startsWith("@_") ? node.user_id : `@${node.user_name ?? ""}`;
-          case "img":
-            if (node.image_key) files.push({ key: node.image_key, kind: "image", ...at });
-            return options.placeholders ? text(options.locale, "im.content.image") : "";
-          case "media":
-            if (node.file_key) files.push({ key: node.file_key, kind: "file", ...at });
-            return options.placeholders ? text(options.locale, "im.content.videoUnnamed") : "";
-          case "code_block":
-            return `\n\`\`\`${(node.language ?? "").toLowerCase()}\n${node.text ?? ""}\n\`\`\`\n`;
-          case "md":
-            return node.text ?? "";
-          default:
-            return "";
+  const lines = (Array.isArray(post?.content) ? post.content : []).map((row) =>
+    renderLine(Array.isArray(row) ? row : [], read, mention, (node, separate) => {
+      switch (node.tag) {
+        case "a": {
+          const href = str(node.href);
+          const label = str(node.text);
+          return href && label && label !== href
+            ? `[${read(label)}](${read(href)})`
+            : read(href || label, separate);
         }
-      })
-      .join(""),
+        case "img":
+        case "media": {
+          const image = node.tag === "img";
+          const key = nonBlank(image ? node.image_key : node.file_key);
+          if (key) {
+            read(key);
+            files.push({ key, kind: image ? "image" : "file", ...at });
+          }
+          return options.placeholders
+            ? text(options.locale, image ? "im.content.image" : "im.content.videoUnnamed")
+            : "";
+        }
+        case "code_block":
+          return `\n\`\`\`${str(node.language).toLowerCase()}\n${read(node.text)}\n\`\`\`\n`;
+        default:
+          return "";
+      }
+    }),
   );
   return {
-    text: [post?.title, ...lines]
+    text: [read(post?.title), ...lines]
       .filter((line) => line !== undefined && line !== "")
       .join("\n")
       .replace(/\n{3,}/g, "\n\n")
@@ -309,6 +433,7 @@ function postContent(
 }
 
 function ms(value: unknown): number | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : undefined;
 }
@@ -325,13 +450,377 @@ function timeRange(start: unknown, end: unknown, now?: number): string {
   return `${first}–${sameDay ? last.split(" ").pop() : last}`;
 }
 
-/** @_user_1 这类占位换成 @名字 */
-export function applyMentions(value: string, mentions: FeishuMention[] | undefined): string {
-  let result = value;
-  for (const mention of mentions ?? []) {
-    if (mention.key) result = result.split(mention.key).join(`@${mention.name}`);
+// 缺项可补，null 表示同一人该类编号有分歧，不能用来认人。
+type MentionIds = Partial<Record<"id" | "userId" | "unionId", string | null>>;
+
+/** 只有已确认同一 open_id 才可隔离有分歧的附加编号。核对不同来源时仍严格比对。 */
+function combineIds(
+  records: Iterable<MentionIds | undefined>,
+  sameOwner = false,
+): MentionIds | undefined {
+  const ids: MentionIds = {};
+  for (const record of records) {
+    if (!record) return undefined;
+    for (const field of ["id", "userId", "unionId"] as const) {
+      const value = record[field] === null ? null : nonBlank(record[field]).trim();
+      if (value === "") continue;
+      if (ids[field] !== undefined && ids[field] !== value) {
+        if (!sameOwner || field === "id") return undefined;
+        ids[field] = null;
+      } else {
+        ids[field] = value;
+      }
+    }
   }
-  return result;
+  return ids;
+}
+
+type MentionBucket = {
+  rows: FeishuMention[];
+  openId?: string;
+  person?: symbol;
+  ids: MentionIds | undefined;
+  name?: string;
+  omit?: boolean;
+  ambiguous?: boolean;
+};
+
+function mentionValues(rows: Iterable<FeishuMention>, field: "id" | "userId" | "unionId" | "name") {
+  return new Set(Array.from(rows, (row) => nonBlank(row[field]).trim()).filter(Boolean));
+}
+
+function mentionPair(ids: MentionIds | undefined) {
+  const user = nonBlank(ids?.userId).trim();
+  const union = nonBlank(ids?.unionId).trim();
+  return user && union ? JSON.stringify([user, union]) : undefined;
+}
+
+/** 同一条消息里，一个人可以被提到多次。事件和原卡也可能各自只给出一部分标识。
+ * 按非空序号或同类型 ID 关联所有记录，不能让最后一行决定前面几次提及的身份。 */
+function indexMentions(mentions: FeishuMention[], botOpenId?: string) {
+  const fields = ["key", "id", "userId", "unionId"] as const;
+  const isBot = (row: FeishuMention) => row.omit || (botOpenId && str(row.id).trim() === botOpenId);
+  const index = {
+    key: new Map<string, MentionBucket>(),
+    id: new Map<string, MentionBucket>(),
+    userId: new Map<string, MentionBucket>(),
+    unionId: new Map<string, MentionBucket>(),
+  };
+  const buckets = new Set<MentionBucket>();
+  for (const row of mentions) {
+    for (const field of fields) {
+      const value = nonBlank(row[field]).trim();
+      if (!value) continue;
+      let bucket = index[field].get(value);
+      if (!bucket) {
+        bucket = { rows: [], ids: undefined };
+        index[field].set(value, bucket);
+        buckets.add(bucket);
+      }
+      bucket.rows.push(row);
+    }
+  }
+  // 同一序号在事件和原卡中指同一次提及。先补全它，避免把只写了员工编号的
+  // 那一行算到另一人名下。不同 open_id 争用同一序号时，不能再按序号关联。
+  for (const bucket of index.key.values()) {
+    const ids = mentionValues(bucket.rows, "id");
+    if (ids.size === 1) bucket.openId = [...ids][0]!;
+    if (ids.size > 1) bucket.ambiguous = true;
+    bucket.ids = combineIds(bucket.rows, ids.size === 1);
+  }
+
+  const ownerOf = (row: FeishuMention) =>
+    nonBlank(row.id).trim() || index.key.get(str(row.key).trim())?.openId;
+  // 先汇总同序号、同 open_id 的全部编号，查到一个人时就能核对其他行的标识。
+  for (const row of mentions) {
+    if (nonBlank(row.id)) continue;
+    const open = ownerOf(row);
+    if (open) index.id.get(open)!.rows.push(row);
+  }
+  const localIds = (row: FeishuMention) => {
+    const key = index.key.get(str(row.key).trim());
+    return key ? key.ids : row;
+  };
+  // 同一人的附加编号有分歧时，汇总值 null 不再保留原值。只记录同一行或
+  // 同一序号确实给过的编号对，不能把不同记录里的两个值任意组合。
+  const pairs = new Map<string, MentionIds | undefined>();
+  for (const bucket of index.id.values()) {
+    const ids = combineIds(bucket.rows, true);
+    bucket.ids = ids;
+    if (!ids) continue;
+    const stable =
+      ids.userId === null ? ids.unionId : ids.unionId === null ? ids.userId : undefined;
+    if (!stable) continue;
+    for (const row of bucket.rows) {
+      const pair = mentionPair(row) ?? mentionPair(localIds(row));
+      if (!pair) continue;
+      if (!pairs.has(pair)) pairs.set(pair, ids);
+      else if (pairs.get(pair) !== ids) pairs.set(pair, undefined);
+    }
+  }
+  const idsOf = (row: FeishuMention) => {
+    const open = ownerOf(row);
+    if (open) return index.id.get(open)?.ids;
+    // 重复的部分记录按原组合核对，不让已知分歧连带否定稳定编号。
+    // 这里只用于一致性检查，序号归属仍须通过下方的候选人核对。
+    const local = localIds(row);
+    const pair = mentionPair(local);
+    return (pair && pairs.get(pair)) || local;
+  };
+  // 共用的编号不能关联两人。即使缺少 open_id，另一类编号也可能足以区分他们。
+  const aliases = new Set([...index.userId.values(), ...index.unionId.values()]);
+  for (const field of ["userId", "unionId"] as const) {
+    for (const bucket of index[field].values()) {
+      const ids = combineIds(bucket.rows.map(idsOf));
+      if (!ids || ids[field] === null) {
+        bucket.ambiguous = true;
+        // 同一人出现多个附加编号时不能用其反查，只保留可供其他编号核对的归属。
+        if (ids?.id) bucket.ids = ids;
+      }
+    }
+  }
+
+  // 只沿尚未确定身份的记录继续查找。遇到明确的人就记为候选并停下，
+  // 否则有冲突的员工编号会沿着这个人污染他独有的序号、union_id 和姓名。
+  const people = new Map<string, Set<MentionBucket>>();
+  const unassigned: Set<MentionBucket>[] = [];
+  for (const first of buckets) {
+    if (first.ambiguous) continue;
+    const linked = new Set([first]);
+    const rows = new Set<FeishuMention>();
+    const candidates = new Set<string>();
+    let touchesConflict = false;
+    let hasPartial = false;
+    for (const bucket of linked) {
+      buckets.delete(bucket);
+      for (const row of bucket.rows) {
+        if (rows.has(row)) continue;
+        rows.add(row);
+        const open = ownerOf(row);
+        if (open) {
+          candidates.add(open);
+          continue;
+        }
+        hasPartial = true;
+        for (const field of fields) {
+          const related = index[field].get(str(row[field]).trim());
+          if (related?.ambiguous) touchesConflict = true;
+          else if (related) linked.add(related);
+        }
+      }
+    }
+    const [open] = candidates;
+    // 部分记录还要核对同类型编号，避免一方缺 open_id 时继承另一方的身份。
+    const inconsistent = hasPartial && !combineIds([...rows].map(idsOf));
+    // 只有冲突编号的记录不能按节点显示名猜人。若提及表另有独立编号，
+    // 且它明确对应唯一姓名，则这条记录仍可单独使用。
+    const unresolved =
+      !open &&
+      touchesConflict &&
+      (![...linked].some((entry) => aliases.has(entry)) || mentionValues(rows, "name").size !== 1);
+    if (candidates.size > 1 || inconsistent || unresolved) {
+      for (const bucket of linked) bucket.ambiguous = true;
+      continue;
+    }
+    if (open) {
+      const person = people.get(open) ?? new Set<MentionBucket>();
+      people.set(open, person);
+      for (const bucket of linked) {
+        bucket.openId = open;
+        person.add(bucket);
+      }
+    } else {
+      unassigned.push(linked);
+    }
+  }
+  // 相同 open_id 的不同序号可共用已确认的姓名和机器人标记。
+  for (const group of [...people.values(), ...unassigned]) {
+    // 没有 open_id 时也要区分已关联的记录和仅仅同名、编号碰巧相同的两个人。
+    const person = Symbol();
+    const members = [...group];
+    const all = members.flatMap((bucket) => bucket.rows);
+    const ids = combineIds(all, !!members[0]?.openId);
+    const omit = all.some(isBot);
+    const names = mentionValues(all, "name");
+    for (const bucket of members) {
+      bucket.person = person;
+      // 同一人不同序号可各自带有局部编号。仅核对该序号时保留本行证据，
+      // 不把有分歧的值借给其他序号或用于反查。
+      const local = bucket.ids;
+      bucket.ids = ids;
+      if (local && (ids?.userId === null || ids?.unionId === null)) {
+        bucket.ids = {
+          ...ids,
+          ...(ids.userId === null && local.userId && { userId: local.userId }),
+          ...(ids.unionId === null && local.unionId && { unionId: local.unionId }),
+        };
+      }
+      bucket.omit = omit;
+      const known = names.size > 1 ? mentionValues(bucket.rows, "name") : names;
+      if (known.size === 1) bucket.name = [...known][0]!;
+    }
+  }
+  if (botOpenId && !index.id.has(botOpenId)) {
+    index.id.set(botOpenId, { rows: [], openId: botOpenId, ids: { id: botOpenId }, omit: true });
+  }
+  return index;
+}
+
+function hasBucket(entry: MentionBucket | undefined): entry is MentionBucket {
+  return !!entry;
+}
+
+function samePerson(a: MentionBucket, b: MentionBucket) {
+  return a === b || (a.person !== undefined && a.person === b.person);
+}
+
+/** 无类型的 id 可能同时命中多种编号。只接受已关联到同一人的记录，
+ * 或能由节点的其他明确标识区分的记录。不能按查询顺序选人。 */
+function resolveBareId(hits: MentionBucket[], typed: MentionBucket[]) {
+  if (hits.length < 2) return hits;
+  const confirmed = hits.filter((hit) => typed.some((entry) => samePerson(hit, entry)));
+  const matches = confirmed.length ? confirmed : hits;
+  return matches.every((entry) => samePerson(matches[0]!, entry)) ? matches : undefined;
+}
+
+/** 只扫描原文中的完整序号，不在换入的名字里继续替换。没有姓名的提及不能算作正文。 */
+function contentReader(
+  mentions: FeishuMention[] | undefined,
+  locale: ImLocale,
+  botOpenId?: string,
+) {
+  let hasMaterial = false;
+  let omittedBot = false;
+  const mark = (value: string) => {
+    if (!hasMaterial && nonBlank(value)) hasMaterial = true;
+  };
+  const {
+    key: entries,
+    id: byOpen,
+    userId: byUser,
+    unionId: byUnion,
+  } = indexMentions(mentions ?? [], botOpenId);
+  const keys = [...entries.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const pattern = keys.length ? new RegExp(`(?:${keys.join("|")})(?!\\d)`, "g") : undefined;
+  const mention: ReadMention = (node, separate) => {
+    const nested = node.id && typeof node.id === "object" ? (node.id as Node) : undefined;
+    const open = str(node.open_id ?? nested?.open_id).trim();
+    const user = str(node.user_id ?? nested?.user_id).trim();
+    const union = str(node.union_id ?? nested?.union_id).trim();
+    const id = str(node.id).trim();
+    // 提及序号也会出现在有类型的字段里。从序号查到的 open_id 并非节点明确指定的本人。
+    const openKey = byOpen.has(open) ? undefined : entries.get(open);
+    const explicitOpen = openKey ? "" : open;
+    const idKey = entries.get(id);
+    const employee = byUser.get(user);
+    const unified = byUnion.get(union);
+    const userKey = employee ? undefined : entries.get(user);
+    const unionKey = unified ? undefined : entries.get(union);
+    const slots = [openKey, idKey, userKey, unionKey].filter(hasBucket);
+    const slot = slots[0];
+    const userOpen = !userKey && !employee ? byOpen.get(user) : undefined;
+    const typed = [employee ?? userOpen, unified, ...slots].filter(hasBucket);
+    const bareOpen = byOpen.get(id);
+    // 本行已经列出的编号可以核实序号，即使同一个人另一次提及所带的编号不同。
+    const onSlot = slot?.openId && (slot.ids?.userId === id || slot.ids?.unionId === id);
+    const matches =
+      !id || idKey || onSlot
+        ? []
+        : resolveBareId([bareOpen, byUser.get(id), byUnion.get(id)].filter(hasBucket), typed);
+    const direct = explicitOpen
+      ? byOpen.get(explicitOpen)
+      : (slot ?? (bareOpen && matches?.includes(bareOpen) ? bareOpen : undefined));
+    const aliases = matches ? [...typed, ...matches] : typed;
+    // 序号或 open_id 确定的人优先。借用其他行的姓名、机器人标记前，
+    // 还要同时核对节点和提及表，不能只看双方有没有 open_id。
+    const owner = explicitOpen || direct?.openId || "";
+    const extra = aliases.filter((entry) => !entry.ambiguous && !(owner && entry.openId));
+    // 已用独立编号确认同一人时，分歧编号只作佐证；序号仍须核对本行的实际值。
+    const corroborated = (entry: MentionBucket | undefined) =>
+      !slot &&
+      entry?.ambiguous &&
+      entry.ids?.id &&
+      extra.some((row) => row.openId === entry.ids?.id);
+    const nodeIds = {
+      id: owner,
+      ...(!userKey && !userOpen && !corroborated(employee) && { userId: user }),
+      ...(!unionKey && !corroborated(unified) && { unionId: union }),
+    };
+    // 序号关联的编号必须和节点一致。user_id 里放的 open_id 及无类型 id
+    // 不在 nodeIds 的员工编号、union_id 中，需要按解析出的实际身份核对。
+    // 节点明确给出 open_id 时仍可采用本人的姓名，但不能沿冲突记录借名。
+    // 表外 open_id 仍可用唯一的附加编号补名，但不能借用另一个 open_id 或未知编号。
+    const unrelatedId = id && !idKey && id !== explicitOpen && (bareOpen || !matches?.length);
+    const conflict =
+      !matches ||
+      (explicitOpen && !direct && unrelatedId) ||
+      (explicitOpen && aliases.some((entry) => entry.openId && entry.openId !== explicitOpen)) ||
+      (slot &&
+        (slot.ambiguous ||
+          slots.some((entry) => !samePerson(slot, entry)) ||
+          !combineIds([
+            nodeIds,
+            slot.ids,
+            ...(userOpen && !samePerson(slot, userOpen) ? [userOpen.ids] : []),
+            ...matches.filter((entry) => !samePerson(slot, entry)).map((entry) => entry.ids),
+          ])));
+    if (!explicitOpen && conflict) {
+      return `[${text(locale, "im.content.someone")}]`;
+    }
+    const compatible =
+      !conflict &&
+      combineIds([
+        nodeIds,
+        ...(direct && owner ? [direct.ids] : []),
+        ...extra.map((entry) => entry.ids),
+      ]);
+    // 独立序号能确认真人时，不沿其他人的编号剔除该提及。仅有节点显示名
+    // 则不能覆盖平台标明的机器人身份。
+    const directName = owner || compatible ? direct?.name : undefined;
+    if (direct?.omit || (!directName && compatible && extra.some((entry) => entry.omit))) {
+      omittedBot = true;
+      return " ";
+    }
+    // 两行各给一种编号时，字段不冲突也不能证明是同一个人。没有明确点名时，
+    // 不能按编号查询顺序选人，也不能用节点显示名消除两个候选姓名的分歧。
+    const names = new Set(extra.map((entry) => entry.name).filter(Boolean));
+    const ambiguous = !compatible || names.size > 1 || (aliases.length > 0 && !extra.length);
+    const [candidate] = names;
+    const label = nonBlank(node.user_name) || nonBlank(node.name);
+    const name = directName || (owner && label) || (ambiguous ? "" : candidate || label);
+    mark(name);
+    const key = !mentions && [open, user, union, id].find((value) => value.startsWith("@_"));
+    if (key) return key;
+    // 单独的 @ 遇到紧随的英文会拼成选人指令，可能连同附件派到别的房间。
+    if (!name) return `[${text(locale, "im.content.someone")}]`;
+    // 平台提及的名字到此结束。紧跟的正文不能把 writer 变成另一个成员 writercode。
+    return `@${name}${separate ? " " : ""}`;
+  };
+  const read: ReadValue = (value, separate) => {
+    const raw = str(value);
+    if (!pattern || !raw) {
+      mark(raw);
+      return raw;
+    }
+    let start = 0;
+    const rendered = raw.replace(pattern, (key: string, index: number) => {
+      mark(raw.slice(start, index));
+      start = index + key.length;
+      return mention(
+        { id: key },
+        start === raw.length ? separate : NAME_CONTINUATION.test(raw.slice(start)),
+      );
+    });
+    mark(raw.slice(start));
+    return rendered;
+  };
+  return { read, mention, mark, hasMaterial: () => hasMaterial, omittedBot: () => omittedBot };
+}
+
+export function applyMentions(value: string, mentions: FeishuMention[] | undefined): string {
+  return contentReader(mentions, "zh-CN").read(value);
 }
 
 /** 一条飞书消息的内容归一成文字 + 要下载的图片、文件 */
@@ -355,25 +844,31 @@ export function parseFeishuContent(
   const at = options.fileMessageId ? { messageId: options.fileMessageId } : {};
   const placeholder = (key: ImTextKey, params?: ImTextParams) =>
     options.placeholders ? text(locale, key, params) : "";
-  const done = (result: FeishuContent): FeishuContent => ({
-    ...result,
-    text: options.mentions ? applyMentions(result.text, options.mentions) : result.text,
-  });
+  // 不从渲染结果反推有没有材料。用户写的「[图片]」是正文，空图片节点生成的同一句不是。
+  const reader = contentReader(options.mentions, locale, options.botOpenId);
+  const { read, mention, mark, hasMaterial } = reader;
+  const resourceKey = (value: unknown) => {
+    const key = nonBlank(value);
+    mark(key);
+    return key;
+  };
+  const done = (result: FeishuContent): FeishuContent =>
+    hasMaterial() ? result : { ...result, placeholderOnly: true };
   switch (msgType) {
     case "text":
-      return done({ text: str(content.text), files: [] });
+      return done({ text: read(content.text), files: [] });
     case "post":
-      return done(postContent(content, options));
+      return done(postContent(content, options, read, mention));
     case "image": {
-      const key = str(content.image_key);
-      return {
+      const key = resourceKey(content.image_key);
+      return done({
         text: placeholder("im.content.image"),
         files: key ? [{ key, kind: "image", ...at }] : [],
-      };
+      });
     }
     case "file":
     case "media": {
-      const key = str(content.file_key);
+      const key = resourceKey(content.file_key);
       const name = str(content.file_name);
       const placeholderKey: ImTextKey =
         msgType === "media"
@@ -383,10 +878,10 @@ export function parseFeishuContent(
           : name
             ? "im.content.file"
             : "im.content.fileUnnamed";
-      return {
+      return done({
         text: placeholder(placeholderKey, { name }),
         files: key ? [{ key, kind: "file", ...(name ? { name } : {}), ...at }] : [],
-      };
+      });
     }
     case "audio": {
       const seconds = Math.max(1, Math.round((ms(content.duration) ?? 0) / 1000));
@@ -413,7 +908,11 @@ export function parseFeishuContent(
         !content.body &&
         content.type !== "template" &&
         (elements === undefined || (Array.isArray(elements) && elements.every(Array.isArray)));
-      const body = simple ? simpleCardText(content, locale) : rawCardText(content, locale);
+      const body = simple
+        ? simpleCardText(content, locale, read, mention)
+        : renderRawCard(content, locale, reader);
+      if (!body && reader.omittedBot())
+        return done({ text: text(locale, "im.content.card"), files: [] });
       if (!body || UPGRADE_PLACEHOLDER.test(body)) {
         const title = str(content.title);
         return {
@@ -424,24 +923,35 @@ export function parseFeishuContent(
       }
       return done({ text: `${text(locale, "im.content.card")} ${body}`, files: [] });
     }
-    case "share_chat":
-      return {
+    case "share_chat": {
+      const shareChatId = resourceKey(content.chat_id);
+      return done({
         text: text(locale, "im.content.shareChatUnnamed"),
         files: [],
-        ...(str(content.chat_id) ? { shareChatId: str(content.chat_id) } : {}),
-      };
-    case "share_user":
-      return {
+        ...(shareChatId ? { shareChatId } : {}),
+      });
+    }
+    case "share_user": {
+      const shareUserId = resourceKey(content.user_id);
+      return done({
         text: text(locale, "im.content.shareUserUnnamed"),
         files: [],
-        ...(str(content.user_id) ? { shareUserId: str(content.user_id) } : {}),
-      };
+        ...(shareUserId ? { shareUserId } : {}),
+      });
+    }
     case "location":
-      return { text: text(locale, "im.content.location", { name: str(content.name) }), files: [] };
+      return done({
+        text: text(locale, "im.content.location", { name: read(content.name) }),
+        files: [],
+      });
     case "todo": {
-      const summary = postContent(content.summary ?? {}, { locale }).text.replace(/\n+/g, " ");
+      const summary = postContent(content.summary ?? {}, { locale }, read, mention).text.replace(
+        /\n+/g,
+        " ",
+      );
       const due = ms(content.due_time);
-      return {
+      if (due) mark(String(due));
+      return done({
         text: due
           ? text(locale, "im.content.todoDue", {
               title: summary,
@@ -449,34 +959,34 @@ export function parseFeishuContent(
             })
           : text(locale, "im.content.todo", { title: summary }),
         files: [],
-      };
+      });
     }
     case "vote":
-      return {
+      return done({
         text: text(locale, "im.content.vote", {
-          topic: str(content.topic),
+          topic: read(content.topic),
           options: (Array.isArray(content.options) ? content.options : [])
-            .map((option) => str(option))
+            .map((option) => read(option))
             .filter(Boolean)
             .join(" / "),
         }),
         files: [],
-      };
+      });
     case "share_calendar_event":
     case "calendar":
     case "general_calendar":
-      return {
+      return done({
         text: text(locale, "im.content.calendar", {
-          summary: str(content.summary),
-          time: timeRange(content.start_time, content.end_time, options.now),
+          summary: read(content.summary),
+          time: read(timeRange(content.start_time, content.end_time, options.now)),
         }),
         files: [],
-      };
+      });
     case "video_chat":
-      return {
-        text: text(locale, "im.content.videoChat", { topic: str(content.topic) }),
+      return done({
+        text: text(locale, "im.content.videoChat", { topic: read(content.topic) }),
         files: [],
-      };
+      });
     case "hongbao":
       return { text: placeholder("im.content.hongbao"), files: [], unsupportedKind: "sticker" };
     case "merge_forward":
@@ -514,8 +1024,27 @@ export type FeishuItem = {
     open_bot_id?: string;
   };
   body?: { content?: string };
-  mentions?: Array<{ key?: string; id?: string; name?: string }>;
+  mentions?: Array<{
+    key?: string;
+    id?: string | { open_id?: string; user_id?: string; union_id?: string };
+    id_type?: string;
+    name?: string;
+  }>;
 };
+
+/** 查询通常返回单个 ID，事件则可以同时带多种 ID。保留类型和无序号的记录。 */
+export function itemMentions(item: FeishuItem): FeishuMention[] {
+  return (item.mentions ?? []).map(({ key, id, id_type, name }) => {
+    const ids = typeof id === "string" ? { [id_type || "open_id"]: id } : id;
+    return {
+      key: key ?? "",
+      name: name ?? "",
+      ...(ids?.open_id && { id: ids.open_id }),
+      ...(ids?.user_id && { userId: ids.user_id }),
+      ...(ids?.union_id && { unionId: ids.union_id }),
+    };
+  });
+}
 
 /** 一次最多展开多少条、套几层、每条和总共多少字（UTF-16） */
 export const FORWARD_LIMITS = { items: 100, depth: 3, itemChars: 2000, totalChars: 30_000 };
@@ -577,17 +1106,7 @@ export function itemContent(item: FeishuItem, options: FeishuContentOptions): Fe
   const content = parseFeishuContent(item.msg_type ?? "", item.body?.content, {
     ...options,
     placeholders: true,
-    mentions: (item.mentions ?? []).flatMap((mention) =>
-      mention.key
-        ? [
-            {
-              key: mention.key,
-              name: mention.name ?? "",
-              ...(mention.id ? { id: mention.id } : {}),
-            },
-          ]
-        : [],
-    ),
+    mentions: itemMentions(item),
     ...(options.fileMessageId || item.message_id
       ? { fileMessageId: options.fileMessageId ?? item.message_id }
       : {}),

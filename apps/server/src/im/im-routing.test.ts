@@ -46,6 +46,18 @@ describe("Agent 简写", () => {
     expect(resolveAliases("@open 看下", more)).toMatchObject({ content: "@rd-opencode 看下" });
   });
 
+  it("飞书私聊只替换实际点名的简写，保留前面的邮箱和示例", () => {
+    const examples = "user@cl 「@cl」 `@cl`";
+    expect(resolveAliases(examples, agents, true)).toEqual({ kind: "none" });
+    expect(resolveAliases(`${examples} 请@cl`, agents, true).kind).toBe("ambiguous");
+    expect(applyChoice(`${examples} 请@cl`, "cl", "rd-claude", true)).toBe(
+      `${examples} 请@rd-claude`,
+    );
+    expect(resolveAliases("rd-codex 看 user@cl", agents, true)).toMatchObject({
+      content: "@rd-codex 看 user@cl",
+    });
+  });
+
   it("选好之后替换原来的简写", () => {
     expect(applyChoice("@cl 看下", "cl", "rd-claude3")).toBe("@rd-claude3 看下");
     expect(applyChoice("cl 看下", "cl", "rd-claude3")).toBe("@rd-claude3 看下");

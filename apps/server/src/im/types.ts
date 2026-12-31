@@ -34,6 +34,8 @@ export const USER_TARGET = "user:";
 export type ImInbound = {
   /** 平台给的消息 ID，用于去重和回复引用 */
   externalId: string;
+  /** 飞书私聊转发记录附了留言：外层使用留言 ID，转发记录本身也能被引用。 */
+  mergedForwardId?: string;
   chatId: string;
   chatType: "p2p" | "group";
   senderId: string;
@@ -46,6 +48,8 @@ export type ImInbound = {
   threadId?: string;
   /** 随消息发来的图片、文件（需要再下载） */
   files?: ImInboundFile[];
+  /** 私聊输入只有排版生成的占位，不能借用引用里的文字、附件或附言。 */
+  placeholderOnly?: boolean;
   /** 没有能交给 Agent 的内容（语音、表情包、读不出字的卡片等）；unsupportedKind 说明是哪一类 */
   unsupported?: boolean;
   /** 不支持的是哪一类：回复时说清楚，不笼统说「只支持文字」。不填就是笼统的「不支持」 */
@@ -127,12 +131,16 @@ export type ImContextItem = {
   sentAt?: string;
   /** 归一成文字的内容；图片、文件写成占位 */
   text: string;
+  /** 只取得占位说明，未读到可用的原文或附件。 */
+  unavailable?: boolean;
   /** 内容本身就是要处理的材料（被回复的是一段转发的聊天记录）：字数预算放宽 */
   long?: boolean;
 };
 
 export type ImContext = {
   items: ImContextItem[];
+  /** 平台明确返回了另一聊天的外层原件，整条引用失效。 */
+  foreignChat?: boolean;
   /** 话题里更早的、超出条数或字数预算没带上的条数 */
   omitted?: number;
   /** 有一部分读不到的原因：denied 没权限（飞书「获取群组中所有消息」没开通或还没批）、deleted 撤回了、failed 其它失败 */
@@ -181,8 +189,25 @@ export type ImBotMenuItem = {
   children?: ImBotMenuItem[];
 };
 
+/** 等待同一私聊队列中先到的输入时，只接受它首次成功入库后填入的引用。 */
+export type ImQuoteStamp = string | null | { readonly posted: string | null };
+
+/** 去处未定时核对选房指令，确定后按完整正文核对目标房间里被点名的成员。 */
+export type ImMentionCheck = (target?: { roomId: string; text: string }) => boolean;
+
 export type ImTransportEvents = {
-  onMessage(message: ImInbound): void;
+  /** 私聊补全转发内容期间如果用户已切换会话，不能把旧输入送到新会话。 */
+  sessionVersion?(): number;
+  /** 私聊在等前一条消息或补全前记录已认出的原件。只在本次处理期间传递，不发给平台。 */
+  quoteStamp?(externalId: string, chatId?: string): ImQuoteStamp | undefined;
+  /** 补读期间保留正文或附言点名时的成员身份，只在内存中核对。 */
+  watchMentions?(message: ImInbound, pendingCard?: boolean): ImMentionCheck | undefined;
+  onMessage(
+    message: ImInbound,
+    sessionVersion?: number,
+    quote?: ImQuoteStamp,
+    checkMentions?: ImMentionCheck,
+  ): void;
   /**
    * 这条消息（回复了别的消息、或在话题里）要读哪些上下文；返回 undefined 不读。
    * 渠道在交出消息前同步问一次，读完连同 context 一起交出（同一会话按到达顺序）
@@ -309,6 +334,12 @@ export type ImRich = {
   }>;
   /** actions 是一组选项：都是小按钮、自动换行，不收进「…」 */
   picker?: boolean;
+  /** 仅供服务端核对改投时的收件人，不随每个下拉选项发送到飞书。 */
+  rerouteRecipients?: Record<string, { recipient: string; mentions?: string }>;
+  /** 私聊的会话选择卡片末尾可以新建子会话。创建时从原卡片查房间，表单只带标题。 */
+  sessionForm?: { roomId: string };
+  /** 房间消息、任务卡和提醒的原始会话。仅在房主私聊出站时显示会话名。 */
+  source?: { roomId: string; sessionId: string };
   /** 次要操作：收进按钮行末尾的「…」（飞书 overflow），点一项等于点了那个按钮 */
   menu?: ImRichMenuItem[];
   /**
@@ -348,11 +379,11 @@ export type ImRich = {
    */
   footer?: string;
   /**
-   * 这张卡片自己的房间和 Agent，用来写底部那行：Agent 就是当前对话对象、又在同一个房间时写「直接打字就是接着问它」，
+   * 这张卡片自己的房间、会话和 Agent，用来写底部那行：Agent 就是当前对话对象、又在同一会话时写「直接打字就是接着问它」，
    * 「继续问它」收进「…」；别的情况写明发给谁，卡片不在默认房间时带上房间名。
    * 合并推送、派给几个 Agent 的任务卡片不写 agent（几个房间混在一起的合并推送 roomId 也不写）
    */
-  footerOf?: { roomId?: string; agent?: string };
+  footerOf?: { roomId?: string; sessionId?: string; agent?: string };
   /** 卡片正文最前面 @ 的人（群里推送 @ 发起人）；id 是平台上的用户 ID */
   atUsers?: Array<{ id: string; name: string }>;
   /**

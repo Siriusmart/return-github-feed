@@ -37,6 +37,8 @@ export function buildBotMenu(input: {
   roomId: string;
   rooms: MenuRoom[];
   recent: string[];
+  /** 有子会话时留一个快捷入口，点当前房间也能打开选择卡。 */
+  sessions?: boolean;
   agents: Pick<Participant, "id" | "username">[];
   target: string | undefined;
 }): { items: ImBotMenuItem[]; choices: Map<string, MenuChoice> } {
@@ -66,10 +68,11 @@ export function buildBotMenu(input: {
     const position = recent.indexOf(room.id);
     return position < 0 ? recent.length : position;
   };
-  const moreRooms = rooms.length > FEISHU_MENU_CHILDREN;
+  const roomSlots = FEISHU_MENU_CHILDREN - Number(Boolean(input.sessions));
+  const moreRooms = rooms.length > roomSlots;
   const roomButtons = [...rooms]
     .sort((a, b) => rank(a) - rank(b))
-    .slice(0, FEISHU_MENU_CHILDREN - Number(moreRooms))
+    .slice(0, roomSlots - Number(moreRooms))
     .map((room) => {
       const duplicate = rooms.some((other) => other.id !== room.id && other.name === room.name);
       const name = duplicate ? `#${room.id} · ${room.name}` : room.name;
@@ -79,6 +82,8 @@ export function buildBotMenu(input: {
       );
     });
   if (moreRooms || !roomButtons.length) roomButtons.push(item("room", "im.botMenu.allRooms"));
+
+  if (input.sessions) roomButtons.unshift(item("session", "im.session.list"));
 
   const current = rooms.find((room) => room.id === roomId);
   const agentButtons: ImBotMenuItem[] = [];
@@ -107,7 +112,10 @@ export function buildBotMenu(input: {
   }
   return {
     items: [
-      { ...named("im.button.switchRoom"), children: roomButtons },
+      {
+        ...named(input.sessions ? "im.session.title" : "im.button.switchRoom"),
+        children: roomButtons,
+      },
       { ...named("im.button.pickAgent"), children: agentButtons },
       {
         ...named("im.botMenu.more"),
