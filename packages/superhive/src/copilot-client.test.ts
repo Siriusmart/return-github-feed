@@ -603,12 +603,79 @@ describe("CopilotResponder", () => {
       await readCopilotQuota("copilot", { spawner: throwingSpawner, env: {} }),
     ).toBeUndefined();
 
-    // 6. 超时：终止子进程并返回 undefined
+    // 6. 单块超长头（>16KB + \r\n\r\n）直接拒绝，不解析也不误报 0
+    const oversizedHeader = fakeRpcSpawner((msg, emit) => {
+      const body = JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          quotaSnapshots: { premium_interactions: { remainingPercentage: 50 } },
+        },
+      });
+      const padding = `X-Pad: ${"a".repeat(20_000)}\r\n`;
+      emit.stdout(`${padding}Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+    });
+    expect(
+      await readCopilotQuota("copilot", { spawner: oversizedHeader.spawner, env: {} }),
+    ).toBeUndefined();
+    expect(oversizedHeader.kills).toEqual([1]);
+
+    // 7. 超时：终止子进程并返回 undefined
     const hanging = fakeRpcSpawner();
     expect(
       await readCopilotQuota("copilot", { spawner: hanging.spawner, timeoutMs: 25, env: {} }),
     ).toBeUndefined();
     expect(hanging.kills).toEqual([1]);
+  });
+
+  it("handles abort during mkdtemp and synchronous abort inside spawner without TDZ error or process leak", async () => {
+    // 1. CopilotResponder.refreshQuota() 后立刻 close()（mkdtemp 尚未完成）：不抛 TDZ、不拉进程
+    const immediateCloseFake = fakeRpcSpawner();
+    const responder = new CopilotResponder({
+      command: "copilot",
+      cwd: "/workspace",
+      hive,
+      quotaSpawner: immediateCloseFake.spawner,
+      env: {},
+    });
+    const immediateRefresh = responder.refreshQuota?.();
+    await responder.close();
+    await expect(immediateRefresh).resolves.toBeUndefined();
+    expect(immediateCloseFake.calls).toHaveLength(0);
+    expect(immediateCloseFake.kills).toHaveLength(0);
+
+    // 2. readCopilotQuota 直调后在 mkdtemp 期间中止：返回 undefined 且不拉进程
+    const mkdtempAbort = new AbortController();
+    const mkdtempFake = fakeRpcSpawner();
+    const mkdtempQuery = readCopilotQuota("copilot", {
+      spawner: mkdtempFake.spawner,
+      signal: mkdtempAbort.signal,
+      env: {},
+    });
+    mkdtempAbort.abort();
+    await expect(mkdtempQuery).resolves.toBeUndefined();
+    expect(mkdtempFake.calls).toHaveLength(0);
+    expect(mkdtempFake.kills).toHaveLength(0);
+
+    // 3. spawner 执行期间同步中止：无 timer TDZ 崩溃，且立即 kill 刚拉起的子进程、不写入请求
+    const syncAbort = new AbortController();
+    const syncFake = fakeRpcSpawner();
+    const abortingSpawner: CopilotRpcSpawner = (command, args, options) => {
+      const proc = syncFake.spawner(command, args, options);
+      syncAbort.abort();
+      return proc;
+    };
+    await expect(
+      readCopilotQuota("copilot", {
+        spawner: abortingSpawner,
+        signal: syncAbort.signal,
+        env: {},
+      }),
+    ).resolves.toBeUndefined();
+    expect(syncFake.calls).toHaveLength(1);
+    expect(syncFake.kills).toEqual([1]);
+    expect(syncFake.sentMessages()).toHaveLength(0);
+    expect(existsSync(syncFake.calls[0]!.options.cwd)).toBe(false);
   });
 
   it("skips refreshQuota while a turn is active and aborts in-flight queries on close", async () => {

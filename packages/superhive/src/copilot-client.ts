@@ -164,6 +164,8 @@ export async function readCopilotQuotaSnapshots(
   const launchEnv: Record<string, string> = { CI: "1", NO_BROWSER: "1" };
 
   try {
+    // mkdtemp 让出事件循环期间若信号已中止，直接早退并交由 finally 清理临时目录，不再拉起子进程
+    if (options.signal?.aborted) return undefined;
     return await new Promise<unknown>((resolve) => {
       let proc: CopilotRpcProcess;
       try {
@@ -178,12 +180,16 @@ export async function readCopilotQuotaSnapshots(
       }
 
       let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       let buffer: Buffer = Buffer.alloc(0);
 
       const finish = (value?: unknown) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         options.signal?.removeEventListener("abort", onAbort);
         try {
           proc.kill();
@@ -202,7 +208,7 @@ export async function readCopilotQuotaSnapshots(
         options.signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      const timer = setTimeout(() => finish(undefined), timeoutMs);
+      timer = setTimeout(() => finish(undefined), timeoutMs);
       timer.unref?.();
 
       proc.onExit(() => {
@@ -219,6 +225,10 @@ export async function readCopilotQuotaSnapshots(
           if (!headerEnd) {
             if (buffer.length > MAX_RPC_HEADER_BYTES) finish(undefined);
             break;
+          }
+          if (headerEnd.index > MAX_RPC_HEADER_BYTES) {
+            finish(undefined);
+            return;
           }
           const headerText = buffer.subarray(0, headerEnd.index).toString("latin1");
           const match = headerText.match(/(?:^|\r?\n)content-length\s*:\s*(\d+)\s*(?:\r?\n|$)/i);
@@ -281,6 +291,7 @@ export async function readCopilotQuotaSnapshots(
         }
       });
 
+      if (done) return;
       try {
         proc.write(
           encodeJsonRpcFrame({
