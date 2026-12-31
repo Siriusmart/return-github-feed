@@ -4719,6 +4719,7 @@ export function App({
             setRuntimeHubOpen(true);
           }}
           runtimeHubOpen={runtimeHubOpen}
+          pluginsVersion={workspace.pluginsVersion}
           openProxySettings={openProxySettings}
           settingsOpen={settingsOpen}
           messageNotifications={messageNotifications}

@@ -60,6 +60,47 @@
 }
 
 /* ---------- 设置 · 插件 ---------- */
+.plugin-panel-heading-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.plugin-panel-heading-row + p {
+  margin-top: 6px;
+}
+
+/* 显眼的插件开发文档入口：主题色描边胶囊，与「导入插件」主按钮区分层级，不影响通用 .docs-link */
+.docs-link.plugin-docs-link {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  text-decoration: none;
+  transition:
+    background var(--duration-fast),
+    border-color var(--duration-fast),
+    color var(--duration-fast);
+}
+
+.docs-link.plugin-docs-link:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-hover);
+  text-decoration: none;
+}
+
 .plugin-list {
   display: grid;
   gap: 10px;

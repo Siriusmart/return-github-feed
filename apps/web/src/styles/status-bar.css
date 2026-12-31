@@ -482,6 +482,7 @@
 
 @container status-bar (max-width: 900px) {
   .status-proxy .status-item-label,
+  .status-plugins .status-item-label,
   .status-keep-awake .status-item-label,
   .status-notifications .status-item-label,
   .status-im .status-item-label,

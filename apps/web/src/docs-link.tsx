@@ -8,10 +8,23 @@ export function docsHref(key: DocsLinkKey): string {
   return docsUrl(key, getLocale());
 }
 
-/** 就地的文档链接：小号次要样式，新标签页打开 */
-export function DocsLink({ to, children }: { to: DocsLinkKey; children: ReactNode }) {
+/** 就地的文档链接：小号次要样式，新标签页打开；传入 className 时可局部强化入口 */
+export function DocsLink({
+  to,
+  className,
+  children,
+}: {
+  to: DocsLinkKey;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
-    <a className="docs-link" href={docsHref(to)} target="_blank" rel="noreferrer">
+    <a
+      className={className ? `docs-link ${className}` : "docs-link"}
+      href={docsHref(to)}
+      target="_blank"
+      rel="noreferrer"
+    >
       {children}
       <Icon name="external" size={12} />
       <span className="sr-only">{t("（在新标签页打开）")}</span>

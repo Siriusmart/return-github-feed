@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCliJob,
   ImConnection,
+  LocalPlugin,
   NetworkProxyState,
   Participant,
 } from "@superhive/protocol";
@@ -20,6 +21,8 @@ import {
   imSummary,
   imUpgradeTooltip,
   leadCacheState,
+  pluginsSummary,
+  pluginsTooltip,
   type StatusBarProps,
 } from "./status-bar";
 import { resetUpdateCenter, updateCenter } from "./update-center";
@@ -196,6 +199,35 @@ describe("imSummary", () => {
     expect(imUpgradeTooltip([bots])).toBe(
       "飞书「D的意志」还没开通群里其他机器人的消息：点一下扫码更新授权",
     );
+  });
+});
+
+describe("pluginsSummary / pluginsTooltip", () => {
+  it("汇总各状态数量，待批准和不能加载合算为提醒角标并写出精确提示", () => {
+    const empty = pluginsSummary([]);
+    expect(empty).toEqual({ total: 0, enabled: 0, needsApproval: 0, invalid: 0, attention: 0 });
+    expect(pluginsTooltip(empty)).toBe("安装、批准和管理插件");
+
+    const enabled = pluginsSummary([{ state: "enabled" }, { state: "enabled" }]);
+    expect(enabled).toEqual({ total: 2, enabled: 2, needsApproval: 0, invalid: 0, attention: 0 });
+    expect(pluginsTooltip(enabled)).toBe("已启用 2 个插件：点开管理");
+
+    const pending = pluginsSummary([{ state: "enabled" }, { state: "needs-approval" }]);
+    expect(pending).toEqual({ total: 2, enabled: 1, needsApproval: 1, invalid: 0, attention: 1 });
+    expect(pluginsTooltip(pending)).toBe("1 个插件待批准：点开查看");
+
+    const broken = pluginsSummary([{ state: "invalid" }, { state: "invalid" }]);
+    expect(broken).toEqual({ total: 2, enabled: 0, needsApproval: 0, invalid: 2, attention: 2 });
+    expect(pluginsTooltip(broken)).toBe("2 个插件不能加载：点开查看");
+
+    const mixed = pluginsSummary([
+      { state: "enabled" },
+      { state: "needs-approval" },
+      { state: "needs-approval" },
+      { state: "invalid" },
+    ]);
+    expect(mixed).toEqual({ total: 4, enabled: 1, needsApproval: 2, invalid: 1, attention: 3 });
+    expect(pluginsTooltip(mixed)).toBe("2 个插件待批准、1 个不能加载：点开查看");
   });
 });
 
@@ -502,6 +534,177 @@ describe("StatusBar", () => {
     });
     expect(quiet.querySelector(".status-item-badge")).toBeNull();
     expect(quiet.className).not.toContain("warning");
+  });
+
+  it("房主（本机、房主设备或关闭本机 Agent 时）在「MCP · 技能」旁看到「插件 N」，点开直达设置插件页", async () => {
+    const pluginItem = (id: string, state: LocalPlugin["state"]): LocalPlugin =>
+      ({ id, dir: `/plugins/${id}`, requested: [], mcpServers: [], state }) as LocalPlugin;
+    const runtimeOverview = vi.fn(async () => ({
+      providers: [],
+      mcp: [{ name: "docs", entries: [] }],
+      skills: [],
+    }));
+    const plugins = vi.fn(async () => ({
+      dir: "/plugins",
+      mcpProviders: [],
+      plugins: [pluginItem("dice", "enabled"), pluginItem("kanban", "enabled")],
+    }));
+    const props = renderBar({
+      local: fakeLocal({ mode: "local", ownerAccess: true, runtimeOverview, plugins }),
+    });
+    const mcpItem = await screen.findByRole("button", {
+      name: "给这台电脑上的各个 CLI 装 MCP、管理技能",
+    });
+    const item = await screen.findByRole("button", { name: "已启用 2 个插件：点开管理" });
+    expect(item.textContent).toContain("插件 2");
+    expect(item.className).toContain("status-plugins");
+    expect(item.className).not.toContain("warning");
+    expect(item.querySelector(".status-item-badge")).toBeNull();
+    // 紧挨在「MCP · 技能」之后
+    expect(mcpItem.nextElementSibling).toBe(item);
+    fireEvent.click(item);
+    expect(props.openSettings).toHaveBeenCalledWith("plugins");
+    expect(props.openRuntimeHub).not.toHaveBeenCalled();
+    cleanup();
+
+    // 房主设备模式：同样显示
+    const remotePlugins = vi.fn(async () => ({ dir: "/plugins", mcpProviders: [], plugins: [] }));
+    renderBar({
+      local: fakeLocal({ mode: "device", ownerAccess: true, plugins: remotePlugins }),
+    });
+    const empty = await screen.findByRole("button", { name: "安装、批准和管理插件" });
+    expect(empty.textContent).toContain("插件 0");
+    expect(empty.querySelector(".status-item-badge")).toBeNull();
+    cleanup();
+
+    // 关闭本机 Agent（--no-local-agents）但仍是房主：与「设置 → 插件」一致，照常显示
+    const ownerOnlyPlugins = vi.fn(async () => ({
+      dir: "/plugins",
+      mcpProviders: [],
+      plugins: [pluginItem("dice", "enabled")],
+    }));
+    renderBar({
+      local: fakeLocal({
+        enabled: false,
+        canManage: false,
+        ownerAccess: true,
+        plugins: ownerOnlyPlugins,
+      }),
+    });
+    expect(await screen.findByRole("button", { name: "已启用 1 个插件：点开管理" })).toBeTruthy();
+    cleanup();
+
+    // 访客：不显示也不请求
+    const guestPlugins = vi.fn(plugins);
+    renderBar({
+      local: fakeLocal({
+        enabled: false,
+        canManage: false,
+        ownerAccess: false,
+        plugins: guestPlugins,
+      }),
+    });
+    await act(async () => undefined);
+    expect(screen.queryByRole("button", { name: /插件/ })).toBeNull();
+    expect(guestPlugins).not.toHaveBeenCalled();
+  });
+
+  it("插件待批准或加载异常时标黄带角标，随 pluginsVersion 与关闭设置刷新；旧版 Server（404）隐藏", async () => {
+    const pluginItem = (id: string, state: LocalPlugin["state"]): LocalPlugin =>
+      ({ id, dir: `/plugins/${id}`, requested: [], mcpServers: [], state }) as LocalPlugin;
+    const state: { list: LocalPlugin[]; rejectStatus?: number } = {
+      list: [
+        pluginItem("dice", "enabled"),
+        pluginItem("kanban", "needs-approval"),
+        pluginItem("broken", "invalid"),
+      ],
+    };
+    const plugins = vi.fn(async () => {
+      if (state.rejectStatus)
+        throw Object.assign(new Error("Not Found"), { status: state.rejectStatus });
+      return { dir: "/plugins", mcpProviders: [], plugins: state.list };
+    });
+    const local = fakeLocal({ mode: "local", ownerAccess: true, plugins });
+    const bar = renderBar({ local, pluginsVersion: 0, settingsOpen: false });
+
+    const warningItem = await screen.findByRole("button", {
+      name: "1 个插件待批准、1 个不能加载：点开查看",
+    });
+    expect(warningItem.textContent).toContain("插件 3");
+    expect(warningItem.className).toContain("warning");
+    expect(warningItem.querySelector(".status-item-badge")?.textContent).toBe("2");
+
+    // 收到 plugins.changed（pluginsVersion 递增）：实时刷新并清除角标
+    state.list = [pluginItem("dice", "enabled"), pluginItem("kanban", "enabled")];
+    bar.rerender({ local, pluginsVersion: 1, settingsOpen: false });
+    const okItem = await screen.findByRole("button", { name: "已启用 2 个插件：点开管理" });
+    expect(okItem.textContent).toContain("插件 2");
+    expect(okItem.className).not.toContain("warning");
+    expect(okItem.querySelector(".status-item-badge")).toBeNull();
+
+    // 打开设置期间不重复请求；关上设置后刷新最新状态
+    plugins.mockClear();
+    state.list = [pluginItem("dice", "needs-approval")];
+    bar.rerender({ local, pluginsVersion: 2, settingsOpen: true });
+    await act(async () => undefined);
+    expect(plugins).not.toHaveBeenCalled();
+
+    bar.rerender({ local, pluginsVersion: 2, settingsOpen: false });
+    const pendingAfterClose = await screen.findByRole("button", {
+      name: "1 个插件待批准：点开查看",
+    });
+    expect(pendingAfterClose.querySelector(".status-item-badge")?.textContent).toBe("1");
+
+    // Server 关闭插件（404）：自动隐藏
+    state.rejectStatus = 404;
+    bar.rerender({ local, pluginsVersion: 3, settingsOpen: false });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /插件/ })).toBeNull());
+  });
+
+  it("插件列表旧请求晚到时不覆盖新结果，失去房主权限后立即隐藏", async () => {
+    const pluginItem = (id: string, state: LocalPlugin["state"]): LocalPlugin =>
+      ({ id, dir: `/plugins/${id}`, requested: [], mcpServers: [], state }) as LocalPlugin;
+    let resolveFirst!: (value: { dir: string; mcpProviders: []; plugins: LocalPlugin[] }) => void;
+    let calls = 0;
+    const plugins = vi.fn(
+      () =>
+        new Promise<{ dir: string; mcpProviders: []; plugins: LocalPlugin[] }>((resolve) => {
+          calls += 1;
+          if (calls === 1) {
+            resolveFirst = resolve;
+          } else {
+            resolve({
+              dir: "/plugins",
+              mcpProviders: [],
+              plugins: [pluginItem("dice", "enabled")],
+            });
+          }
+        }),
+    );
+    const local = fakeLocal({ mode: "local", ownerAccess: true, plugins });
+    const bar = renderBar({ local, pluginsVersion: 0, settingsOpen: false });
+    bar.rerender({ local, pluginsVersion: 1, settingsOpen: false });
+
+    expect(await screen.findByRole("button", { name: "已启用 1 个插件：点开管理" })).toBeTruthy();
+
+    // 第一次（旧）请求晚到，不应把状态覆盖成待批准
+    await act(async () => {
+      resolveFirst({
+        dir: "/plugins",
+        mcpProviders: [],
+        plugins: [pluginItem("old", "needs-approval")],
+      });
+    });
+    expect(screen.getByRole("button", { name: "已启用 1 个插件：点开管理" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /待批准/ })).toBeNull();
+
+    // 失去房主权限后立即隐藏
+    bar.rerender({
+      local: fakeLocal({ enabled: false, canManage: false, ownerAccess: false, plugins }),
+      pluginsVersion: 1,
+      settingsOpen: false,
+    });
+    expect(screen.queryByRole("button", { name: /插件/ })).toBeNull();
   });
 
   it("IM 有要处理的连接时带计数角标，点了打开 IM 弹窗并定位到第一个", async () => {
