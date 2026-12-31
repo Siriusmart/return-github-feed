@@ -160,6 +160,7 @@ import {
   type DeferredQuestion,
   type LocalAgentRename,
   type RoomRelay,
+  type StoredParticipantQuota,
 } from "./database.js";
 import { ToolInputError } from "./tool-input-error.js";
 import { adaptGeminiToolList } from "./gemini-tool-schema.js";
@@ -1550,13 +1551,17 @@ async function configureApp(
     return !principal.rooms.get(roomId)?.showFiles;
   }
 
-  // 断线后的最后一份读数仅在内存里保留，按成员 ID 区分，同名跨房间或换服务不能继承。
+  // 成员的最近一次有效额度读数持久化在 SQLite（participant_quotas），按成员 ID 区分，
+  // 同名跨房间或换服务不能继承；这里做写穿缓存避免热路径反复查库。
   // 旧进程的连接可能在换配置后才发出最后一帧或断开，不能再更新新来源的余额与会话。
   const retiredProfiles = new WeakSet<Connection>();
-  const lastQuotas = new Map<
+  const lastQuotas = new Map<string, StoredParticipantQuota | null>();
+  const offlineQuotas = new Map<
     string,
-    Pick<Participant, "roomId" | "provider" | "quota"> & { requestId?: string }
+    { roomId: string; provider: string; quota: NonNullable<Participant["quota"]> }
   >();
+  const offlineQuotaRefresh = new Map<string, "loading" | "failed">();
+  const offlineQuotaSeq = new Map<string, number>();
   const gitRequests = new BridgeRequests<Extract<ClientEvent, { type: "git.published" }>>(
     "git.publish",
     90_000,
@@ -1566,9 +1571,64 @@ async function configureApp(
     25_000,
   );
 
-  function lastQuotaOf(member: Participant) {
-    const last = lastQuotas.get(member.id);
-    return last?.roomId === member.roomId && last.provider === member.provider ? last : undefined;
+  function bumpOfflineQuotaSeq(participantId: string) {
+    const next = (offlineQuotaSeq.get(participantId) ?? 0) + 1;
+    offlineQuotaSeq.set(participantId, next);
+    return next;
+  }
+
+  function lastQuotaOf(member: Participant): StoredParticipantQuota | undefined {
+    let last = lastQuotas.get(member.id);
+    if (last === undefined && !databaseClosed) {
+      last = database.getParticipantQuota(member.id) ?? null;
+      lastQuotas.set(member.id, last);
+    }
+    return last && last.roomId === member.roomId && last.provider === member.provider
+      ? last
+      : undefined;
+  }
+
+  function saveLastQuota(
+    member: Pick<Participant, "id" | "roomId" | "provider">,
+    quota: NonNullable<Participant["quota"]>,
+    requestId?: string,
+  ) {
+    const entry: StoredParticipantQuota = {
+      roomId: member.roomId,
+      ...(member.provider ? { provider: member.provider } : {}),
+      quota,
+      ...(requestId ? { requestId } : {}),
+    };
+    lastQuotas.set(member.id, entry);
+    if (!databaseClosed) {
+      database.saveParticipantQuota({
+        participantId: member.id,
+        roomId: member.roomId,
+        ...(member.provider ? { provider: member.provider } : {}),
+        quota,
+        ...(requestId ? { requestId } : {}),
+      });
+    }
+  }
+
+  function clearLastQuota(participantId: string) {
+    lastQuotas.set(participantId, null);
+    if (!databaseClosed) database.deleteParticipantQuota(participantId);
+  }
+
+  function offlineQuotaOf(member: Participant) {
+    const entry = offlineQuotas.get(member.id);
+    return entry && entry.roomId === member.roomId && entry.provider === member.provider
+      ? entry.quota
+      : undefined;
+  }
+
+  function offlineQuotaRefreshOf(member: Participant): Participant["quotaRefresh"] {
+    if (sandbox || !localAgents || databaseClosed || !member.provider) return undefined;
+    const managedId = database.getParticipantManagedAgentId(member.id);
+    if (!managedId || !localAgents.canReadOfflineQuota(managedId, member.provider))
+      return undefined;
+    return offlineQuotaRefresh.get(member.id) ?? "ready";
   }
 
   /** 只在向房主页面发送时附加。withAccess、HTTP 成员列表、给其它 Agent 的快照一律不带。 */
@@ -1577,13 +1637,15 @@ async function configureApp(
     const peer = onlineAgent(member.roomId, member.username);
     if (peer && (peer.participant?.id !== member.id || peer.principal?.kind !== "admin"))
       return member;
-    const lastQuota = peer?.quota ? undefined : lastQuotaOf(member)?.quota;
-    if (!peer?.quota && !lastQuota && !peer?.quotaRefresh) return member;
+    const liveQuota = peer ? peer.quota : offlineQuotaOf(member);
+    const lastQuota = liveQuota ? undefined : lastQuotaOf(member)?.quota;
+    const quotaRefresh = peer ? peer.quotaRefresh : offlineQuotaRefreshOf(member);
+    if (!liveQuota && !lastQuota && !quotaRefresh) return member;
     return {
       ...member,
-      ...(peer?.quota ? { quota: peer.quota } : {}),
+      ...(liveQuota ? { quota: liveQuota } : {}),
       ...(lastQuota ? { lastQuota } : {}),
-      ...(peer?.quotaRefresh ? { quotaRefresh: peer.quotaRefresh } : {}),
+      ...(quotaRefresh ? { quotaRefresh } : {}),
     };
   }
 
@@ -1625,10 +1687,52 @@ async function configureApp(
     if (target.quota === previous && result?.quota) {
       target.quota = result.quota;
       target.quotaRequestId = result.requestId;
+      saveLastQuota(target.participant, result.quota, result.requestId);
       send(target.socket, { type: "agent.quota.accepted", requestId: result.requestId });
     }
     target.quotaRefresh = target.quota === previous ? "failed" : "ready";
     notifyQuota(target.participant);
+  }
+
+  async function refreshOfflineQuota(member: Participant) {
+    if (sandbox || !localAgents || shuttingDown || databaseClosed) return;
+    if (member.type !== "agent" || member.hidden || member.access || !member.provider) return;
+    if (onlineAgent(member.roomId, member.username)) return;
+    const managedId = database.getParticipantManagedAgentId(member.id);
+    if (!managedId || !localAgents.canReadOfflineQuota(managedId, member.provider)) return;
+    if (offlineQuotaRefresh.get(member.id) === "loading") return;
+    const seq = bumpOfflineQuotaSeq(member.id);
+    offlineQuotaRefresh.set(member.id, "loading");
+    notifyQuota(member);
+    const quota = await localAgents
+      .readOfflineQuota(managedId, member.provider)
+      .catch(() => undefined);
+    if (shuttingDown || databaseClosed || offlineQuotaSeq.get(member.id) !== seq) return;
+    const current = database.getParticipant(member.id);
+    if (
+      !current ||
+      current.hidden ||
+      current.roomId !== member.roomId ||
+      current.provider !== member.provider ||
+      onlineAgent(current.roomId, current.username) ||
+      database.getParticipantManagedAgentId(current.id) !== managedId ||
+      !localAgents.canReadOfflineQuota(managedId, current.provider)
+    ) {
+      offlineQuotaRefresh.delete(member.id);
+      return;
+    }
+    if (quota?.length) {
+      offlineQuotaRefresh.delete(current.id);
+      offlineQuotas.set(current.id, {
+        roomId: current.roomId,
+        provider: current.provider,
+        quota,
+      });
+      saveLastQuota(current, quota);
+    } else {
+      offlineQuotaRefresh.set(current.id, "failed");
+    }
+    notifyQuota(current);
   }
 
   /** 发给一条连接：事件里带着房主电脑上的路径时，看不了的人收去掉路径的那份（两份都只序列化一次） */
@@ -1818,14 +1922,7 @@ async function configureApp(
     worktreeRuntimeAgents.delete(participant.id);
     if (shuttingDown) return;
     if (connection.quota && !retiredProfiles.has(connection)) {
-      lastQuotas.delete(participant.id);
-      lastQuotas.set(participant.id, {
-        roomId: participant.roomId,
-        provider: participant.provider,
-        quota: connection.quota,
-        ...(connection.quotaRequestId ? { requestId: connection.quotaRequestId } : {}),
-      });
-      if (lastQuotas.size > 512) lastQuotas.delete(lastQuotas.keys().next().value!);
+      saveLastQuota(participant, connection.quota, connection.quotaRequestId);
     }
     setStatus(connection, "offline");
   }
@@ -2153,8 +2250,12 @@ async function configureApp(
               delete connection.quotaRequestId;
             }
             for (const member of database.participantsNamed(name)) {
-              lastQuotas.delete(member.id);
+              bumpOfflineQuotaSeq(member.id);
+              clearLastQuota(member.id);
+              offlineQuotas.delete(member.id);
+              offlineQuotaRefresh.delete(member.id);
               agentSessions.delete(member.id);
+              if (member.type === "agent" && !member.hidden) notifyQuota(member);
             }
           },
           database,
@@ -2577,6 +2678,10 @@ async function configureApp(
       agentModels.delete(id);
       pendingNewSessions.delete(id);
       worktreeRuntimeAgents.delete(id);
+      bumpOfflineQuotaSeq(id);
+      lastQuotas.delete(id);
+      offlineQuotas.delete(id);
+      offlineQuotaRefresh.delete(id);
     }
     const leadTimer = leadTimers.get(roomId);
     if (leadTimer) clearTimeout(leadTimer);
@@ -2896,7 +3001,10 @@ async function configureApp(
       hide: (id) => {
         const participant = database.hideParticipant(id);
         actionsWatches?.reschedule();
-        lastQuotas.delete(id);
+        bumpOfflineQuotaSeq(id);
+        clearLastQuota(id);
+        offlineQuotas.delete(id);
+        offlineQuotaRefresh.delete(id);
         broadcast(participant.roomId, {
           type: "presence.changed",
           participant: withAccess(participant),
@@ -2911,6 +3019,9 @@ async function configureApp(
         const closing: Promise<unknown>[] = [];
         for (const member of members) {
           if (member.type !== "agent") continue;
+          bumpOfflineQuotaSeq(member.id);
+          offlineQuotaRefresh.delete(member.id);
+          if (!member.hidden && !onlineAgent(member.roomId, member.username)) notifyQuota(member);
           for (const connection of onlineByName.get(participantKey(member.roomId, name)) ?? []) {
             if (connection.local) {
               closing.push(
@@ -13864,12 +13975,24 @@ async function configureApp(
           connection.participant = participant;
           if (managedAgentId && event.localLaunchId) connection.localLaunchId = event.localLaunchId;
           connection.lastHeartbeat = Date.now();
-          if (
-            participant.type !== "agent" ||
-            connection.principal?.kind !== "admin" ||
-            lastQuotas.get(participant.id)?.provider !== participant.provider
-          ) {
-            lastQuotas.delete(participant.id);
+          bumpOfflineQuotaSeq(participant.id);
+          offlineQuotas.delete(participant.id);
+          offlineQuotaRefresh.delete(participant.id);
+          if (participant.type !== "agent" || connection.principal?.kind !== "admin") {
+            clearLastQuota(participant.id);
+          } else {
+            const cached = lastQuotas.get(participant.id);
+            const existing =
+              cached === undefined && !databaseClosed
+                ? (database.getParticipantQuota(participant.id) ?? null)
+                : (cached ?? null);
+            lastQuotas.set(participant.id, existing);
+            if (
+              existing &&
+              (existing.roomId !== participant.roomId || existing.provider !== participant.provider)
+            ) {
+              clearLastQuota(participant.id);
+            }
           }
           if (participant.type === "agent") {
             telemetry?.feature("agent_join");
@@ -14215,6 +14338,7 @@ async function configureApp(
         if (!member || member.roomId !== participant.roomId) return;
         const target = onlineAgent(member.roomId, member.username);
         if (target?.participant?.id === member.id) void refreshQuota(target);
+        else if (!target) void refreshOfflineQuota(member);
         return;
       }
       if (event.type === "git.published") {
@@ -14230,6 +14354,7 @@ async function configureApp(
         if (participant.type !== "agent" || connection.principal?.kind !== "admin") return;
         connection.quota = event.quota;
         delete connection.quotaRequestId;
+        saveLastQuota(participant, event.quota);
         if (connection.quotaRefresh === "failed") connection.quotaRefresh = "ready";
         notifyQuota(participant);
         return;

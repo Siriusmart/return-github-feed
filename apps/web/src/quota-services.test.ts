@@ -110,4 +110,32 @@ describe("reportsDiffer", () => {
   it.each([0, -1, 1.5, 525601])("无效时长 %s 不能代替位置", (minutes) => {
     expect(compare("codex", [{ ...week, minutes }], [{ ...primaryWeek, minutes }])).toBe(true);
   });
+
+  it("离线成员收到服务端直查的实时 quota 时视为有效读数，仅有 lastQuota 时仍视为历史读数", () => {
+    const directOffline: Participant = {
+      ...agent("DirectOff", "agy", [{ ...five, pool: "gemini" }]),
+      status: "offline",
+      quotaRefresh: "ready",
+    };
+    const persistedOffline: Participant = {
+      id: crypto.randomUUID(),
+      roomId: "build",
+      username: "PersistedOff",
+      provider: "claude",
+      lastQuota: [five],
+      type: "agent",
+      status: "offline",
+      joinedAt: at,
+      lastSeenAt: at,
+    };
+    const groups = quotaRows([directOffline, persistedOffline], now);
+    const agyGroup = groups.find((g) => g.key === "agy")!;
+    const claudeGroup = groups.find((g) => g.key === "claude")!;
+    expect(agyGroup.agents[0]?.historical).toBe(false);
+    expect(agyGroup.agents[0]?.current).toHaveLength(1);
+    expect(agyGroup.agents[0]?.lowest?.remaining).toBe(83);
+    expect(claudeGroup.agents[0]?.historical).toBe(true);
+    expect(claudeGroup.agents[0]?.current).toHaveLength(0);
+    expect(claudeGroup.agents[0]?.lowest).toBeUndefined();
+  });
 });

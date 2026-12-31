@@ -6,6 +6,8 @@ import {
   withAgentRoom,
   agentAvatarSchema,
   type AgentAvatar,
+  agentQuotaSchema,
+  type QuotaWindow,
   agentUsageSchema,
   claudeCacheTtlSchema,
   claudeCompactWindowSchema,
@@ -144,6 +146,13 @@ type LocalAgentRow = {
   launched_profile?: string | null;
   renamed_from?: string | null;
   avatar?: string | null;
+};
+
+export type StoredParticipantQuota = {
+  roomId: string;
+  provider?: string;
+  quota: QuotaWindow[];
+  requestId?: string;
 };
 
 export type LocalAgentConfig = {
@@ -1175,6 +1184,16 @@ export class HiveDatabase {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS room_relays_room ON room_relays(room_id);
+      -- 成员最近一次有效额度读数（仅房主 Agent，不含原始账号/密钥），跨重启与离线保留
+      CREATE TABLE IF NOT EXISTS participant_quotas (
+        participant_id TEXT PRIMARY KEY REFERENCES participants(id) ON DELETE CASCADE,
+        room_id TEXT NOT NULL,
+        provider TEXT,
+        quota TEXT NOT NULL,
+        request_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS participant_quotas_room ON participant_quotas(room_id);
     `);
     const localAgentColumns = this.db.pragma("table_info(local_agents)") as Array<{ name: string }>;
     if (!localAgentColumns.some((column) => column.name === "launch_hash"))
@@ -1958,6 +1977,7 @@ export class HiveDatabase {
     const whiteboard = run("DELETE FROM whiteboard_entries WHERE room_id = ?");
     const todos = run("DELETE FROM room_todos WHERE room_id = ?");
     run("DELETE FROM agent_usage WHERE room_id = ?");
+    run("DELETE FROM participant_quotas WHERE room_id = ?");
     run("DELETE FROM managed_worktree_preferences WHERE room_id = ?");
     this.deleteSetting(`manual-worktree-workspace:${roomId}`);
     run(
@@ -2218,6 +2238,74 @@ export class HiveDatabase {
     const row = this.db.prepare("SELECT * FROM participants WHERE id = ?").get(id) as
       ParticipantRow | undefined;
     return row ? mapParticipant(row) : undefined;
+  }
+
+  getParticipantManagedAgentId(id: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT managed_agent_id FROM participants WHERE id = ?")
+      .get(id) as { managed_agent_id: string | null } | undefined;
+    return row?.managed_agent_id ?? undefined;
+  }
+
+  getParticipantQuota(participantId: string): StoredParticipantQuota | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT room_id, provider, quota, request_id FROM participant_quotas WHERE participant_id = ?",
+      )
+      .get(participantId) as
+      | { room_id: string; provider: string | null; quota: string; request_id: string | null }
+      | undefined;
+    if (!row) return undefined;
+    try {
+      const parsed = agentQuotaSchema.safeParse(JSON.parse(row.quota));
+      if (!parsed.success) return undefined;
+      return {
+        roomId: row.room_id,
+        ...(row.provider ? { provider: row.provider } : {}),
+        quota: parsed.data,
+        ...(row.request_id ? { requestId: row.request_id } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  saveParticipantQuota(input: {
+    participantId: string;
+    roomId: string;
+    provider?: string;
+    quota: QuotaWindow[];
+    requestId?: string;
+  }): void {
+    const parsed = agentQuotaSchema.safeParse(input.quota);
+    if (!parsed.success) return;
+    const exists = this.db
+      .prepare("SELECT 1 FROM participants WHERE id = ?")
+      .get(input.participantId);
+    if (!exists) return;
+    this.db
+      .prepare(
+        `INSERT INTO participant_quotas (participant_id, room_id, provider, quota, request_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(participant_id) DO UPDATE SET
+           room_id = excluded.room_id,
+           provider = excluded.provider,
+           quota = excluded.quota,
+           request_id = excluded.request_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.participantId,
+        input.roomId,
+        input.provider ?? null,
+        JSON.stringify(parsed.data),
+        input.requestId ?? null,
+        new Date().toISOString(),
+      );
+  }
+
+  deleteParticipantQuota(participantId: string): void {
+    this.db.prepare("DELETE FROM participant_quotas WHERE participant_id = ?").run(participantId);
   }
 
   listParticipants(roomId: string): Participant[] {
@@ -4726,6 +4814,12 @@ export class HiveDatabase {
       .prepare("SELECT * FROM local_agents ORDER BY created_at ASC, rowid ASC")
       .all() as LocalAgentRow[];
     return rows.map(mapLocalAgent);
+  }
+
+  getLocalAgent(id: string): LocalAgentConfig | undefined {
+    const row = this.db.prepare("SELECT * FROM local_agents WHERE id = ?").get(id) as
+      LocalAgentRow | undefined;
+    return row ? mapLocalAgent(row) : undefined;
   }
 
   participantsNamed(name: string): Participant[] {

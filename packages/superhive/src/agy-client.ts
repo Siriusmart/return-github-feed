@@ -112,7 +112,7 @@ function supportsUsage(version?: string) {
 }
 
 /** 只用 1.5.22 起的非交互子命令，不走 -p、登录流程或模型调用。诊断和原始输出不外传。 */
-async function readAgyUsage(
+export async function readAgyUsage(
   command: string,
   env: Record<string, string>,
   runner: CommandRunner = defaultCommandRunner,
