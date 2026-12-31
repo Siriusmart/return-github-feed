@@ -730,6 +730,41 @@ describe("3D 房间操作与绘制", () => {
     expect(seat.getBoundingClientRect().bottom).toBeLessThanOrEqual(300);
   });
 
+  it("三档放大时四人变五人再回来，键盘工位跟着重排，自己横竖滚走都不抢回", () => {
+    const view = renderRoom(workingRoom(4));
+    const area = view.container.querySelector<HTMLElement>(".office-floor")!;
+    Object.defineProperties(area, { clientHeight: { value: 400 }, clientWidth: { value: 600 } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 400));
+    for (let n = 0; n < 3; n++) fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    const desk = area.querySelector<HTMLElement>(".office-screen")!;
+    vi.spyOn(desk, "getBoundingClientRect").mockImplementation(() => {
+      const four = area.querySelectorAll(".office-screen").length === 4;
+      return new DOMRect(
+        (four ? 110 : 920) - area.scrollLeft,
+        (four ? 120 : 610) - area.scrollTop,
+        80,
+        80,
+      );
+    });
+    act(() => desk.focus());
+    for (const n of [5, 4]) {
+      view.update(workingRoom(n));
+      expect(document.activeElement).toBe(desk);
+      const box = desk.getBoundingClientRect();
+      expect(box.left).toBeGreaterThanOrEqual(4);
+      expect(box.top).toBeGreaterThanOrEqual(4);
+      expect(box.right).toBeLessThanOrEqual(596);
+      expect(box.bottom).toBeLessThanOrEqual(396);
+    }
+    area.scrollLeft = 1150;
+    area.scrollTop = 0;
+    view.update(workingRoom(5));
+    expect([area.scrollLeft, area.scrollTop]).toEqual([1150, 0]);
+    area.scrollLeft = 400;
+    area.scrollTop = 900;
+    view.update(workingRoom(4));
+    expect([area.scrollLeft, area.scrollTop]).toEqual([400, 900]);
+  });
   it.each(["键盘", "触屏"])("改变窗口大小后，仍将%s选中的工位留在视口里", (input) => {
     let resize!: () => void;
     vi.stubGlobal(
@@ -1228,6 +1263,131 @@ describe("3D 房间操作与绘制", () => {
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "隐藏名牌" }));
     view.update(data([job("Bee1")], [], { participants }));
     expect(room.querySelector(".office-tag b")?.textContent).toBe("Bee1");
+  });
+  it("房间够大时左上角列进展，提醒不重复，收起对话后提醒改到右上角，按钮合成一条", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    const jobs = [job("Bee1"), job("Bee2", { status: "waiting_human" })];
+    const view = renderRoom(
+      data(jobs, [msg(1, "Alice", { content: "@Bee1 核对证书。" }), msg(2, "Bee1")], {
+        participants: [bot("Bee1"), bot("Bee2")],
+      }),
+    );
+    const room = view.container.querySelector<HTMLElement>(".agent-room")!;
+    const tracker = () => room.querySelector<HTMLElement>(".office-tracker");
+    expect(room.dataset.dock).toBe("open");
+    expect(room.querySelectorAll(".office-bar .office-camera button")).toHaveLength(3);
+    expect(room.querySelector(".studio-chat-toggle")).toBeNull();
+    expect(screen.queryByText("1 个待处理")).toBeNull();
+    const rows = tracker()!.querySelectorAll<HTMLButtonElement>("button");
+    expect([...rows].map((row) => row.querySelector("bdi")?.textContent)).toEqual(["Bee2", "Bee1"]);
+    act(() => rows[1]!.focus());
+    fireEvent.click(rows[1]!);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(document.activeElement).toBe(rows[1]);
+    fireEvent.click(rows[0]!);
+    expect(view.onTask).toHaveBeenCalledWith(expect.objectContaining({ id: "job-Bee2" }));
+    fireEvent.click(screen.getByRole("button", { name: "收起房间对话" }));
+    expect(room.dataset.dock).toBe("folded");
+    expect(tracker()).toBeNull();
+    fireEvent.click(screen.getByText("1 个待处理"));
+    expect(screen.getByRole("dialog", { name: "待处理" })).toBeTruthy();
+    // 待处理的弹层开着时重新展开，弹层随按钮一起收起，不留空弹层。
+    fireEvent.click(screen.getByRole("button", { name: "展开房间对话" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(tracker()).toBeTruthy();
+  });
+  it("长稿把对话窗口顶高，进展放不下两行时换成右上角的提醒，收稿后换回来", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    let top = 380;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.matches(".studio-chat")) return new DOMRect(14, top, 460, 680 - top);
+      if (this.matches(".office-dock")) return new DOMRect(14, 380, 460, 300);
+      return new DOMRect(0, 0, 1200, 700);
+    });
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(el: Element) {
+          if (el.matches(".studio-chat")) resize = this.notify;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const jobs = [job("Bee1"), job("Bee2", { status: "waiting_human" })];
+    const view = renderRoom(data(jobs, [], { participants: [bot("Bee1"), bot("Bee2")] }));
+    const shown = () => [
+      Boolean(view.container.querySelector(".office-tracker")),
+      Boolean(screen.queryByText("1 个待处理")),
+    ];
+    const grow = (to: number) => {
+      top = to;
+      act(() => resize());
+      return shown();
+    };
+    expect(shown()).toEqual([true, false]);
+    expect(grow(170)).toEqual([true, false]);
+    expect(grow(160)).toEqual([false, true]);
+    expect(grow(380)).toEqual([true, false]);
+    // 逐像素缩矮窗口时，窗口上沿会来回差不到 1px，只换一次。
+    expect([168.6, 167.8, 168, 167.2].map((n) => grow(n)[0])).toEqual([true, false, false, false]);
+    expect(grow(176)).toEqual([true, false]);
+  });
+  it("键盘选好工位后，工位或对话窗口挪动而被挡住时收稿，鼠标点的不收", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+    let [top, seat] = [500, 300];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains("studio-chat")) return new DOMRect(14, top, 460, 680 - top);
+      if (this.classList.contains("office-dock")) return new DOMRect(14, 500, 460, 180);
+      if (this.classList.contains("office-screen")) return new DOMRect(300, seat, 120, 120);
+      return new DOMRect(0, 0, 1200, 700);
+    });
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(el: Element) {
+          if (el.matches(".studio-chat")) resize = this.notify;
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const view = renderRoom(workingRoom(2));
+    view.container.classList.add("chat-main");
+    const composer = document.createElement("div");
+    composer.className = "composer";
+    composer.dataset.studio = "editing";
+    view.container.append(composer);
+    const covered = () => {
+      const on = composer.hasAttribute("data-floor-focus");
+      composer.removeAttribute("data-floor-focus");
+      return on;
+    };
+    const desk = view.container.querySelector<HTMLElement>(".office-screen")!;
+    const keyboard = vi.spyOn(desk, "matches").mockReturnValue(true);
+    act(() => desk.focus());
+    act(() => resize());
+    expect(covered()).toBe(false);
+    top = 400;
+    act(() => resize());
+    expect(covered()).toBe(true);
+    [top, seat] = [500, 420];
+    view.update(workingRoom(3));
+    expect(covered()).toBe(true);
+    keyboard.mockReturnValue(false);
+    act(() => resize());
+    expect(covered()).toBe(false);
   });
   it("大厅密集时也默认显示姓名，手动隐藏才隐藏，待处理列表无角色", () => {
     const view = renderRoom(workingRoom(48));

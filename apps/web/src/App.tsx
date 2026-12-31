@@ -4287,6 +4287,42 @@ export function App({
         }
       : undefined;
 
+  // 3D 房间里的全局入口，和房间自己的工具排在同一条（见 agent-room.tsx）
+  const studioNavigation = embedded ? undefined : (
+    <>
+      <IconButton
+        label={t("房间列表")}
+        onClick={(event) => openMobilePanel("rooms", event.currentTarget)}
+      >
+        <Icon name="hash" size={18} />
+      </IconButton>
+      <IconButton
+        label={t("搜索消息")}
+        onClick={(event) => openActivity("search", event.currentTarget)}
+      >
+        <Icon name="search" size={18} />
+      </IconButton>
+      <IconButton
+        label={
+          unreadMentionCount ? t("提及我，{0} 条未读", { 0: unreadMentionCount }) : t("提及我")
+        }
+        onClick={(event) => openActivity("mentions", event.currentTarget)}
+      >
+        <Icon name="at" size={18} />
+        {unreadMentionCount > 0 && <span className="studio-dot" aria-hidden="true" />}
+      </IconButton>
+      <IconButton
+        label={t("Agent 任务")}
+        onClick={(event) => openActivity("tasks", event.currentTarget)}
+      >
+        <Icon name="activity" size={18} />
+      </IconButton>
+      <IconButton label={t("进展")} onClick={(event) => toggleProgress(event.currentTarget)}>
+        <Icon name="board" size={18} />
+      </IconButton>
+    </>
+  );
+
   const page = (
     <main className="app-shell">
       <a className="skip-link" href="#main-content">
@@ -4323,42 +4359,6 @@ export function App({
           } as CSSProperties
         }
       >
-        {workspace.roomViewOpen && !embedded && (
-          <nav className="studio-rail" aria-label={t("快捷操作")}>
-            <IconButton
-              label={t("房间列表")}
-              onClick={(event) => openMobilePanel("rooms", event.currentTarget)}
-            >
-              <Icon name="hash" size={18} />
-            </IconButton>
-            <IconButton
-              label={t("搜索消息")}
-              onClick={(event) => openActivity("search", event.currentTarget)}
-            >
-              <Icon name="search" size={18} />
-            </IconButton>
-            <IconButton
-              label={
-                unreadMentionCount
-                  ? t("提及我，{0} 条未读", { 0: unreadMentionCount })
-                  : t("提及我")
-              }
-              onClick={(event) => openActivity("mentions", event.currentTarget)}
-            >
-              <Icon name="at" size={18} />
-              {unreadMentionCount > 0 && <span className="studio-dot" aria-hidden="true" />}
-            </IconButton>
-            <IconButton
-              label={t("Agent 任务")}
-              onClick={(event) => openActivity("tasks", event.currentTarget)}
-            >
-              <Icon name="activity" size={18} />
-            </IconButton>
-            <IconButton label={t("进展")} onClick={(event) => toggleProgress(event.currentTarget)}>
-              <Icon name="board" size={18} />
-            </IconButton>
-          </nav>
-        )}
         <RoomSidebar
           activeRoomCount={activeRoomCount}
           attention={attention}
@@ -4543,6 +4543,7 @@ export function App({
           openSenderMenu={openSenderMenu}
           openMemberMenu={openMemberMenu}
           studioActions={(member) => memberMenuItems(member, member.username, true)}
+          studioNavigation={studioNavigation}
           setContextMenu={setContextMenu}
           attention={attention}
         />
@@ -4579,6 +4580,7 @@ export function App({
               setMembersCollapsed,
             }}
             view={{
+              studioNavigation,
               roomsCollapsed,
               setRoomsCollapsed,
               hostRooms: embedded

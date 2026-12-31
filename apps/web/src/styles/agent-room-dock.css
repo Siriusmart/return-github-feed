@@ -1,0 +1,411 @@
+/* 房间够大时的四周布局：左下角对话窗口（输入框是它的最后一行）、左上角进展、右侧一条工具。
+   对话收起后，进展换成右上角的提醒。房间铺满剩下的地方。大小和位置由 agent-room-dock.tsx 的 dockedView 算，窗口不会压住工位。 */
+.chat-panel[data-studio] .chat-main {
+  --dock-gap: 14px;
+  --bar-space: 62px;
+  --dock-w: min(max(360px, var(--dock-width, clamp(400px, 36%, 680px))), max(360px, 100% - 460px));
+  --dock-h: min(max(240px, var(--dock-height, clamp(300px, 46%, 460px))), 100% - 62px);
+  /* 标题和前文留多高。写一行时正好不超出占位框，写长了且房间够高才多留几行，方便对着回复。 */
+  --dock-read: clamp(124px, var(--studio-composer-height, 0px) + 8px, min(20cqh, 184px));
+  --dock-now: max(
+    var(--dock-h),
+    min(var(--studio-composer-height, 0px) + var(--dock-read), 100% - 62px)
+  );
+}
+.office-dock {
+  position: absolute;
+  z-index: 1;
+  left: var(--dock-gap);
+  bottom: var(--dock-gap);
+  width: var(--dock-w);
+  height: var(--dock-h);
+  pointer-events: none;
+}
+/* 收起时按写一行草稿的高度占位，短句不会让窗口盖到新的地方。 */
+.agent-room[data-dock="folded"] .office-dock {
+  height: 158px;
+}
+/* 没有输入框的只读房间和已归档话题，收起后只留标题一行。 */
+.chat-views.in-room:not(:has(~ .composer[data-studio]))
+  .agent-room[data-dock="folded"]
+  .office-dock {
+  height: 42px;
+}
+/* 长稿和附件向上撑高窗口，占位框不变，房间不跟着动。键盘走到被盖住的入口时，由 composer.tsx 暂时收起长稿。 */
+.office-dock > .studio-chat {
+  --dock-tint: 80%;
+  position: absolute;
+  inset: auto 0 0;
+  height: max(100%, var(--studio-composer-height, 0px) + var(--dock-read));
+  max-height: calc(100cqh - var(--dock-gap) - 48px);
+  padding-bottom: var(--studio-composer-height, 0px);
+  border-radius: 20px;
+  pointer-events: auto;
+  background: color-mix(in srgb, var(--studio-panel) var(--dock-tint), transparent);
+}
+.office-dock > .studio-chat[data-collapsed] {
+  height: calc(var(--studio-composer-height, 0px) + 42px);
+}
+:root:not([data-theme="dark"]) .office-dock > .studio-chat {
+  --dock-tint: 86%;
+}
+/* 放大后窗口背后是工位和名牌，底色压实一些才好读。 */
+.agent-room[data-zoomed] .office-dock > .studio-chat.studio-chat {
+  --dock-tint: 94%;
+}
+/* 平时透出一点房间。鼠标移上来、写草稿或用键盘浏览时完全不透明，触屏没有悬停，一直不透明。 */
+.chat-main:is(
+    :has(.studio-chat:hover),
+    :has(.studio-chat :focus-visible),
+    :has(> .composer[data-studio]:hover),
+    :has(> .composer[data-studio="editing"])
+  )
+  .office-dock
+  > .studio-chat {
+  --dock-tint: 100%;
+}
+@media (any-hover: none) and (pointer: coarse) {
+  .office-dock > .studio-chat {
+    --dock-tint: 100% !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .office-dock > .studio-chat {
+    --dock-tint: 100% !important;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="true"]) .office-dock > .studio-chat {
+    transition: background-color 160ms var(--ease-out);
+  }
+}
+.office-dock > .studio-chat > header {
+  padding: 5px 7px 5px 16px;
+  min-height: 40px;
+  border-radius: 19px 19px 0 0;
+}
+.studio-chat[data-collapsed] > header {
+  border-bottom-color: transparent;
+}
+.office-dock .studio-chat h2 {
+  font-size: 14px;
+}
+.office-dock .studio-chat-list {
+  flex: 1;
+  padding-inline: 8px;
+}
+.studio-chat-collapse .icon {
+  rotate: 90deg;
+}
+.studio-chat[data-collapsed] .studio-chat-collapse .icon {
+  rotate: -90deg;
+}
+/* 收起后标题换成最新一条发言。 */
+.studio-chat-peek {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.studio-chat-peek > .icon {
+  flex: none;
+  color: var(--studio-gold);
+}
+.studio-chat-peek bdi {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--weight-semibold);
+}
+.studio-chat-peek span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--studio-copy);
+}
+
+/* 输入框叠在窗口的最后一行。仍是原来的编辑器，停靠前后草稿和光标都不重建。 */
+.chat-views.in-room:has(> .agent-room[data-dock]) ~ .composer[data-studio] {
+  inset: auto auto var(--dock-gap) var(--dock-gap);
+  width: var(--dock-w);
+  max-height: calc(100% - 186px);
+  margin: 0;
+  padding: 6px 8px 8px;
+}
+.chat-views.in-room:has(> .agent-room[data-dock]) ~ .composer[data-studio] {
+  --radius-composer: 14px;
+}
+.chat-views.in-room:has(> .agent-room[data-dock])
+  ~ .composer[data-studio]
+  .composer-box:not(.drag-active) {
+  background: color-mix(in srgb, var(--studio-copy) 9%, transparent);
+}
+/* 收稿时底部那行按钮照常占位。重新点进输入框只往上展开，第二下不会落到挪过来的「发送」上。 */
+.chat-views.in-room:has(> .agent-room[data-dock])
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-footer {
+  display: flex;
+}
+/* 回答对象的名字可能比整行还长，给问题摘要和取消按钮留位。 */
+.composer[data-studio] .composer-answering:has(> .btn-icon) > strong {
+  max-width: calc(100% - 92px);
+  overflow-wrap: anywhere;
+}
+/* 只有附件时只占按钮之间的空位。回答时在工具行上方换行，不挤动「发送」。 */
+.composer-brief {
+  display: none;
+}
+.chat-views.in-room:has(> .agent-room[data-dock])
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-brief {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  padding-inline: 4px 8px;
+  color: var(--studio-copy);
+  font-size: 12px;
+  line-height: 16px;
+  text-align: right;
+}
+.chat-views.in-room:has(> .agent-room[data-dock])
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-brief[data-answering] {
+  order: -1;
+  flex-basis: 100%;
+  line-height: 20px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.composer-brief > span + span {
+  margin-inline-start: 8px;
+}
+/* 把手画在窗口边上，悬停或键盘选中才显出来。 */
+.office-dock-grip {
+  position: absolute;
+  z-index: 2;
+  touch-action: none;
+  user-select: none;
+}
+.office-dock-grip[data-edge="top"] {
+  inset: 0 24px auto;
+  height: 7px;
+  cursor: ns-resize;
+}
+.office-dock-grip[data-edge="right"] {
+  inset: 24px 0 24px auto;
+  width: 7px;
+  cursor: ew-resize;
+}
+.office-dock-grip[data-edge="corner"] {
+  inset: 0 0 auto auto;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+.office-dock-grip::after {
+  content: "";
+  position: absolute;
+  border-radius: 2px;
+  background: var(--studio-gold);
+  opacity: 0;
+}
+.office-dock-grip[data-edge="top"]::after {
+  inset: 2px calc(50% - 22px) auto;
+  height: 3px;
+}
+.office-dock-grip[data-edge="right"]::after {
+  inset: calc(50% - 22px) 2px auto auto;
+  width: 3px;
+  height: 44px;
+}
+.office-dock-grip:is(:hover, :focus-visible, :active)::after {
+  opacity: 0.75;
+}
+body.resizing-dock {
+  user-select: none;
+}
+
+/* 取景框是窗口右侧、工具条左侧的区域。放大后的滚动范围和键盘定位都以它为准。 */
+.agent-room[data-dock] {
+  > .office-viewfinder {
+    margin: 10px var(--bar-space) 10px calc(var(--dock-w) + var(--dock-gap) + 10px);
+  }
+  .office-levels {
+    --zoom-overview: var(--fit-width, 99cqw);
+  }
+  > :is(.office-empty, .office-retry) {
+    margin-left: calc(var(--dock-w) + var(--dock-gap));
+    margin-right: var(--bar-space);
+  }
+  > .office-tools {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    align-content: flex-start;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px var(--bar-space) 0 14px;
+  }
+  > .office-tools > .control {
+    order: -1;
+    margin-right: auto;
+  }
+  .office-replay.office-replay {
+    position: static;
+    margin: 0;
+    max-width: 320px;
+    box-shadow: var(--studio-elevation);
+  }
+  .office-speech {
+    left: var(--speech-left, 5cqw);
+    max-width: min(74%, var(--speech-room, 90cqw));
+  }
+  &[data-zoomed] .office-speech {
+    left: var(--speech-stage, 5cqw);
+  }
+}
+.agent-room[data-dock]:not([data-zoomed]) .office-floor {
+  margin: var(--fit-insets, 0px);
+}
+.agent-room[data-dock] .office-bar {
+  --text: var(--studio-ink);
+  --text-secondary: var(--studio-muted);
+  --bg-hover: color-mix(in srgb, var(--studio-accent) 12%, transparent);
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  border: 1px solid var(--studio-line);
+  border-radius: 22px;
+  background: var(--studio-paper);
+  box-shadow: var(--studio-elevation);
+  pointer-events: auto;
+  > * {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+    background: none;
+    box-shadow: none;
+  }
+  > * + * {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--studio-line);
+    border-radius: 0;
+  }
+}
+
+/* 左上角一列进展，平时直接浮在背景上。放大后房间会铺到下面，再垫一层底色。 */
+.office-tracker {
+  position: absolute;
+  z-index: 1;
+  --tracker-top: 10px;
+  top: var(--tracker-top);
+  left: var(--dock-gap);
+  width: var(--tracker-width, 300px);
+  box-sizing: border-box;
+  /* 长稿顶上来时跟着变矮，放不下两行时由 agent-room.tsx 换成右上角的提醒。 */
+  max-height: calc(
+    min(100% - var(--dock-now) - 2 * var(--dock-gap), var(--tracker-floor, 100%)) -
+      var(--tracker-top)
+  );
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  pointer-events: none;
+  border-radius: 16px;
+  /* 人多时可以往下滚，底边渐隐提示后面还有。 */
+  mask-image: linear-gradient(to top, transparent, #000 16px);
+}
+/* 和 agent-room-tracker.tsx 的 FADE 一致。 */
+.office-tracker::after {
+  content: "";
+  display: block;
+  height: 14px;
+}
+.office-tools:has(> .control) ~ .office-tracker {
+  --tracker-top: 48px;
+}
+.agent-room[data-zoomed] .office-tracker {
+  padding: 5px;
+  background: color-mix(in srgb, var(--studio-panel) 94%, transparent);
+  box-shadow: inset 0 0 0 1px var(--studio-rim);
+  mask-image: none;
+}
+.office-tracker-row {
+  scroll-margin-block: 2px 16px;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  column-gap: 9px;
+  align-items: center;
+  padding: 6px 10px 6px 8px;
+  border: 0;
+  border-radius: 14px;
+  background: none;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.office-tracker-row:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--studio-gold) 12%, transparent);
+}
+.office-tracker-row > .avatar {
+  grid-row: 1 / 3;
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--studio-copy) 12%, transparent);
+}
+.office-tracker-row > .avatar + span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.office-tracker-row > .avatar + span:last-child {
+  grid-row: 1 / 3;
+}
+.office-tracker-row bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--weight-semibold);
+}
+.office-tracker-row small {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--studio-copy);
+}
+.office-tracker-row:not([data-state="working"]) small {
+  color: var(--studio-gold);
+  font-weight: var(--weight-semibold);
+}
+.office-tracker-row > span:nth-child(3) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--studio-copy);
+}

@@ -44,6 +44,9 @@ const RAW_BUTTON_CLASSES = new Set([
   "office-tag",
   // 工作室里的公开消息摘要，整行定位原文
   "studio-chat-item",
+  // 对话窗口收起后的标题行（最新一条发言，点开窗口），以及左上角一列进展的整行
+  "studio-chat-peek",
+  "office-tracker-row",
   // 房间会话列表行、顶栏标题
   "session-row",
   "session-trigger",

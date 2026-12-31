@@ -60,6 +60,7 @@ export type IconName =
   | "star"
   | "terminal"
   | "trash"
+  | "tv"
   | "undo"
   | "user"
   | "user-plus"
@@ -208,6 +209,12 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
     // 检查更新：转一圈的箭头
     refresh: <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4" />,
     bell: <path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2H4.5L6 16Zm4 4a2 2 0 0 0 4 0" />,
+    tv: (
+      <>
+        <rect x="3.5" y="7.5" width="17" height="12" rx="2.2" />
+        <path d="m8.5 3.5 3.5 4 3.5-4" />
+      </>
+    ),
     undo: <path d="M9 14 4 9l5-5M4 9h9.5a6.5 6.5 0 0 1 0 13H11" />,
     // 引用回复：折回去的箭头
     quote: <path d="M10 5 4 11l6 6M4 11h9a7 7 0 0 1 7 7v1" />,

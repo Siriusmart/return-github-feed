@@ -18,6 +18,7 @@ import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { TextArea } from "./input";
 import { Pressable } from "./pressable";
+import { uncoverEntry } from "./studio-cover";
 
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
@@ -38,6 +39,9 @@ function useStudioComposer(studio: boolean) {
     // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
     const focus = ({ target }: FocusEvent) => {
       if (!(target instanceof Element) || target.closest(".office-replay")) return;
+      // 停靠时只看有没有盖住。工位或窗口之后再挪动，由 agent-room.tsx 重新判断。
+      if (main.querySelector(".agent-room[data-dock]") && !bar.contains(target))
+        return uncoverEntry(main);
       bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
     };
     main.addEventListener("focusin", focus);
@@ -613,6 +617,15 @@ export function Composer({
                     })}
                 </Button>
               </Tooltip>
+            </span>
+          )}
+          {/* 收稿时仍要看得到发送会带上的附件和回答对象。 */}
+          {studio && (answering || attachmentQueue.items.length > 0) && (
+            <span className="composer-brief" data-answering={answering ? "" : undefined}>
+              {attachmentQueue.items.length > 0 && (
+                <span>{t("{0} 个附件", { 0: attachmentQueue.items.length })}</span>
+              )}
+              {answering && <span>{t("回答 @{0} 的提问", { 0: answering.senderName })}</span>}
             </span>
           )}
           {/* 切换会话时换掉按钮，避免在旧会话按下、在新会话松开时发送另一份草稿。 */}

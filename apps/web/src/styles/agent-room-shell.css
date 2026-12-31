@@ -133,45 +133,31 @@
   display: inline-flex;
 }
 
+/* 宽窗口的顶栏没有这几个入口。停靠时排在右侧一条里（agent-room-dock.css），
+   终端等面板把房间挤窄后回到顶部那一排。 */
 .studio-rail {
   display: none;
+  align-items: center;
+  gap: 2px;
+}
+.studio-rail > * {
+  position: relative;
 }
 @media (min-width: 1101px) and (min-height: 580px) {
-  .studio-rail {
-    display: flex;
-    position: fixed;
-    top: 50%;
-    transform: translateY(-50%);
-    left: 16px;
-    z-index: 3;
-    flex-direction: column;
-    gap: 5px;
-    padding: 6px;
-    background: var(--studio-paper);
-    border: 1px solid var(--studio-line);
-    border-radius: 24px;
-    box-shadow: var(--studio-elevation);
-    pointer-events: none;
+  @container hive (min-width: 640px) {
+    .studio-rail {
+      display: flex;
+    }
   }
-  .studio-rail > * {
-    position: relative;
-    pointer-events: auto;
-  }
-  .studio-dot {
-    position: absolute;
-    top: 3px;
-    right: 3px;
-    background: var(--studio-accent);
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-  }
-  .studio-rail ~ .chat-panel[data-studio] {
-    --studio-rail-space: 76px;
-  }
-  .studio-rail ~ .chat-panel[data-studio] .office-viewfinder {
-    margin-inline: var(--studio-rail-space);
-  }
+}
+.studio-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  background: var(--studio-accent);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
 }
 
 .chat-panel[data-studio] .hive-logo.compact {

@@ -291,12 +291,23 @@ export function Tooltip({
   );
 }
 
-/** 默认出在元素下方、水平居中；下方放不下翻到上方，左右贴边时往里收 */
+/**
+ * 默认出在元素下方、水平居中；下方放不下翻到上方，左右贴边时往里收。
+ * beside 给竖排的工具条用：出在左侧，不盖住下一个按钮；左边放不下仍按默认位置。
+ */
 export function tooltipPosition(
   anchor: { left: number; right: number; top: number; bottom: number },
   size: { width: number; height: number },
   viewport: { width: number; height: number },
-): { left: number; top: number; side: "top" | "bottom" } {
+  beside = false,
+): { left: number; top: number; side: "top" | "bottom" | "left" } {
+  const before = anchor.left - GAP - size.width;
+  if (beside && before >= VIEWPORT_MARGIN) {
+    const middle = (anchor.top + anchor.bottom - size.height) / 2;
+    const lowest = viewport.height - size.height - VIEWPORT_MARGIN;
+    const top = Math.max(VIEWPORT_MARGIN, Math.min(middle, lowest));
+    return { left: before, top, side: "left" };
+  }
   const center = (anchor.left + anchor.right) / 2;
   const left = Math.max(
     VIEWPORT_MARGIN,
@@ -348,6 +359,7 @@ function TooltipBubble({
         anchor.getBoundingClientRect(),
         { width, height },
         { width: window.innerWidth, height: window.innerHeight },
+        Boolean(anchor.closest('[data-tooltip-side="left"]')),
       ),
     );
   }, [anchor]);

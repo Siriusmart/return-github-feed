@@ -63,7 +63,7 @@
     --studio-bottom: max(10px, env(safe-area-inset-bottom));
   }
 }
-.chat-views.in-room:has(~ .composer[data-studio]) {
+.chat-views.in-room:not(:has(> .agent-room[data-dock])):has(~ .composer[data-studio]) {
   --studio-composer-space: calc(60px + var(--studio-bottom));
   padding-bottom: var(--studio-composer-space);
   background: var(--studio-chrome);
@@ -193,9 +193,8 @@
   z-index: 1;
   pointer-events: none;
 }
-.office-tools > :not(.office-actions, .office-camera),
-.office-actions > *,
-.office-camera > * {
+.office-tools > :not(.office-bar),
+.office-bar > * > * {
   pointer-events: auto;
 }
 /* 让工具在明暗两种布景上都能看清，图标之间仍能操作场景。 */
@@ -208,6 +207,10 @@
   min-width: 96px;
   width: clamp(100px, 22cqw, 176px);
   flex: 0 1 auto;
+}
+/* 顶部一排时不多占一层，三组入口和提醒、筛选同一行。 */
+.office-bar {
+  display: contents;
 }
 .office-camera {
   gap: 2px;

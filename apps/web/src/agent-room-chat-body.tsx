@@ -55,8 +55,9 @@ const components: Components = {
   pre: block("pre"),
   hr: block("rule"),
   ul: block("ul"),
+  // 这里没有真正的 <ol>。Chrome 会忽略 list-item 计数器的重置，把整栏的条目连着往下数，所以自己计数。
   ol: ({ start, children }) => (
-    <span data-block="ol" style={{ counterReset: `list-item ${Number(start ?? 1) - 1}` }}>
+    <span data-block="ol" style={{ counterReset: `studio-item ${Number(start ?? 1) - 1}` }}>
       {children}
     </span>
   ),

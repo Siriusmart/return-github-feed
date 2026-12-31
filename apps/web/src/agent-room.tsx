@@ -3,6 +3,7 @@ import {
   type CSSProperties,
   type RefObject,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   Suspense,
   memo,
   useCallback,
@@ -58,7 +59,10 @@ import {
   type OpenBoard,
 } from "./agent-room-extras";
 import { StudioChat, useStudioChat } from "./agent-room-chat";
+import { StudioTracker } from "./agent-room-tracker";
+import { dockedView } from "./agent-room-dock";
 import chatStyles from "./styles/agent-room-chat.css?inline";
+import dockStyles from "./styles/agent-room-dock.css?inline";
 import panelStyles from "./styles/agent-room-panel.css?inline";
 import extras from "./styles/agent-room-extras.css?inline";
 import { returnFocus, useReturnFocusOnClose } from "./focus-return";
@@ -68,6 +72,7 @@ import { Input } from "./input";
 import { TraceLog } from "./live-trace";
 import { MessageMarkdown } from "./message-markdown-lazy";
 import { stripLeadingQuote } from "./message-quote";
+import { uncoverEntry } from "./studio-cover";
 import { Popover } from "./popover";
 import { Pressable } from "./pressable";
 import { SELECT_FILTER_THRESHOLD } from "./select";
@@ -79,6 +84,8 @@ import roomStyles from "./styles/agent-room.css?inline";
 type MemberPoint = ReturnType<typeof contextMenuPoint> & { id: string };
 type RoomProps = RoomSceneData & {
   messageOpen?: boolean;
+  /** 房间列表、搜索等全局入口，和房间自己的工具排在同一条 */
+  navigation?: ReactNode;
   initialActors?: PreparedActors;
   memberActions?: (member: Seat["agent"]) => ContextMenuItem[];
   activityScope?: string;
@@ -969,6 +976,36 @@ function revealFloorControl(area: HTMLElement, reason: "focus" | "restore", canv
   area.scrollTop += offset(top - view.top, rect.bottom - view.top, frame.clientHeight);
 }
 
+// 记住放大时所选工位在场地里的位置。人自己平移后，按最新滚动量判断它在重排前
+// 是否还露在取景框里，不等可能迟一帧的滚动事件，也不追着已经滚走的工位跑。
+function deskPosition(area: HTMLElement) {
+  const control = area.ownerDocument.activeElement;
+  const station = control?.closest(".office-station");
+  if (!control || !station || !area.contains(station)) return;
+  const frame = roomFrame(area).getBoundingClientRect();
+  const box = control.getBoundingClientRect();
+  return {
+    control,
+    left: box.left - frame.left + area.scrollLeft,
+    right: box.right - frame.left + area.scrollLeft,
+    top: box.top - frame.top + area.scrollTop,
+    bottom: box.bottom - frame.top + area.scrollTop,
+    width: frame.width,
+    height: frame.height,
+  };
+}
+
+function scrolledAway(area: HTMLElement, desk: ReturnType<typeof deskPosition>) {
+  return (
+    desk &&
+    desk.control === area.ownerDocument.activeElement &&
+    (desk.right <= area.scrollLeft ||
+      desk.left >= area.scrollLeft + desk.width ||
+      desk.bottom <= area.scrollTop ||
+      desk.top >= area.scrollTop + desk.height)
+  );
+}
+
 // 视口、工位跨度或显示选项变化时才重算全景，不随任务进度重置。
 function useCamera(
   inlineNames: boolean,
@@ -977,6 +1014,7 @@ function useCamera(
   large: boolean,
   dense: boolean,
   fallback: boolean,
+  dock: { on: boolean; scope: string; speech: boolean; scrolls: boolean },
 ) {
   const floor = useRef<HTMLDivElement>(null);
   const canvasAgent = useRef<string | undefined>(undefined);
@@ -990,6 +1028,8 @@ function useCamera(
     fallback,
     minZoom,
   );
+  const [cramped, setCramped] = useState(false);
+  const trackerFloor = useRef(0);
   const [showLabels, setLabels] = useState(true);
   const labels = fallback || showLabels;
   // 矮屏全景里的密集工位只有二十多像素高。展开姓名时用名单，避免盖住后一排屏幕。
@@ -999,6 +1039,33 @@ function useCamera(
       labels &&
       ((!inlineNames && layout === "compact") || (dense && layout === "short")));
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
+  const { on: docked, scope, speech, scrolls } = dock;
+  const desk = useRef<ReturnType<typeof deskPosition>>(undefined);
+  const lastZoom = useRef(zoom);
+  function focusFloor(area: HTMLElement) {
+    revealFloorControl(area, "focus");
+    desk.current = zoom > 0 ? deskPosition(area) : undefined;
+  }
+  // 进展列往下最多排到对话窗口。长稿会把窗口顶高，所以量窗口本身，放不下两行就换成右上角的提醒。
+  // 换回来要多空出 8px。窗口上沿逐像素变化时会来回差不到 1px，没有余量就会反复切换。
+  const crowd = useCallback(() => {
+    const room = floor.current?.parentElement;
+    const chat = room?.querySelector(".office-dock > .studio-chat")?.getBoundingClientRect();
+    if (!room || !chat?.height) return setCramped(false);
+    const free = Math.min(trackerFloor.current, chat.top - room.getBoundingClientRect().top);
+    setCramped((was) => free < (was ? 176 : 168));
+  }, []);
+  const uncover = useCallback(() => uncoverEntry(floor.current?.closest(".chat-main")), []);
+  useLayoutEffect(() => {
+    const chat = floor.current?.parentElement?.querySelector(".office-dock > .studio-chat");
+    if (!docked || !chat || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      crowd();
+      uncover();
+    });
+    observer.observe(chat, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [docked, scope, crowd, uncover]);
   useLayoutEffect(() => {
     const area = floor.current;
     if (!area) return;
@@ -1006,6 +1073,7 @@ function useCamera(
     const frame = area.parentElement?.querySelector<HTMLElement>(".office-viewfinder");
     const stage = area.closest(".chat-views") ?? area.parentElement;
     if (!frame || !stage) return;
+    const panel = docked ? area.parentElement?.querySelector(".office-dock") : null;
     let width = frame.clientWidth;
     let height = frame.clientHeight;
     const fit = () => {
@@ -1020,41 +1088,124 @@ function useCamera(
       area.style.setProperty("--frame-insets", edges.map((n) => Math.max(0, n) + "px").join(" "));
       area.style.setProperty("--stage-width", bounds.width + "px");
       area.style.setProperty("--stage-height", bounds.height + "px");
+      let across = frame.clientWidth;
+      if (panel) {
+        // 取景框在窗口右侧，放大和键盘定位用它。全景可以更大，只要窗口不压住工位。
+        const box = panel.getBoundingClientRect();
+        const right = inner.right - bounds.left;
+        const view = dockedView({
+          width: right,
+          height: frame.clientHeight,
+          dock: { right: box.right - bounds.left + 10, top: box.top - inner.top - 10 },
+          large,
+          speech,
+          scrolls,
+        });
+        // 名单逐行排在画面下方，要整列让开窗口。
+        const left = directory ? inner.left - bounds.left : view.left;
+        const [top, side, bottom] = edges.map((n) => Math.max(0, n) + "px");
+        area.style.setProperty("--fit-insets", `${top} ${side} ${bottom} ${left}px`);
+        const size = Math.min(view.size, (right - left) * 0.99);
+        area.style.setProperty("--fit-width", size + "px");
+        // 左上角那列进展排到房间左墙为止，再往右会盖住工位。左边太窄时排在房间上方。
+        const wall = Math.round(left + (right - left - size) / 2);
+        const beside = wall >= 224;
+        trackerFloor.current = beside
+          ? bounds.height
+          : directory || scrolls
+            ? 0
+            : Math.round(view.top);
+        const room = area.parentElement?.style;
+        room?.setProperty("--tracker-width", (beside ? Math.min(wall - 24, 340) : 340) + "px");
+        room?.setProperty("--tracker-floor", trackerFloor.current + "px");
+        crowd();
+        // 圆桌的发言条在画面下方居中。会被窗口盖住时，改从窗口右边开始排。
+        const clear = box.right - bounds.left + 10;
+        area.style.setProperty("--speech-stage", clear + "px");
+        area.style.setProperty("--speech-left", Math.max(0, clear - left) + "px");
+        area.style.setProperty("--speech-room", Math.max(0, wall + size - clear) + "px");
+        across = right - left;
+      }
       const short = frame.clientHeight < 225;
-      const compact = frame.clientWidth < (large ? 640 : 500);
+      const compact = across < (large ? 640 : 500);
       // 桌面全景两侧都留出缩放空间。小画幅和纯触屏保留原下限，避免缩小工位点击区。
-      setMinZoom(pointer?.matches && !short && frame.clientWidth >= 640 ? -1 : 0);
+      setMinZoom(pointer?.matches && !short && across >= 640 ? -1 : 0);
       setLayout(short ? "short" : compact ? "compact" : "wide");
       if (autoFit) fitOverview(area);
       // 缩放切换名单时会重新订阅，初次回调不能用先前的焦点覆盖手势落点。
       if (autoFit || width !== frame.clientWidth || height !== frame.clientHeight) {
-        revealFloorControl(area, "restore", canvasAgent.current);
+        if (autoFit || !scrolledAway(area, desk.current))
+          revealFloorControl(area, "restore", canvasAgent.current);
+        desk.current = autoFit ? undefined : deskPosition(area);
         width = frame.clientWidth;
         height = frame.clientHeight;
       }
+      if (panel) uncover();
     };
     fit();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
     observer?.observe(frame);
     observer?.observe(stage);
+    if (panel) observer?.observe(panel);
     pointer?.addEventListener?.("change", fit);
     return () => {
       observer?.disconnect();
       pointer?.removeEventListener?.("change", fit);
     };
-  }, [query, large, directory, fallback, autoFit, span, labels]);
+  }, [
+    query,
+    large,
+    directory,
+    fallback,
+    autoFit,
+    span,
+    labels,
+    docked,
+    speech,
+    scrolls,
+    crowd,
+    uncover,
+  ]);
+  // 有人开工、离开或缩放后工位会挪位，选中的那个可能刚好挪到窗口后面。
+  useLayoutEffect(() => {
+    const area = floor.current;
+    const before = desk.current;
+    const after = area && zoom > 0 ? deskPosition(area) : undefined;
+    // 捏合、滚轮缩放以手势的落点为准。同一档下位置确实改变了才补滚。
+    if (
+      area &&
+      before &&
+      after &&
+      lastZoom.current === zoom &&
+      before.control === after.control &&
+      (Math.abs(before.left - after.left) > 1 || Math.abs(before.top - after.top) > 1) &&
+      !scrolledAway(area, before)
+    ) {
+      revealFloorControl(area, "restore", canvasAgent.current);
+    }
+    desk.current = after;
+    lastZoom.current = zoom;
+    if (docked) uncover();
+  });
   return {
     floor,
+    focusFloor,
     canvasAgent,
     zoom,
     minZoom,
     changeZoom,
     resetZoom,
     directory,
+    cramped,
     labels,
     setLabels,
     drag,
   };
+}
+
+// 停靠时的占位框按设定的尺寸摆放，取景只看它。长稿把窗口撑高时不会跟着挪动房间。
+function ChatPlace({ docked, children }: { docked: boolean; children: ReactNode }) {
+  return docked ? <div className="office-dock">{children}</div> : children;
 }
 
 export default function AgentRoom(props: RoomProps) {
@@ -1113,7 +1264,9 @@ export default function AgentRoom(props: RoomProps) {
     ],
   );
   const chatScope = JSON.stringify([props.activityScope, roomId, sessionId, username]);
-  const chat = useStudioChat(chatScope);
+  const roomRef = useRef<HTMLElement>(null);
+  const chat = useStudioChat(chatScope, roomRef);
+  const docked = chat.wide && Boolean(onLocateMessage);
   const [query, setQuery] = useState("");
   const [id, setId] = useState<string>();
   const [outputLeft, setOutputLeft] = useState(false);
@@ -1136,7 +1289,6 @@ export default function AgentRoom(props: RoomProps) {
   const { choices, save } = useDeskLooks(
     "superhive.desk." + JSON.stringify([props.activityScope, roomId, username]),
   );
-  const roomRef = useRef<HTMLElement>(null);
   const activityButton = useRef<HTMLButtonElement>(null);
   const activityOrigin = useRef<HTMLButtonElement | null>(null);
   const lighting = useRoomLighting(
@@ -1147,7 +1299,6 @@ export default function AgentRoom(props: RoomProps) {
   );
   const [pendingOpen, setPendingOpen] = useState(false);
   const pendingButton = useRef<HTMLButtonElement>(null);
-  if (pendingOpen && !waiting.length) setPendingOpen(false);
   const key = query.trim().toLocaleLowerCase();
   const matches = (seat: Seat) => seat.agent.username.toLocaleLowerCase().includes(key);
   const filtered = [...singles, ...held.values()].filter(matches);
@@ -1162,12 +1313,14 @@ export default function AgentRoom(props: RoomProps) {
   const { scene, failed, retry } = useScenery(lighting.dark, large, props.initialActors);
   const {
     floor,
+    focusFloor,
     canvasAgent,
     zoom,
     minZoom,
     changeZoom,
     resetZoom,
     directory,
+    cramped,
     labels,
     setLabels,
     drag,
@@ -1180,7 +1333,16 @@ export default function AgentRoom(props: RoomProps) {
     large,
     dense,
     failed && !scene,
+    {
+      on: docked,
+      scope: chatScope,
+      speech: levels.some((level) => level.meetings.some((table) => table.speech)),
+      scrolls: levels.length > 1,
+    },
   );
+  // 左上角的进展已经包含各种提醒。对话收起或窗口太高时没有这一列，提醒改用右上角的按钮。
+  const tracking = docked && chat.open && !cramped;
+  if (pendingOpen && (!waiting.length || tracking)) setPendingOpen(false);
   const result = resultId ? completed.find((s) => s.task.id === resultId) : undefined;
   const selected = resultId ? result : id ? details.get(id) : undefined;
   const recent = completed[0];
@@ -1200,7 +1362,17 @@ export default function AgentRoom(props: RoomProps) {
     ) {
       returnFocus(overviewButton.current);
     }
-  }, [seats, waiting, pendingOpen, selected, activityOpen, editing, completed, restoreFailed]);
+  }, [
+    seats,
+    waiting,
+    pendingOpen,
+    selected,
+    activityOpen,
+    editing,
+    completed,
+    restoreFailed,
+    tracking,
+  ]);
   const openedFrom = useReturnFocusOnClose(
     pendingOpen || activityOpen || Boolean(selected || editing || props.messageOpen),
     (agent) =>
@@ -1358,6 +1530,79 @@ export default function AgentRoom(props: RoomProps) {
       <Artwork {...lighting} atlas={scene?.atlas} part="table" />
     </div>
   );
+  // 停靠时放到右上角，挨着工具条。其他布局仍在输入栏上方。
+  const replay = (
+    <>
+      {restoreFailed ? (
+        <Button size="sm" className="office-replay office-restore-retry" onClick={retryRestore}>
+          {t("重试加载待查看的结果")}
+        </Button>
+      ) : restoring ? (
+        <span className="office-replay" role="status">
+          {t("正在加载待查看的结果…")}
+        </span>
+      ) : null}
+      {recent && !tracking && (
+        <Button
+          size="sm"
+          className="office-replay"
+          aria-haspopup="dialog"
+          onClick={(e) => {
+            activityOrigin.current = activityButton.current;
+            if (completed.length > 1) showActivity(e.currentTarget);
+            else openResult(recent);
+          }}
+        >
+          <Icon name="check" size={14} />
+          <bdi>{recent.agent.username}</bdi>
+          {t("{0} 个结果待查看", { 0: completed.length })}
+        </Button>
+      )}
+    </>
+  );
+  const labelsButton = (
+    <IconButton
+      key="labels"
+      size={docked ? "md" : "sm"}
+      label={labels ? t("隐藏名牌") : t("显示名牌")}
+      onClick={() => setLabels(!labels)}
+    >
+      <Icon name={labels ? "eye" : "eye-off"} size={docked ? 18 : 16} />
+    </IconButton>
+  );
+  const zoomOut = (
+    <IconButton
+      key="out"
+      size={docked ? "md" : "sm"}
+      label={t("缩小")}
+      disabled={zoom === minZoom}
+      onClick={() => changeZoom(Math.ceil(zoom) - 1)}
+    >
+      <Icon name="minus" size={docked ? 18 : 16} />
+    </IconButton>
+  );
+  const overview = (
+    <IconButton
+      key="fit"
+      ref={overviewButton}
+      size={docked ? "md" : "sm"}
+      label={t("房间全景")}
+      onClick={resetZoom}
+    >
+      <Icon name="maximize" size={docked ? 17 : 15} />
+    </IconButton>
+  );
+  const zoomIn = (
+    <IconButton
+      key="in"
+      size={docked ? "md" : "sm"}
+      label={t("放大")}
+      disabled={zoom === 3}
+      onClick={() => changeZoom(Math.floor(zoom) + 1)}
+    >
+      <Icon name="plus" size={docked ? 18 : 16} />
+    </IconButton>
+  );
   return (
     <section
       ref={roomRef}
@@ -1366,7 +1611,9 @@ export default function AgentRoom(props: RoomProps) {
       onFocusCapture={({ target }) => {
         focusedEntry.current =
           target === pendingButton.current ||
-          target.closest(".office-station,.office-replay,.office-object,.office-restore-retry")
+          target.closest(
+            ".office-station,.office-replay,.office-object,.office-restore-retry,.office-tracker",
+          )
             ? target
             : null;
       }}
@@ -1381,6 +1628,7 @@ export default function AgentRoom(props: RoomProps) {
       data-labels={labels}
       data-zoom={zoom}
       data-zoomed={zoom > 0 ? "" : undefined}
+      data-dock={docked ? (chat.open ? "open" : "folded") : undefined}
       data-scenery={scene ? "ready" : failed ? "error" : "loading"}
     >
       <style>
@@ -1388,9 +1636,10 @@ export default function AgentRoom(props: RoomProps) {
         {panelStyles}
         {extras}
         {chatStyles}
+        {dockStyles}
       </style>
       <div className="office-tools">
-        {waiting.length > 0 && (
+        {waiting.length > 0 && !tracking && (
           <Button
             ref={pendingButton}
             size="sm"
@@ -1433,68 +1682,74 @@ export default function AgentRoom(props: RoomProps) {
             onChange={(event) => setQuery(event.target.value)}
           />
         )}
-        <div className="office-actions">
-          <span className="office-counter">
-            <IconButton
-              size="sm"
-              className="office-pulse"
-              ref={activityButton}
-              label={t("房间动态")}
-              aria-haspopup="dialog"
-              onClick={(e) => showActivity(e.currentTarget)}
-            >
-              <Icon name="activity" size={16} />
-            </IconButton>
-            {(completed.length > 0 || badges.size > 0) && (
-              <span className="office-count">{completed.length + badges.size}</span>
-            )}
-          </span>
-          {onLocateMessage && chat.trigger}
-        </div>
-        {(!failed || scene) && (
-          <div className="office-camera">
-            <IconButton
-              size="sm"
-              label={labels ? t("隐藏名牌") : t("显示名牌")}
-              onClick={() => setLabels(!labels)}
-            >
-              <Icon name={labels ? "eye" : "eye-off"} size={16} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              label={t("缩小")}
-              disabled={zoom === minZoom}
-              onClick={() => changeZoom(Math.ceil(zoom) - 1)}
-            >
-              <Icon name="minus" size={16} />
-            </IconButton>
-            <IconButton ref={overviewButton} size="sm" label={t("房间全景")} onClick={resetZoom}>
-              <Icon name="maximize" size={15} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              label={t("放大")}
-              disabled={zoom === 3}
-              onClick={() => changeZoom(Math.floor(zoom) + 1)}
-            >
-              <Icon name="plus" size={16} />
-            </IconButton>
+        {docked && replay}
+        {/* 停靠时三组入口合成右侧一条，其他布局仍按原来的顺序排在顶部。 */}
+        <div className="office-bar" data-tooltip-side={docked ? "left" : undefined}>
+          {props.navigation && (
+            <nav className="studio-rail" aria-label={t("快捷操作")}>
+              {props.navigation}
+            </nav>
+          )}
+          <div className="office-actions">
+            <span className="office-counter">
+              <IconButton
+                size={docked ? "md" : "sm"}
+                className="office-pulse"
+                ref={activityButton}
+                label={t("房间动态")}
+                aria-haspopup="dialog"
+                onClick={(e) => showActivity(e.currentTarget)}
+              >
+                <Icon name="tv" size={docked ? 18 : 16} />
+              </IconButton>
+              {(completed.length > 0 || badges.size > 0) && (
+                <span className="office-count">{completed.length + badges.size}</span>
+              )}
+            </span>
+            {onLocateMessage && chat.trigger}
+            {docked && (!failed || scene) && labelsButton}
           </div>
-        )}
+          {(!failed || scene) && (
+            <div className="office-camera">
+              {!docked && labelsButton}
+              {/* 竖排时放大在上、缩小在下，焦点顺序跟着画面走。 */}
+              {docked ? [zoomIn, overview, zoomOut] : [zoomOut, overview, zoomIn]}
+            </div>
+          )}
+        </div>
       </div>
-      {chat.open && onLocateMessage && (
-        <StudioChat
-          key={chatScope}
-          chat={chat}
-          roomId={roomId}
-          sessionId={sessionId}
-          messages={messages}
-          participants={participants}
-          username={username}
+      {tracking && (
+        <StudioTracker
+          waiting={waiting.filter(matches)}
+          completed={completed.filter(matches)}
+          seats={seats.filter(matches)}
+          messages={index.byId}
           atlas={atlas}
-          choices={choices}
-          onLocate={onLocateMessage}
+          lookFor={lookFor}
+          locate={locate}
+          read={openResult}
+          inspect={(seat) => {
+            openedFrom(seat.agent.id);
+            setOutputLeft(false);
+            setId(seat.agent.id);
+          }}
         />
+      )}
+      {onLocateMessage && (docked || chat.open) && (
+        <ChatPlace docked={docked}>
+          <StudioChat
+            key={chatScope}
+            chat={chat}
+            roomId={roomId}
+            sessionId={sessionId}
+            messages={messages}
+            participants={participants}
+            username={username}
+            atlas={atlas}
+            choices={choices}
+            onLocate={onLocateMessage}
+          />
+        </ChatPlace>
       )}
       {failed && (
         <div role="alert" className="office-retry">
@@ -1525,7 +1780,7 @@ export default function AgentRoom(props: RoomProps) {
         onPointerCancelCapture={() => {
           hold.current = null;
         }}
-        onFocus={(event) => revealFloorControl(event.currentTarget, "focus")}
+        onFocus={(event) => focusFloor(event.currentTarget)}
         onPointerDown={(event) => {
           if (
             !zoom ||
@@ -1612,31 +1867,7 @@ export default function AgentRoom(props: RoomProps) {
           ))}
         </div>
       </div>
-      {restoreFailed ? (
-        <Button size="sm" className="office-replay office-restore-retry" onClick={retryRestore}>
-          {t("重试加载待查看的结果")}
-        </Button>
-      ) : restoring ? (
-        <span className="office-replay" role="status">
-          {t("正在加载待查看的结果…")}
-        </span>
-      ) : null}
-      {recent && (
-        <Button
-          size="sm"
-          className="office-replay"
-          aria-haspopup="dialog"
-          onClick={(e) => {
-            activityOrigin.current = activityButton.current;
-            if (completed.length > 1) showActivity(e.currentTarget);
-            else openResult(recent);
-          }}
-        >
-          <Icon name="check" size={14} />
-          <bdi>{recent.agent.username}</bdi>
-          {t("{0} 个结果待查看", { 0: completed.length })}
-        </Button>
-      )}
+      {!docked && replay}
       {menu && member && (
         <ContextMenu
           menu={{
