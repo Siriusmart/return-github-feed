@@ -22,6 +22,29 @@ export function hasPlaywrightFirefox() {
   }
 }
 
+/**
+ * 解析截图所用的无头浏览器：
+ * - macOS 默认严格使用隔离 Playwright Firefox，不因 CHROME_PATH 或缺 Firefox 隐式回退到 Chrome；
+ *   若缺少 Playwright Firefox，直接报错并说明安装命令，或由调用方显式传入 --browser chrome。
+ * - 其他平台默认使用 Chrome（除非显式指定 --browser firefox）。
+ */
+export function resolveBrowser({
+  browserArg,
+  platform = process.platform,
+  hasFirefox = hasPlaywrightFirefox(),
+} = {}) {
+  if (browserArg && !["firefox", "chrome"].includes(browserArg))
+    throw new Error(`--browser 只能是 firefox / chrome：${browserArg}`);
+  const selected = browserArg ?? (platform === "darwin" ? "firefox" : "chrome");
+  if (selected === "firefox" && !hasFirefox) {
+    throw new Error(
+      "未找到 Playwright Firefox，无法在隔离无头 Firefox 中截图（已阻止自动回退 Chrome）。" +
+        "请先运行 `pnpm --filter @superhive/desktop exec playwright install firefox`，或确认风险后显式传入 `--browser chrome`。",
+    );
+  }
+  return selected;
+}
+
 export async function launchFirefox() {
   const pw = loadPlaywright();
   const browser = await pw.firefox.launch({ headless: true });

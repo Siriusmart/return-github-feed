@@ -190,8 +190,8 @@ for (const [url, { filepath, dom }] of documents) {
         shot.length === 1 &&
           !!shot.attr("alt") &&
           shot.attr("src")?.endsWith(`/studio.${lang === "en" ? "en." : ""}${theme}.1600.webp`) &&
-          shot.attr("width") === "2880" &&
-          shot.attr("height") === "1800",
+          shot.attr("width") === "3072" &&
+          shot.attr("height") === "1920",
         `${label}: missing ${theme} product preview or dimensions`,
       );
     }

@@ -664,7 +664,7 @@
   position: relative;
   overflow: hidden;
   border-radius: 0 0 1rem 1rem;
-  aspect-ratio: 2880 / 1800;
+  aspect-ratio: 3072 / 1920;
 }
 
 .hl-shot {
@@ -955,22 +955,31 @@
 }
 
 .hl-studio3d-shot {
-  position: absolute;
-  inset: 0;
-  display: block;
+  display: none;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0;
-  transition: opacity 0.38s ease;
 }
 
-/* 未手动切换时随站点浅深主题显示；手动点击按钮后由 data-scene 决定 */
+/* 未手动切换时随站点浅深主题显示；手动点击按钮后由 data-scene 决定。
+ * 只保留当前可见的那张留在布局里，避免隐藏图参与点击、键盘聚焦或放大灯箱收集。 */
 :root:not([data-theme="light"]) .hl-studio3d-stage:not([data-scene]) .hl-studio3d-shot.is-dark,
 :root[data-theme="light"] .hl-studio3d-stage:not([data-scene]) .hl-studio3d-shot.is-light,
 .hl-studio3d-stage[data-scene="dark"] .hl-studio3d-shot.is-dark,
 .hl-studio3d-stage[data-scene="light"] .hl-studio3d-shot.is-light {
-  opacity: 1;
+  display: block;
+}
+
+@media screen and (prefers-reduced-motion: no-preference) {
+  .hl-studio3d-stage[data-scene] .hl-studio3d-shot {
+    animation: hl-scene-in 240ms ease-out;
+  }
+}
+
+@keyframes hl-scene-in {
+  from {
+    opacity: 0.45;
+  }
 }
 
 .hl-studio3d-grid {

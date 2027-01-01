@@ -16,7 +16,7 @@ import process from "node:process";
 import { parseArgs } from "node:util";
 import sharp from "sharp";
 import { HELPERS, findChrome, initialStorage, launchChrome } from "../../../scripts/screenshot.mjs";
-import { hasPlaywrightFirefox, launchFirefox } from "./screens/firefox-driver.mjs";
+import { launchFirefox, resolveBrowser } from "./screens/firefox-driver.mjs";
 import { ASSET_SIZE, checkoutHtml, orderHtml } from "./screens/demo-assets.mjs";
 import { EXACT, TEXT } from "./screens/demo-text.en.mjs";
 
@@ -50,6 +50,9 @@ export const SHOTS = [
   {
     name: "overview",
     room: "web",
+    // 1536×960（仍为 16:10，2 倍像素 3072×1920）：给英文底栏版本号、顶栏和消息留足空间，不裁切不遮挡
+    width: 1536,
+    height: 960,
     // 合入可清理的提示条要等任务目录状态算完
     prepare: [`__shot.find(".worktree-batch")`],
   },
@@ -59,6 +62,8 @@ export const SHOTS = [
     name: "studio",
     room: "web",
     desktop: true,
+    width: 1536,
+    height: 960,
     terminal: { height: 196 },
     prepare: [
       `__shot.find(".worktree-batch")`,
@@ -657,19 +662,11 @@ function parseOptions(argv) {
     if (!SHOTS.some((shot) => shot.name === name)) throw new Error(`没有这张图：${name}`);
   if (!["zh-CN", "en"].includes(values.locale))
     throw new Error(`--locale 只能是 zh-CN / en：${values.locale}`);
-  if (values.browser && !["firefox", "chrome"].includes(values.browser))
-    throw new Error(`--browser 只能是 firefox / chrome：${values.browser}`);
   const themes = values.theme.split(",").map((theme) => theme.trim());
   for (const theme of themes)
     if (!["light", "dark"].includes(theme))
       throw new Error(`--theme 只能是 light / dark：${theme}`);
-  const browser =
-    values.browser ??
-    (values.chrome || process.env.CHROME_PATH
-      ? "chrome"
-      : process.platform === "darwin" && hasPlaywrightFirefox()
-        ? "firefox"
-        : "chrome");
+  const browser = resolveBrowser({ browserArg: values.browser });
   return {
     help: values.help,
     shots: names ? SHOTS.filter((shot) => names.includes(shot.name)) : SHOTS,

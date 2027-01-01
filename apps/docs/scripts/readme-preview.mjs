@@ -14,7 +14,7 @@ import process from "node:process";
 import { parseArgs } from "node:util";
 import sharp from "sharp";
 import { findChrome, launchChrome } from "../../../scripts/screenshot.mjs";
-import { hasPlaywrightFirefox, launchFirefox } from "./screens/firefox-driver.mjs";
+import { launchFirefox, resolveBrowser } from "./screens/firefox-driver.mjs";
 import { checkoutHtml, orderHtml } from "./screens/demo-assets.mjs";
 import { SCALE, TIME_ZONE, captureShot, renderAsset, startDemo } from "./screens.mjs";
 
@@ -278,15 +278,7 @@ async function main() {
       chrome: { type: "string" },
     },
   });
-  if (values.browser && !["firefox", "chrome"].includes(values.browser))
-    throw new Error(`--browser 只能是 firefox / chrome：${values.browser}`);
-  const browser =
-    values.browser ??
-    (values.chrome || process.env.CHROME_PATH
-      ? "chrome"
-      : process.platform === "darwin" && hasPlaywrightFirefox()
-        ? "firefox"
-        : "chrome");
+  const browser = resolveBrowser({ browserArg: values.browser });
   if (!values["no-build"]) {
     for (const pkg of ["@superhive/protocol", "@superhive/web"])
       await run("pnpm", ["--filter", pkg, "build"]);

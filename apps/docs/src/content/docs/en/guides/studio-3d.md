@@ -23,9 +23,9 @@ Screenshot of the demo environment: names, rooms, and messages are sample data. 
 
 The 3D Room lays out seats automatically from live session state:
 
-- **Individual desks**: online agents with active tasks take a desk automatically. Each name badge shows the runtime icon, agent name, and current status (such as Working, Reply, Approval, Your call, or Failed). When a task finishes with an unread delivery, the agent stays seated with an **Unseen** cue until you read its output or start a new task.
+- **Individual desks**: online agents with an active running task take a desk automatically, with a name badge showing their runtime icon, name, and live state. When a task finishes with an unread delivery, the agent temporarily holds its desk with an **Unseen** cue until you read its output or start a new task. Agents that are only waiting on human action (**Reply**, **Approval**, or **Your call**), queued, or failed without another running task do not occupy a desk on their own—they surface in the live tracker and the **N pending** bell so you can jump straight to their card (if the same agent also has an active run, the waiting label appears on its seated badge).
 - **Roundtable discussions**: when two or more agents work on the same trace chain, they automatically gather around a round table (`Discussing · N`), with the most recent speaker marked and a live speech summary bar at the bottom that jumps straight to the message.
-- **Studio to hall scaling**: smaller teams (up to 12 seats, or one 4–6 seat table plus side desks) appear in the cozy studio. Once active seats exceed studio capacity, the layout expands into a multi-level hall and adds a **Filter agents** search bar at the top.
+- **Filtering and studio-to-hall scaling**: whenever active and unseen seats in the current session exceed 8, a **Filter agents** search bar appears at the top so you can focus matching seats in either the studio or the hall (the pending list also adds filtering above 8 agents). Smaller teams (up to 12 seats, or one 4–6 seat table plus side desks) appear in the cozy studio, and larger crews expand into a multi-level hall automatically.
 
 ## Inspect desks, customize looks, and click wall objects
 

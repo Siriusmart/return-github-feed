@@ -295,13 +295,13 @@ export const landingText: Record<Lang, Copy> = {
           {
             kicker: "房间插件",
             title: "沙箱面板、斜杠命令与共享记录",
-            text: "内置测试管理，支持插件市场、GitHub 与 ZIP 导入；按成员组分别授权读写和本机 MCP。",
+            text: "内置测试管理，支持插件市场、GitHub 与 ZIP 导入；共享记录按成员组授权，本机 MCP 按运行时单独批准。",
             link: "guides/plugins/",
           },
           {
             kicker: "连接器",
-            title: "把邮箱和 GitHub 仓库接进房间",
-            text: "支持 QQ、网易与 Gmail 查信、新邮件提醒和审批代发，同一面板也能绑定 GitHub 仓库。",
+            title: "把邮箱和 GitHub Actions 接进房间",
+            text: "支持 QQ、网易与 Gmail 查信、新邮件提醒和审批代发，同一面板也能关联公开 GitHub 仓库跟踪 Actions 运行。",
             link: "guides/mail/",
           },
           {
@@ -550,13 +550,13 @@ export const landingText: Record<Lang, Copy> = {
           {
             kicker: "Plugins",
             title: "Sandboxed panels, commands & shared records",
-            text: "Built-in issue tracker plus marketplace, GitHub, and ZIP imports, with per-role access and local MCP approval.",
+            text: "Built-in issue tracker plus marketplace, GitHub, and ZIP imports; shared records follow member-group permissions, and local MCP is approved per runtime.",
             link: "guides/plugins/",
           },
           {
             kicker: "Connectors",
-            title: "Bring email and GitHub repos into rooms",
-            text: "Connect QQ Mail, NetEase Mail, or Gmail for agent search and approval-gated sending, plus GitHub repository links.",
+            title: "Email and GitHub Actions in rooms",
+            text: "Connect QQ Mail, NetEase Mail, or Gmail for agent search and approval-gated sending, plus public GitHub repositories for Actions run tracking.",
             link: "guides/mail/",
           },
           {

@@ -250,7 +250,7 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
         </aside>
         <section class="hd-sheet" hidden aria-modal="false" role="dialog"></section>
       </div>
-      <section class="hd-studio3d" hidden aria-label="${esc(t.head.studio3d)}">
+      <section class="hd-studio3d" hidden role="dialog" aria-modal="false" aria-label="${esc(t.head.studio3d)}">
         <header class="hd-studio3d-bar">
           <div class="hd-studio3d-title">${HIVE}<b data-studio3d-room># api</b><span>${esc(t.head.studio3d)}</span></div>
           <div class="hd-studio3d-controls">
@@ -1154,21 +1154,67 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
   const studio3dBtn = q<HTMLButtonElement>("[data-studio3d]");
   const studio3dClose = q<HTMLButtonElement>("[data-studio3d-close]");
   const studio3dModes = [...root.querySelectorAll<HTMLButtonElement>("[data-studio3d-mode]")];
+  const studio3dFocusables = () =>
+    [...studio3dPanel.querySelectorAll<HTMLElement>("button:not([disabled])")].filter(
+      (item) => item.offsetParent !== null,
+    );
   const syncStudio3dMode = (mode: "light" | "dark") => {
     studio3dStage.dataset.mode = mode;
     studio3dModes.forEach((btn) =>
       btn.setAttribute("aria-pressed", String(btn.dataset.studio3dMode === mode)),
     );
   };
-  const setStudio3d = (open: boolean) => {
+  const onStudio3dKeyDown = (event: KeyboardEvent) => {
+    if (studio3dPanel.hidden) return;
+    if (!modal.hidden || document.querySelector("dialog[open]")) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setStudio3d(false, true);
+      return;
+    }
+    if (event.key === "Tab") {
+      const items = studio3dFocusables();
+      if (!items.length) return;
+      const first = items[0]!;
+      const last = items[items.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || !studio3dPanel.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    }
+  };
+  const onStudio3dOutsidePointer = (event: PointerEvent) => {
+    if (studio3dPanel.hidden) return;
+    const target = event.target as HTMLElement | null;
+    if (!target || studio3dPanel.contains(target) || target.closest("dialog[open]")) return;
+    const interactive = target.closest(
+      "a, button, input, select, textarea, summary, [tabindex]:not([tabindex='-1'])",
+    );
+    if (!interactive) event.preventDefault();
+    setStudio3d(false, !interactive);
+  };
+  const setStudio3d = (open: boolean, restoreFocus = true) => {
+    if (open && !sheet.hidden) closeSheet();
     studio3dPanel.hidden = !open;
+    app.inert = open;
     studio3dBtn.setAttribute("aria-pressed", String(open));
     if (open) {
       q("[data-studio3d-room]").textContent = `# ${roomInfo(room).name}`;
       syncStudio3dMode(document.documentElement.dataset.theme === "light" ? "light" : "dark");
+      document.addEventListener("keydown", onStudio3dKeyDown);
+      document.addEventListener("pointerdown", onStudio3dOutsidePointer, true);
       studio3dClose.focus({ preventScroll: true });
     } else {
-      studio3dBtn.focus({ preventScroll: true });
+      document.removeEventListener("keydown", onStudio3dKeyDown);
+      document.removeEventListener("pointerdown", onStudio3dOutsidePointer, true);
+      if (restoreFocus) studio3dBtn.focus({ preventScroll: true });
     }
   };
   studio3dBtn.addEventListener("click", () => {
@@ -1185,7 +1231,6 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
   root.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (!modal.hidden) setModal(false);
-    else if (!studio3dPanel.hidden) setStudio3d(false);
     else if (!sheet.hidden) closeSheet();
   });
 

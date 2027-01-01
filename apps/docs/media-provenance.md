@@ -14,7 +14,7 @@
 
 ## 演示环境界面截图
 
-`public/media/screens/` 是用本地临时 Hive Server（独立数据库、独立 `HOME`、只监听 127.0.0.1、假 Agent 只保持在线不调用模型）加演示数据，以隔离无头浏览器（macOS 上装有 Playwright Firefox 时默认 `--browser firefox`，也支持 `--browser chrome`）按 2 倍像素截取的真实界面，每张都有中文 `.light.png`、`.dark.png` 和英文 `.en.light.png`、`.en.dark.png` 四份。正文写 `![说明](/media/screens/名字.png)`，构建时由 `scripts/site-config.mjs` 展开成跟随主题切换的两张图（英文页换成 `.en.` 那两张），并按一半尺寸显示。
+`public/media/screens/` 是用本地临时 Hive Server（独立数据库、独立 `HOME`、只监听 127.0.0.1、假 Agent 只保持在线不调用模型）加演示数据，以隔离无头浏览器（macOS 默认严格使用 Playwright Firefox，缺失时直接报错，仅在显式传入 `--browser chrome` 时才启动 Chrome）按 2 倍像素截取的真实界面，每张都有中文 `.light.png`、`.dark.png` 和英文 `.en.light.png`、`.en.dark.png` 四份。正文写 `![说明](/media/screens/名字.png)`，构建时由 `scripts/site-config.mjs` 展开成跟随主题切换的两张图（英文页换成 `.en.` 那两张），并按一半尺寸显示。
 
 全部由 `pnpm docs:screens`（`scripts/screens.mjs`、`scripts/screens/demo-server.mjs` 与 3D 房间场景用的 `scripts/screens/demo-3d-server.mjs`）生成，可随时重截：
 
