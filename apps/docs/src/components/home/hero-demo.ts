@@ -64,6 +64,10 @@ const ICONS = {
     '<path d="M2 4.2c0-.6.4-1 1-1h3.2l1.4 1.6H13c.6 0 1 .4 1 1v6.4c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z"/>',
   up: '<path d="M8 13V3.5M4 7.2 8 3.2l4 4"/>',
   clip: '<path d="m13 7.2-5 5a3 3 0 0 1-4.3-4.3l5.3-5.2a2 2 0 0 1 2.8 2.8L6.6 10.6a1 1 0 0 1-1.4-1.4L10 4.5"/>',
+  mic: '<rect x="5.8" y="2" width="4.4" height="7.6" rx="2.2"/><path d="M3.4 7.8a4.6 4.6 0 0 0 9.2 0M8 12.4v2M5.8 14.4h4.4"/>',
+  cube: '<path d="M8 1.6 14 4.8v6.4L8 14.4 2 11.2V4.8zM2 4.8 8 8l6-3.2M8 8v6.4"/>',
+  sun: '<circle cx="8" cy="8" r="2.8"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/>',
+  moon: '<path d="M12.6 10.1A5.2 5.2 0 0 1 5.9 3.4a5.4 5.4 0 1 0 6.7 6.7Z"/>',
   chat: '<path d="M2.5 4.2c0-.8.6-1.4 1.4-1.4h8.2c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H7l-3 2.4V11h-.1c-.8 0-1.4-.6-1.4-1.4z"/>',
   chevron: '<path d="m4.5 6.2 3.5 3.6 3.5-3.6"/>',
 };
@@ -194,6 +198,7 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
             <button type="button" class="hd-head-icon" data-toggle="side-left" aria-pressed="true" aria-label="${esc(t.head.rooms)}" title="${esc(t.head.rooms)}">${icon("panel")}</button>
             <b class="hd-room-name"># api</b><small class="hd-room-meta">${esc(onlineText("api"))} · main</small>
             <span class="hd-head-actions">
+              <button type="button" class="hd-head-btn hd-3d-btn" data-studio3d aria-pressed="false">${icon("cube")}<span>${esc(t.head.studio3d)}</span></button>
               <button type="button" class="hd-head-btn" data-topic>${icon("plus")}<span>${esc(t.head.topic)}</span></button>
               <button type="button" class="hd-head-btn" data-sheet="artifacts" aria-pressed="false">${icon("box")}<span>${esc(t.head.artifacts)}</span><em>${t.artifacts.items.length}</em></button>
               <button type="button" class="hd-head-btn" data-sheet="code" aria-pressed="false">${icon("code")}<span>${esc(t.head.code)}</span><em>${t.code.changes.length}</em></button>
@@ -217,7 +222,7 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
             <div class="hd-menu" role="listbox" hidden></div>
             <input class="hd-input" type="text" maxlength="200" autocomplete="off" spellcheck="false"
               aria-label="${esc(t.composer)}" placeholder="${esc(t.composer)}" />
-            <div class="hd-composer-bar">${icon("clip")}<button type="submit" class="hd-send" aria-label="${esc(t.send)}">${icon("up")}</button></div>
+            <div class="hd-composer-bar">${icon("clip")}<span class="hd-composer-right">${icon("mic")}<button type="submit" class="hd-send" aria-label="${esc(t.send)}">${icon("up")}</button></span></div>
           </form>
           <div class="hd-term" hidden>
             <div class="hd-term-tabs"><span class="hd-term-tab"><small>1</small> zsh <em>api</em></span>
@@ -245,6 +250,23 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
         </aside>
         <section class="hd-sheet" hidden aria-modal="false" role="dialog"></section>
       </div>
+      <section class="hd-studio3d" hidden aria-label="${esc(t.head.studio3d)}">
+        <header class="hd-studio3d-bar">
+          <div class="hd-studio3d-title">${HIVE}<b data-studio3d-room># api</b><span>${esc(t.head.studio3d)}</span></div>
+          <div class="hd-studio3d-controls">
+            <span class="hd-seg" role="group">
+              <button type="button" data-studio3d-mode="light" aria-pressed="false">${icon("sun")}${esc(t.studio3d.day)}</button>
+              <button type="button" data-studio3d-mode="dark" aria-pressed="true">${icon("moon")}${esc(t.studio3d.night)}</button>
+            </span>
+            <button type="button" class="hd-3d-back" data-studio3d-close>${icon("chat")}<span>${esc(t.head.chatView)}</span></button>
+          </div>
+        </header>
+        <div class="hd-studio3d-stage" data-studio3d-stage>
+          <img class="hd-studio3d-img is-dark" src="${esc(host.dataset.hlStudio3dDark ?? "")}" alt="${esc(t.studio3d.altNight)}" />
+          <img class="hd-studio3d-img is-light" src="${esc(host.dataset.hlStudio3dLight ?? "")}" alt="${esc(t.studio3d.altDay)}" />
+          <p class="hd-studio3d-caption">${esc(t.studio3d.caption)}</p>
+        </div>
+      </section>
       <div class="hd-modal" hidden>
         <div class="hd-modal-box" role="dialog" aria-label="${esc(t.web.file)}">
           <header class="hd-modal-head">${icon("file")}<span><b>${esc(t.web.file)}</b><small>${esc(t.web.size)}</small></span>
@@ -281,6 +303,7 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
   // 跟着目标一起滚动、隐藏、倾斜，不用按区域单独算偏移。
   const ORDER = [
     "option",
+    "studio3d",
     "stop",
     "composer",
     "room",
@@ -1125,9 +1148,44 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
   sheet.addEventListener("click", (event) => {
     if ((event.target as Element).closest("[data-close-sheet]")) closeSheet();
   });
+  // ---------- 3D 房间视图切换 ----------
+  const studio3dPanel = q(".hd-studio3d");
+  const studio3dStage = q("[data-studio3d-stage]");
+  const studio3dBtn = q<HTMLButtonElement>("[data-studio3d]");
+  const studio3dClose = q<HTMLButtonElement>("[data-studio3d-close]");
+  const studio3dModes = [...root.querySelectorAll<HTMLButtonElement>("[data-studio3d-mode]")];
+  const syncStudio3dMode = (mode: "light" | "dark") => {
+    studio3dStage.dataset.mode = mode;
+    studio3dModes.forEach((btn) =>
+      btn.setAttribute("aria-pressed", String(btn.dataset.studio3dMode === mode)),
+    );
+  };
+  const setStudio3d = (open: boolean) => {
+    studio3dPanel.hidden = !open;
+    studio3dBtn.setAttribute("aria-pressed", String(open));
+    if (open) {
+      q("[data-studio3d-room]").textContent = `# ${roomInfo(room).name}`;
+      syncStudio3dMode(document.documentElement.dataset.theme === "light" ? "light" : "dark");
+      studio3dClose.focus({ preventScroll: true });
+    } else {
+      studio3dBtn.focus({ preventScroll: true });
+    }
+  };
+  studio3dBtn.addEventListener("click", () => {
+    use("studio3d");
+    setStudio3d(studio3dPanel.hidden);
+  });
+  studio3dClose.addEventListener("click", () => setStudio3d(false));
+  studio3dModes.forEach((btn) =>
+    btn.addEventListener("click", () =>
+      syncStudio3dMode(btn.dataset.studio3dMode === "light" ? "light" : "dark"),
+    ),
+  );
+
   root.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (!modal.hidden) setModal(false);
+    else if (!studio3dPanel.hidden) setStudio3d(false);
     else if (!sheet.hidden) closeSheet();
   });
 
@@ -1222,6 +1280,7 @@ export function mountDemo(host: HTMLElement, lang: Lang): HTMLElement {
   host.append(root);
   shop.scrollTop = shop.scrollHeight;
   hint("option", question.querySelector<HTMLElement>(".hd-choices"));
+  hint("studio3d", studio3dBtn);
   hint("stop", first.stop);
   hint("composer", form);
   hint("terminal", termButton);

@@ -196,6 +196,32 @@ for (const [url, { filepath, dom }] of documents) {
       );
     }
 
+    // 3D 房间展示区：昼夜切换按钮、双主题 16:9 WebP 大图与 4 个亮点卡片
+    const studio3d = dom("#studio-3d");
+    check(
+      studio3d.find("[data-hl-scene='light']").length === 1 &&
+        studio3d.find("[data-hl-scene='dark']").length === 1 &&
+        studio3d.find(".hl-studio3d-grid .hl-tile").length === 4,
+      `${label}: expected #studio-3d day/night switcher and 4 highlights`,
+    );
+    for (const theme of ["dark", "light"]) {
+      const shot = studio3d.find(`img.hl-studio3d-shot.is-${theme}`);
+      check(
+        shot.length === 1 &&
+          !!shot.attr("alt") &&
+          shot
+            .attr("src")
+            ?.endsWith(`/studio-3d.${lang === "en" ? "en." : ""}${theme}.1600.webp`) &&
+          shot.attr("width") === "3840" &&
+          shot.attr("height") === "2160",
+        `${label}: missing ${theme} 3D room showcase image or dimensions`,
+      );
+    }
+    check(
+      dom("#tools .hl-tool-card").length === 4,
+      `${label}: expected 4 capability cards in #tools`,
+    );
+
     // 蜂巢的两圈固定为 6 + 12 格，增减运行时时也要重新检查两种语言的排布。
     const cells = dom("#agents .hl-cell");
     const order = cells.toArray().map((cell) =>

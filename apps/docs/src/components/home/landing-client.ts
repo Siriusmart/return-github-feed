@@ -116,7 +116,7 @@ function init(root: HTMLElement) {
     );
     root
       .querySelectorAll(
-        ".hl-title, .hl-streams, .hl-h2, .hl-apiary, .hl-tier, .hl-ask, .hl-channels, .hl-step, .hl-links",
+        ".hl-title, .hl-streams, .hl-h2, .hl-apiary, .hl-tier, .hl-ask, .hl-channels, .hl-step, .hl-links, .hl-tools-grid",
       )
       .forEach((item) => entrance.observe(item));
     apiary?.classList.add("hl-observed");
@@ -125,6 +125,7 @@ function init(root: HTMLElement) {
     setupDemo(root);
   }
 
+  setupSceneSwitch(root);
   setupCopy(root);
   setupSwipe(root);
 }
@@ -191,6 +192,34 @@ function setupDemo(root: HTMLElement) {
   if (document.readyState === "complete") start();
   else window.addEventListener("load", start, { once: true });
   wide.addEventListener("change", start);
+}
+
+/** 3D 房间昼夜场景切换：默认跟随页面主题，点击按钮可原地切换日间 / 夜间工作室 */
+function setupSceneSwitch(root: HTMLElement) {
+  const stage = root.querySelector<HTMLElement>("[data-hl-scene-stage]");
+  const switcher = root.querySelector<HTMLElement>("[data-hl-scene-switch]");
+  if (!stage || !switcher) return;
+  const buttons = [...switcher.querySelectorAll<HTMLButtonElement>("[data-hl-scene]")];
+  let manual = false;
+  const currentTheme = () =>
+    document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  const apply = (mode: "light" | "dark", explicit: boolean) => {
+    if (explicit) stage.dataset.scene = mode;
+    else delete stage.dataset.scene;
+    buttons.forEach((btn) =>
+      btn.setAttribute("aria-pressed", String(btn.dataset.hlScene === mode)),
+    );
+  };
+  apply(currentTheme(), false);
+  buttons.forEach((btn) =>
+    btn.addEventListener("click", () => {
+      manual = true;
+      apply(btn.dataset.hlScene === "light" ? "light" : "dark", true);
+    }),
+  );
+  new MutationObserver(() => {
+    if (!manual) apply(currentTheme(), false);
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 }
 
 function setupCopy(root: HTMLElement) {

@@ -24,6 +24,7 @@ export const navigation = [
       ),
       item("权限与审批", "Permissions and approvals", "guides/permissions"),
       item("房间与成员", "Rooms and members", "guides/rooms"),
+      item("3D 房间", "3D Room", "guides/studio-3d"),
       item("消息与附件", "Messages and attachments", "guides/messaging"),
       item("委派、进展与提问", "Delegation, Progress and questions", "guides/collaboration"),
       item("任务状态与恢复", "Task states and recovery", "guides/tasks"),

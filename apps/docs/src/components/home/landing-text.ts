@@ -34,6 +34,18 @@ interface Copy {
   statement: { label: string; text: string };
   nav: string;
   sections: {
+    studio3d: {
+      label: string;
+      head: Headline;
+      intro: string;
+      switchLabel: string;
+      day: string;
+      night: string;
+      altDay: string;
+      altNight: string;
+      points: { kicker: string; title: string; text: string }[];
+      more: string;
+    };
     solo: { label: string; head: Headline };
     team: { label: string; head: Headline };
     agents: {
@@ -78,6 +90,12 @@ interface Copy {
       stages: { name: string; state: string; text: string }[];
       tiles: { kicker: string; title: string; text: string }[];
       more: string;
+    };
+    tools: {
+      label: string;
+      head: Headline;
+      intro: string;
+      cards: { kicker: string; title: string; text: string; link: string }[];
     };
     install: {
       label: string;
@@ -126,8 +144,8 @@ export const landingText: Record<Lang, Copy> = {
       copied: "已复制",
       windowTitle: "SuperHive",
       live: "可交互 · 演示数据",
-      alt: "SuperHive 客户端全貌：左侧是房间列表，#web 下展开主对话与两个子会话，「飞书」一组里有 4 个绑了飞书群的房间；中间是 #web 房间里 Agent 的提问卡片、正在执行的任务和输入框，下方是内置终端刚跑完的测试，右侧是按当前会话隔离的成员列表和「进展」标签，成员里有荣顶、周屿两个人和 10 个 Claude、Codex Agent。",
-      demoHint: "可以直接点：回答提问、停止执行、@ Agent、打开终端、去 #web 看成果",
+      alt: "SuperHive 客户端全貌：左侧是房间列表，#web 下展开主对话与两个子会话，「飞书」一组里有 4 个绑了飞书群的房间；中间顶栏提供「3D 房间」切换入口，消息区展示 Agent 的提问卡片、正在执行的任务与带语音输入按钮的输入框，下方是内置终端刚跑完的测试；右侧是按当前会话隔离的成员列表和「进展」标签，底栏显示剩余额度、主 Agent 与连接状态。",
+      demoHint: "可以直接点：切到 3D 房间、回答提问、停止执行、@ Agent、打开终端、去 #web 看成果",
     },
     statement: {
       label: "一句话说清",
@@ -136,6 +154,41 @@ export const landingText: Record<Lang, Copy> = {
     },
     nav: "首页分段导航",
     sections: {
+      studio3d: {
+        label: "3D 房间",
+        head: { lead: "推开门，看见所有 Agent", rest: "正在工位和圆桌里干活。" },
+        intro: "随时在对话流与 3D 工作室之间切换，不中断任何运行中的任务。",
+        switchLabel: "切换 3D 房间昼夜场景",
+        day: "日间工作室",
+        night: "夜间工作室",
+        altDay:
+          "SuperHive 3D 房间日间视图：明亮窗景下，10 位不同运行时的 Agent 正在协作，两组 Agent 围坐圆桌讨论，其余坐在独立工位；左下角停靠悬浮「房间对话」与带语音按钮的输入框，左上角是实时跟踪列，右侧是视图与缩放工具条。",
+        altNight:
+          "SuperHive 3D 房间夜间视图：暖色灯串与月色窗景下，10 位不同运行时的 Agent 正在协作，两组 Agent 围坐圆桌讨论，其余坐在独立工位；左下角停靠悬浮「房间对话」与带语音按钮的输入框，左上角是实时跟踪列，右侧是视图与缩放工具条。",
+        points: [
+          {
+            kicker: "自动排座",
+            title: "独立工位与圆桌讨论",
+            text: "单人任务各坐工位，协同任务自动围坐圆桌；超过工作室规模展开为多层大厅。",
+          },
+          {
+            kicker: "点开即看",
+            title: "实时输出与 9 种形象",
+            text: "点电脑屏幕看执行步骤和交付附件，右键换装；墙上电视、便签、白板都能点。",
+          },
+          {
+            kicker: "边看边聊",
+            title: "可调悬浮对话与跟踪",
+            text: "左下角停靠可拖拽调大小的「房间对话」和输入框，左上角实时跟踪待处理与发言。",
+          },
+          {
+            kicker: "自由取景",
+            title: "缩放平移与昼夜双景",
+            text: "捏合、滚轮缩放、拖拽平移和一键全景复位，昼夜光照随深浅主题切换，手机同样顺手。",
+          },
+        ],
+        more: "了解 3D 房间使用指南",
+      },
       solo: {
         label: "单人 · 多 Agent",
         head: { lead: "一个人，带一整队 Agent。", rest: "要拍板时才回来问你。" },
@@ -228,6 +281,37 @@ export const landingText: Record<Lang, Copy> = {
         ],
         more: "看懂任务状态与恢复",
       },
+      tools: {
+        label: "语音 · 插件 · 连接器 · 额度",
+        head: { lead: "顺手的工具，", rest: "都直接装进房间里。" },
+        intro: "开口派活、扩展沙箱面板、接入邮箱和仓库，再把每家的剩余额度一眼看清。",
+        cards: [
+          {
+            kicker: "语音输入",
+            title: "本地离线语音，中英混说免切换",
+            text: "点发送旁的麦克风开口派活或引导；识别全在浏览器本地完成，录音不上传云端。",
+            link: "guides/messaging/#语音输入",
+          },
+          {
+            kicker: "房间插件",
+            title: "沙箱面板、斜杠命令与共享记录",
+            text: "内置测试管理，支持插件市场、GitHub 与 ZIP 导入；按成员组分别授权读写和本机 MCP。",
+            link: "guides/plugins/",
+          },
+          {
+            kicker: "连接器",
+            title: "把邮箱和 GitHub 仓库接进房间",
+            text: "支持 QQ、网易与 Gmail 查信、新邮件提醒和审批代发，同一面板也能绑定 GitHub 仓库。",
+            link: "guides/mail/",
+          },
+          {
+            kicker: "剩余额度",
+            title: "底栏实时查看服务商余量与重置",
+            text: "按最近活跃排序展示 Codex、Claude Code、Copilot CLI、Bee 与 pi 的额度，重启后保留上次读数。",
+            link: "guides/usage/#查看服务商剩余额度",
+          },
+        ],
+      },
       install: {
         label: "安装",
         head: { lead: "装一次，", rest: "就能开工。" },
@@ -277,8 +361,17 @@ export const landingText: Record<Lang, Copy> = {
         pathsLabel: "从文档开始",
         paths: [
           { label: "第一次使用", title: "启动 Hive，接入第一个 Agent", link: "start/quickstart/" },
+          {
+            label: "3D 房间",
+            title: "工位、圆桌讨论、昼夜视图与悬浮对话",
+            link: "guides/studio-3d/",
+          },
           { label: "让团队协作", title: "分工、进展与人的决定", link: "guides/collaboration/" },
-          { label: "用得放心", title: "权限、任务状态与恢复", link: "guides/permissions/" },
+          {
+            label: "扩展与工具",
+            title: "插件开发、语音输入、连接器与额度",
+            link: "guides/plugins/",
+          },
           {
             label: "云端共用",
             title: "部署到云端，让团队和 Agent 一起加入",
@@ -304,8 +397,9 @@ export const landingText: Record<Lang, Copy> = {
       copied: "Copied",
       windowTitle: "SuperHive",
       live: "Interactive · demo data",
-      alt: "The SuperHive desktop app: the room list on the left with #web expanded to show Main chat and two sub-sessions, and four rooms bound to Feishu groups in the Feishu group; an agent's question card, a running task and the message box in the #web room in the middle; the built-in terminal below with a test run that just passed; and the session-scoped member list with a Progress tab on the right, showing two people and 10 Claude and Codex agents.",
-      demoHint: "Try it: answer a question, stop a run, @ an agent, open the terminal, check #web",
+      alt: "The SuperHive desktop app: the room list on the left with #web expanded to show Main chat and two sub-sessions, and four rooms bound to Feishu groups in the Feishu group; the #web header with the 3D Room toggle, an agent's question card, a running task, the message box with a voice input microphone button, and the built-in terminal below; the session-scoped member list and Progress tab on the right, and remaining quotas, lead agent, and connection status in the bottom bar.",
+      demoHint:
+        "Try it: open 3D Room, answer a question, stop a run, @ an agent, open the terminal, check #web",
     },
     statement: {
       label: "In one sentence",
@@ -313,6 +407,42 @@ export const landingText: Record<Lang, Copy> = {
     },
     nav: "Homepage sections",
     sections: {
+      studio3d: {
+        label: "3D Room",
+        head: { lead: "Step inside and watch", rest: "every agent at work." },
+        intro:
+          "Switch between the chat stream and a live 3D studio anytime without interrupting running tasks.",
+        switchLabel: "Switch 3D Room lighting",
+        day: "Daylight studio",
+        night: "Night studio",
+        altDay:
+          "SuperHive 3D Room in daylight: ten agents across different runtimes working at two roundtables and four individual desks, with the floating Room chat dock and voice-ready composer on the bottom left, live tracker on the top left, and camera rail on the right.",
+        altNight:
+          "SuperHive 3D Room at night: under warm string lights and a moonlit window, ten agents across different runtimes work at two roundtables and four individual desks, with the floating Room chat dock on the bottom left, live tracker on the top left, and camera rail on the right.",
+        points: [
+          {
+            kicker: "Live seating",
+            title: "Desks and roundtables",
+            text: "Solo runs take desks; collaborating agents gather at roundtables. Larger crews scale into a multi-level hall.",
+          },
+          {
+            kicker: "Click to inspect",
+            title: "Live outputs & 9 desk looks",
+            text: "Click any monitor for trace steps and attachments, right-click to change looks, or click the wall TV, pinboard, and whiteboard.",
+          },
+          {
+            kicker: "Chat in view",
+            title: "Resizable floating chat & tracker",
+            text: "Follow messages and send tasks from a resizable bottom-left dock while a live top-left tracker surfaces pending items.",
+          },
+          {
+            kicker: "Camera & lighting",
+            title: "Zoom, pan & day/night scenes",
+            text: "Pinch, scroll-zoom, drag-pan, or reset to overview. Day and night scenes follow your theme and adapt cleanly to phones.",
+          },
+        ],
+        more: "Read the 3D Room guide",
+      },
       solo: {
         label: "Solo · many agents",
         head: { lead: "One person, a crew of agents.", rest: "They come back for your call." },
@@ -405,6 +535,38 @@ export const landingText: Record<Lang, Copy> = {
         ],
         more: "Understand task states and recovery",
       },
+      tools: {
+        label: "Voice · Plugins · Connectors · Quotas",
+        head: { lead: "Everyday tools,", rest: "built right into the room." },
+        intro:
+          "Speak tasks offline, add sandboxed panels, wire up email or GitHub, and watch remaining provider quotas.",
+        cards: [
+          {
+            kicker: "Voice input",
+            title: "Offline voice, Chinese & English mixed",
+            text: "Click the mic beside Send to dictate or steer tasks. Transcription runs locally in your browser; audio stays on your device.",
+            link: "guides/messaging/#voice-input",
+          },
+          {
+            kicker: "Plugins",
+            title: "Sandboxed panels, commands & shared records",
+            text: "Built-in issue tracker plus marketplace, GitHub, and ZIP imports, with per-role access and local MCP approval.",
+            link: "guides/plugins/",
+          },
+          {
+            kicker: "Connectors",
+            title: "Bring email and GitHub repos into rooms",
+            text: "Connect QQ Mail, NetEase Mail, or Gmail for agent search and approval-gated sending, plus GitHub repository links.",
+            link: "guides/mail/",
+          },
+          {
+            kicker: "Quotas",
+            title: "Live provider allowance in the status bar",
+            text: "Track Codex, Claude Code, Copilot CLI, Bee, and pi quotas by recent activity, with persisted offline readings.",
+            link: "guides/usage/#check-remaining-quota",
+          },
+        ],
+      },
       install: {
         label: "Install",
         head: { lead: "Install once.", rest: "Start working." },
@@ -469,14 +631,19 @@ export const landingText: Record<Lang, Copy> = {
             link: "start/quickstart/",
           },
           {
+            label: "3D Room",
+            title: "Desks, roundtables, day/night lighting, and floating chat",
+            link: "guides/studio-3d/",
+          },
+          {
             label: "Work as a team",
             title: "Delegation, progress and human decisions",
             link: "guides/collaboration/",
           },
           {
-            label: "Use it with confidence",
-            title: "Permissions, task states and recovery",
-            link: "guides/permissions/",
+            label: "Extend rooms",
+            title: "Plugins, voice input, connectors, and quotas",
+            link: "guides/plugins/",
           },
           {
             label: "Deploy",

@@ -12,7 +12,7 @@ The email connector links your mailbox to rooms. One mailbox can serve several r
 - When unread email piles up, you can mark the whole inbox as read in one go from Connectors, or ask an agent to do it. Marking the whole inbox needs your approval, and you can undo it.
 - When new email arrives, a "📬 New email" notice is posted in the notice room you chose, under your name, and pushed to your Feishu or WeChat if you've connected one. The notice doesn't wake any agent; @ an agent and ask it to read the email if you want it handled.
 
-This is different from [Feishu (Lark) and WeChat](/en/guides/im/): IM is a channel for messaging rooms and getting pushes on your phone, while the email connector lets agents use your mailbox. Room messages are never sent to your mailbox.
+This is different from [Feishu (Lark) and WeChat](/en/guides/im/): IM is a channel for messaging rooms and getting pushes on your phone, while the email connector lets agents use your mailbox. Room messages are never sent to your mailbox. The same **Connectors** panel also lets you connect GitHub repositories to rooms.
 
 ## Connect
 

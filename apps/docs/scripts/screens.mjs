@@ -16,6 +16,7 @@ import process from "node:process";
 import { parseArgs } from "node:util";
 import sharp from "sharp";
 import { HELPERS, findChrome, initialStorage, launchChrome } from "../../../scripts/screenshot.mjs";
+import { hasPlaywrightFirefox, launchFirefox } from "./screens/firefox-driver.mjs";
 import { ASSET_SIZE, checkoutHtml, orderHtml } from "./screens/demo-assets.mjs";
 import { EXACT, TEXT } from "./screens/demo-text.en.mjs";
 
@@ -204,12 +205,12 @@ export const SHOTS = [
       ...claudeLaunch,
       `__shot.click(".launch-access [role=combobox]")`,
       `__shot.click(".select-panel [role=option]", (el) => /^(工作区|Workspace)/.test(el.textContent.trim()))`,
-      `__shot.click(".launch-fields .launch-field:last-child [role=combobox]")`,
+      `__shot.click(".launch-fields .launch-field [role=combobox]:enabled", (el) => /^(模型|Model)$/.test(el.closest(".launch-field")?.querySelector("span")?.textContent?.trim() ?? ""))`,
       `__shot.click(".select-panel [role=option]", (el) => /^Sonnet/.test(el.textContent.trim()))`,
       `__shot.click(".launch-add")`,
-      `__shot.click(".launch-row:not([hidden]) .agent-settings-field [role=combobox]")`,
+      `__shot.click(".launch-row:not([hidden]) .agent-settings-field [role=combobox]:enabled")`,
       `__shot.click(".select-panel [role=option]:not([aria-disabled=true])", (el) => /^(官方订阅|Official subscription)/.test(el.textContent.trim()))`,
-      `__shot.click(".launch-row:not([hidden]) .launch-access [role=combobox]")`,
+      `__shot.click(".launch-row:not([hidden]) .launch-access [role=combobox]:enabled")`,
       `__shot.click(".select-panel [role=option]", (el) => /^(只读|Read-only)/.test(el.textContent.trim()))`,
       `__shot.click(".launch-compare")`,
       `__shot.find(".launch-overview")`,
@@ -372,6 +373,42 @@ export const SHOTS = [
     height: 844,
     // 停在 codex 的提问卡片：手机上也能直接点选回答
     prepare: [`__shot.scrollTo((el) => el.matches(".question"), 20)`],
+  },
+  {
+    // 3D 房间全景：昼夜双景展示（10 位多运行时 Agent、两张圆桌讨论 + 四座独立工位、悬浮房间对话与实时跟踪）
+    // 1920×1080（16:9）下将左下悬浮对话固定在紧凑宽裕尺寸，完整露出 SuperHive 墙牌、全部 10 位工位与底部发言胶囊
+    name: "studio-3d",
+    scenario: "3d",
+    room: "studio",
+    width: 1920,
+    height: 1080,
+    palette: false,
+    storage: {
+      "superhive.studio.chat.size": JSON.stringify({ width: 432, height: 372 }),
+    },
+    prepare: [
+      `__shot.click(".room-view-toggle")`,
+      `__shot.find('.agent-room[data-scenery="ready"]')`,
+      `__shot.find(".office-meeting")`,
+      `__shot.find(".studio-chat")`,
+      `new Promise((resolve) => setTimeout(resolve, 700))`,
+    ],
+  },
+  {
+    // 3D 房间手机端：窄屏自适应布局、清晰工位名牌与底部输入框
+    name: "studio-3d-mobile",
+    scenario: "3d",
+    room: "studio",
+    mobile: true,
+    width: 390,
+    height: 844,
+    palette: false,
+    prepare: [
+      `__shot.click(".room-view-toggle")`,
+      `__shot.find('.agent-room[data-scenery="ready"]')`,
+      `__shot.find(".office-station")`,
+      `new Promise((resolve) => setTimeout(resolve, 600))`,
+    ],
   },
   {
     // 状态栏的 IM 项：飞书连接缺一项扫码能力时标「可更新授权」，悬停说明缺了什么、点了去哪。
@@ -610,6 +647,7 @@ function parseOptions(argv) {
       out: { type: "string", default: OUT_DIR },
       keep: { type: "boolean", default: false },
       locale: { type: "string", default: "zh-CN" },
+      browser: { type: "string" },
       chrome: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -619,10 +657,19 @@ function parseOptions(argv) {
     if (!SHOTS.some((shot) => shot.name === name)) throw new Error(`没有这张图：${name}`);
   if (!["zh-CN", "en"].includes(values.locale))
     throw new Error(`--locale 只能是 zh-CN / en：${values.locale}`);
+  if (values.browser && !["firefox", "chrome"].includes(values.browser))
+    throw new Error(`--browser 只能是 firefox / chrome：${values.browser}`);
   const themes = values.theme.split(",").map((theme) => theme.trim());
   for (const theme of themes)
     if (!["light", "dark"].includes(theme))
       throw new Error(`--theme 只能是 light / dark：${theme}`);
+  const browser =
+    values.browser ??
+    (values.chrome || process.env.CHROME_PATH
+      ? "chrome"
+      : process.platform === "darwin" && hasPlaywrightFirefox()
+        ? "firefox"
+        : "chrome");
   return {
     help: values.help,
     shots: names ? SHOTS.filter((shot) => names.includes(shot.name)) : SHOTS,
@@ -630,6 +677,7 @@ function parseOptions(argv) {
     build: !values["no-build"],
     out: path.resolve(values.out),
     keep: values.keep,
+    browser,
     chrome: values.chrome,
     locale: values.locale,
   };
@@ -644,6 +692,7 @@ const HELP = `用法：pnpm --filter @superhive/docs screens [选项]
   --keep              保留演示 Server 的临时目录（会打印路径）
   --locale <语言>     zh-CN（默认）或 en：英文界面，演示数据按 screens/demo-text.en.mjs 换成英文，
                       存成 名字.en.主题.png，英文文档页自动换用
+  --browser <内核>    firefox（macOS 有 Playwright Firefox 时默认）或 chrome
   --chrome <路径>     Chrome 可执行文件（也可用环境变量 CHROME_PATH）`;
 
 function run(command, args, options = {}) {
@@ -800,7 +849,7 @@ export async function captureShot(cdp, demo, shot, theme, file, locale) {
       user: demo.owner,
       theme,
       room: shot.room,
-      ...(english ? { locale } : {}),
+      locale,
     }),
     // 右下角「codex 在等你回答」这类提醒会一直留着，盖住成员栏：截图时关掉（侧栏、胶囊上的标记照常显示）
     "superhive.attention-delivery": "off",
@@ -826,6 +875,7 @@ export async function captureShot(cdp, demo, shot, theme, file, locale) {
         // 右侧栏按房间记住标签和停靠的预览：截过「进展」后，下一张一打开就停在进展，找不到成员栏里的按钮
         for (const key of Object.keys(localStorage)) if (key.startsWith("superhive.room-side.")) localStorage.removeItem(key);
         localStorage.removeItem("superhive.members-collapsed");
+        localStorage.removeItem("superhive.studio.chat.size");
         // 同一个 Chrome 里先截过英文的：中文图不带着上一张的界面语言
         localStorage.removeItem("superhive.locale");
         for (const [key, value] of Object.entries(${JSON.stringify(storage)})) localStorage.setItem(key, value);
@@ -962,23 +1012,39 @@ async function main() {
 
   // realpath：macOS 的临时目录经 /var → /private/var 软链，HOME 要和真实路径一致，界面上才显示成 ~
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hive-docs-screens-")));
+  const home3d = options.shots.some((shot) => shot.scenario === "3d")
+    ? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hive-docs-3d-")))
+    : undefined;
   let demo;
-  let chrome;
+  let demo3d;
+  let browserSession;
   try {
-    chrome = await launchChrome(findChrome(options.chrome));
-    const { cdp } = chrome;
+    browserSession =
+      options.browser === "firefox"
+        ? await launchFirefox()
+        : await launchChrome(findChrome(options.chrome));
+    const { cdp } = browserSession;
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Emulation.setTimezoneOverride", { timezoneId: TIME_ZONE });
-    // 演示数据里 codex-4 交回的两张走查截图：按截图语言画好，演示 Server 起来时当附件上传
-    await renderAsset(cdp, checkoutHtml(options.locale), path.join(home, "assets/checkout.png"));
-    await renderAsset(cdp, orderHtml(options.locale), path.join(home, "assets/order.png"));
-    demo = await startDemo(home);
+    if (options.shots.some((shot) => !shot.scenario)) {
+      // 演示数据里 codex-4 交回的两张走查截图：按截图语言画好，演示 Server 起来时当附件上传
+      await renderAsset(cdp, checkoutHtml(options.locale), path.join(home, "assets/checkout.png"));
+      await renderAsset(cdp, orderHtml(options.locale), path.join(home, "assets/order.png"));
+      demo = await startDemo(home);
+    }
+    if (home3d) {
+      demo3d = await startDemo(
+        home3d,
+        path.join(import.meta.dirname, "screens/demo-3d-server.mjs"),
+      );
+    }
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }],
     });
     fs.mkdirSync(options.out, { recursive: true });
-    for (const shot of options.shots)
+    for (const shot of options.shots) {
+      const targetDemo = shot.scenario === "3d" ? demo3d : demo;
       for (const theme of options.themes) {
         const file = path.join(
           options.out,
@@ -986,19 +1052,27 @@ async function main() {
         );
         // 二十多张连着截，偶尔有一张页面没加载稳就找元素：同一张重来一次，再失败才算失败
         try {
-          await captureShot(cdp, demo, shot, theme, file, options.locale);
+          await captureShot(cdp, targetDemo, shot, theme, file, options.locale);
         } catch (error) {
           if (/本机路径/.test(error?.message)) throw error;
           console.warn(`[screens] ${shot.name}.${theme} 重截一次：${error?.message ?? error}`);
-          await captureShot(cdp, demo, shot, theme, file, options.locale);
+          await captureShot(cdp, targetDemo, shot, theme, file, options.locale);
         }
       }
+    }
     cdp.close();
   } finally {
-    await chrome?.close();
+    await browserSession?.close();
     await demo?.stop();
-    if (options.keep) console.log(`[screens] 保留临时目录：${home}`);
-    else fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await demo3d?.stop();
+    if (options.keep) {
+      console.log(`[screens] 保留临时目录：${home}`);
+      if (home3d) console.log(`[screens] 保留 3D 临时目录：${home3d}`);
+    } else {
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      if (home3d)
+        fs.rmSync(home3d, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
   }
 }
 

@@ -35,8 +35,9 @@
 </p>
 
 - **One room, many agents**: `@` an agent to hand it work, or set a lead agent that picks up and routes messages for you. Agents can delegate to each other.
+- **Interactive 3D Room**: switch from the chat stream into a live day/night 3D studio where active agents sit at desks, collaborating agents gather around roundtables, and a floating chat dock keeps everything within reach.
 - **Agents stay on their own computers**: sessions, files, and command permissions stay where each agent runs.
-- **Works from your phone**: connect Feishu or WeChat and answer an agent's questions from your phone.
+- **Works from your phone, voice, and plugins**: connect Feishu or WeChat, speak with local offline voice input, extend rooms with sandboxed plugins and connectors, and check provider quotas in the status bar.
 - **See what's happening**: every `@` shows live progress with stop and retry, and each turn's usage and cost are recorded.
 
 Works with Codex, Claude Code, GitHub Copilot, Gemini CLI, Qoder CLI, Kimi Code, and more. The built-in Bee needs only an API key.

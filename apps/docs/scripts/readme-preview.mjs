@@ -14,6 +14,7 @@ import process from "node:process";
 import { parseArgs } from "node:util";
 import sharp from "sharp";
 import { findChrome, launchChrome } from "../../../scripts/screenshot.mjs";
+import { hasPlaywrightFirefox, launchFirefox } from "./screens/firefox-driver.mjs";
 import { checkoutHtml, orderHtml } from "./screens/demo-assets.mjs";
 import { SCALE, TIME_ZONE, captureShot, renderAsset, startDemo } from "./screens.mjs";
 
@@ -188,14 +189,104 @@ async function renderFramed(cdp, rawPngPath, theme, outFile) {
   }
 }
 
+/** 用 Sharp + SVG 合成透明底圆角 macOS 窗口框、交通灯与柔和阴影（无头 Firefox 无需 omitBackground） */
+async function renderFramedSharp(rawPngPath, theme, outFile) {
+  const dark = theme === "dark";
+  const w = WINDOW.width * SCALE;
+  const h = WINDOW.height * SCALE;
+  const padTop = PAD.top * SCALE;
+  const padRight = PAD.right * SCALE;
+  const padBottom = PAD.bottom * SCALE;
+  const padLeft = PAD.left * SCALE;
+  const canvasW = w + padLeft + padRight;
+  const canvasH = h + padTop + padBottom;
+  const r = WINDOW.radius * SCALE;
+
+  // 1. 柔和投影底图（SVG feDropShadow 渲染成透明底图层）
+  const shadowColor = dark ? "rgba(0,0,0,0.68)" : "rgba(15,23,42,0.22)";
+  const shadowColor2 = dark ? "rgba(0,0,0,0.42)" : "rgba(15,23,42,0.10)";
+  const shadowSvg =
+    Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${canvasW}" height="${canvasH}">
+    <defs>
+      <filter id="s1" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="${14 * SCALE}" stdDeviation="${16 * SCALE}" flood-color="${shadowColor}"/>
+        <feDropShadow dx="0" dy="${4 * SCALE}" stdDeviation="${5 * SCALE}" flood-color="${shadowColor2}"/>
+      </filter>
+    </defs>
+    <rect x="${padLeft}" y="${padTop}" width="${w}" height="${h}" rx="${r}" ry="${r}" fill="${dark ? "#212121" : "#ffffff"}" filter="url(#s1)"/>
+  </svg>`);
+
+  // 2. 圆角裁切窗口截图
+  const maskSvg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">
+    <rect x="0" y="0" width="${w}" height="${h}" rx="${r}" ry="${r}" fill="#fff"/>
+  </svg>`);
+  const roundedWindow = await sharp(rawPngPath)
+    .resize(w, h)
+    .ensureAlpha()
+    .composite([{ input: maskSvg, blend: "dest-in" }])
+    .png()
+    .toBuffer();
+
+  // 3. 原生 macOS 交通灯 + 精致细边框叠加层
+  const border = dark ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.11)";
+  const topHighlight = dark ? "rgba(255,255,255,0.09)" : "rgba(255,255,255,0.7)";
+  const dotStroke = dark ? "rgba(0,0,0,0.30)" : "rgba(0,0,0,0.14)";
+  const dotR = (TRAFFIC_LIGHTS.size * SCALE) / 2;
+  const dotCy = padTop + TRAFFIC_LIGHTS.y * SCALE + dotR;
+  const dots = ["#ff5f57", "#febc2e", "#28c840"]
+    .map((fill, i) => {
+      const cx =
+        padLeft +
+        TRAFFIC_LIGHTS.x * SCALE +
+        dotR +
+        i * (TRAFFIC_LIGHTS.size + TRAFFIC_LIGHTS.gap) * SCALE;
+      return `<circle cx="${cx}" cy="${dotCy}" r="${dotR - 0.5}" fill="${fill}" stroke="${dotStroke}" stroke-width="1"/>`;
+    })
+    .join("");
+  const chromeSvg =
+    Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${canvasW}" height="${canvasH}">
+    ${dots}
+    <rect x="${padLeft + 0.5}" y="${padTop + 0.5}" width="${w - 1}" height="${h - 1}" rx="${r}" ry="${r}" fill="none" stroke="${border}" stroke-width="1"/>
+    <path d="M ${padLeft + r} ${padTop + 1.5} H ${padLeft + w - r}" stroke="${topHighlight}" stroke-width="1" fill="none"/>
+  </svg>`);
+
+  const framed = await sharp(shadowSvg)
+    .composite([
+      { input: roundedWindow, left: padLeft, top: padTop },
+      { input: chromeSvg, left: 0, top: 0 },
+    ])
+    .png()
+    .toBuffer();
+
+  await sharp(framed)
+    .resize({ width: EXPORT_WIDTH })
+    .webp({ quality: 90, alphaQuality: 100, effort: 6 })
+    .toFile(outFile);
+  const meta = await sharp(outFile).metadata();
+  const bytes = fs.statSync(outFile).size;
+  console.log(
+    `${path.relative(ROOT, outFile)}  ${meta.width}×${meta.height}  ${(bytes / 1024).toFixed(1)} KB`,
+  );
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
       "no-build": { type: "boolean", default: false },
       out: { type: "string", default: OUT_DIR },
+      browser: { type: "string" },
       chrome: { type: "string" },
     },
   });
+  if (values.browser && !["firefox", "chrome"].includes(values.browser))
+    throw new Error(`--browser 只能是 firefox / chrome：${values.browser}`);
+  const browser =
+    values.browser ??
+    (values.chrome || process.env.CHROME_PATH
+      ? "chrome"
+      : process.platform === "darwin" && hasPlaywrightFirefox()
+        ? "firefox"
+        : "chrome");
   if (!values["no-build"]) {
     for (const pkg of ["@superhive/protocol", "@superhive/web"])
       await run("pnpm", ["--filter", pkg, "build"]);
@@ -224,10 +315,11 @@ async function main() {
     ],
   };
 
-  let chrome;
+  let browserSession;
   try {
-    chrome = await launchChrome(findChrome(values.chrome));
-    const { cdp } = chrome;
+    browserSession =
+      browser === "firefox" ? await launchFirefox() : await launchChrome(findChrome(values.chrome));
+    const { cdp } = browserSession;
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Emulation.setTimezoneOverride", { timezoneId: TIME_ZONE });
@@ -245,7 +337,9 @@ async function main() {
         for (const variant of VARIANTS.filter((item) => item.locale === locale)) {
           const rawFile = path.join(home, `${variant.locale}.${variant.theme}.raw.png`);
           await captureShot(cdp, demo, shotConfig, variant.theme, rawFile, locale);
-          await renderFramed(cdp, rawFile, variant.theme, path.join(outDir, variant.file));
+          if (browser === "firefox")
+            await renderFramedSharp(rawFile, variant.theme, path.join(outDir, variant.file));
+          else await renderFramed(cdp, rawFile, variant.theme, path.join(outDir, variant.file));
         }
       } finally {
         await demo?.stop();
@@ -254,7 +348,7 @@ async function main() {
     }
     cdp.close();
   } finally {
-    await chrome?.close();
+    await browserSession?.close();
   }
 }
 

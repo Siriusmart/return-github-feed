@@ -69,9 +69,11 @@ test("local illustrations receive dimensions and lazy loading", () => {
   assert.equal(image.properties.src, "/handbook/media/workroom.svg");
 });
 
-test("navigation requires twenty-six unique documentation routes in each language", () => {
-  assert.equal(expectedRoutes.length, 52);
-  assert.equal(new Set(expectedRoutes).size, 52);
+test("navigation requires twenty-seven unique documentation routes in each language", () => {
+  assert.equal(expectedRoutes.length, 54);
+  assert.equal(new Set(expectedRoutes).size, 54);
+  assert.ok(expectedRoutes.includes("guides/studio-3d/"));
+  assert.ok(expectedRoutes.includes("en/guides/studio-3d/"));
   assert.ok(expectedRoutes.includes("guides/remote-access/"));
   assert.ok(expectedRoutes.includes("en/guides/remote-access/"));
   assert.ok(expectedRoutes.includes("guides/mail/"));

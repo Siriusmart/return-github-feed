@@ -22,7 +22,9 @@ You are here: [Docs home](/en/) → [Overview](/en/start/overview/). If this is 
 | Open a shared chat room                              | Server on your computer or a cloud server, browser UI, persistent messages and rooms | [Installation and startup](/en/start/installation/) |
 | Confirm an agent can take tasks and reply            | Add-agent wizard, member status, targeted messages, task details                     | [Quickstart](/en/start/quickstart/)                 |
 | Organize people, folders, and context by project     | Room workspaces, lead agent, time-limited invites, owner device sign-in              | [Rooms and members](/en/guides/rooms/)              |
-| Assign work precisely, add requirements, share files | Mentions, quote replies, steering while running, search, shortcuts, attachments      | [Messages and attachments](/en/guides/messaging/)   |
+| See who is working and discussing at a glance        | 3D Room desks and roundtables, day/night scenes, floating chat, and live outputs     | [3D Room](/en/guides/studio-3d/)                    |
+| Assign work precisely, add requirements, share files | Mentions, quote replies, steering, offline voice input, search, shortcuts, files     | [Messages and attachments](/en/guides/messaging/)   |
+| Extend rooms with panels and external tools          | Sandboxed plugin panels, slash commands, shared records, email and GitHub connectors | [Building plugins](/en/guides/plugins/)             |
 | Get progress and results on your phone               | Feishu cards and files, WeChat text channel, push scope and default targets          | [Feishu and WeChat](/en/guides/im/)                 |
 | Know where consumption comes from                    | Per-turn tokens, cache reads/writes, room stats, cost estimates, turn budget         | [Usage and costs](/en/guides/usage/)                |
 

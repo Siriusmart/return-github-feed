@@ -767,11 +767,17 @@
 }
 
 /* 演示与截图背后用偏冷的反光，审批、下载等需要人操作的区域用暖色。 */
+.hl-section:where(#studio-3d) {
+  background:
+    radial-gradient(ellipse 58% 46% at 72% 46%, var(--hl-warm), transparent),
+    radial-gradient(ellipse 52% 44% at 24% 62%, var(--hl-cool), transparent);
+}
+
 .hl-section:where(#solo, #im) {
   background: radial-gradient(ellipse 55% 48% at 78% 52%, var(--hl-cool), transparent);
 }
 
-.hl-section:where(#team, #permissions) {
+.hl-section:where(#team, #permissions, #tools) {
   background: radial-gradient(ellipse 45% 41% at 73% 59%, var(--hl-warm), transparent);
 }
 
@@ -873,6 +879,159 @@
 }
 
 .hl-more:hover span {
+  transform: translateX(3px);
+}
+
+/* ---------- 01 3D 房间 ---------- */
+
+.hl-studio3d-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem 2rem;
+  align-items: flex-end;
+  justify-content: space-between;
+}
+
+.hl-scene-switch {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--hl-line-strong);
+  border-radius: 999px;
+  background: var(--hl-surface);
+}
+
+:root:not(.hl-js) .hl-scene-switch {
+  display: none;
+}
+
+.hl-scene-switch button {
+  display: inline-flex;
+  gap: 0.4rem;
+  align-items: center;
+  padding: 0.45rem 0.9rem;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--hl-muted);
+  font: 600 0.84rem/1.2 var(--sl-font);
+  cursor: pointer;
+  transition:
+    background-color 0.2s ease,
+    color 0.2s ease;
+}
+
+.hl-scene-switch button:hover {
+  color: var(--hl-text);
+}
+
+.hl-scene-switch button[aria-pressed="true"] {
+  background: var(--hl-btn-bg);
+  color: var(--hl-btn-text);
+}
+
+.hl-scene-switch svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.hl-studio3d-stage {
+  position: relative;
+  margin-top: 2.25rem !important;
+  overflow: hidden;
+  border-radius: 1.1rem;
+  background: var(--hl-surface);
+  box-shadow:
+    0 0 0 1px var(--hl-line-strong),
+    0 0 0 6px var(--hl-frame),
+    0 0 0 7px var(--hl-line),
+    var(--hl-shadow);
+  aspect-ratio: 16 / 9;
+}
+
+.hl-studio3d-shot {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.38s ease;
+}
+
+/* 未手动切换时随站点浅深主题显示；手动点击按钮后由 data-scene 决定 */
+:root:not([data-theme="light"]) .hl-studio3d-stage:not([data-scene]) .hl-studio3d-shot.is-dark,
+:root[data-theme="light"] .hl-studio3d-stage:not([data-scene]) .hl-studio3d-shot.is-light,
+.hl-studio3d-stage[data-scene="dark"] .hl-studio3d-shot.is-dark,
+.hl-studio3d-stage[data-scene="light"] .hl-studio3d-shot.is-light {
+  opacity: 1;
+}
+
+.hl-studio3d-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 2.25rem;
+}
+
+/* ---------- 08 语音、插件、连接器与额度 ---------- */
+
+.hl-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 2.75rem;
+}
+
+.hl-tool-card {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 0.55rem;
+  padding: 1.5rem 2.5rem 1.5rem 1.5rem;
+  border: 1px solid var(--hl-line);
+  border-radius: 1rem;
+  background: var(--hl-surface);
+  transition:
+    border-color 0.2s ease,
+    transform 0.2s ease;
+}
+
+.hl-tool-card:hover {
+  border-color: color-mix(in srgb, var(--hl-c1) 48%, var(--hl-line));
+  transform: translateY(-2px);
+}
+
+.hl-tool-card h3 {
+  font-size: 1.15rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.hl-tool-card p {
+  color: var(--hl-muted);
+  font-size: 0.92rem;
+  line-height: 1.65;
+}
+
+.hl-tool-arrow {
+  position: absolute;
+  top: 1.45rem;
+  inset-inline-end: 1.35rem;
+  color: var(--hl-dim);
+  transition:
+    color 0.2s ease,
+    transform 0.2s ease;
+}
+
+.hl-tool-card:hover .hl-tool-arrow {
+  color: var(--hl-c1);
   transform: translateX(3px);
 }
 
@@ -1797,6 +1956,10 @@ html .hl .cm.cm.cm {
 /* ---------- 平板 ---------- */
 
 @media (max-width: 64rem) {
+  .hl-studio3d-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .hl-perm {
     grid-template-columns: 1fr;
   }
@@ -1994,6 +2157,29 @@ html .hl .cm.cm.cm {
 
   .hl-tiles {
     grid-template-columns: 1fr;
+  }
+
+  .hl-studio3d-stage {
+    border-radius: 0.75rem;
+    box-shadow:
+      0 0 0 1px var(--hl-line-strong),
+      0 0 0 4px var(--hl-frame),
+      0 0 0 5px var(--hl-line),
+      var(--hl-shadow);
+  }
+
+  .hl-studio3d-grid,
+  .hl-tools-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .hl-scene-switch {
+    width: 100%;
+  }
+
+  .hl-scene-switch button {
+    flex: 1;
+    justify-content: center;
   }
 
   .hl-steps {

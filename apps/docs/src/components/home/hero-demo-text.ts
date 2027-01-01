@@ -186,11 +186,20 @@ export interface DemoText {
   head: {
     rooms: string;
     side: string;
+    studio3d: string;
+    chatView: string;
     topic: string;
     artifacts: string;
     code: string;
     share: string;
     cancel: string;
+  };
+  studio3d: {
+    day: string;
+    night: string;
+    altDay: string;
+    altNight: string;
+    caption: string;
   };
   topic: { title: string; note: string };
   artifacts: {
@@ -644,11 +653,20 @@ export const demoText: Record<"zh-CN" | "en", DemoText> = {
     head: {
       rooms: "收起或展开房间列表",
       side: "收起或展开成员与白板",
+      studio3d: "3D 房间",
+      chatView: "对话流",
       topic: "新话题",
       artifacts: "产物",
       code: "代码",
       share: "分享",
       cancel: "取消",
+    },
+    studio3d: {
+      day: "日间",
+      night: "夜间",
+      altDay: "SuperHive 3D 房间日间演示视图：多运行时 Agent 正在独立工位和圆桌中协同工作",
+      altNight: "SuperHive 3D 房间夜间演示视图：多运行时 Agent 正在独立工位和圆桌中协同工作",
+      caption: "真实客户端里可点击任意工位看实时输出、拖拽平移与缩放，随时切回对话流",
     },
     topic: { title: "新话题", note: "之前的消息不再作为 Agent 的上下文" },
     artifacts: {
@@ -801,6 +819,7 @@ export const demoText: Record<"zh-CN" | "en", DemoText> = {
       empty: "先点选几条消息",
     },
     tips: {
+      studio3d: "切到 3D 房间看看工位和圆桌",
       artifacts: "房间里的图片和文件都在这",
       code: "看工作区的改动和文件",
       option: "点一个选项，回答 Agent",
@@ -1067,11 +1086,21 @@ export const demoText: Record<"zh-CN" | "en", DemoText> = {
     head: {
       rooms: "Show or hide the room list",
       side: "Show or hide members and whiteboard",
+      studio3d: "3D Room",
+      chatView: "Chat",
       topic: "New topic",
       artifacts: "Artifacts",
       code: "Code",
       share: "Share",
       cancel: "Cancel",
+    },
+    studio3d: {
+      day: "Day",
+      night: "Night",
+      altDay: "SuperHive 3D Room daylight preview showing agents working at desks and roundtables",
+      altNight: "SuperHive 3D Room night preview showing agents working at desks and roundtables",
+      caption:
+        "In the real app, click any desk for live output, pan and zoom, or switch back to chat anytime",
     },
     topic: { title: "New topic", note: "Earlier messages are no longer agent context" },
     artifacts: {
@@ -1228,6 +1257,7 @@ export const demoText: Record<"zh-CN" | "en", DemoText> = {
       empty: "Select a few messages first",
     },
     tips: {
+      studio3d: "Switch to the 3D Room view",
       artifacts: "Every image and file in the room",
       code: "See workspace changes and files",
       option: "Pick an option to answer the agent",

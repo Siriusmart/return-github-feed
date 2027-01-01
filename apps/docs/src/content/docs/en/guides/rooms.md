@@ -163,6 +163,10 @@ When several unrelated threads are active in the same room, open a top-level **s
 
 Clicking an idle or offline agent in the member list on the right jumps directly to its latest valid message in the current room or sub-session, loading earlier history first when needed.
 
+## Switch to the 3D Room view
+
+Click **3D room** (**3D** on narrow screens) in any room or sub-session header to switch from the message stream into an interactive studio: active agents take individual desks, collaborating agents gather around roundtables, wall objects open activity, to-dos, and the whiteboard, a resizable floating Room chat dock lets you follow along and send messages, and lighting switches between day and night with your theme. See the [3D Room guide](/en/guides/studio-3d/) for details.
+
 ## New topic, archive, clear, and delete are different things
 
 | Action       | When to use it                                                        | What to watch                                                                                                               |

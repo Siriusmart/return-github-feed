@@ -542,8 +542,16 @@
 }
 
 .hd-room-name {
+  flex: none;
+  max-width: 11em;
   overflow: hidden;
   font-size: 1.1em;
+  text-overflow: ellipsis;
+}
+
+.hd-room-meta {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 
@@ -1719,6 +1727,13 @@
   color: var(--dim);
 }
 
+/* 英文顶栏多了一个 3D Room 按钮：中大屏先隐藏在线人数副标题，确保房间名与全部按钮完整展示 */
+@container (max-width: 1240px) {
+  .hd-room-meta:lang(en) {
+    display: none;
+  }
+}
+
 /* 窄一点的窗口里顶栏放不下文字：只留图标 */
 @container (max-width: 1060px) or (max-width: 55lh) {
   .hd-head-btn > span:not(.hd-dot) {
@@ -2505,7 +2520,140 @@
   }
 }
 
-/* 弹窗开着时光环先藏起来，别从遮罩上透出来（opacity 被入场动画占着，用 visibility） */
-.hd:has(.hd-modal:not([hidden])) .hd-dot {
+/* 弹窗或 3D 预览开着时光环先藏起来，别从遮罩上透出来（opacity 被入场动画占着，用 visibility） */
+.hd:has(.hd-modal:not([hidden]), .hd-studio3d:not([hidden])) .hd-dot {
   visibility: hidden;
+}
+
+.hd-composer-right {
+  display: inline-flex;
+  gap: 0.55em;
+  align-items: center;
+  margin-inline-start: auto;
+  color: var(--muted);
+}
+
+.hd-3d-btn {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  color: var(--text);
+}
+
+/* ---------- 3D 房间演示视图 ---------- */
+
+.hd-studio3d {
+  position: absolute;
+  z-index: 5;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  font-size: clamp(9px, 1.22cqw, 15px);
+  animation: hd-fade 0.2s ease-out;
+}
+
+.hd-studio3d[hidden] {
+  display: none;
+}
+
+.hd-studio3d-bar {
+  display: flex;
+  gap: 0.8em;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 3.3em;
+  padding: 0 1em;
+  border-bottom: 1px solid var(--line);
+  background: var(--side);
+}
+
+.hd-studio3d-title {
+  display: inline-flex;
+  gap: 0.55em;
+  align-items: center;
+}
+
+.hd-studio3d-title span {
+  padding: 0.12em 0.55em;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.82em;
+  font-weight: 600;
+}
+
+.hd-studio3d-controls {
+  display: inline-flex;
+  gap: 0.65em;
+  align-items: center;
+}
+
+.hd-studio3d-controls .hd-seg button {
+  display: inline-flex;
+  gap: 0.35em;
+  align-items: center;
+  font-size: 0.86em;
+}
+
+.hd-studio3d-controls .hd-seg button[aria-pressed="true"] {
+  background: var(--panel);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.14);
+  color: var(--text);
+}
+
+.hd-3d-back {
+  display: inline-flex;
+  gap: 0.4em;
+  align-items: center;
+  padding: 0.35em 0.7em;
+  border: 1px solid var(--line);
+  border-radius: 0.5em;
+  background: none;
+  color: var(--text);
+  font-size: 0.86em;
+  white-space: nowrap;
+}
+
+.hd-3d-back:hover {
+  background: var(--hover);
+}
+
+.hd-studio3d-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--side);
+}
+
+.hd-studio3d-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.hd-studio3d-stage[data-mode="dark"] .hd-studio3d-img.is-dark,
+.hd-studio3d-stage[data-mode="light"] .hd-studio3d-img.is-light {
+  opacity: 1;
+}
+
+.hd-studio3d-caption {
+  position: absolute;
+  right: 1em;
+  bottom: 0.85em;
+  left: 1em;
+  margin: 0 auto;
+  width: fit-content;
+  max-width: calc(100% - 2em);
+  padding: 0.35em 0.85em;
+  border: 1px solid rgb(255 255 255 / 0.16);
+  border-radius: 999px;
+  background: rgb(16 18 24 / 0.78);
+  color: #f4f4f0;
+  font-size: 0.82em;
+  text-align: center;
+  backdrop-filter: blur(8px);
 }

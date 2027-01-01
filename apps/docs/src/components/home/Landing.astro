@@ -1,5 +1,5 @@
 ---
-// 文档站首页：首屏实景窗口 + 8 段滚动叙事。只在中英两个首页用（index.mdx 引入），其它文档页不受影响。
+// 文档站首页：首屏实景窗口 + 10 段滚动叙事。只在中英两个首页用（index.mdx 引入），其它文档页不受影响。
 // 动效全部是渐进增强：没有 JS 时内容完整可读；减少动态效果时不逐字上色、不倾斜。
 import HiveMark from "../../assets/hive-mark.svg";
 import CollabModel from "../CollabModel.astro";
@@ -28,6 +28,7 @@ const shot = (name: string, theme: "dark" | "light") => {
 };
 const dark = shot("studio", "dark");
 const light = shot("studio", "light");
+const studio3d = { dark: shot("studio-3d", "dark"), light: shot("studio-3d", "light") };
 const group = { dark: shot("feishu-group", "dark"), light: shot("feishu-group", "light") };
 const logoSvg = (runtime: (typeof runtimes)[number], suffix: string) =>
   runtime.svg.replaceAll(`hl-${runtime.id}-`, `hl-${runtime.id}-${suffix}-`);
@@ -41,12 +42,14 @@ const link = (key: string) =>
   )!.href;
 
 const sections = [
+  { id: "studio-3d", label: s.studio3d.label },
   { id: "solo", label: s.solo.label },
   { id: "team", label: s.team.label },
   { id: "agents", label: s.agents.label },
   { id: "permissions", label: s.permissions.label },
   { id: "im", label: s.im.label },
   { id: "progress", label: s.progress.label },
+  { id: "tools", label: s.tools.label },
   { id: "install", label: s.install.label },
   { id: "community", label: s.community.label },
 ];
@@ -134,7 +137,12 @@ let wordIndex = 0;
           <span class="hl-window-title">{t.hero.windowTitle}</span>
           <span class="hl-live"><i aria-hidden="true"></i>{t.hero.live}</span>
         </div>
-        <div class="hl-window-body" data-hl-demo={lang}>
+        <div
+          class="hl-window-body"
+          data-hl-demo={lang}
+          data-hl-studio3d-dark={studio3d.dark.src}
+          data-hl-studio3d-light={studio3d.light.src}
+        >
           <img
             class="hl-shot hl-shot-dark"
             src={dark.src}
@@ -182,7 +190,87 @@ let wordIndex = 0;
     </div>
   </section>
 
-  <!-- 01 单人 -->
+  <!-- 01 3D 房间 -->
+  <section class="hl-section hl-studio3d" id="studio-3d" aria-labelledby="studio-3d-title">
+    <div class="hl-inner">
+      <div class="hl-studio3d-head">
+        <div>
+          <p class="hl-kicker">
+            <span class="hl-kicker-mark" aria-hidden="true"></span>{s.studio3d.label}
+          </p>
+          <h2 class="hl-h2" id="studio-3d-title">
+            <span class="hl-lead">{s.studio3d.head.lead}</span>
+            <span class="hl-rest">{s.studio3d.head.rest}</span>
+          </h2>
+          <p class="hl-body">{s.studio3d.intro}</p>
+        </div>
+        <div
+          class="hl-scene-switch"
+          role="group"
+          aria-label={s.studio3d.switchLabel}
+          data-hl-scene-switch
+        >
+          <button type="button" data-hl-scene="light" aria-pressed="false">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="3"></circle>
+              <path
+                d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"
+              ></path>
+            </svg>
+            {s.studio3d.day}
+          </button>
+          <button type="button" data-hl-scene="dark" aria-pressed="true">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M12.8 10.2A5.3 5.3 0 0 1 5.8 3.2a5.5 5.5 0 1 0 7 7Z"></path>
+            </svg>
+            {s.studio3d.night}
+          </button>
+        </div>
+      </div>
+
+      <figure class="hl-studio3d-stage" data-hl-scene-stage>
+        <img
+          class="hl-studio3d-shot is-dark"
+          src={studio3d.dark.src}
+          srcset={studio3d.dark.srcset}
+          sizes="(min-width: 80rem) 76rem, 94vw"
+          width="3840"
+          height="2160"
+          alt={s.studio3d.altNight}
+          loading="lazy"
+          decoding="async"
+        />
+        <img
+          class="hl-studio3d-shot is-light"
+          src={studio3d.light.src}
+          srcset={studio3d.light.srcset}
+          sizes="(min-width: 80rem) 76rem, 94vw"
+          width="3840"
+          height="2160"
+          alt={s.studio3d.altDay}
+          loading="lazy"
+          decoding="async"
+        />
+      </figure>
+
+      <div class="hl-studio3d-grid">
+        {
+          s.studio3d.points.map((point) => (
+            <div class="hl-tile">
+              <p class="hl-tile-kicker">{point.kicker}</p>
+              <h3>{point.title}</h3>
+              <p>{point.text}</p>
+            </div>
+          ))
+        }
+      </div>
+      <a class="hl-more" href={to("guides/studio-3d/")}
+        >{s.studio3d.more} <span aria-hidden="true">→</span></a
+      >
+    </div>
+  </section>
+
+  <!-- 02 单人 -->
   <section class="hl-section" id="solo" aria-labelledby="solo-title">
     <div class="hl-inner">
       <p class="hl-kicker"><span class="hl-kicker-mark" aria-hidden="true"></span>{s.solo.label}</p>
@@ -431,7 +519,35 @@ let wordIndex = 0;
     </div>
   </section>
 
-  <!-- 07 安装 -->
+  <!-- 08 语音、插件、连接器与额度 -->
+  <section class="hl-section hl-tools" id="tools" aria-labelledby="tools-title">
+    <div class="hl-inner">
+      <p class="hl-kicker">
+        <span class="hl-kicker-mark" aria-hidden="true"></span>{s.tools.label}
+      </p>
+      <h2 class="hl-h2" id="tools-title">
+        <span class="hl-lead">{s.tools.head.lead}</span>
+        <span class="hl-rest">{s.tools.head.rest}</span>
+      </h2>
+      <p class="hl-body">{s.tools.intro}</p>
+      <div class="hl-tools-grid">
+        {
+          s.tools.cards.map((card) => (
+            <a class="hl-tool-card" href={to(card.link)}>
+              <span class="hl-tile-kicker">{card.kicker}</span>
+              <h3>{card.title}</h3>
+              <p>{card.text}</p>
+              <span class="hl-tool-arrow" aria-hidden="true">
+                →
+              </span>
+            </a>
+          ))
+        }
+      </div>
+    </div>
+  </section>
+
+  <!-- 09 安装 -->
   <section class="hl-section" id="install" aria-labelledby="install-title">
     <div class="hl-inner">
       <p class="hl-kicker">

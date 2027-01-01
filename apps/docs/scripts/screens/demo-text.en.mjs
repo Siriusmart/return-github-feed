@@ -249,4 +249,48 @@ export const TEXT = {
   新包装的样品周三寄到: "New packaging samples arrive Wednesday",
   "收到，到了我拍照发群里": "Got it, I'll post photos when they arrive",
   报价单发你邮箱了: "the quote is in your inbox",
+
+  // 3D 房间演示场景（demo-3d-server.mjs）
+  前端视觉与交互方案: "Frontend visuals and interaction",
+  核心实现与自动化测试: "Core implementation and automated tests",
+  需求梳理与文档编写: "Requirements and documentation",
+  发布检查与性能验证: "Release checks and performance",
+  多端适配与无障碍检查: "Responsive and accessibility checks",
+  接口联调与脚本工具: "API integration and tooling",
+  文案润色与多语言校对: "Copyediting and localization",
+  组件重构与样式对齐: "Component refactors and styling",
+  数据查询与边界分析: "Data queries and edge cases",
+  "这版官网和 3D 工作室上线前，一起对一下首屏动效和昼夜配色。":
+    "let's align on the hero motion and day/night lighting before launching the refreshed docs site and 3D room.",
+  "这版官网和 3D 工作室上线前，一起对一下首屏动效和昼夜配色":
+    "Align on hero motion and day/night lighting before launch",
+  "首屏和昼夜资源的自动化校验全部通过，浅深主题切换零闪烁。":
+    "Hero and day/night asset verification passed with zero flicker across themes.",
+  "首屏和昼夜资源的自动化校验全部通过，浅深主题切换零闪烁":
+    "Hero and day/night asset checks passed with zero flicker",
+  "建议把 3D 房间昼夜切换放到首屏下面第一屏，视觉过渡最自然。":
+    "Put the 3D room day/night showcase right below the hero statement for the cleanest transition.",
+  "建议把 3D 房间昼夜切换放到首屏下面第一屏，视觉过渡最自然":
+    "Put the 3D room day/night showcase right below the hero statement",
+  "同步复核一下移动端窄屏布局、语音输入引导和发布说明。":
+    "review the mobile layout, voice input guide, and release notes in parallel.",
+  "同步复核一下移动端窄屏布局、语音输入引导和发布说明":
+    "Review mobile layout, voice guide, and release notes",
+  "390px 与 320px 窄屏均无横向溢出，准备输出最终预览图。":
+    "390px and 320px viewports have zero horizontal overflow; ready to export previews.",
+  "390px 与 320px 窄屏均无横向溢出，准备输出最终预览图":
+    "390px and 320px viewports have zero overflow; ready for previews",
+  "核对一下文档站所有站内锚点和构建检查脚本。":
+    "verify every internal anchor and build check across the docs site.",
+  核对一下文档站所有站内锚点和构建检查脚本: "Verify all internal anchors and docs build checks",
+  "润色中英文对照指南里的术语和按键说明。":
+    "polish terminology and shortcut labels across the bilingual guides.",
+  润色中英文对照指南里的术语和按键说明: "Polish terminology and shortcuts across bilingual guides",
+  "检查昼夜切换卡片在浅色主题下的对比度。":
+    "check contrast on the day/night toggle cards in light mode.",
+  检查昼夜切换卡片在浅色主题下的对比度: "Check day/night card contrast in light mode",
+  "排查一下离线额度统计和连接器边界说明。":
+    "double-check offline quota persistence and connector boundaries.",
+  排查一下离线额度统计和连接器边界说明:
+    "Double-check offline quota persistence and connector limits",
 };
