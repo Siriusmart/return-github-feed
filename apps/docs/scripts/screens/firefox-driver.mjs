@@ -33,7 +33,7 @@ export function resolveBrowser({
   platform = process.platform,
   hasFirefox = hasPlaywrightFirefox(),
 } = {}) {
-  if (browserArg && !["firefox", "chrome"].includes(browserArg))
+  if (browserArg !== undefined && !["firefox", "chrome"].includes(browserArg))
     throw new Error(`--browser 只能是 firefox / chrome：${browserArg}`);
   const selected = browserArg ?? (platform === "darwin" ? "firefox" : "chrome");
   if (selected === "firefox" && !hasFirefox) {

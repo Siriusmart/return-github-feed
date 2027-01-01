@@ -537,7 +537,6 @@
   align-items: center;
   min-height: var(--head-height);
   padding: 0 1.1em;
-  overflow: hidden;
   border-bottom: 1px solid var(--divider);
   white-space: nowrap;
 }
